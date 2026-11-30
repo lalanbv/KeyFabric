@@ -57,9 +57,10 @@ KeyScout 接管       →  注入或替换 API Key
 
 ```
 key-fabric/
-├── key-nexus/        # KeyNexus SDK，独立发布为 key-nexus
-├── key-scout/        # KeyScout SDK，独立发布为 key-scout
-└── README.md
+├── KeyNexus/         # KeyNexus SDK，独立发布为 key-nexus
+├── KeyScout/         # KeyScout SDK，独立发布为 key-scout
+├── README.md
+└── sync.sh
 ```
 
 两个子目录由 Git subtree 从各自的独立仓库引入，内容保持同步。
@@ -73,8 +74,8 @@ git init
 git remote add nexus  <KeyNexus 仓库地址>
 git remote add scout  <KeyScout 仓库地址>
 
-git subtree add --prefix=key-nexus nexus main --squash
-git subtree add --prefix=key-scout scout main --squash
+git subtree add --prefix=KeyNexus nexus main --squash
+git subtree add --prefix=KeyScout scout main --squash
 ```
 
 `--squash` 把旧仓库历史压缩成单个提交，避免本仓库历史被大量无关 commit 污染。分支名按实际改（`main` / `master`）。
@@ -86,15 +87,15 @@ git subtree add --prefix=key-scout scout main --squash
 **方向 A — 旧仓库继续开发，本仓库只聚合（只拉不推）：**
 
 ```bash
-git subtree pull --prefix=key-nexus nexus main --squash
-git subtree pull --prefix=key-scout scout main --squash
+git subtree pull --prefix=KeyNexus nexus main --squash
+git subtree pull --prefix=KeyScout scout main --squash
 ```
 
 **方向 B — 本仓库为主开发地，旧仓库只作发布出口（只推不拉）：**
 
 ```bash
-git subtree push --prefix=key-nexus nexus main
-git subtree push --prefix=key-scout scout main
+git subtree push --prefix=KeyNexus nexus main
+git subtree push --prefix=KeyScout scout main
 ```
 
 推荐 **方向 B**：既然已将两者合并到同一文件夹开发，就让 KeyFabric 成为唯一权威源，旧仓库降级为发布出口，并写进各自 README 避免误提交。

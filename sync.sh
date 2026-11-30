@@ -13,17 +13,17 @@ ACTION="${1:-}"
 
 pull_all() {
   echo ">>> 拉取 KeyNexus ..."
-  git subtree pull --prefix=key-nexus nexus main --squash
+  git subtree pull --prefix=KeyNexus nexus main --squash
   echo ">>> 拉取 KeyScout ..."
-  git subtree pull --prefix=key-scout scout main --squash
+  git subtree pull --prefix=KeyScout scout main --squash
   echo ">>> 完成"
 }
 
 push_all() {
   echo ">>> 推送 KeyNexus ..."
-  git subtree push --prefix=key-nexus nexus main
+  git subtree push --prefix=KeyNexus nexus main
   echo ">>> 推送 KeyScout ..."
-  git subtree push --prefix=key-scout scout main
+  git subtree push --prefix=KeyScout scout main
   echo ">>> 完成"
 }
 
