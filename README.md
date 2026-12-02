@@ -1,112 +1,32 @@
 # KeyFabric
 
-> **EN:** The monorepo for KeyNexus and KeyScout — expose a takeover-ready API Key entry point, and discover and take it over.
-> **中文:** KeyNexus 与 KeyScout 的配套开发仓库——暴露可接管的 API Key 入口，并发现、接管它。
+**KeyFabric 是 KeyNexus 和 KeyScout 的唯一开发源。** Agent、CLI、Harness 和桌面应用可集成 KeyNexus，在没有 KeyScout 的情况下配置 API Key、选择模型并调用 AI；也可按需开放独立的 API Key **配置入口**，供明确配对的 KeyScout 控制器管理。
 
----
+> KeyNexus defines an opt-in credential configuration slot. KeyScout discovers registered instances and manages authorized changes.
 
-## 这是什么
+项目处于设计阶段，当前交付调研、协议草案和镜像发布工具。SDK 和第三方集成待实现与验证。
 
-KeyFabric 是 **KeyNexus** 和 **KeyScout** 两个 SDK 的统一开发与发布仓库（monorepo）。
+| 组件 | 计划角色 | 开发路径 / 单向镜像 |
+|---|---|---|
+| KeyNexus | 插座，提供本地凭证设置和逐请求准入；对外管理与 Rust AI 请求适配器均可选。 | [KeyNexus/](KeyNexus/) · [发布镜像](https://github.com/lalanbv/KeyNexus) |
+| KeyScout | 插头，发现显式登记的目标，按获批授权建立独立 `TargetSession`，查询状态、接管、轮换或释放租约。 | [KeyScout/](KeyScout/) · [发布镜像](https://github.com/lalanbv/KeyScout) |
 
-两个 SDK 是一对配套工具，解决同一个问题：**让外部系统能够接管应用正在使用的 API Key，而无需修改应用代码。**
+每个 Key 条目可关联零到多个模型，单次请求使用用户明确选择的 Key 和模型。已有 API Key 设置的应用可保留原 UI、存储和客户端，只在受管路径接入 KeyNexus，无需导入原 Key；也可另外装载 KeyScout 管理其他应用，两个角色分别授权。[既有应用接入](Docs/14-existing-app-integration.md) · [原生 AI 接入](Docs/13-native-ai-onboarding.md)
 
-- **KeyNexus（枢纽 / 插座方）**：在应用中暴露一个标准化的、可被接管的 API Key 配置入口。
-- **KeyScout（斥候 / 插头方）**：发现当前正在使用这些暴露入口的 SDK，定位目标并完成接管。
+私有 Key 不对外开放，配对、写入和撤销外部 Key 不覆盖原值或自动切换选择。多个管理应用可各用自己的 KeyScout 管理同一受管 slot，分别批准与撤销，写竞争使用共享版本；每个 slot 同时最多一个生效的值，外部不能读回密钥。[多控制方接管](Docs/10-multi-control.md)
 
-它们分别作为独立包发布，但在同一个仓库中开发、测试和版本管理。
+直连、路由、中转、聚合及故障转移由应用、CC Switch、magpie 或其他外部数据面决定。可选的 KeyNexus AI 适配器只执行宿主已选定的请求，不负责选路。CC Switch 和 magpie 尚未集成 KeyScout，目前无法发现或完整接管 KeyNexus 目标。第三方可集成 KeyScout SDK，或实现公开协议并通过互操作验收。
 
-## 一对 SDK 的分工
+## 文档
 
-| SDK | 角色 | 核心能力 | 包名 |
-|---|---|---|---|
-| KeyNexus | 枢纽（插座） | 暴露可接管的 API Key 入口 | `key-nexus` |
-| KeyScout | 斥候（插头） | 发现暴露入口并接管其密钥配置 | `key-scout` |
+文档涵盖 66 个开源项目（含 35 个高星项目）、34 个商业采用案例，以及架构、协议、安全、平台兼容、性能预算和发布验收。两个 SDK 均计划提供 Rust crate 和版本化 C ABI；已初始化的 Rust 准入热路径以每次零堆分配为验收目标。[调研与设计索引](Docs/README.md)
 
-配对关系一句话：**KeyNexus 暴露可接管的 API Key 枢纽，KeyScout 发现并接管它。**
+## 开发和同步
 
-### KeyNexus 描述
+所有变更先合并到 KeyFabric 的 `main`，再以 Git subtree 快进发布到两个镜像的 `main`。Git remote 和 GitHub App 的设置步骤详见 [镜像操作手册](Docs/08-mirrors.md)。
 
-**Short (EN):** Exposes a controllable API Key entry point for external takeover. The host side of the KeyNexus / KeyScout pair.
+- `bash sync.sh check` 比较远端源与两个镜像的文件树。
+- `bash sync.sh plan` 在本地预检两侧的快进路径。
+- `bash sync.sh push` 发布并校验两个镜像，可由配置后的 Actions 执行。
 
-**一句话（中文）:** 暴露可接管的 API Key 配置入口，供 KeyScout 等外部组件发现并接管。
-
-**完整描述:** KeyNexus 是一个可复用的 SDK，用于在应用中暴露一个标准化的 API Key 配置入口。外部系统可通过该入口注入或替换密钥，从而接管应用的凭证配置，无需修改应用代码。它是 KeyNexus / KeyScout 配对中的"枢纽"一侧。
-
-### KeyScout 描述
-
-**Short (EN):** Discovers SDKs exposing a takeover-ready API Key and makes external control effortless. The client side of the KeyNexus / KeyScout pair.
-
-**一句话（中文）:** 探查当前正在使用暴露密钥的 SDK，让外部接管变得简单。
-
-**完整描述:** KeyScout 是一个可复用的 SDK，用于发现当前正在使用"可接管 API Key 入口"的 SDK（如 KeyNexus），并定位其密钥配置位置。它让外部系统能够快速找到接管目标并完成凭证替换，适用于多实例、动态发现或运行时接管场景。它是 KeyNexus / KeyScout 配对中的"斥候"一侧。
-
-## 工作流程
-
-```
-应用集成 KeyNexus  →  暴露可接管的 API Key 入口
-         ↓
-外部运行 KeyScout  →  发现入口 / 定位当前使用者
-         ↓
-KeyScout 接管       →  注入或替换 API Key
-```
-
-三个关键动作：**连接（Nexus）→ 发现（Scout）→ 接管（takeover）**。
-
-## 仓库结构
-
-```
-key-fabric/
-├── KeyNexus/         # KeyNexus SDK，独立发布为 key-nexus
-├── KeyScout/         # KeyScout SDK，独立发布为 key-scout
-├── README.md
-└── sync.sh
-```
-
-两个子目录由 Git subtree 从各自的独立仓库引入，内容保持同步。
-
-## 从已有仓库建立本仓库
-
-```bash
-mkdir key-fabric && cd key-fabric
-git init
-
-git remote add nexus  <KeyNexus 仓库地址>
-git remote add scout  <KeyScout 仓库地址>
-
-git subtree add --prefix=KeyNexus nexus main --squash
-git subtree add --prefix=KeyScout scout main --squash
-```
-
-`--squash` 把旧仓库历史压缩成单个提交，避免本仓库历史被大量无关 commit 污染。分支名按实际改（`main` / `master`）。
-
-## 日常同步
-
-**重要：只选一个方向，不要两边同时改。** 双向修改会导致 subtree 冲突，处理成本远高于重建。
-
-**方向 A — 旧仓库继续开发，本仓库只聚合（只拉不推）：**
-
-```bash
-git subtree pull --prefix=KeyNexus nexus main --squash
-git subtree pull --prefix=KeyScout scout main --squash
-```
-
-**方向 B — 本仓库为主开发地，旧仓库只作发布出口（只推不拉）：**
-
-```bash
-git subtree push --prefix=KeyNexus nexus main
-git subtree push --prefix=KeyScout scout main
-```
-
-推荐 **方向 B**：既然已将两者合并到同一文件夹开发，就让 KeyFabric 成为唯一权威源，旧仓库降级为发布出口，并写进各自 README 避免误提交。
-
-## 建议的 API 命名
-
-- KeyNexus：`exposeKey()` / `onTakeover()`
-- KeyScout：`discover()` / `attach()` / `takeover()`
-
-名字负责表达配对与发现，接管语义由方法名和本文档补全。
-
-## License
-
-（按你的项目实际情况填写，例如 MIT）
+发布只使用已推送到源主分支的内容。每次发布后回读两个镜像以验证最终一致性。

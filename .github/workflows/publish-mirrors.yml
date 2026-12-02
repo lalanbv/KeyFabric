@@ -1,0 +1,54 @@
+name: Publish SDK mirrors
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-sdk-mirrors-main
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'lalanbv/KeyFabric' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: mirror-token
+        uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859
+        with:
+          app-id: ${{ vars.KEYFABRIC_MIRROR_APP_ID }}
+          private-key: ${{ secrets.KEYFABRIC_MIRROR_APP_PRIVATE_KEY }}
+          owner: lalanbv
+          repositories: KeyNexus,KeyScout
+          permission-contents: write
+      - name: Publish and verify subtree mirrors
+        shell: bash
+        env:
+          KEYFABRIC_MIRROR_TOKEN: ${{ steps.mirror-token.outputs.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git remote add nexus https://github.com/lalanbv/KeyNexus.git
+          git remote add scout https://github.com/lalanbv/KeyScout.git
+          encoded=$(printf 'x-access-token:%s' "$KEYFABRIC_MIRROR_TOKEN" | base64 -w 0)
+          printf '::add-mask::%s\n' "$encoded"
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=http.https://github.com/lalanbv/KeyNexus.git.extraHeader
+          export GIT_CONFIG_KEY_1=http.https://github.com/lalanbv/KeyScout.git.extraHeader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $encoded"
+          export GIT_CONFIG_VALUE_1="$GIT_CONFIG_VALUE_0"
+          unset KEYFABRIC_MIRROR_TOKEN encoded
+          KEYFABRIC_EXPECTED_SOURCE=$(git rev-parse --verify HEAD)
+          export KEYFABRIC_EXPECTED_SOURCE
+          bash sync.sh push
