@@ -10,7 +10,7 @@
 | Gray & Cheriton (1989), [Leases: An Efficient Fault-Tolerant Mechanism for Distributed File Cache Consistency](https://dl.acm.org/doi/10.1145/74851.74870) | 有截止时间的权限减少持有者失踪后无限等待。 | 外部 lease 上限和本机时钟；不复制论文的分布式缓存或时钟同步假设。 |
 | Burrows (2006), [The Chubby Lock Service for Loosely-Coupled Distributed Systems](https://research.google/pubs/the-chubby-lock-service-for-loosely-coupled-distributed-systems/) | 在锁之外保护外部资源需使旧持有者不能继续作用，不能只相信锁名。 | epoch/rev 挡住本地过时写与尝试；官方供应商未校验 KeyFabric fence，因此不宣称端到端撤销。 |
 | Saltzer & Schroeder (1975), [The Protection of Information in Computer Systems](https://web.mit.edu/saltzer/www/publications/protection/) | 默认拒绝、最小权限、每次使用与权限检查。 | Discovery、身份、grant、准入分层；不把身在本机等同于授权。 |
-| Newcombe et al. (2015), [How Amazon Web Services Uses Formal Methods](https://www.amazon.science/publications/how-amazon-web-services-uses-formal-methods) | 简化状态模型可发现评审遗漏的复杂交错，不能取代实现验证。 | M1 建模版本、到期、撤销、崩溃、丢回复；分别做模型、Rust 并发和真实 IPC 测试。 |
+| Newcombe et al. (2015), [How Amazon Web Services Uses Formal Methods](https://www.amazon.science/publications/how-amazon-web-services-uses-formal-methods) | 简化状态模型可发现评审遗漏的复杂交错，不能取代实现验证。 | M0 明确模型动作与向量，M1 做模型、Rust 并发和真实 IPC 的对应验证；记录抽象假设。 |
 | AWS Builders' Library, [Making Retries Safe with Idempotent APIs](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/) | 调用方标识意图；变参重试与迟到请求必须明确处理。 | 授权内递增序号、固定结果窗口、窗口外拒绝重执行；无跨重启 exactly-once 声明。 |
 | OWASP, [Secrets Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html) | 敏感信息需受生命周期、访问控制、审计和轮换策略管理。 | 安全默认值、不回显、短租约、回收；不能借零化声称消除后端或进程中的所有副本。 |
 
@@ -37,10 +37,10 @@
 
 | 官方来源 | 有依据的做法 | KeyFabric 取舍 |
 |---|---|---|
-| [Kubernetes API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) | `resourceVersion` 用于防丢失更新，过时写入冲突；有版本的 get/list → watch，历史不可用时重新取快照。 | 采用 slot CAS；v0 用轮询收敛到完整快照。有限的订阅另评估，不做持久事件日志、跨应用复制或最后写入胜出。 |
+| [Kubernetes API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) | `resourceVersion` 用于防丢失更新，过时写入冲突；有版本的 get/list → watch，历史不可用时重新取快照。 | slot CAS；宿主本地快照加版本通知，外部有界轮询，不依赖持久事件日志或最后写入胜出。 |
 | [Envoy xDS 协议](https://www.envoyproxy.io/docs/envoy/latest/api-docs/xds_protocol) | 配置有版本，ACK 表明资源通过验证、有意应用，但不等于应用成功。 | 分离「已提交、已准入、上游已验证」；引用版本和有序发布思路，不引入完整 xDS 或共享 secret 分发。 |
 | [CC Switch 官方说明](https://github.com/farion1231/cc-switch#supported-features-by-tool)、[magpie 参考手册](https://github.com/yetone/magpie/blob/main/docs/reference.md) | 前者按工具区分 Direct、Routing、Aggregation 和生效/重启条件；后者区分配置适配、本地网关与 provider 池，不能由配置变动推断在途行为。 | 将 KeyScout 的独立目标面板与原 provider 管理分开；不把既有上游能力当成 KeyFabric 发现、接管或请求生效证据。 |
-| [Istio 流量管理](https://istio.io/latest/docs/concepts/traffic-management/) | VirtualService 的有序规则选择目的地，DestinationRule 与目的地流量策略分开。 | 将「外部选路」与「准入后取 key」分开；KeyFabric 只提供不可变认证用途和目标标签，不接收或执行路由计划，不部署服务网格作为 v0 前提。 |
+| [Istio 流量管理](https://istio.io/latest/docs/concepts/traffic-management/) | VirtualService 的有序规则选择目的地，DestinationRule 与目的地流量策略分开。 | 将路由投影、实际选路和认证准入分开；可选宿主模块只校验已选叶子，不执行外部路由计划，也不部署服务网格作为 v0 前提。 |
 | [LiteLLM Virtual Keys](https://docs.litellm.ai/docs/proxy/virtual_keys) | 为代理发放虚拟 key，可按 key 控制模型访问和记录用量；管理角色与推理路由权限需区分。 | 网关 key 与上游 key 分离，不授权宿主拿管理 key。未验证具体发行版的授权和保留策略前，不列为已支持。 |
 | [Portkey Gateway](https://docs.portkey.ai/docs/product/ai-gateway) | 提供条件路由、故障转移、负载均衡和重试等数据面能力。 | 把多跳和聚合留给可选的数据面。核验所选网关的默认重试、日志和故障边界，不复制所有功能或依赖其营销性能数据。 |
 | [OpenRouter BYOK](https://openrouter.ai/docs/guides/overview/auth/byok) | BYOK 可按 key 设置优先级和共享容量回退；默认可能使用共享端点与平台额度。 | 不把 BYOK 当成固定数据目的地、专用额度或本机持钥保证。跨供应商、跨额度的回退必须单独批准且能被约束。 |
@@ -49,4 +49,35 @@
 | [VS Code 扩展数据存储](https://code.visualstudio.com/api/extension-capabilities/common-capabilities#data-storage) | 支持 `ExtensionContext.secrets`，密文存储且不在设备间同步。 | 原生适配可保留上游自有存储，不因此获得打开其他扩展存储或即时重载的权限。 |
 | [Claude Code 网关接入](https://code.claude.com/docs/en/llm-gateway-connect) / [Codex 网关兼容](https://learn.chatgpt.com/docs/enterprise/gateway-compatibility) | 前者的 helper 取值存在缓存；后者要求保存 Responses 的流式、续接与工具语义。 | 兼容按版本和执行表面验证；配置成功或「OpenAI-compatible」不等于热切换或方言兼容。 |
 
-取舍结论：先采用宿主单写入点和本机授权，而非中心 broker 或双向同步密钥库。先实现固定目标，再由宿主或已审核网关在自己的数据面提供选择、转发和聚合。这让既有应用保留自身设置，也避免为了接入网关让所有应用把请求或密钥交给 KeyScout。[多目标协作合同](10-multi-control.md) · [外部数据面边界](11-routing.md)
+取舍结论：先采用宿主单写入点和本机授权，而非中心 broker 或双向同步密钥库。先实现固定目标，再以类型化的模型、组和绑定接入宿主或已审核的数据面。由外部实际选路、转发和聚合，保留既有应用设置，不让 KeyScout 处理业务流量。[多目标协作合同](10-multi-control.md) · [原生路由兼容](11-routing.md)
+
+## 受控查看、目录与热更新补充
+
+2026-12-03 增补。参考已有 35 个高星开源项目、31 个独立开源工程样本和 34 个商业采用案例的工程观察，下表专门核对本轮争议；不重新计数，也不把资料可用性当成 KeyFabric 的商用验证。
+
+| 来源 | 可借鉴的机制 | 不引入的行为 |
+|---|---|---|
+| [AWS Secrets Manager GetSecretValue](https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_GetSecretValue.html) | 明文读取是单独权限；审计记录动作而不是秘密响应字段。 | 不支持批量取钥、历史值、默认明文缓存；采用目标和版本绑定的一次性外部读取。 |
+| [Cherry Studio 的模型服务](https://docs.cherryai.com.cn/docs/en-us/pre-basic/providers/providers) · [VS Code 的模型提供方](https://code.visualstudio.com/docs/agent-customization/model-providers) · [Continue 的角色模型](https://docs.continue.dev/customize/models) | 独立配置 API Key、端点和多个模型，用途决定可选模型。 | 不照搬隐式多 Key 轮转，不把「模型能看到」等同「当前 Key 已验证」。 |
+| [Continue IDE Reload config](https://docs.continue.dev/customize/models#example-model-setup-instructions) | 配置与生效是两个动作；官方示例要求显式 reload。 | 作为桥接候选，按发送证据验证。原生接入走宿主自动通知，不照搬环境变量取值。 |
+| [OpenAI Models](https://developers.openai.com/api/reference/resources/models/methods/list/) · [Anthropic List Models](https://platform.claude.com/docs/en/api/models/list) · [Gemini List Models](https://aistudio.google.com/api-reference/models/list-models) · [OpenRouter 用户目录](https://openrouter.ai/docs/api/api-reference/models/list-models-filtered-by-user-provider-preferences-privacy-settings-and-guardrails) | 返回形状、分页、操作能力以及对用户权限的过滤各异。 | 不用单个 `/models` 成功证明所有供应商、操作或模型支持；按同 Key 和绑定记录证据。[详细矩阵](16-provider-catalog.md) |
+| [Envoy xDS](https://www.envoyproxy.io/docs/envoy/latest/api-docs/xds_protocol) · [Kubernetes API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) | 最新状态重取与分层确认。 | 宿主不重启的准入要以实际发送边界证明；不把版本 ACK、事件到达或磁盘写入当作请求已用新值。 |
+
+## 单应用多配置补充
+
+[多配置对照表](17-multi-config-catalog.md#1-调研与选型) 核对 Cherry Studio、OpenCode、Pi、LibreChat、VS Code、T3 Code 和 magpie 的公开资料。共同点是将连接身份与同连接下的模型分组；差异在于模型级端点覆盖、目录发现、账户与协议作用域。KeyFabric 采用独立配置及稳定模型 ID，不继承其他产品的凭证查找、全局优先级、文件导入或路由规则。此补充是设计依据，不作为第三方接入证据或重复计数。
+
+## 实施审查补充
+
+2026-12-03 核对，以下是机制证据，不增加样本数或扩大已支持范围。
+
+| 官方资料 | 设计推导与限制 |
+|---|---|
+| [SQLite Atomic Commit](https://www.sqlite.org/atomiccommit.html) | 单库事务的恢复语义不覆盖独立的系统密钥库。采用待处理引用、非秘密元数据提交和分阶段清理；存储、内存提交及上游接受不混同。[恢复合同](18-implementation-review.md#持久化与恢复) |
+| [Reqwest ClientBuilder](https://docs.rs/reqwest/latest/reqwest/struct.ClientBuilder.html#method.retry) | 默认重试包括协议 NACK，默认构造不能提供「一次真实尝试」。按依赖版本验证关闭重试、代理和重定向，并绑定实际可验证的连接；做不到则不用于受管路径。 |
+| [RFC 7541 §7.1.3](https://www.rfc-editor.org/rfc/rfc7541.html#section-7.1.3) | HTTP/2 头压缩动态表有独立敏感数据风险；若扩到 HTTP/2，验证 Key 头不进动态表，不能只把普通日志的脱敏当作传输端保护。首个参考切片优先 HTTPS/HTTP/1.1。 |
+| [Windows Interrupt Time](https://learn.microsoft.com/en-us/windows/win32/sysinfo/interrupt-time) | Windows 区分含休眠偏差和不含休眠的计时，后者不适合作为 v0 lease 时钟。仍需实测挂起、休眠和时钟不可用，文档引用不替代验收。 |
+
+## 路由兼容专项补充
+
+2026-12-03 [路由专项](19-routing-compatibility-research.md) 固定 CC Switch、magpie 的源码快照，另对照 LiteLLM、Portkey、Envoy、Kong、OpenRouter、Azure APIM、Bedrock 与 Cloudflare。用 [RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2) 区分连接失败、未交付和非幂等操作的重放；用产品源确认默认项、目录、组成员以及重载表面。只借鉴机制，不按名称或一次成功推断安全兼容。

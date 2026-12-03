@@ -1,58 +1,65 @@
 # 03 · 架构与实施决策
 
-**状态为设计草案。** 运行语义由 [v0 协议](04-protocol.md) 定义，宿主和控制方的信任假设见 [威胁模型](05-security.md)。
+**状态为设计草案。** [v0 协议](04-protocol.md) 定义 wire 行为，[访问与热更新](15-visibility-getkey-sharing-hotreload.md) 定义宿主侧选择、设置与可见性，[实现审查](18-implementation-review.md) 汇总版本职责、持久恢复与需求门禁。示例用来解释而非覆盖规范。
 
 ## 产品契约
 
 | ID | 要求 | v0 决策与验收点 |
 |---|---|---|
-| R1 | 应用主动暴露 API Key 配置入口 | KeyNexus 在发起真实请求的可信适配层登记用途。宿主可自设私有 slot；仅显式开启的受管 slot 可配对。已有设置面可复用；进入 KeyNexus 管理的 slot 写入和准入不可绕过状态机。 |
+| R1 | 应用主动暴露 API Key 配置入口 | KeyNexus 登记认证用途。用户可切换 `SlotAccessPolicy`，私有可定向授权但禁用自动发现与外部 `GetKey`，公有仍按开关与 grant 授权。已有设置面可复用；写入、读取和准入统一经状态机。 |
 | R2 | 逐应用发现和接入 | KeyScout 枚举显式登记的运行实例，经可信配对获得某个 profile 的 slot。显示名用于呈现，实例、运行代际、slot 和已验证对端身份决定授权。 |
-| R3 | 多目标并行，同一目标可由多方管理 | v0 草案以 `(instanceId, epoch, profileId, slotId)` 定位目标，按控制方身份分别批准 `inspect` 或 `write` grant。各 `TargetSession` 独立；同一 slot 的写竞争用共享 `rev` 判定，最多一个活动 lease。 |
+| R3 | 多目标并行，同一目标可由多方管理 | v0 草案以 `(instanceId, epoch, profileId, slotId)` 定位，按控制方分别授权。各 `TargetSession` 独立；同一 slot 的写竞争用共享 `rev` 判定，最多一个活动 lease。 |
 | R4 | 原生 Rust，可独立装载 | 两个 SDK 均提供 Rust crate 入口，并规划可独立装载的 C ABI 和受信插件。第三方控制器也可按公开合同实现并接受互操作检验。[Rust 契约](12-rust-sdk.md) |
-| R5 | 有界生命周期，验证线性化 | 每 slot 统一序列化本地设置、授权、外部写、到期和单次请求准入。各平台单独验证停止、异常退出和恢复，以 [发布门禁](07-validation.md) 量测正确性和性能。 |
+| R5 | 有界生命周期，验证线性化 | 每 slot 序列化本地设置、授权、外部写、到期与单次准入。控制可独立停启且不恢复外部值；宿主进程重开与持久配置另有恢复合同。以 [发布门禁](07-validation.md) 量测正确性与性能。 |
 | R6 | 单一开发源 | KeyFabric `main` 是开发源，两个镜像发布各自的 subtree。配套版本从同一源变更联调，镜像分别独立构建。 |
-| R7 | 适配既有应用与外部数据面 | 目的地和选路归宿主、CC Switch、magpie 或其他外部系统。KeyNexus 只为应用已选择的认证用途准入，KeyScout 操作授权及凭证变更。现有应用优先复用正式请求钩子和原设置页。[接入矩阵](06-integration.md) · [数据面边界](11-routing.md) |
-| R8 | 无 KeyScout 也能接入 AI | 无 AI 能力的宿主可加装 Rust 请求适配器。本地 Key 与外部 Key 使用独立 slot，每个 Key 条目可关联零到多个模型；一次请求使用一个明确的 Key/模型组合，不随外部写入自动改选。[原生 AI 接入](13-native-ai-onboarding.md) |
-| R9 | 保留既有认证与双角色集成 | 原有 API Key 和客户端默认不迁移；用户可在已验证入口切换到独立受管来源。产品可分别启用 KeyNexus 宿主和 KeyScout 控制器，配置、授权和秘密不互相传递。[既有应用接入](14-existing-app-integration.md) |
+| R7 | 适配既有应用与外部数据面 | 目的地和选路归宿主、CC Switch、magpie 或其他外部系统。KeyNexus 在真实发送边界按已选用途准入，KeyScout 只操作授权内的配置与凭证。优先复用正式请求钩子和原设置页；具体模式合同见 R14。[接入矩阵](06-integration.md) |
+| R8 | 无 KeyScout 也能接入 AI | 无 AI 能力的宿主可加装 Rust 请求适配器。本地 Key、原有 Key 与外部 Key 都进入宿主统一选择器，每个 Key 条目可关联零到多个模型；一次请求使用一个明确的来源/Key/模型组合，不随外部写入自动改选。[原生 AI 接入](13-native-ai-onboarding.md) |
+| R9 | 保留既有认证与双角色集成 | 原有 API Key、存储和客户端默认不迁移；宿主可通过不透明引用把原有条目纳入选择器，也可另设受管 slot。用户可以在应用内查看和修改自己的 Key；外部 KeyScout 只按策略和 grant 接入。产品可分别启用 KeyNexus 宿主和 KeyScout 控制器，配置、授权和秘密不互相传递。[既有应用接入](14-existing-app-integration.md) |
+| R10 | 多方共享、复用与热更新 | 多个 KeyScout 可分别配对同一 slot，或在明确权限下共享/复用/复制设置；`GetKey` 单独授权。原生宿主通过无密钥版本事件自动重新读取并应用配置，不支持请求级热更新的旧客户端必须报告需重启。[统一设计](15-visibility-getkey-sharing-hotreload.md) |
+| R11 | 一个 Scout 为同一应用管理多配置，每条配置含多模型 | 宿主 profile 下并列独立配置，可批量审核提案、逐条绑定和授权。每条配置关联零到任意多模型；同提供方的不同 Key 默认分 slot。配置和模型均以稳定 ID 管理，旧路径、当前选择和各条凭证互不覆盖。[多配置与多模型](17-multi-config-catalog.md) |
+| R12 | 独立测试 Base URL、协议、认证及模型 | 可选 Rust 适配器或宿主在真实请求边界测试明确组合；公开目录不等于 Key 通过认证，列表不等于特定模型可推理。刷新以绑定和凭证代际隔离。[提供方与目录](16-provider-catalog.md) |
+| R13 | 可追责的保存与恢复 | 保存、运行提交、投影应用、真实准入和上游接受分别报告。外部租约只在内存；受审查的本地保存与跨重启恢复独立授权。[持久化与恢复](18-implementation-review.md#持久化与恢复) |
+| R14 | 原生兼容直连、路由、聚合和路由组 | 可选宿主模块提供类型化配置、稳定的模型/组别名、显式默认项、逐成员绑定和可验证的热应用。覆盖 CC Switch 三模式和 magpie 路由/组，区分发送层原生接入和仅首跳网关兼容。外部继续执行调度、协议转换和转发，不扩展 v0 路由控制权限。[原生路由兼容](11-routing.md) |
 
 ## 请求与控制边界
 
 ```mermaid
 flowchart LR
-    ScoutA[管理应用 A · KeyScout] -->|独立授权| Managed[KeyNexus 受管 slot]
-    ScoutB[管理应用 B · KeyScout] -->|独立授权| Managed
-    Settings[可信宿主设置与选择] -->|自设| Private[KeyNexus 私有 slot]
+    ScoutA[管理应用 A · KeyScout] -->|独立授权| Slots[KeyNexus slot 与访问策略]
+    ScoutB[管理应用 B · KeyScout] -->|独立授权| Slots
+    Settings[可信宿主设置与选择] -->|自设和配置策略| Slots
     Settings -->|提交 Key 条目与模型组合| Host[宿主请求适配器]
     Host -->|选原有来源时沿用| Existing[宿主原有认证]
-    Host -->|选私有条目时逐次准入| Private
-    Host -->|选受管条目时逐次准入| Managed
-    Host -->|执行已选请求| Upstream[供应商或外部网关]
+    Host -->|选 Nexus 条目时逐次准入| Slots
+    Host -->|执行已选尝试| Upstream[对应供应商或独立认证的网关入口]
 ```
 
-1. 宿主在设置面和真实请求层装载 KeyNexus。本地模式无需控制传输。仅可信宿主可开启指定的受管入口，为明确的控制方授权。启用失败只阻断受影响的受管入口，不把该选择偷偷改回私有条目。
-2. KeyScout 从本用户目录发现候选，用经确认的配对材料验证目标。候选资料只用于定位，私有 slot 不可配对或查询。多个控制方可同时配对到同一受管 slot，各用自己的授权、序号和结果。写授权允许显式替换活动租约，不读取、不继承其他控制方的密钥或租约标识。
-3. 宿主先确定 Key 条目、模型、用途和目的地。已选的原有来源仍由宿主管理，不进入 KeyNexus；选中 Nexus 条目时由可信适配器逐次准入。适配器可复用可控的宿主客户端，或使用可选 `keynexus-ai`；核心与 KeyScout 不接触推理正文。
-4. `GetSlot` 的 `rev` 是同一受管 slot 各控制方共享的控制版本；`credentialRev` 和 `lastAdmittedCredentialRev` 分别标识当前凭证和最近一次成功准入使用的凭证。续租不生成新凭证版本。当前 Key 与模型选择只在可信宿主侧呈现；上游接受需独立证据。
+1. 宿主在设置面和真实请求层装载 KeyNexus。本地模式无需控制传输。仅可信宿主可启用对外管理、编辑策略并授权。启用失败不改变自设值与宿主选择；依赖外部 lease 的组合阻断，不回退到其他条目。
+2. KeyScout 从本用户目录发现候选，也可导入可信宿主交付的定向材料。私有 slot 可按开关定向配对和查询，不进入自动发现或外部 `GetKey`。多个控制方可同时配对到同一 slot，各用自己的授权、序号和结果。`write` 可基于最新快照显式替换活动 lease，不继承其他方的 Key 或租约标识。
+3. 宿主用户选具体配置/模型，或已批准的聚合别名/组入口。数据面对组确定这一次的成员后，发送方按成员的用途和实际目的地独立准入。原有来源仍由宿主管理；可信适配器可复用可控的宿主客户端，或使用可选 `keynexus-ai`。核心与 KeyScout 不接触推理正文。
+4. `GetSlot` 的 `rev` 是共享控制版本；`credentialRev` 和 `lastAdmittedCredentialRev` 分别标识当前值和最近用来准入的值。续租不生成新凭证版本。只有可信本地查看或公有 slot 获单次批准的 `GetKey` 可向设置侧返回当前 Key。普通快照、目录、事件及错误均不携带密钥。宿主展示选择，上游接受需独立证据。
 
 ## 标识与信任
 
 | 对象 | 作用 |
 |---|---|
 | `applicationId`、`displayName` | 配对后可见的宿主自述产品和名称，供界面分组与核对。同名实例分开管理，产品标签不参与授权。 |
-| `instanceId`、`epoch` | 各由本次运行随机生成。前者定位本机登记和 IPC，后者限定授权代际。重启后旧配对、缓存和待写意图终止。 |
+| `hostRunId`、`instanceId`、`epoch` | `hostRunId` 只标识本地宿主运行；`instanceId` 与 `epoch` 每次启动控制独立随机生成，分别定位登记/IPC 和限定 wire 授权。停止控制只淘汰外部会话与缓存，不重置本地 slot；宿主重启作废本地句柄。 |
 | `profileId`、`slotId` | profile 用于该宿主实例内分组。每个 slot 归属一个 profile，并绑定一种认证用途。运行授权键是实例、epoch、profile 和 slot 的组合。 |
+| `settingId`、`modelEntryId` | 宿主配置及其模型项的逻辑标识，可独立于运行句柄保存。不能用来授权；同提供方、同模型名的不同配置不可合并。 |
+| `routeId`、`routeRev` | 可选宿主路由入口和请求投影代际。路由或组指向已批准的叶子，不是凭证、跨进程提交令牌或授权键，不进入 v0 wire。 |
 | `grantId`、`leaseId` | grant 绑定具体 slot、控制端证书身份、权限与时限，可由宿主逐个查看和撤销。活动 lease 绑定其中一个 grant，用于限制当前外部值的使用时窗；替换 lease 不等于撤销原 grant。 |
 
-可信宿主登记 slot 时固化 `providerId`、`endpointId`、认证方案及该尝试适用的目的地策略。用途、受众或认证方案变化时创建新 slot 并独立授权。`endpointId` 是供呈现的标签，实际约束由能检查请求和真实传输的适配器落实。[认证入口绑定](11-routing.md)
+可信宿主登记 slot 时固化 `ProviderBinding`。用途、受众或认证方案变化时创建新 slot 并独立授权。`endpointId` 是展示标签，外部写入和取钥均须经实际绑定确认，真实传输由宿主适配器落实。一个 slot 只有一个权威发送进程；跨进程同产品仍按实际实例隔离。[认证入口绑定](11-routing.md)
 
 ## 实现边界
 
 | 选型 | 取舍 |
 |---|---|
 | Rust 状态机加宿主内适配 | 准入直接调用库，可选控制 IPC 和 AI 请求库不进入核心。固定容量的 Rust 热路径可以逐项量测分配、时钟、锁和拷贝成本。 |
-| 每 slot 短锁 | 同一临界区确定授权、有效期、版本及准入顺序。目录和选择索引可有独立锁；取得稳定句柄后释放目录锁，选中准入只按「选择锁 → slot 锁」取锁。slot 锁内只运行有界同步操作，不反向获取上层锁。 |
-| 对外管理使用本机 IPC 加 TLS 1.3 | OS 对端身份限定部署范围，双向 TLS 与宿主授权共同绑定应用对端。Windows 使用 named pipe，Linux/macOS 使用路径型 Unix socket。私有模式不启动这些服务。 |
+| 可选的路由兼容模块 | 独立编译无密钥投影，收发点只复核一条叶子；隔离各上游版本和类型，依赖已有数据面的调度。不是常驻代理或统一策略执行器。 |
+| 每 slot 短锁 | 确定授权、有效期、版本与准入顺序。请求只按「profile 配置锁 → 所选 slot 锁」复核已解析引用；一次性审批前另经配对协调锁。不在锁内扫目录、等待 I/O 或反向取锁。需换锁或无锁优化时先证明同样的提交语义并通过基准。 |
+| 对外管理使用本机 IPC 加 TLS 1.3 | OS 对端身份限定部署范围，双向 TLS 和宿主授权绑定对端。Windows 用 named pipe，Linux/macOS 用路径型 Unix socket。宿主显式启动监听，定向配对无需发布候选。 |
 | SDK、C ABI、wire 分别版本化 | 首版 wire 使用 `keyfabric/0` 并固定 schema。Rust 与 C API 按各自合同演进，独立实现用协议向量校验。 |
 | 镜像独立构建 | 源库维护协议定义和共用向量，发布时把所需定义放入各自子树并检查一致。实装所需的路径依赖须位于对应子树。[镜像操作](08-mirrors.md) |
 

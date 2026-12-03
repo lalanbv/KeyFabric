@@ -8,18 +8,18 @@
 
 | 组件 | 计划角色 | 开发路径 / 单向镜像 |
 |---|---|---|
-| KeyNexus | 插座，提供本地凭证设置和逐请求准入；对外管理与 Rust AI 请求适配器均可选。 | [KeyNexus/](KeyNexus/) · [发布镜像](https://github.com/lalanbv/KeyNexus) |
-| KeyScout | 插头，发现显式登记的目标，按获批授权建立独立 `TargetSession`，查询状态、接管、轮换或释放租约。 | [KeyScout/](KeyScout/) · [发布镜像](https://github.com/lalanbv/KeyScout) |
+| KeyNexus | 插座，提供本地设置、受控 `GetKey` 和逐请求准入；可选对外管理、协议探测与模型目录。 | [KeyNexus/](KeyNexus/) · [发布镜像](https://github.com/lalanbv/KeyNexus) |
+| KeyScout | 插头，发现实例或定向配对，按独立 `TargetSession` 权限预览设置、查询、取钥或管理租约。 | [KeyScout/](KeyScout/) · [发布镜像](https://github.com/lalanbv/KeyScout) |
 
-每个 Key 条目可关联零到多个模型，单次请求使用用户明确选择的 Key 和模型。已有 API Key 设置的应用可保留原 UI、存储和客户端，只在受管路径接入 KeyNexus，无需导入原 Key；也可另外装载 KeyScout 管理其他应用，两个角色分别授权。[既有应用接入](Docs/14-existing-app-integration.md) · [原生 AI 接入](Docs/13-native-ai-onboarding.md)
+同一个 KeyScout 可以在同一应用内提议并管理多条配置，宿主按实际认证绑定逐条批准。每条配置可有零到多个模型，大目录分页处理。宿主用户统一查看原有、自设与外部条目，自选配置和模型；原配置不必迁移。原生请求路径在新准入时应用获准变更，待构建投影时阻断受影响的请求，不擅自改选。[多配置与多模型](Docs/17-multi-config-catalog.md) · [既有应用](Docs/14-existing-app-integration.md) · [连接测试与模型目录](Docs/16-provider-catalog.md)
 
-私有 Key 不对外开放，配对、写入和撤销外部 Key 不覆盖原值或自动切换选择。多个管理应用可各用自己的 KeyScout 管理同一受管 slot，分别批准与撤销，写竞争使用共享版本；每个 slot 同时最多一个生效的值，外部不能读回密钥。[多控制方接管](Docs/10-multi-control.md)
+slot 公有/私有可切换。私有不自动发现、不允许外部 `GetKey`，可按开关定向配对、查询和管理；公有也只有独立授权和当次批准才能外部取钥。多个 KeyScout 可按独立授权共用、复用、预览或复制设置，只能编辑自己的对象。同 slot 用共享版本判断写冲突，最多一个活动值。外部活动 Key 和授权不跨重启恢复；可选的本地安全保存与运行应用分开。[访问、共享与热更新](Docs/15-visibility-getkey-sharing-hotreload.md) · [恢复合同](Docs/18-implementation-review.md#持久化与恢复)
 
-直连、路由、中转、聚合及故障转移由应用、CC Switch、magpie 或其他外部数据面决定。可选的 KeyNexus AI 适配器只执行宿主已选定的请求，不负责选路。CC Switch 和 magpie 尚未集成 KeyScout，目前无法发现或完整接管 KeyNexus 目标。第三方可集成 KeyScout SDK，或实现公开协议并通过互操作验收。
+规划原生兼容 CC Switch 的直连、路由、聚合，以及 magpie 的路由和路由组：宿主可以选择和热应用获准的入口、别名或组，发送时按实际目标独立准入。**KeyFabric 不代替应用或外部网关选路、转协议、故障转移或转发。** 网关首跳兼容不等于内部成员受管。CC Switch 和 magpie 尚未集成 KeyScout，不能通过现有配置功能发现或完整接管 KeyNexus 目标。[路由兼容合同](Docs/11-routing.md) · [上游调研](Docs/19-routing-compatibility-research.md)
 
 ## 文档
 
-文档涵盖 66 个开源项目（含 35 个高星项目）、34 个商业采用案例，以及架构、协议、安全、平台兼容、性能预算和发布验收。两个 SDK 均计划提供 Rust crate 和版本化 C ABI；已初始化的 Rust 准入热路径以每次零堆分配为验收目标。[调研与设计索引](Docs/README.md)
+历史调研涵盖 66 个开源项目（含 35 个高星项目）与 34 个商业采用案例，不是兼容或背书证明。两个 SDK 计划提供原生 Rust crate 和版本化 C ABI。Rust 核心无追踪式 GC；每次零堆分配只作为已初始化准入热路径的实测门槛，不覆盖全应用。[文档索引](Docs/README.md) · [实施审查与需求追踪](Docs/18-implementation-review.md)
 
 ## 开发和同步
 
