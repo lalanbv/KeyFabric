@@ -7,5 +7,6 @@ KeyScout 是 KeyFabric 规划的原生 Rust「插头」SDK。它发现显式登�
 - 协议和 SDK 处于设计阶段。CC Switch 和 magpie 尚未集成 KeyScout，目前无法发现或完整接管 KeyNexus 目标。[接入等级与验收要求](https://github.com/lalanbv/KeyFabric/blob/main/Docs/06-integration.md)
 - 路由、聚合和路由组中的 API Key 仍按实际受众逐 slot 授权。管理网关入口不等于管理上游成员；v0 不把组当授权，也不经 Scout 执行路由策略。[路由兼容合同](https://github.com/lalanbv/KeyFabric/blob/main/Docs/11-routing.md)
 - 草案支持获准的私有定向接入，不自动发现私有 slot。公有 `GetKey` 需独立授权与当次批准，普通状态和回执无秘密。可获准预览、共用、复用或复制设置，仅编辑本方对象；不替宿主选择或选路。结果丢失按原序号查询，不跨运行期重放。[访问与共享](https://github.com/lalanbv/KeyFabric/blob/main/Docs/15-visibility-getkey-sharing-hotreload.md) · [多控制方接管](https://github.com/lalanbv/KeyFabric/blob/main/Docs/10-multi-control.md)
+- 查看操作取消或会话关闭后，未交付的 `GetKey` 结果须清理且不重试。关闭 Scout 会话不会撤销宿主的 grant 或 lease。[取钥、撤权与关停边界](https://github.com/lalanbv/KeyFabric/blob/main/Docs/20-release-readiness.md)
 - 同一产品可用 KeyNexus 开放自身受管入口，再用 KeyScout 管理其他应用。两个角色独立配对、授权和关闭，不共享或自动转发密钥。[双角色设计](https://github.com/lalanbv/KeyFabric/blob/main/Docs/14-existing-app-integration.md#5-同一个产品可同时做宿主和控制器)
 - 本仓库发布主库中的对应 subtree。请在主库提交问题和变更。[KeyFabric 源目录](https://github.com/lalanbv/KeyFabric/tree/main/KeyScout)

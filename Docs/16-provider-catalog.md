@@ -54,6 +54,6 @@
 | 隔离键 | `(hostRunId, profileId, settingId, sourceId, bindingId, dispatchRev, authGeneration, refreshGeneration, queryScope)`；Nexus 的 `authGeneration` 是该运行 slot 的 `credentialRev`，其他本地来源由宿主提供可复核的代际。即使同 Base URL 和模型 ID 也不跨条目复用证据；无法复核的旧来源仅作参考。`NoAuth` 用来源代际但不声称 Key 已验证。 |
 | 分页与回收 | 上游 token 绑定查询与版本，不当成 URL，不对外返回原 token；逐页重新准入，检测重复 token；限制并发、每页与缓存预算。超限标部分，不声称无模型。SDK 不将目录内嵌进 slot；热路径只核对已选模型与绑定。 |
 
-分两步发布刷新：按捕获的完整代际逐页准入并准备有界结果，再验证相同组合和任务身份，发布无密钥目录引用。切换 Key、删除、重绑或停机后，迟到页不能接入新版目录；按「profile 配置锁 → slot 锁」复核，其他既有来源无法在提交与读取复核凭证代际时只发布参考目录。上游响应及模型字段均不可信；只抽取所需类型字段、限制长度、不渲染 HTML，不把抓取的原字符串直接转发给 Scout 或遥测。外部仅看获准的配置投影及有限状态。目录缺项不撤销模型；明确禁用才阻断所选组合。默认不发测试推理，用户可单独启用有界自动刷新，并可取消单个任务。[热更新合同](15-visibility-getkey-sharing-hotreload.md#通知与热更新)
+分两步发布刷新：按捕获的完整代际逐页准入并准备有界结果，再验证相同组合和任务身份，发布无密钥目录引用。切换 Key、删除、重绑或停机后，迟到页不能接入新版目录。共用条目必须在「profile 配置锁 → slot 锁」下复核具体 `use` 及其依赖 grant；撤权后即使源凭证版本相同，迟到页不发布为当前，已显示的证据也不再表示当前获准。其他既有来源无法在提交与读取复核凭证代际时只发布参考目录。上游响应及模型字段均不可信；只抽取所需类型字段、限制长度、不渲染 HTML，不把抓取的原字符串直接转发给 Scout 或遥测。外部仅看获准的配置投影及有限状态。目录缺项不撤销模型；明确禁用才阻断所选组合。默认不发测试推理，用户可单独启用有界自动刷新，并可取消单个任务。[使用权](15-visibility-getkey-sharing-hotreload.md#多-keyscout-共享与独立编辑) · [热更新合同](15-visibility-getkey-sharing-hotreload.md#通知与热更新)
 
 交付顺序：先以假 HTTPS 端点分别覆盖 OpenAI、Anthropic、Gemini 主要路径及分页，再增设兼容服务、自定义端点和明确的本地无密钥模式。公开文档能定义候选配置；真实厂商的支持状态仍需各操作的 opt-in 验测，日常回归只用合成 Key。[验证矩阵](07-validation.md) · [宿主接入](13-native-ai-onboarding.md)

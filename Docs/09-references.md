@@ -81,3 +81,10 @@
 ## 路由兼容专项补充
 
 2026-12-03 [路由专项](19-routing-compatibility-research.md) 固定 CC Switch、magpie 的源码快照，另对照 LiteLLM、Portkey、Envoy、Kong、OpenRouter、Azure APIM、Bedrock 与 Cloudflare。用 [RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2) 区分连接失败、未交付和非幂等操作的重放；用产品源确认默认项、目录、组成员以及重载表面。只借鉴机制，不按名称或一次成功推断安全兼容。
+
+## 失效栅栏与恢复补充
+
+| 官方资料（2026-12-04 核对） | 对本项目的约束 |
+|---|---|
+| [SQLite WAL · Performance Considerations](https://www.sqlite.org/wal.html#performance_considerations) | WAL 模式的 `NORMAL` 可在断电后丢失部分已提交事务，不能用返回成功就声称耐久停用。选择并验证相应同步策略，仍不跨系统密钥库原子提交。默认保留人工启用，不把旧快照当启动许可。[恢复合同](18-implementation-review.md#持久化与恢复) |
+| [Tokio · Graceful Shutdown](https://tokio.rs/tokio/topics/shutdown) · [TaskTracker::close](https://docs.rs/tokio-util/latest/tokio_util/task/task_tracker/struct.TaskTracker.html#method.close) | 区分发出取消和等待任务退出；`close()` 并不阻止登记新任务。独立门控须与在途登记同步，证实关闭后才排空，项目不要求 Rust 核心依赖 Tokio。[运行与卸载](12-rust-sdk.md#6-运行与卸载) |

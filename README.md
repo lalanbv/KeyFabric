@@ -19,7 +19,7 @@ slot 公有/私有可切换。私有不自动发现、不允许外部 `GetKey`�
 
 ## 文档
 
-历史调研涵盖 66 个开源项目（含 35 个高星项目）与 34 个商业采用案例，不是兼容或背书证明。两个 SDK 计划提供原生 Rust crate 和版本化 C ABI。Rust 核心无追踪式 GC；每次零堆分配只作为已初始化准入热路径的实测门槛，不覆盖全应用。[文档索引](Docs/README.md) · [实施审查与需求追踪](Docs/18-implementation-review.md)
+历史调研涵盖 66 个开源项目（含 35 个高星项目）与 34 个商业采用案例，不是兼容或背书证明。两个 SDK 计划提供原生 Rust crate 和版本化 C ABI。Rust 核心无追踪式 GC；每次零堆分配只作为已初始化准入热路径的实测门槛，不覆盖全应用。[文档索引](Docs/README.md) · [易漏边界与开工优先级](Docs/20-release-readiness.md) · [实施审查与需求追踪](Docs/18-implementation-review.md)
 
 ## 开发和同步
 
