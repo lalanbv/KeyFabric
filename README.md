@@ -17,11 +17,19 @@ slot 公有/私有可切换。私有不自动发现、不允许外部 `GetKey`�
 
 规划原生兼容 CC Switch 的直连、路由、聚合，以及 magpie 的路由和路由组：宿主可以选择和热应用获准的入口、别名或组，发送时按实际目标独立准入。**KeyFabric 不代替应用或外部网关选路、转协议、故障转移或转发。** 网关首跳兼容不等于内部成员受管。CC Switch 和 magpie 尚未集成 KeyScout，不能通过现有配置功能发现或完整接管 KeyNexus 目标。[路由兼容合同](Docs/11-routing.md) · [上游调研](Docs/19-routing-compatibility-research.md)
 
+对话默认固定已选模型；明确跟随外部路由时，普通策略变更只在下一用户回合生效。实际发送仍需逐次校验；换 Key 不续用旧凭证，撤权立即封闭受影响的新准入，不自动改派或迁移历史。[对话连续性](Docs/21-conversation-continuity.md)
+
 ## 文档
 
-历史调研涵盖 66 个开源项目（含 35 个高星项目）与 34 个商业采用案例，不是兼容或背书证明。两个 SDK 计划提供原生 Rust crate 和版本化 C ABI。Rust 核心无追踪式 GC；每次零堆分配只作为已初始化准入热路径的实测门槛，不覆盖全应用。[文档索引](Docs/README.md) · [易漏边界与开工优先级](Docs/20-release-readiness.md) · [实施审查与需求追踪](Docs/18-implementation-review.md)
+历史调研涵盖 66 个开源项目（含 35 个高星项目）与 34 个商业采用案例，不是兼容或背书证明。两个 SDK 计划提供原生 Rust crate 和版本化 C ABI。Rust 核心无追踪式 GC；每次零堆分配只作为已初始化准入热路径的实测门槛，不覆盖全应用。[统一设计与实施基线](Docs/23-integrated-baseline.md) · [文档索引](Docs/README.md) · [验收门禁](Docs/07-validation.md)
 
 ## 开发和同步
+
+团队从 [参与开发](CONTRIBUTING.md) 进入，按 [分工与排期](Docs/26-delivery-schedule.md) 领工，按 [协作、评审与出行交接](Docs/25-team-collaboration.md) 合并和代班。
+
+开工前先核对 [M0 冻结产物](Docs/24-implementation-contract-audit.md#m0-冻结产物)、[运行时细化](Docs/27-runtime-lifecycle-contract.md) 和 [需求与工作项](Docs/28-requirements-delivery-breakdown.md)。这些是实施与验收合同，不是已实现能力。
+
+I0 首个可运行切片：[凭证请求契约候选](Contracts/keyfabric/0/)与[双解码器复跑说明](Tests/contract/)。候选尚未冻结，不是 SDK 互操作证明。
 
 所有变更先合并到 KeyFabric 的 `main`，再以 Git subtree 快进发布到两个镜像的 `main`。Git remote 和 GitHub App 的设置步骤详见 [镜像操作手册](Docs/08-mirrors.md)。
 

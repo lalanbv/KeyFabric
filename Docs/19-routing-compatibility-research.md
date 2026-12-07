@@ -1,23 +1,25 @@
 # 19 · 路由、聚合与路由组调研
 
-**核对日期：2026-12-03。** CC Switch 和 magpie 对照固定源码快照与同快照手册；其他项目对照一手文档。表中「拟接入」是设计，不是实测、已发布功能或第三方认可。不重复计入 [66 个开源样本](01-research-open-source.md) 或 [34 个商业案例](02-research-commercial.md)。规范与验收以 [11 · 原生路由兼容](11-routing.md) 和 [07 · 发布门禁](07-validation.md) 为准。
+**初查：2026-12-03；CC Switch 复查：2026-12-04。** CC Switch 和 magpie 对照固定源码快照与同快照手册；其他项目对照一手文档。表中「拟接入」是设计，不是实测、已发布功能或第三方认可。不重复计入 [66 个开源样本](01-research-open-source.md) 或 [34 个商业案例](02-research-commercial.md)。规范与验收以 [11 · 原生路由兼容](11-routing.md) 和 [07 · 发布门禁](07-validation.md) 为准。
 
 ## CC Switch：三个模式，不是三个名称
 
-核对源码 [`96baeb6`](https://github.com/farion1231/cc-switch/commit/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1)：[切换手册](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/docs/user-manual/en/2-providers/2.2-switch.md) · [路由](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/docs/user-manual/en/4-proxy/4.2-routing.md) · [故障转移](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/docs/user-manual/en/4-proxy/4.3-failover.md) · [聚合](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/docs/user-manual/en/4-proxy/4.6-aggregation.md)。
+核对发布版 [v4.0.47](https://github.com/farion1231/cc-switch/releases/tag/v4.0.47) 的[切换手册](https://github.com/farion1231/cc-switch/blob/95d4ce7bfdd1814b239ec8961d6dd29cc69e4945/docs/user-manual/en/2-providers/2.2-switch.md)、[路由](https://github.com/farion1231/cc-switch/blob/95d4ce7bfdd1814b239ec8961d6dd29cc69e4945/docs/user-manual/en/4-proxy/4.2-routing.md)、[故障转移](https://github.com/farion1231/cc-switch/blob/95d4ce7bfdd1814b239ec8961d6dd29cc69e4945/docs/user-manual/en/4-proxy/4.3-failover.md)和[聚合](https://github.com/farion1231/cc-switch/blob/95d4ce7bfdd1814b239ec8961d6dd29cc69e4945/docs/user-manual/en/4-proxy/4.6-aggregation.md)；主分支差异及会话行为见 [CC Switch 专项](22-cc-switch-continuity.md)。
 
 | 模式 | 上游行为与证据 | KeyFabric 拟接入 |
 |---|---|---|
 | Direct | 客户端直接发送；切 provider 改连接相关配置。`Switch` 类只有一个活动 provider；`Coexist` 类可保留多个，由应用自行选择，两者都不等于聚合代理。 | 已接入应用中的可信选择和逐次准入，或保留旧配置。CC Switch 集成 Scout 后可为该应用分别建档、设值，不改写受管应用的私有文件，不以 CC Switch 的 provider 卡片证明应用已使用。 |
-| Routing | CC Switch 本地代理发送上游请求。客户端可能收到 `PROXY_MANAGED` 占位值；上游真实 Key 由代理使用。按应用分开保存直连项、路由目标与故障转移队列。路由器可转换方言，支持时按队列及熔断选择；不是所有认证或客户端都参加。[路由器](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/src-tauri/src/proxy/provider_router.rs) · [发送层](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/src-tauri/src/proxy/forwarder/send.rs) | 网关入口与上游分槽。对代理本身的上游 Key 原生管理必须在 Rust 发送层接 Nexus，覆盖真实重试、特殊传输和重连；Scout 只管理获准的 slot，不编辑活动队列。占位值不是独立网关凭证，不导入为 Key。 |
-| Aggregation（源码称 Stack） | 客户端的模型列表合并多 provider；已选模型分发到指定成员，不按队列故障转移。特定表面的非默认成员有保留前缀；无前缀到默认 provider，已删除或无法解析的保留别名报错而不降级到默认项。[发布与解析](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/src-tauri/src/mode/stack.rs) · [请求处理](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/src-tauri/src/proxy/handlers.rs#L215) | 保存精确外部别名与独立模型身份，区分显式默认规则与缺项。原生验证指定别名到对应绑定与 Key；旧别名和冲突不落到另一家。不能把聚合当作负载均衡、并发请求或拼接模型输出。 |
+| Routing | CC Switch 本地代理发送上游请求。客户端可能收到 `PROXY_MANAGED` 占位值；上游真实 Key 由代理使用。按应用分开保存直连项、路由目标与故障转移队列。路由器可转换方言，支持时按队列及熔断选择；不是所有认证或客户端都参加。[路由器](https://github.com/farion1231/cc-switch/blob/95d4ce7bfdd1814b239ec8961d6dd29cc69e4945/src-tauri/src/proxy/provider_router.rs) · [发送层](https://github.com/farion1231/cc-switch/blob/95d4ce7bfdd1814b239ec8961d6dd29cc69e4945/src-tauri/src/proxy/forwarder/send.rs) | 网关入口与上游分槽。原生管理代理使用的上游 Key 要在 Rust 发送层接 Nexus，逐次覆盖重试、特殊传输和重连；Scout 不编辑活动队列。占位值不是入口凭证，不导入为 Key。 |
+| Aggregation（源码称 Stack） | 客户端合并多 provider 的模型，每次选中一个成员，不按队列故障转移。特定表面的非默认成员有保留前缀；无前缀到当前默认。保留别名指向未知或撤下的成员时拒绝；仅从成员模型目录移除一个名字不一定阻断发送。[解析源码](https://github.com/farion1231/cc-switch/blob/95d4ce7bfdd1814b239ec8961d6dd29cc69e4945/src-tauri/src/mode/stack.rs#L848-L905) | 保存精确别名与独立模型身份，区分获准的默认规则、参考目录缺项、明确停用及旧别名。核对指定别名的实际成员与 Key；默认改变不等同整个旧对话已迁移。 |
 
-- **不能用一张产品级开关承诺所有客户端。** 同一快照的手册明确列出 Claude Code、Codex、Antigravity 聚合，Gemini CLI、Grok Build 可路由但不聚合；Antigravity 聚合还受默认卡方言、API Key 与 CA 设置限制。README 表较旧，Claude Desktop 写的是 Model Mapping；同快照的 [`AppType::spec`](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/src-tauri/src/app_config.rs) 和 Stack 处理代码已经出现其成员映射。Claude Desktop 的发布版、配置入口与实际路径仍列待确认，不用 `stack: true` 直接认定公开可用。
-- **单独记录发送端和模型选择器的代际。** 手册区分仅改代理上游时的新请求生效，以及客户端模型目录变化时的 reload/restart（如 Codex CLI 的 daemon、桌面和扩展的启动面不同）。`AppModeView` 也区分意图模式与 `attached`。[模式控制](https://github.com/farion1231/cc-switch/blob/96baeb6eb7b390a5e8d3fdb4cabe4a18b11870c1/src-tauri/src/mode/controller.rs#L2086) 上游退出代理可能恢复直连文件；Nexus 受管选择不继承这项隐式恢复，代理失效只阻断该选择。
+- **按客户端、模式及操作分开验收。** Claude Code、Codex、Antigravity 的聚合有不同加载条件；Gemini CLI、Grok Build 的路由不表示支持聚合。Claude Desktop 的公开手册描述 Model Mapping，不能凭共享 Stack 源码认定其同样开放三模式。[客户端边界](22-cc-switch-continuity.md#客户端加载边界)
+- **新请求热切换不等于整轮固定。** 区分实际出口代际、客户端目录及对话意图；代理可立即选 B，但当前回合的工具回送是另一次请求。原版退出可能恢复直连文件，受管选择不继承这项自动恢复。[连续性与退场](22-cc-switch-continuity.md#4-生效异常与退场)
 
 ## magpie：路由策略与可选模型组
 
 核对源码 [`6869bb1`](https://github.com/yetone/magpie/commit/6869bb1cb0dce24ee3fa83da2eda1e05cb7b5fe2)：[路由组手册](https://github.com/yetone/magpie/blob/6869bb1cb0dce24ee3fa83da2eda1e05cb7b5fe2/docs/reference.md#routing-groups) · [网关运行路径](https://github.com/yetone/magpie/blob/6869bb1cb0dce24ee3fa83da2eda1e05cb7b5fe2/docs/subsystems/gateway-routing.md#runtime-path) · [Agent 配置](https://github.com/yetone/magpie/blob/6869bb1cb0dce24ee3fa83da2eda1e05cb7b5fe2/docs/subsystems/agent-wiring.md#runtime-path)。
+
+2026-12-04 的[会话亲和复查](21-conversation-continuity.md#2-上游实证与兼容等级)另固定新版源码，区分组策略热切换、普通/严格亲和，以及只读路由观察接口。不把新轮改派解读为在途流换模型或跨供应商会话迁移。
 
 | 能力 | 上游行为与证据 | KeyFabric 拟接入 |
 |---|---|---|

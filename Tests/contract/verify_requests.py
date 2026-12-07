@@ -1,0 +1,175 @@
+import base64
+import hmac
+import json
+import re
+import sys
+from pathlib import Path
+
+
+CONTRACT = Path(__file__).resolve().parents[2] / "Contracts" / "keyfabric" / "0"
+
+
+class Rejected(Exception):
+    pass
+
+
+def unique_object(pairs):
+    result = {}
+    for field, value in pairs:
+        if field in result:
+            raise Rejected("BAD_REQUEST")
+        result[field] = value
+    return result
+
+
+def reject_constant(_token):
+    raise Rejected("BAD_REQUEST")
+
+
+def check_depth(text, maximum):
+    depth = 0
+    in_string = escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+        elif character == '"':
+            in_string = True
+        elif character in "{[":
+            depth += 1
+            if depth > maximum:
+                raise Rejected("BAD_REQUEST")
+        elif character in "}]":
+            depth -= 1
+            if depth < 0:
+                raise Rejected("BAD_REQUEST")
+
+
+def check_value(value, rule):
+    if rule["type"] == "integer":
+        if type(value) is not int or not rule["minimum"] <= value <= rule["maximum"]:
+            raise Rejected("BAD_REQUEST")
+        return
+    if rule["type"] != "string":
+        raise ValueError("unsupported schema type")
+    if not isinstance(value, str):
+        raise Rejected("BAD_REQUEST")
+    if "pattern" in rule and re.fullmatch(rule["pattern"], value) is None:
+        raise Rejected("BAD_REQUEST")
+    if "tags" in rule and value not in rule["tags"]:
+        raise Rejected("BAD_REQUEST")
+    if "maxDecimal" in rule and int(value) > int(rule["maxDecimal"]):
+        raise Rejected("BAD_REQUEST")
+
+
+def decode(prefix, body, schema):
+    frame = schema["frame"]
+    if len(prefix) != frame["lengthBytes"]:
+        raise Rejected("BAD_REQUEST")
+    declared = int.from_bytes(prefix, "big")
+    if declared > frame["maxBodyBytes"]:
+        raise Rejected("LIMIT_EXCEEDED")
+    if declared < frame["minBodyBytes"] or declared != len(body):
+        raise Rejected("BAD_REQUEST")
+    if not (body.startswith(b"{") and body.endswith(b"}")):
+        raise Rejected("BAD_REQUEST")
+    try:
+        text = body.decode("utf-8")
+        check_depth(text, frame["maxJsonDepth"])
+        request = json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except ValueError:
+        raise Rejected("BAD_REQUEST") from None
+
+    envelope = schema["request"]
+    if not isinstance(request, dict) or request.keys() != envelope.keys():
+        raise Rejected("BAD_REQUEST")
+    method = request["method"]
+    if not isinstance(method, str) or method not in schema["methods"]:
+        raise Rejected("BAD_REQUEST")
+    method_schema = schema["methods"][method]
+    params = request["params"]
+    fields = dict(method_schema["fields"])
+    if not isinstance(params, dict) or params.keys() != fields.keys():
+        raise Rejected("BAD_REQUEST")
+    for field, type_name in envelope.items():
+        if type_name not in ("method", "methodParams"):
+            check_value(request[field], schema["types"][type_name])
+    for field, type_name in fields.items():
+        check_value(params[field], schema["types"][type_name])
+    return request, method_schema
+
+
+def encode_value(value, rule):
+    encoding = rule["encoding"]
+    if encoding == "id16":
+        return base64.urlsafe_b64decode(value + "==")
+    if encoding == "u64be":
+        return int(value).to_bytes(8, "big")
+    if encoding == "u32be":
+        return value.to_bytes(4, "big")
+    if encoding == "tag8":
+        return bytes([rule["tags"][value]])
+    if encoding == "lp16-ascii":
+        data = value.encode("ascii")
+        return len(data).to_bytes(2, "big") + data
+    raise ValueError("unsupported canonical encoding")
+
+
+def evaluate(prefix, body, schema, mac_key):
+    try:
+        request, method = decode(prefix, body, schema)
+    except Rejected as rejected:
+        return {"error": str(rejected)}
+    result = {"method": request["method"]}
+    if "tag" not in method:
+        return result
+    canonical = schema["canonicalWrite"]
+    types = schema["types"]
+    parts = [bytes.fromhex(canonical["domainHex"])]
+    for field in canonical["identityOrder"]:
+        parts.append(encode_value(request[field], types[schema["request"][field]]))
+    (seq_name, seq_type), *fields = method["fields"]
+    params = request["params"]
+    parts.extend((encode_value(params[seq_name], types[seq_type]), bytes([method["tag"]])))
+    parts.extend(encode_value(params[field], types[type_name]) for field, type_name in fields)
+    data = b"".join(parts)
+    result["canonicalHex"] = data.hex()
+    result["macHex"] = hmac.digest(mac_key, data, "sha256").hex()
+    return result
+
+
+def fixture_bytes(vector):
+    prefix = bytes.fromhex(vector["prefixHex"])
+    if "bodyHex" in vector:
+        body = bytes.fromhex(vector["bodyHex"])
+    else:
+        body = vector["body"].encode("utf-8")
+    if padding := vector.get("padAfterOpen", 0):
+        body = body[:1] + b" " * padding + body[1:]
+    return prefix, body
+
+
+def main():
+    schema = json.loads((CONTRACT / "request-schema.json").read_text(encoding="utf-8"))
+    fixtures = json.loads((CONTRACT / "request-vectors.json").read_text(encoding="utf-8"))
+    vectors = fixtures["vectors"]
+    if schema["revision"] != fixtures["revision"] or not vectors:
+        print("Python: incompatible or empty fixture set", file=sys.stderr)
+        return 1
+    mac_key = bytes.fromhex(fixtures["testMacKeyHex"])
+    mismatches = 0
+    for vector in vectors:
+        prefix, body = fixture_bytes(vector)
+        if evaluate(prefix, body, schema, mac_key) != vector["expect"]:
+            print(f"Python: mismatch in {vector['name']}", file=sys.stderr)
+            mismatches += 1
+    print(f"Python: {len(vectors) - mismatches}/{len(vectors)} request vectors passed")
+    return int(mismatches > 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

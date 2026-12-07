@@ -17,6 +17,8 @@
 
 路由能力与等级正交，按逐版本、模式及表面列明：`ROUTE_PROJECTION` 证明模型、聚合别名或组的获准结构可以正确显示与应用；`ROUTE_EGRESS` 要进一步证明真实发送链路中，已选叶子每次独立准入；`ROUTE_HOT` 要证明新尝试读取新投影，明确发送端与客户端模型目录各自的重载条件。只验证 `GATEWAY` 首跳不得给内部成员标 `ROUTE_EGRESS`。不把这些本地验收标记作为 wire grant 或能力位。[模式、绑定与热应用](11-routing.md)
 
+报告对话固定或外部组逐轮生效前，须额外验证宿主回合边界、发送端的准确叶子约束及上下文切换。只验证 `ROUTE_HOT` 或 `GATEWAY` 首跳，不作回合内版本一致、工具链连续或跨供应商状态可迁移的承诺。[对话连续性与兼容范围](21-conversation-continuity.md#2-上游实证与兼容等级)
+
 需要本地自设与请求准入的应用装载 KeyNexus，按需启用对外管理；只需要接管别的应用的管理器装载 KeyScout。不同管理应用各自集成 KeyScout、持有独立身份，不能借同名应用或另一个管理器的授权接入。一个产品可承担两个角色，但要分别验证。只启用本地模式的宿主与未集成 KeyNexus 的应用都不出现在原生发现列表；桥接和网关不改变这个边界。
 
 ## 新应用与既有配置的接入顺序
@@ -31,7 +33,7 @@
 
 | 产品 / 依据 | 路径候选 | 主要限制或应取得的证据 |
 |---|---|---|
-| [CC Switch](https://github.com/farion1231/cc-switch) | `CANDIDATE`。Rust 后端以 KeyScout 管理已接入 Agent；若要开放代理的上游 Key，再在真实发送层接 Nexus。 | 直连保持单应用设置；路由目标/队列、聚合别名与默认项按表面验证；既有文件路径与启用的受管路径不双写。不导入代理占位 Key。 |
+| [CC Switch](https://github.com/farion1231/cc-switch) | `CANDIDATE`。Rust 后端拟装载 KeyScout 管理已接入的 Agent；若要开放代理的上游 Key，再在真实发送层接 Nexus。 | 按表面、协议和操作验证直连、路由、聚合与重载；既有文件路径与受管路径不双写，不导入占位 Key。回合内固定另验宿主与准确出口，不由代理热切换推断。[专项设计](22-cc-switch-continuity.md) |
 | [magpie](https://github.com/yetone/magpie) | `CANDIDATE`。Go 控制器可接 Scout C ABI，实际运行的 gateway/daemon 可独立接 Nexus C ABI。 | 区分 `provider/model`、手工组、发现组和所用的账号；验证嵌套、重载和每次上游发送。仅接外部 HTTPS 网关不证明成员受管。两项目均尚未接 Scout，不能据现有配置能力发现 KeyNexus。[上游来源与差异](19-routing-compatibility-research.md) |
 | [CC GUI Desktop](https://github.com/zhukunpenglinyutong/desktop-cc-gui) / [JetBrains CC GUI](https://github.com/zhukunpenglinyutong/jetbrains-cc-gui) | 控制器目标为 `SCOUT_CONTROLLER`；其自有请求引擎另行评估 `NEXUS_HOST`。 | 前端与真正发送请求的引擎分开；插件环境先验证不继承敏感 IPC 或授权。 |
 | [T3 Code](https://github.com/pingdotgg/t3code) / [Orca](https://github.com/stablyai/orca) | `SCOUT_CONTROLLER` 候选，或需要其子 Harness 协作的接入。 | 分别追踪 provider instance、worktree、Agent 进程；不把界面选择当作正在使用。 |

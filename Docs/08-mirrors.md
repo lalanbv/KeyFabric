@@ -9,6 +9,8 @@
 
 **一致性定义：** 对一次已完成验证的源提交，两个目标 `main` 的根 tree ID 分别等于源的 `KeyNexus`、`KeyScout` 目录 tree ID（路径字节、文件模式和内容）；镜像 commit ID 和主库 commit ID 不要求相同。跨 GitHub 仓库没有原子推送；条件满足时实现可检测、可重跑的最终一致性。私有分支、未提交文件、本地尚未推送的主库提交均不属于发布源。
 
+**并发合并与执行者。** 此工作流不作为 PR 合并检查。当前 Actions [并发组](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) 一个在运行、默认至多一个待运行；新的触发可替换待运行项。`cancel-in-progress: false` 不保证每个源提交都单独同步。以最近一次成功回读和当前源一致性为准。优先通过 `workflow_dispatch` 恢复；确需在本地推送时，授权维护者先暂停该工作流的自动触发并确认在途写入结束，结束后恢复触发并重新核对。Actions 并发组不锁住本地 `push`。[协作与检查隔离](25-team-collaboration.md#检查与发布隔离)
+
 **文档与制品的版本区别。** 根 `Docs/` 的调整不会出现在镜像文件树；两份子目录 README 以各自子树发布。未来发布 SDK 时，记录源 `main` SHA、两侧 tree/commit、SDK/ABI/wire 版本与测试向量；可独立构建的协议制品须实际位于对应子树，不靠远程 `main` 上一份可变文档完成编译或验收。只有两侧一致性都通过才发布配套 SDK 制品；`push` 仅负责 Git 镜像，不等于包已经签名或发布。
 
 计划中的可选路由适配器同样从 KeyFabric 源版本验收，发布清单记录上游制品版本、适配器版本、支持的模式与发送表面及合成测试证据。不把第三方源码、配置文件或凭证作为 subtree 的同步内容；两个镜像的一致性也不证明外部产品已接入。[路由验收](07-validation.md#路由适配器验收向量)
@@ -33,6 +35,8 @@ bash sync.sh push
 `check` 比较远端 `origin/main` 与两个远端镜像文件树；`plan` 用完整历史生成 subtree split 并对两镜像预检快进路径，不写远端；`push` 在相同预检后仅做普通 fast-forward 推送并回读验证。首次建立的镜像需先从有审阅的正确 subtree 历史引导出 `main`；脚本不擅自创建缺失分支。`check`/`plan` 可能在本地抓取、创建 Git 对象。`check` 文件一致不等于未来一定能快进（同 tree 也可能有分叉历史）；发布前以 `plan` 为准。正常由 CI 发布；手动 `push` 只供具授权的维护者恢复，避免与 CI 同时操作。
 
 如果只核对设计改动，用 `git diff --check`、文档链接及代码块检查；不要以远端 `check` 的结果宣称未提交文档已同步。核对远端需要网络与读权限；只有维护者确认待发布的源提交和镜像状态后才运行 `push`。
+
+核对软件发行候选时，先将 `CANDIDATE_SHA` 设为已推送且经审批的 KeyFabric 源提交，再用 `KEYFABRIC_EXPECTED_SOURCE="$CANDIDATE_SHA" bash sync.sh check` 绑定本次检查。若远端 `main` 与候选不符，命令失败；不能用仅核对最新 `main` 的成功记录放行其他提交。
 
 ## 启用 GitHub Actions
 

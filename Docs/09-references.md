@@ -87,4 +87,15 @@
 | 官方资料（2026-12-04 核对） | 对本项目的约束 |
 |---|---|
 | [SQLite WAL · Performance Considerations](https://www.sqlite.org/wal.html#performance_considerations) | WAL 模式的 `NORMAL` 可在断电后丢失部分已提交事务，不能用返回成功就声称耐久停用。选择并验证相应同步策略，仍不跨系统密钥库原子提交。默认保留人工启用，不把旧快照当启动许可。[恢复合同](18-implementation-review.md#持久化与恢复) |
-| [Tokio · Graceful Shutdown](https://tokio.rs/tokio/topics/shutdown) · [TaskTracker::close](https://docs.rs/tokio-util/latest/tokio_util/task/task_tracker/struct.TaskTracker.html#method.close) | 区分发出取消和等待任务退出；`close()` 并不阻止登记新任务。独立门控须与在途登记同步，证实关闭后才排空，项目不要求 Rust 核心依赖 Tokio。[运行与卸载](12-rust-sdk.md#6-运行与卸载) |
+| [Tokio · Graceful Shutdown](https://tokio.rs/tokio/topics/shutdown) · [TaskTracker::close](https://docs.rs/tokio-util/latest/tokio_util/task/task_tracker/struct.TaskTracker.html#method.close) | 区分发出取消和等待任务退出；`close()` 并不阻止登记新任务。本项目另用运行门控排序登记和短提交许可，以封闭、归还和清理共同判定排空；Rust 核心不要求依赖 Tokio。[运行与卸载](12-rust-sdk.md#6-运行与卸载) |
+
+## 运行时与计时补充
+
+2026-12-07 核对的机制资料，不增加开源或商业样本数。平台接口是待验证候选，不代表已支持。[时间与交接合同](27-runtime-lifecycle-contract.md)
+
+| 原始资料 | 适用与限制 |
+|---|---|
+| [Rust `Instant`](https://doc.rust-lang.org/std/time/struct.Instant.html) · [Linux `clock_gettime(2)`](https://man7.org/linux/man-pages/man2/clock_gettime.2.html) | Rust 未规定系统挂起是否计入经过时间；Linux `CLOCK_BOOTTIME` 明确计入，不可用不含该时间的 `CLOCK_MONOTONIC` 作为等价替代。 |
+| [Windows Interrupt Time](https://learn.microsoft.com/en-us/windows/win32/sysinfo/interrupt-time) · [`QueryInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryinterrupttimeprecise) · [Windows Time](https://learn.microsoft.com/en-us/windows/win32/sysinfo/windows-time) | 用含睡眠偏差的高精度 interrupt time 作候选；`GetTickCount64` 含睡眠但受系统定时器粒度约束。官方说明不是所支持设备的误差上界或实现鉴证。 |
+| [Apple XNU `mach_time.h`](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/mach_time.h) | `mach_continuous_time` 注明在睡眠中推进；仍须验证最低 SDK/OS、换算与真机挂起。不由源代码推断所有虚拟化环境支持。 |
+| [Tokio Loom · 实现与限制](https://github.com/tokio-rs/loom) | Loom 不覆盖完整 C11 内存模型；用有限并发交错检查门控和计数，另用屏障、进程/实机和 CPU 争用测试验证 I/O、调度与余量。 |

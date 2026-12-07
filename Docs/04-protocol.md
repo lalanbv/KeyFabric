@@ -59,7 +59,7 @@
 | `Rotate` | `seq, ifRev, leaseId, apiKey` | 需 `write`、同一 grant 的有效 lease 和匹配 `rev`；替换认证值并返回新 `rev`，截止时间不变。 |
 | `Renew` | `seq, ifRev, leaseId, ttlMs` | 需 `write` 和 `renew`、同一 grant 的有效 lease 和版本；从本次服务端采样计算新截止时间，且必须晚于当前截止并不晚于 grant 截止；否则拒绝。返回新 `rev`。 |
 | `Release` | `seq, ifRev, leaseId` | 需 `write`、同一 grant 的有效 lease 和版本；切到 `blocked`，清理旧值，返回新 `rev`。不会撤销 grant；若要阻止重新申请，所有者须撤销 grant。 |
-| `GetOperation` | `seq` | 仅查本 grant。保留的结果须通过原操作的当前策略、能力与对象权限检查（不受临时外写暂停影响）。`complete` 附 `outcome`（原业务 `result` 或 `error`）；`notSeen`、`outcomeExpired` 仅有 `status, seq`，仍须有当前有效的某类写权限。 |
+| `GetOperation` | `seq` | 仅查本 grant。保留的结果须通过原操作的当前策略、能力与对象权限检查（不受临时外写暂停影响）。`complete` 附 `outcome`（原业务 `result` 或 `error`）；`notSeen`、`outcomeExpired` 仅有 `status, seq`，仍须有当前有效的某类写权限，并按下文判定序号。 |
 
 `Acquire.mode` 必填，只有 `unleased`（当前为 `blocked` 或 `baseline`）和 `replace`（当前为 `leased` 且由其他 grant 持有）两种。`replace` 属于已披露的 `write` 权限，控制端须基于用户明确确认的快照发送 `ifRev`。发生冲突后须刷新并重新确认。服务端以共享 `rev` 锁定所见状态，以单次提交将活动值、租期和 lease 归属切到新 grant。原 grant 和自己的序号、结果仍保留。持有者轮换自身值用 `Rotate`。
 
@@ -89,25 +89,38 @@
 
 `CreateSetting(seq, ifRev, label)` 在当前目标的管理范围内创建本人草稿；`CopySetting(seq, ifRev, settingId, ifSettingRev, label)` 基于获准源版本复制非秘密字段为本人草稿。两者不产生可用凭证引用、slot 或 grant。使草稿独立可用须由可信宿主重新按建档流程核准，复用当前 slot 也须显式批准 `use`。`UpdateOwnSetting(seq, ifRev, settingId, ifSettingRev, change)` 只编辑本人的对象。`change` 是有 `kind` 的封闭联合：`rename(label)`、`addModel(providerModelId, label, operations)`、`renameModel(modelEntryId, label)`、`setModelEnabled(modelEntryId, enabled)`、`removeModel(modelEntryId)`。`addModel` 由宿主分配 ID；操作必须属于宿主批准的绑定能力，真实模型 ID 不可原位改绑。标签最多 64 UTF-8 字节；真实模型 ID 最多 256 UTF-8 字节，禁止控制字符，不作为 URL。不得覆盖整表、目的地、凭证引用、ACL 或本地选择。
 
-设置写需 `edit_own_settings` 及 `writeConfig`，复制另需源对象 `copy`。`ifRev` 复核 slot 控制态，`ifSettingRev` 检验目标或复制源。业务成功结果为 `settingId, settingRev`，添加模型另返回 `modelEntryId`。初建 `settingRev="0"`；有效设置编辑推进 `settingRev`，不改 slot `rev` 或 `credentialRev`。复制从锁外准备的有界快照建新对象；提交复核源和目标授权、原版本与资源，不在锁内复制整目录。超出单次复制预算时拒绝且不留下半份草稿，用户可建空草稿后逐项添加。严格投影字段、操作枚举及极限向量在 M0 冻结。[所有权、复制与存储](15-visibility-getkey-sharing-hotreload.md#多-keyscout-共享与独立编辑)
+设置写要求当前 `inspect` 与 `previewConfig` 开关和相应 grant 能力、`edit_own_settings`、`writeConfig` 及相应对象授权；复制另需源对象 `copy`。`ifRev` 复核 slot 控制态，`ifSettingRev` 检验目标或复制源。业务成功结果为 `settingId, settingRev`，添加模型另返回 `modelEntryId`。初建 `settingRev="0"`；有效设置编辑推进 `settingRev`，不改 slot `rev` 或 `credentialRev`。复制从锁外准备的有界快照建新对象；提交复核源和目标授权、原版本与资源，不在锁内复制整目录。超出单次复制预算时拒绝且不留下半份草稿，用户可建空草稿后逐项添加。严格投影字段、操作枚举及极限向量在 M0 冻结。[所有权、复制与存储](15-visibility-getkey-sharing-hotreload.md#多-keyscout-共享与独立编辑)
 
 ## 4. GetKey
 
 宿主可本地调用 `get_key_into`，只在可信用户查看动作中读取当前值，不消费外部批准。外部读取须当前为公有、`getKey` 开启、grant 有 `get_key` 并且用户在宿主确认这一次交付。宿主提交 `ApproveKeyRead(grantId, expectedPolicyRev, expectedCredentialRev)` 后，经可信确认通道向该控制方交付 `readId` 和已确认的 `expectedCredentialRev`，无需先执行 `GetSlot`。每 grant 同时最多一份，有效期不超过 30 秒及当前 grant 和活动 lease（如有）的剩余有效期。批准绑定目标、证书身份、grant、`policyRev`、`credentialRev`；更换值、改变策略、撤权、关闭或超时均使旧批准失效。
 
-在锁外预备可清理应答缓冲与有界审计额度；在 slot 锁内复核批准、当前值、时限与审计预留，同步登记「准许返回」、消费批准并复制唯一当前值。这是读取提交点；未能预留则返回 `BUSY`，不消费批准、不返回任何值。失效或重复批准为 `FORBIDDEN`。`GetKey` 不改变 `seq`、`rev` 或准入观测，唯一成功结构为 `{"id":"…","result":{"credentialRev":"…","apiKey":"…"}}`。SDK 发起前清空输出并验证能容纳最大 Key（不足时不发帧，不披露实际长度）；本地读取遵守相同缓冲语义但无外部批准。
+在锁外预备可清理应答缓冲与有界审计额度；在 slot 锁内取得短提交许可、复核批准、当前值、时限与审计预留，同步登记「准许返回」、消费批准并复制唯一当前值。这是读取提交点；未能预留则返回 `BUSY`，不消费批准、不返回任何值。失效或重复批准为 `FORBIDDEN`。`GetKey` 不改变 `seq`、`rev` 或准入观测，唯一成功结构为 `{"id":"…","result":{"credentialRev":"…","apiKey":"…"}}`。SDK 发起前清空输出并验证能容纳最大 Key（不足时不发帧，不披露实际长度）；本地读取遵守相同缓冲语义但无外部批准。
 
-专用编解码不经通用 JSON 树、日志或回执历史。编码后的秘密响应仅由该在途操作持有，不进共享发送队列。交给 TLS 前须再次在原 slot 锁内核对当前运行门控、绑定连接与 grant、有效访问策略和组织策略、`policyRev`、`credentialRev` 与原读取截止时间；续租不延长原批准。复核失败则清理、关闭该次连接，不恢复已消费批准。这是**发送准入**，不在锁内 I/O。越过该栅栏后只能尽力取消正在交付的响应，不能保证拦下已经交给传输的字节。
+专用编解码不经通用 JSON 树、日志或回执历史。编码后的秘密响应仅由该在途操作持有，不进共享发送队列。交给 TLS 前须再次在原 slot 锁内取得所需运行期的短许可，核对绑定连接与 grant、有效访问策略和组织策略、`policyRev`、`credentialRev` 与原读取截止时间；续租不延长原批准。复核失败则清理、关闭该次连接，不恢复已消费批准。这是**发送准入**，不在锁内 I/O。越过该栅栏后只能尽力取消正在交付的响应，不能保证拦下已经交给传输的字节。
 
 Scout 按该次读取操作的已认证会话、连接、请求 `id` 和预期凭证版本校验完整响应，在本地交付点再检查查看操作仍有效、未取消、会话未关闭且未超过本地 deadline；只有通过才向调用者交付。若取消或关闭先赢得本地栅栏，迟到响应只清理、不交付。在可信 UI 中关闭或切换查看视图也使旧查看操作失效。超时、截断、取消或发送失败均不输出部分值、不重发；需查看时另行批准。客户端无法确认自己尚未观测到的服务端撤权；已越过本地交付栅栏的明文由可信调用者清理。审计记录准许返回，不证明交付或显示成功。
 
 ## 5. 版本、时钟和幂等
 
-1. **检查顺序。** 锁外做有界解析、值验证和准备；报告语法错误不回显内容。入锁后检查运行门控、完整身份、目标、grant、当前时钟与到期；涉及设置时按「profile 配置锁 → slot 锁」。历史请求先检查原结果是否还有权查询。新请求检查方法开关、临时门控、对象权限、顺序、容量和服务端处理截止时间，再按 CAS 和状态前置条件决定业务结果。已经超过处理截止的请求不受理，不分配新序号；客户端单方面超时或断线不能替代此判定。不等待 I/O 或调用用户代码。
-2. **时间。** 以进入临界区后、作提交决定时的同一次服务端单调时间采样判定该操作所需的 grant、lease、批准及处理期限，不使用读帧、入队或锁等待前的时间。`Acquire` 的截止取本次采样加 `ttlMs` 与 grant 截止的较早者，实际有效期不足 1 秒返回 `CONFLICT`。`Renew` 超出 grant 截止时拒绝。`now >= deadline` 即到期，不依赖扫描及时；时间换算、加法和差值均校验溢出。无法验证含睡眠单调时钟时，封闭该控制 epoch，不恢复其中旧授权；纯本地撤权和不依赖该时钟的本地值仍可用。证书在握手用证书时钟校验，不能延长 grant。
-3. **受理与应答分层。** 每 grant 的 `highWater` 从 `0` 起；新写只接受紧邻的 `seq`。未受理的写请求返回顶层 `error`，不占新序号；已受理一律返回 `result:{status:"complete",seq,outcome:{result:…}}` 或 `result:{status:"complete",seq,outcome:{error:{code:…}}}`。序号、配置/slot 变更和固定大小结果元数据同一锁内提交；受理后的 CAS 或 lease 状态冲突仍消耗序号。若安全计数器耗尽终止作用域，按终止处理，不保留成功回执，不回绕。写序号用尽只禁该 grant 的新写，已保留结果仍按权限查询。
+1. **检查顺序。** 锁外做有界解析、值验证和准备；报告语法错误不回显内容。入锁后按 [运行契约](12-rust-sdk.md#6-运行与卸载) 取得短提交许可，检查完整身份、目标、grant 和到期；涉及设置时按「profile 配置锁 → slot 锁」。历史请求先检查原结果是否还有权查询。新请求检查方法开关、临时门控、对象权限、顺序、容量和服务端处理截止时间，再按 CAS 和状态前置条件决定业务结果。已达处理截止的请求不受理，不分配新序号；客户端单方面超时或断线不能替代此判定。不等待 I/O 或调用用户代码。
+2. **时间。** 持相关锁和短许可，按最终决定时的同一次服务端单调时间采样判定 grant、lease、批准及处理期限，不使用读帧、入队或锁等待前的时间。`Acquire` 的截止取本次采样加 `ttlMs` 与 grant 截止的较早者，实际有效期不足 1 秒返回 `CONFLICT`。`Renew` 超出 grant 截止时拒绝。`now >= deadline` 即到期，不依赖扫描及时；时间换算、加法和差值均校验溢出。无法验证含睡眠单调时钟时，封闭该控制 epoch，不恢复其中旧授权；纯本地撤权和不依赖该时钟的本地值仍可用。证书在握手用证书时钟校验，不能延长 grant。
+3. **受理与应答分层。** 每 grant 的 `highWater` 从 `0` 起；新写只接受紧邻的 `seq`。能安全应答时，未受理的写请求返回顶层 `error`，不占新序号；已受理只返回 `result:{status:"complete",seq,outcome:{result:…}}` 或 `result:{status:"complete",seq,outcome:{error:{code:…}}}`。序号、配置/slot 变更和固定大小结果元数据同一锁内提交；受理后的 CAS 或 lease 状态冲突仍消耗序号。若安全计数器耗尽终止作用域，按终止处理，不保留成功回执，不回绕。写序号用尽只禁该 grant 的新写，已保留结果仍按权限查询。
 4. **有限重试。** 每个结果最多保留 60 秒，不得超过 grant 截止。在此期间，同一 `seq`、方法、目标和全部规范参数得到同一个 `complete` 结果，不检查历史 `ifRev` 或要求仍持有旧 lease；须检查当前方法能力与对象授权。复制结果须仍能查看源和新对象，编辑结果须仍可查看和编辑目标；撤权后的历史结果不能成为旁路。参考实现使用每 epoch 独立随机密钥，对含 grant、目标、序号、方法和规范化参数的无歧义编码计算 HMAC-SHA-256，忽略连接 `id`，常量时间比对。MAC 不出内存、不写遥测，不能作 Key ID。不同输入返回 `SEQ_REUSE`；已到期的序号重提交返回 `OUTCOME_EXPIRED`，不再执行。
-5. **未知结果。** 每个 `TargetSession` 同时只排一项待决写。已发送后超时、断线或取消，重连同一目标并 `BindTarget`，再查 `GetOperation(seq)`。`notSeen` 仅说明查询时该序号未受理，不保证原请求不会迟到。意图仍有效时最多按原 `seq` 与原参数在限定期限内重试；丢失原输入则保持会话写阻断，必要时由宿主撤销旧 grant。再次发送时遇顶层拒绝不能据此排除首次提交；只按 `complete`、`outcomeExpired` 或已有权威结果推进。`outcomeExpired` 后刷新快照，基于用户的新意图才发下一序号；因失权不能查询则保持未知。新进程或新 epoch 不重放旧意图。
+5. **未知结果。** 每 grant 在 Scout 只有一个逻辑 `TargetSession` 发号，同一时刻只保留一项待决写。可能已发出时，超时、断线、关闭会话和取消批次都不意味着原服务端工作已终止。若继续核对，重连同一目标并 `BindTarget`，查 `GetOperation(seq)`，不得跳到新序号、用新输入填同一序号或自动补偿。`notSeen` 是查询时尚未受理；原请求可在查询与重试之间提交。只在原意图仍有效、完整输入仍在时按原 `seq` 和规范参数有限重试；其顶层拒绝不能排除首次提交。输入丢失、意图取消或失去查询权时清理重试输入并保持写阻断。需要恢复写入却仍不能确认原结果时，由可信宿主核实旧 grant 已撤销或旧 epoch 已封闭后重新配对，刷新状态再确认新意图。撤销不是回滚。只按 `complete`、`outcomeExpired` 或宿主可核实的权威结果处理待决；`outcomeExpired` 后须重新读获准状态与确认意图。新进程或新 epoch 不重放旧意图。
+
+时间采样必须按平台核对休眠、恢复、粒度及读数滞后；`std::time::Instant` 不提供统一的休眠计时保证。时钟不确定时不得让权利生效得更久。M0 的精确/保守时间判法、失信边界和平台验收见 [运行时计时](27-runtime-lifecycle-contract.md#2-到期时间与平台合同)。
+
+`GetOperation` 在本 grant 的提交域内按下列规则读取结果；不要求临时凭证写门控开启或仍持有历史 lease，也不因为连接、查询或容量压力推进 `highWater`：
+
+| 当前状态 | 查询的含义 |
+|---|---|
+| `seq <= highWater`，结果仍在保留期 | 按原操作的有效权限返回 `complete`，否则 `FORBIDDEN`；不以过期状态代替权限检查。 |
+| `seq <= highWater`，结果确已过期 | 当前仍有适用的写权限才返回 `outcomeExpired`。只证明曾受理，不证明业务成功或现行状态；原序号不得重新执行。 |
+| `seq` 等于可表示的 `highWater + 1` | 当前仍有适用的写权限才返回 `notSeen`。它不是取消栅栏。 |
+| `seq` 越过下一个序号 | 获准查询者收到 `SEQ_GAP`，不把未来序号记成历史；序号耗尽时没有可表示的下一位。 |
+
+候选规范编码从**已严格校验的类型化输入**生成：域分离标记、完整目标、grant、`seq`、方法及每个有意义的参数（含 Key），按方法 schema 的固定字段顺序编码；数值用固定宽度大端，变长字段用字节长度前缀，联合用显式 tag，区分缺失、`null` 和空值。数组按字段合同决定保序或集合语义。JSON 字段顺序、合法转义和连接 `id` 不参与比对，不擅自消除 Unicode、大小写或其他语义差异。锁外在已登记的受控缓冲计算 MAC；不保存规范明文供事后重放。具体字节布局、每个方法的字段表及独立语言 golden vectors 在 M0 冻结，草案不构成 `WIRE_COMPATIBLE`。[验收计划](07-validation.md)
 
 错误码候选：`BAD_REQUEST`（字段/协议）、`FORBIDDEN`（身份、策略或对象范围，未知与未授权对象不区分）、`CONFLICT`（受理后的 CAS 或状态不符）、`SEQ_GAP`、`SEQ_REUSE`、`OUTCOME_EXPIRED`、`CURSOR_STALE`、`BUSY`（受理前的暂时容量限制或服务端处理期满）、`LIMIT_EXCEEDED`（输入超预算或受理前发现的硬配额）、`UNAVAILABLE`（暂停、时钟、终止或构建未启用能力）。通信超时后的 `UnknownResult` 属于客户端状态，不是服务端声明的结果。不把历史成功应答当成当前状态。
 
@@ -116,8 +129,8 @@ Scout 按该次读取操作的已认证会话、连接、请求 `id` 和预期�
 - **线性化范围。** 同 epoch 内，一个 slot 的外部写入、宿主动作和本地请求准入共享同一提交顺序。两个已获准的写入基于同一 `rev` 竞争时，首个状态变更成功后，后续已受理的旧版本写入得到 `CONFLICT`。新的尝试须以新快照和明确意图为依据。外部业务流量及其他 slot 各自运行。
 - **准入。** 适配器在每次发送前提供与实际传输绑定的已验证目的地，以及有固定上限的输出缓冲。先清理旧内容；在提交区核对有效策略、当前状态和门控，将认证值复制到该次尝试的缓冲，成功才记录 `lastAdmittedCredentialRev`。失败输出为空。送出和回收由可信业务适配器负责，不把凭证预放到请求队列，不在异步流生命周期内持锁。[绑定与传输](16-provider-catalog.md#认证绑定)
 - **路由兼容不改变 v0 schema。** 直连、路由、聚合及组成员最终仍指向具体的发送绑定。`TargetSession` 只管理获准的单 slot；不新增组方法、路由能力、`routeRev` 字段或组成员投影。`preview_config` 和 `edit_own_settings` 不扩大为预览或编辑路由图；允许设置内的模型编辑不扩大路径授权。未知方法/字段/能力按既有严格合同拒绝，不借扩展 map 绕过。未来若支持外部读取或提议路由组，另评审并显式协商新版 wire。[原生路由兼容](11-routing.md)
-- **撤销。** 撤下活动值后，新准入无法取得旧值。已准入尝试（含尚未发送）由宿主尽力取消；已经生成的无密钥响应与已交付的明文副本无法保证回收。撤销 grant 后服务端拒绝其新操作。供应商侧撤销和计费独立；HTTP/SSE 重试或重连均要重新准入。
-- **退出与恢复。** 控制门控和租约准入先封闭，再撤清单、关闭 IPC、清理 grant、读取批准、操作结果和外部活动值。已越过对应提交栅栏的操作在旧运行期排空，迟到回包不能进入新会话。仍有效的 `baseline` 保留；不恢复被替换的值。排空期间保持 `Draining`，不可启动新的控制 epoch。重开控制只换 wire 的 `instanceId` 和 `epoch`，不重建宿主和本地 slot 或重置其 `rev`；进程重开才创建新宿主运行代际及运行 slot。旧 wire 目标、配对和待写意图失效，外部写默认暂停。[运行与卸载](12-rust-sdk.md#6-运行与卸载)
+- **撤销。** 撤下活动值后，新准入无法取得旧值。已准入尝试（含尚未交给传输的尝试）由宿主尽力取消；到期判断约束准入时点，不保证物理发送发生在截止前。已经生成的无密钥响应与已交付的明文副本无法保证回收。撤销 grant 后服务端拒绝其新操作。供应商侧撤销和计费独立；HTTP/SSE 重试或重连均要重新准入。[实际交接](27-runtime-lifecycle-contract.md#3-准入不是送达)
+- **退出与恢复。** 停止请求先禁止新登记和新短提交许可，可同时停监听、撤清单并发取消。旧短许可退出后，依赖该控制期的新提交和租约准入才算最终封闭；随后逐 slot 清理 grant、读取批准、操作结果和外部活动值，不承诺跨 slot 单次清理。旧在途操作只能按各栅栏结算，迟到回包不能进入新会话。仍有效的 `baseline` 保留；不恢复被替换的值。排空期间保持 `Draining`，不可启动新的控制 epoch。重开控制只换 wire 的 `instanceId` 和 `epoch`，不重建宿主和本地 slot 或重置其 `rev`；进程重开才创建新宿主运行代际及运行 slot。旧 wire 目标、配对和待写意图失效，外部写默认暂停。[运行与卸载](12-rust-sdk.md#6-运行与卸载)
 
 ## 7. 初始上限与握手验收
 

@@ -1,0 +1,14 @@
+[package]
+name = "keyfabric-contract-check"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+base64 = "0.22.1"
+hex = "0.4.3"
+hmac = "0.12.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+sha2 = "0.10.9"
