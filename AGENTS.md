@@ -1,7 +1,14 @@
 # 仓库协作约定
 
+## 开发边界
+
 - `KeyFabric/` 是总项目目录，包含 `KeyFabric/KeyNexus/` 宿主 SDK 和 `KeyFabric/KeyScout/` 控制器 SDK。组件代码和专属测试归各自 SDK，公共代码、协议契约和跨组件验收由 KeyFabric 统一维护。
-- 项目级文档放在 `KeyFabric/Docs/`，组件文档放在各自 SDK 的 `Docs/`。各 SDK 独立构建和发布，需要的共享制品通过固定版本依赖取得。目录与写入范围见 [协作规则](KeyFabric/Docs/25-team-collaboration.md#目录与所有权)。
+- 项目级文档放在 `KeyFabric/Docs/`，组件文档放在各自 SDK 的 `Docs/`。各 SDK 独立构建和发布，路径依赖限于本 SDK 子树，共享构建输入使用固定版本制品。
+- KeyNexus 持有宿主状态、授权和发送准入。KeyScout 持有控制器会话和操作恢复状态。两侧通过公共协议互操作，变更公共接口时核对规范、schema、固定向量与兼容性。 [开发规范](KeyFabric/Docs/30-development-standards.md)
+
+## 验证与提交
+
+- 提交前按实际变更范围运行适用检查，记录验证结果及未运行项。 [提交前验证](KeyFabric/Docs/30-development-standards.md#提交前验证)
 - 每项任务结束前，若本任务产生了工作区修改，先完成核对并提交；没有修改时不创建空提交。
 - 提交标题和正文必须使用中文，并清楚说明改动目的、内容与必要的验证结果。
 - 提交正文必须列出修改人、提交人和提交时间；Git 作者与提交者元数据也应正确记录姓名、邮箱和时间。
