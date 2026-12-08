@@ -1,5 +1,5 @@
 {
-  "revision": "credential-requests-1",
+  "revision": "credential-requests-2",
   "testMacKeyHex": "6b65796661627269632d666978747572652d6d61632d6b65792d6f6e6c792d7631",
   "vectors": [
     {
@@ -7,6 +7,48 @@
       "prefixHex": "000000cf",
       "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
       "expect": {"method": "BindTarget"}
+    },
+    {
+      "name": "get-slot",
+      "prefixHex": "000000cc",
+      "body": "{\"id\":\"2\",\"method\":\"GetSlot\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {"method": "GetSlot"}
+    },
+    {
+      "name": "get-slot-reordered-and-escaped",
+      "prefixHex": "000000d2",
+      "body": "{\"params\":{ },\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"method\":\"Get\\u0053lot\",\"id\":\"7\"}",
+      "expect": {"method": "GetSlot"}
+    },
+    {
+      "name": "get-slot-rejects-seq",
+      "prefixHex": "000000d5",
+      "body": "{\"id\":\"2\",\"method\":\"GetSlot\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\"}}",
+      "expect": {"error": "BAD_REQUEST"}
+    },
+    {
+      "name": "get-slot-rejects-array-params",
+      "prefixHex": "000000cc",
+      "body": "{\"id\":\"2\",\"method\":\"GetSlot\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":[]}",
+      "expect": {"error": "BAD_REQUEST"}
+    },
+    {
+      "name": "get-slot-rejects-null-params",
+      "prefixHex": "000000ce",
+      "body": "{\"id\":\"2\",\"method\":\"GetSlot\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":null}",
+      "expect": {"error": "BAD_REQUEST"}
+    },
+    {
+      "name": "get-slot-rejects-missing-params",
+      "prefixHex": "000000c0",
+      "body": "{\"id\":\"2\",\"method\":\"GetSlot\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\"}",
+      "expect": {"error": "BAD_REQUEST"}
+    },
+    {
+      "name": "get-slot-rejects-duplicate-params",
+      "prefixHex": "000000dd",
+      "body": "{\"id\":\"2\",\"method\":\"GetSlot\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{},\"\\u0070arams\":{}}",
+      "expect": {"error": "BAD_REQUEST"}
     },
     {
       "name": "query-u64-max",

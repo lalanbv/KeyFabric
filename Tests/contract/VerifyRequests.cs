@@ -8,7 +8,7 @@ string fixturePath = Path.Combine("Contracts", "keyfabric", "0", "request-vector
 using JsonDocument fixtures = JsonDocument.Parse(File.ReadAllBytes(fixturePath));
 JsonElement fixtureRoot = fixtures.RootElement;
 JsonElement vectors = fixtureRoot.GetProperty("vectors");
-if (!fixtureRoot.GetProperty("revision").ValueEquals("credential-requests-1") || vectors.GetArrayLength() == 0)
+if (!fixtureRoot.GetProperty("revision").ValueEquals("credential-requests-2") || vectors.GetArrayLength() == 0)
 {
     Console.Error.WriteLine("C#: incompatible or empty fixture set");
     return 1;
@@ -94,6 +94,7 @@ static Dictionary<string, string> Decode(JsonElement request, byte[] macKey)
     switch (method)
     {
         case "BindTarget":
+        case "GetSlot":
             RequireFields(parameters);
             return result;
         case "GetOperation":

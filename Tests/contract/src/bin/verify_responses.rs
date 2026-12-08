@@ -8,7 +8,7 @@ use keyfabric_contract_check::{
     response::{Accepted, Context, REVISION, evaluate},
 };
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 const SCHEMA: &str = include_str!("../../../../Contracts/keyfabric/0/response-schema.json");
 const VECTORS: &str = include_str!("../../../../Contracts/keyfabric/0/response-vectors.json");
@@ -33,9 +33,9 @@ struct Vector {
     name: String,
     context: FixtureContext,
     prefix_hex: String,
-    #[serde(default, deserialize_with = "optional_string")]
+    #[serde(default, deserialize_with = "optional_field")]
     body: Option<String>,
-    #[serde(default, deserialize_with = "optional_string")]
+    #[serde(default, deserialize_with = "optional_field")]
     body_hex: Option<String>,
     #[serde(default)]
     pad_after_open: usize,
@@ -47,16 +47,18 @@ struct Vector {
 struct FixtureContext {
     method: String,
     id: String,
-    #[serde(default, deserialize_with = "optional_string")]
+    #[serde(default, deserialize_with = "optional_field")]
     seq: Option<String>,
-    #[serde(default, deserialize_with = "optional_string")]
+    #[serde(default, deserialize_with = "optional_field")]
     original_method: Option<String>,
+    #[serde(default, deserialize_with = "optional_field")]
+    target: Option<Box<RawValue>>,
 }
 
-fn optional_string<'fixture, D: Deserializer<'fixture>>(
+fn optional_field<'fixture, D: Deserializer<'fixture>, T: Deserialize<'fixture>>(
     deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl Vector {
@@ -82,11 +84,13 @@ impl Vector {
             &self.context.id,
             self.context.seq.as_deref(),
             self.context.original_method.as_deref(),
+            self.context.target.as_deref(),
         )?;
         let prefix = hex::decode(&self.prefix_hex).ok()?;
         let body = self.body_bytes()?;
         let actual = match evaluate(&prefix, &body, &context) {
             Ok(Accepted::Bound) => json!({"kind": "bound"}),
+            Ok(Accepted::Slot) => json!({"kind": "slot"}),
             Ok(Accepted::Complete { rev, lease_id }) => {
                 let mut accepted = json!({"kind": "complete", "rev": rev.to_string()});
                 if let Some(lease_id) = lease_id {

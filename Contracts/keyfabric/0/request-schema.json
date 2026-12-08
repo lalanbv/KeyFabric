@@ -1,5 +1,5 @@
 {
-  "revision": "credential-requests-1",
+  "revision": "credential-requests-2",
   "alpn": "keyfabric/0",
   "frame": {"lengthBytes": 4, "minBodyBytes": 1, "maxBodyBytes": 16384, "maxJsonDepth": 6},
   "request": {
@@ -23,6 +23,7 @@
   },
   "methods": {
     "BindTarget": {"fields": []},
+    "GetSlot": {"fields": []},
     "Acquire": {"tag": 1, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["mode", "mode"], ["ttlMs", "ttlMs"], ["apiKey", "apiKey"]]},
     "Rotate": {"tag": 2, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["leaseId", "id16"], ["apiKey", "apiKey"]]},
     "Renew": {"tag": 3, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["leaseId", "id16"], ["ttlMs", "ttlMs"]]},

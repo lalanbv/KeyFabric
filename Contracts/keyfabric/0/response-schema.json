@@ -1,17 +1,62 @@
 {
-  "revision": "credential-responses-1",
-  "requestRevision": "credential-requests-1",
+  "revision": "credential-responses-2",
+  "requestRevision": "credential-requests-2",
   "envelope": {
     "success": {"id": "positiveU64", "result": "methodResult"},
     "failure": {"id": "positiveU64", "error": "topLevelError"}
   },
   "types": {
-    "admittedRev": {"type": "string", "pattern": "[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551614"}
+    "admittedRev": {"type": "string", "pattern": "[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551614"},
+    "slotRev": {"type": "string", "pattern": "0|[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551614"},
+    "protocolVersion": {"type": "string", "pattern": "[A-Za-z0-9._+\u002d]{1,64}"},
+    "displayText": {"type": "string", "maxUtf8Bytes": 64},
+    "remainingMs": {"type": "integer", "minimum": 0, "maximum": 900000},
+    "slotState": {"type": "string", "tags": {"blocked": 0, "baseline": 1, "leased": 2}},
+    "authMode": {"type": "string", "pattern": "api-key"},
+    "boolean": {"type": "boolean"},
+    "selfRelation": {"type": "string", "pattern": "self"},
+    "otherRelation": {"type": "string", "pattern": "other"}
   },
   "objects": {
     "bound": {},
     "topLevelError": {"code": "methodErrorCode"},
-    "businessError": {"code": "businessErrorCode"}
+    "businessError": {"code": "businessErrorCode"},
+    "slot": {
+      "instanceId": "id16",
+      "epoch": "id16",
+      "profileId": "profileId",
+      "slotId": "id16",
+      "applicationId": "profileId",
+      "displayName": "displayText?",
+      "applicationVersion": "protocolVersion?",
+      "keynexusSdkVersion": "protocolVersion?",
+      "slotLabel": "displayText?",
+      "providerId": "profileId",
+      "endpointId": "profileId",
+      "authMode": "authMode",
+      "state": "slotState",
+      "rev": "slotRev",
+      "policyRev": "slotRev",
+      "credentialRev": "admittedRev?",
+      "lastAdmittedCredentialRev": "admittedRev?",
+      "capabilities": "capabilities",
+      "externalWritesAllowed": "boolean",
+      "lease": "lease?"
+    }
+  },
+  "slot": {
+    "target": {"instanceId": "id16", "epoch": "id16", "profileId": "profileId", "slotId": "id16"},
+    "capabilities": ["inspect", "write", "renew", "get_key", "preview_config", "edit_own_settings"],
+    "capabilityDependencies": {
+      "write": ["inspect"],
+      "renew": ["write"],
+      "preview_config": ["inspect"],
+      "edit_own_settings": ["preview_config"]
+    },
+    "lease": {
+      "self": {"relation": "selfRelation", "leaseId": "id16", "remainingMs": "remainingMs"},
+      "other": {"relation": "otherRelation", "remainingMs": "remainingMs"}
+    }
   },
   "writeOutcome": {
     "success": {"result": "originalMethodReceipt"},
@@ -20,6 +65,7 @@
   "sharedErrorCodes": ["BAD_REQUEST", "FORBIDDEN", "BUSY", "LIMIT_EXCEEDED", "UNAVAILABLE"],
   "methods": {
     "BindTarget": {"success": "bound", "errorCodes": []},
+    "GetSlot": {"success": "slot", "errorCodes": []},
     "Acquire": {
       "success": "complete",
       "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],

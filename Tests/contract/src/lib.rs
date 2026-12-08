@@ -10,7 +10,7 @@ use sha2::Sha256;
 
 pub mod response;
 
-pub const REVISION: &str = "credential-requests-1";
+pub const REVISION: &str = "credential-requests-2";
 pub const MAX_BODY_BYTES: u32 = 16_384;
 const MAX_JSON_DEPTH: usize = 6;
 const MAX_KEY_BYTES: usize = 4_096;
@@ -91,7 +91,7 @@ struct Envelope<'frame> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BindParams {}
+struct EmptyParams {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,8 +155,12 @@ pub fn evaluate(prefix: &[u8], body: &[u8]) -> Result<Accepted, Rejection> {
 
     let (method, write) = match request.method.0.as_ref() {
         "BindTarget" => {
-            parse::<BindParams>(params)?;
+            parse::<EmptyParams>(params)?;
             ("BindTarget", None)
+        }
+        "GetSlot" => {
+            parse::<EmptyParams>(params)?;
+            ("GetSlot", None)
         }
         "GetOperation" => {
             parse::<QueryParams>(params)?;

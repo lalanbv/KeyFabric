@@ -1,6 +1,6 @@
 # `keyfabric/0` · 凭证请求与应答契约候选
 
-**`credential-requests-1`，未冻结。** 本切片覆盖 `BindTarget`、`Acquire`、`Rotate`、`Renew`、`Release`、`GetOperation` 的**请求帧**及四种凭证写的内存幂等输入。不改变[协议草案](https://github.com/lalanbv/KeyFabric/blob/main/Docs/04-protocol.md)中的权限。不能据此启用控制、宣称 SDK 互操作或放行 I0。
+**`credential-requests-2`，待评审。** 已覆盖 `BindTarget`、`GetSlot`、`Acquire`、`Rotate`、`Renew`、`Release`、`GetOperation` 的请求帧及四种凭证写的内存幂等输入。 [本机协议](../../../Docs/04-protocol.md)
 
 ## 请求帧
 
@@ -8,7 +8,7 @@
 
 候选帧为 4 字节大端无符号正文长度和精确该长度的 UTF-8 对象。正文首末字节分别为 `{`、`}`，允许内部 JSON 空白；拒绝外层填充、BOM、截断、无效 UTF-8、非对象、深度超限和字段不合规。根对象深度为 1，数组也计入。离线对照器每次只接受**一个已切出的完整帧**；串流的拆包、合包与安全应答判定不在本切片。
 
-先校验长度前缀（超过上限时不读正文），再校验实际长度、JSON 和类型。离线分类用 `LIMIT_EXCEEDED` 表示声明的帧长超限，其余结构拒绝记 `BAD_REQUEST`。六个方法的应答形状、当前请求关联、权限与错误顺序见 [凭证应答候选](credential-responses.md)。待决写的查询、重发与解除阻断见 [未知写入恢复候选](write-recovery.md)。
+先校验长度前缀（超过上限时不读正文），再校验实际长度、JSON 和类型。离线分类用 `LIMIT_EXCEEDED` 表示声明的帧长超限，其余结构拒绝记 `BAD_REQUEST`。 [凭证应答候选](credential-responses.md) · [槽位快照候选](slot-snapshot.md) · [未知写入恢复候选](write-recovery.md)
 
 ## 凭证写的规范字节
 

@@ -5,7 +5,9 @@ use serde_json::value::RawValue;
 
 use crate::{Id16, Positive, Rejection, Text, Version, decode_frame, parse, parse_decimal};
 
-pub const REVISION: &str = "credential-responses-1";
+mod slot;
+
+pub const REVISION: &str = "credential-responses-2";
 
 #[derive(Clone, Copy)]
 enum WriteMethod {
@@ -29,6 +31,7 @@ impl WriteMethod {
 
 enum Request {
     BindTarget,
+    GetSlot(slot::Target),
     Write {
         method: WriteMethod,
         seq: NonZeroU64,
@@ -50,15 +53,19 @@ impl Context {
         id: &str,
         seq: Option<&str>,
         original_method: Option<&str>,
+        target: Option<&RawValue>,
     ) -> Option<Self> {
         let id = NonZeroU64::new(parse_decimal(id)?)?;
-        let request = match (method, seq, original_method) {
-            ("BindTarget", None, None) => Request::BindTarget,
-            ("GetOperation", Some(seq), Some(original_method)) => Request::GetOperation {
+        let request = match (method, seq, original_method, target) {
+            ("BindTarget", None, None, None) => Request::BindTarget,
+            ("GetSlot", None, None, Some(target)) => {
+                Request::GetSlot(slot::Target::decode(target).ok()?)
+            }
+            ("GetOperation", Some(seq), Some(original_method), None) => Request::GetOperation {
                 original_method: WriteMethod::parse(original_method)?,
                 seq: NonZeroU64::new(parse_decimal(seq)?)?,
             },
-            (method, Some(seq), None) => Request::Write {
+            (method, Some(seq), None, None) => Request::Write {
                 method: WriteMethod::parse(method)?,
                 seq: NonZeroU64::new(parse_decimal(seq)?)?,
             },
@@ -85,6 +92,7 @@ pub enum ErrorCode {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Accepted {
     Bound,
+    Slot,
     Complete {
         rev: u64,
         lease_id: Option<[u8; 16]>,
@@ -182,7 +190,10 @@ fn decode_error(raw: &RawValue, request: &Request) -> Result<Accepted, Rejection
     let ErrorObject { code } = object(raw)?;
     let allowed = match code {
         BadRequest | Forbidden | Busy | LimitExceeded | Unavailable => true,
-        SeqGap => !matches!(request, Request::BindTarget),
+        SeqGap => matches!(
+            request,
+            Request::Write { .. } | Request::GetOperation { .. }
+        ),
         SeqReuse | OutcomeExpired => matches!(request, Request::Write { .. }),
         Conflict => false,
     };
@@ -198,6 +209,10 @@ fn decode_result(raw: &RawValue, request: &Request) -> Result<Accepted, Rejectio
         Request::BindTarget => {
             object::<Empty>(raw)?;
             return Ok(Accepted::Bound);
+        }
+        Request::GetSlot(ref target) => {
+            slot::validate(raw, target)?;
+            return Ok(Accepted::Slot);
         }
         Request::Write { method, seq } => (method, seq, false),
         Request::GetOperation {
