@@ -8,7 +8,7 @@
 
 | 范围 | 已有的代码与证据 | 冻结或进入下一阶段前需要的产物 |
 |---|---|---|
-| 八个凭证方法和六个设置方法 | `credential-requests-4` 与 `credential-responses-4` 候选覆盖现有凭证、`GetKey` 及六种设置操作。规划候选基线已有前八个方法的向量。 | A 已补受控读取和设置操作的离线合同、规范输入、投影、错误与恢复向量。B 的独立对照、真实 IPC、配对材料、平台证据及审核待做。完整 I0 冻结仍按 KF-01 至 KF-07 检查。 [契约候选](Contracts/0/README.md) |
+| 凭证方法、设置方法和配对材料 | `credential-requests-4` 与 `credential-responses-4` 覆盖八个凭证方法及六种设置操作。`pairing-materials-1` 覆盖五类登记与配对材料，另有宿主决定点和流式分帧夹具。 | B 独立核对候选、字节和拒绝结果。真实分帧、TLS/ALPN 和平台身份仍依 KF-06、KF-12 取证。完整 I0 冻结按 KF-01 至 KF-07 检查。 [契约候选](Contracts/0/README.md) · [配对材料](Contracts/0/pairing.md) |
 | 未知写入结果 | `write-recovery-2` 和 12 项 Rust 恢复模型检查覆盖凭证/设置混合写的共享序号及结果池、查询关联、截止、写阻断和重配确认。 | I2 将结果丢失、迟到回复及两种到达顺序接到真实双进程回归。 [恢复候选](Contracts/0/write-recovery.md) |
 | 宿主运行时 | RT-01、RT-03 至 RT-05 有 18 项 Rust 检查。RT-02 在本机回环通过 5 个 HTTPS 交接场景。公共契约和宿主合计 35 项 Rust 测试。 | A 完成资源所有权和逐池预算，B 补适用平台实机挂起、时间误差、资源和故障证据。真实线程、实际池上限、生产发送层和性能仍待对应实现验证。 [宿主验收命令](../KeyNexus/Docs/i0-runtime-checks.md) |
 | 构建和发行 | 仓库的两个 Rust 清单分别用于契约和宿主检查。KeyNexus 与 KeyScout 各有设计文档，生产 SDK 清单与实现待开工。GitHub 工作流用于源仓主分支到两个 SDK 镜像的发布。 | KF-01 核对仓库权限和现行检查。KF-07 记录冻结源 SHA、契约与向量版本和适用证据。SDK 进入交付时分别提供独立构建，配套发行使用同一已审源 SHA。 [镜像操作](08-mirrors.md) |

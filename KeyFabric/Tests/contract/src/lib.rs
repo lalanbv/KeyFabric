@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::value::RawValue;
 use sha2::Sha256;
 
+pub mod pairing;
 pub mod response;
 mod settings_request;
 
@@ -227,13 +228,17 @@ fn decode_frame<'frame>(prefix: &[u8], body: &'frame [u8]) -> Result<&'frame str
     if declared > MAX_BODY_BYTES {
         return Err(Rejection::LimitExceeded);
     }
-    if usize::try_from(declared).ok() != Some(body.len())
-        || body.first() != Some(&b'{')
-        || body.last() != Some(&b'}')
-    {
+    if usize::try_from(declared).ok() != Some(body.len()) {
         return Err(Rejection::BadRequest);
     }
 
+    decode_json_object(body)
+}
+
+fn decode_json_object(body: &[u8]) -> Result<&str, Rejection> {
+    if body.first() != Some(&b'{') || body.last() != Some(&b'}') {
+        return Err(Rejection::BadRequest);
+    }
     let text = str::from_utf8(body).map_err(|_| Rejection::BadRequest)?;
     check_depth(body)?;
     Ok(text)

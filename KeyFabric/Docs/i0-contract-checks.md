@@ -34,6 +34,16 @@ Rust 按类型化结果独立校验，Python 读取候选 schema 校验闭对象
 - `GetKey` 走专用结果校验，检查请求 `id`、当前批准版本、解码后的 Key 字节约束及额外或重复成员。成功输出仅含分类。 [受控读取候选](Contracts/0/get-key.md)
 - 设置向量覆盖零模型、闭合投影、页序及字节上限、`CURSOR_STALE` 的方法范围、原设置目标和按原写解释的 `GetOperation` 回执。 [设置候选](Contracts/0/settings.md)
 
+## 登记与配对材料
+
+```text
+cargo run --manifest-path KeyFabric/Tests/contract/Cargo.toml --locked --bin verify_pairing
+python -B KeyFabric/Tests/contract/verify_pairing.py
+cargo test --manifest-path KeyFabric/Tests/contract/Cargo.toml --locked --test control_framing
+```
+
+两套校验器对照五类材料的闭对象、长度、公开字段与跨材料关联。流式夹具覆盖拆包、合包、截断及读正文前拒绝超限。证书字段使用合成字节，实际证书链、平台身份和 TLS/ALPN 由双端联调验收。 [配对候选](Contracts/0/pairing.md) · [宿主配对决定点](../KeyNexus/Docs/i0-runtime-checks.md#控制登记配对和绑定)
+
 ## 设置分页验收
 
 ```text

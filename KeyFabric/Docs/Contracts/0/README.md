@@ -1,6 +1,6 @@
 # `keyfabric/0` · 凭证请求与应答契约候选
 
-**`credential-requests-4`，待评审。** 覆盖八个凭证方法和六个设置方法。设置写沿用凭证写的规范前缀和 MAC 算法。 [本机协议](../../04-protocol.md) · [受控读取候选](get-key.md) · [设置候选](settings.md)
+**`credential-requests-4`，待评审。** 覆盖八个凭证方法和六个设置方法。设置写沿用凭证写的规范前缀和 MAC 算法。握手前的登记和配对材料使用 `pairing-materials-1`。 [本机协议](../../04-protocol.md) · [受控读取候选](get-key.md) · [设置候选](settings.md) · [配对材料](pairing.md)
 
 ## 请求帧
 

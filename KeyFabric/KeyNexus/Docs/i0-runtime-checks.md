@@ -7,6 +7,14 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked
 dotnet run --file Tests/runtime/VerifyHttpsHandoff.cs
 ```
 
+## 控制登记、配对和绑定
+
+```text
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pairing
+```
+
+确定性夹具用合成身份、文件发布事件和可控时间检查监听就绪、残留登记、单次确认、容量拒绝、原批准重取、已用材料、代际与连接占位。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
+
 ## RT-01 · 可控时间
 
 ```text
