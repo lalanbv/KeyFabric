@@ -211,6 +211,18 @@ pub fn compare(r: &mut Report, path: &str) {
         "delta.sleep_estimate",
         format!("interrupt_precise − unbiased_precise = {sleep:.1} ms"),
     );
+    // 各时钟相对墙钟的偏差：用于估计挂起恢复后的可信误差，而非仅判断是否含睡眠。
+    for (id, v) in [
+        ("interrupt_precise", ip),
+        ("interrupt", i),
+        ("tick64", tick),
+        ("qpc", qpc),
+    ] {
+        r.info(
+            &format!("deviation.{id}"),
+            format!("{:+.1} ms（相对墙钟，正值表示多计）", v - wall),
+        );
+    }
 
     if sleep < 5_000.0 {
         r.manual(
@@ -247,11 +259,19 @@ pub fn compare(r: &mut Report, path: &str) {
             }
         ),
     );
+    let qpc_kind = if near(qpc) {
+        "含睡眠"
+    } else if (qpc - up).abs() <= tol {
+        "不含睡眠"
+    } else if qpc > up && qpc - wall > 0.0 {
+        "含睡眠但超出墙钟"
+    } else {
+        "无法归类"
+    };
     r.info(
         "time.qpc.includes_sleep",
         format!(
-            "QPC / std::time::Instant 差值 {qpc:.1} ms，{}（Rust 不保证 Instant 是否计入挂起，本机实测仅供参考）",
-            if near(qpc) { "含睡眠" } else if (qpc - up).abs() <= tol { "不含睡眠" } else { "无法归类" }
+            "QPC / std::time::Instant 差值 {qpc:.1} ms，{qpc_kind}（Rust 不保证 Instant 是否计入挂起，本机实测仅供参考）"
         ),
     );
 }
