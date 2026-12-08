@@ -1,0 +1,38 @@
+{
+  "revision": "credential-requests-2",
+  "alpn": "keyfabric/0",
+  "frame": {"lengthBytes": 4, "minBodyBytes": 1, "maxBodyBytes": 16384, "maxJsonDepth": 6},
+  "request": {
+    "id": "positiveU64",
+    "method": "method",
+    "instanceId": "id16",
+    "epoch": "id16",
+    "profileId": "profileId",
+    "slotId": "id16",
+    "grantId": "id16",
+    "params": "methodParams"
+  },
+  "types": {
+    "positiveU64": {"type": "string", "pattern": "[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551615", "encoding": "u64be"},
+    "u64": {"type": "string", "pattern": "0|[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551615", "encoding": "u64be"},
+    "id16": {"type": "string", "pattern": "[A-Za-z0-9_-]{21}[AQgw]", "encoding": "id16"},
+    "profileId": {"type": "string", "pattern": "[A-Za-z0-9._-]{1,64}", "encoding": "lp16-ascii"},
+    "mode": {"type": "string", "tags": {"unleased": 0, "replace": 1}, "encoding": "tag8"},
+    "ttlMs": {"type": "integer", "minimum": 1000, "maximum": 900000, "encoding": "u32be"},
+    "apiKey": {"type": "string", "pattern": "[!-~]{1,4096}", "encoding": "lp16-ascii"}
+  },
+  "methods": {
+    "BindTarget": {"fields": []},
+    "GetSlot": {"fields": []},
+    "Acquire": {"tag": 1, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["mode", "mode"], ["ttlMs", "ttlMs"], ["apiKey", "apiKey"]]},
+    "Rotate": {"tag": 2, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["leaseId", "id16"], ["apiKey", "apiKey"]]},
+    "Renew": {"tag": 3, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["leaseId", "id16"], ["ttlMs", "ttlMs"]]},
+    "Release": {"tag": 4, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["leaseId", "id16"]]},
+    "GetOperation": {"fields": [["seq", "positiveU64"]]}
+  },
+  "canonicalWrite": {
+    "domainHex": "6b65796661627269632f302f777269746500",
+    "identityOrder": ["instanceId", "epoch", "profileId", "slotId", "grantId"],
+    "mac": "HMAC-SHA-256"
+  }
+}

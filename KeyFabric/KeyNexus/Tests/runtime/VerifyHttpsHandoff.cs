@@ -1,0 +1,332 @@
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+// A bounded loopback fixture for RT-02. The scope and attempt are test doubles.
+using RSA rootKey = RSA.Create(2048);
+using RSA leafKey = RSA.Create(2048);
+DateTimeOffset now = DateTimeOffset.UtcNow;
+var rootRequest = new CertificateRequest(
+    "CN=KeyFabric loopback test root", rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+rootRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 0, true));
+rootRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
+rootRequest.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(rootRequest.PublicKey, false));
+using X509Certificate2 root = rootRequest.CreateSelfSigned(now.AddMinutes(-5), now.AddMinutes(10));
+
+var leafRequest = new CertificateRequest(
+    "CN=localhost", leafKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+var names = new SubjectAlternativeNameBuilder();
+names.AddDnsName("localhost");
+leafRequest.CertificateExtensions.Add(names.Build());
+leafRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+leafRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+leafRequest.CertificateExtensions.Add(
+    new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, true));
+using X509Certificate2 leafPublic = leafRequest.Create(
+    root, now.AddMinutes(-5), now.AddMinutes(5), RandomNumberGenerator.GetBytes(16));
+using X509Certificate2 signedLeaf = leafPublic.CopyWithPrivateKey(leafKey);
+// Schannel needs a key handle from a regular PKCS#12 import. The temporary
+// key remains tied to the lifetime of the imported certificate.
+byte[] pfx = signedLeaf.Export(X509ContentType.Pkcs12);
+using X509Certificate2 leaf = ImportServerCertificate(pfx);
+
+foreach (RevocationPoint point in Enum.GetValues<RevocationPoint>())
+{
+    await Exercise(point, root, leaf);
+    Console.WriteLine($"RT-02 {point}: passed");
+}
+await RejectHandshake(root, leaf, "wrong target", trustRoot: true);
+Console.WriteLine("RT-02 WrongTarget: passed");
+await RejectHandshake(root, leaf, "untrusted root", trustRoot: false);
+Console.WriteLine("RT-02 UntrustedRoot: passed");
+
+static X509Certificate2 ImportServerCertificate(byte[] pfx)
+{
+    try
+    {
+        return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.DefaultKeySet);
+    }
+    finally
+    {
+        CryptographicOperations.ZeroMemory(pfx);
+    }
+}
+
+static async Task Exercise(RevocationPoint point, X509Certificate2 root, X509Certificate2 leaf)
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    CancellationToken stop = deadline.Token;
+    using var scope = new TestScope();
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+
+    var allowRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    Task<Observation> upstream = Observe(listener, leaf, allowRead.Task, stop);
+    Task<Handoff>? attempt = null;
+    try
+    {
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var client = new TcpClient(AddressFamily.InterNetwork);
+        await client.ConnectAsync(IPAddress.Loopback, port, stop);
+        using var transport = new SslStream(client.GetStream());
+        await AuthenticateClient(transport, "localhost", root, stop);
+
+        var allowAdmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admission = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowHandoff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        attempt = RunAttempt(
+            scope, transport, allowAdmission.Task, admission, allowHandoff.Task, stop);
+
+        if (point == RevocationPoint.BeforeAdmission)
+            scope.Revoke();
+        allowAdmission.SetResult();
+        bool admitted = await admission.Task.WaitAsync(stop);
+        Check(admitted == (point != RevocationPoint.BeforeAdmission), "Unexpected admission");
+
+        if (point == RevocationPoint.BeforeHandoff)
+            scope.Revoke();
+        allowHandoff.SetResult();
+        Handoff actual = await attempt.WaitAsync(stop);
+
+        // The observer is held before reading, so this revocation happens
+        // after handing bytes to TLS and before observing them at the peer.
+        if (point == RevocationPoint.AfterHandoff)
+            scope.Revoke();
+        Handoff expected = point switch
+        {
+            RevocationPoint.BeforeAdmission => Handoff.Rejected,
+            RevocationPoint.BeforeHandoff => Handoff.CancelledBeforeTransport,
+            RevocationPoint.AfterHandoff => Handoff.HandedToTransport,
+            _ => throw new InvalidOperationException("Unknown scenario"),
+        };
+        Check(actual == expected, "Unexpected handoff outcome");
+        byte[]? nextRequest = scope.Admit();
+        if (nextRequest is not null)
+        {
+            CryptographicOperations.ZeroMemory(nextRequest);
+            throw new InvalidOperationException("A new attempt received a revoked credential");
+        }
+
+        allowRead.SetResult();
+        await transport.ShutdownAsync().WaitAsync(stop);
+        Observation observed = await upstream.WaitAsync(stop);
+        Observation expectedObservation = point == RevocationPoint.AfterHandoff
+            ? Observation.OneAuthenticatedRequest
+            : Observation.NoRequest;
+        Check(observed == expectedObservation, "Unexpected request at loopback upstream");
+    }
+    finally
+    {
+        // Cancel waiting work and join both tasks before releasing the scope.
+        allowRead.TrySetResult();
+        await deadline.CancelAsync();
+        try
+        {
+            await Task.WhenAll(upstream, (Task?)attempt ?? Task.CompletedTask);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+        }
+    }
+}
+
+static async Task<Handoff> RunAttempt(
+    TestScope scope, SslStream transport, Task allowAdmission, TaskCompletionSource<bool> admission,
+    Task allowHandoff, CancellationToken stop)
+{
+    await allowAdmission.WaitAsync(stop);
+    byte[]? request = scope.Admit();
+    admission.SetResult(request is not null);
+    if (request is null)
+        return Handoff.Rejected;
+
+    try
+    {
+        await allowHandoff.WaitAsync(stop);
+        if (scope.Revoked)
+            return Handoff.CancelledBeforeTransport;
+
+        await transport.WriteAsync(request, stop);
+        return Handoff.HandedToTransport;
+    }
+    finally
+    {
+        CryptographicOperations.ZeroMemory(request);
+    }
+}
+
+static async Task<Observation> Observe(
+    TcpListener listener, X509Certificate2 leaf, Task allowRead, CancellationToken stop,
+    bool rejectingHandshake = false)
+{
+    using TcpClient peer = await listener.AcceptTcpClientAsync(stop);
+    using var stream = new SslStream(peer.GetStream());
+    // The extra byte distinguishes a single request from duplicate dispatch.
+    byte[] received = new byte[TestScope.SampleRequest.Length + 1];
+    int length = 0;
+    try
+    {
+        await stream.AuthenticateAsServerAsync(
+            new SslServerAuthenticationOptions { ServerCertificate = leaf }, stop);
+        await allowRead.WaitAsync(stop);
+
+        while (length < received.Length)
+        {
+            int read = await stream.ReadAsync(received.AsMemory(length), stop);
+            if (read == 0)
+                break;
+            length += read;
+        }
+
+        if (length == 0)
+            return Observation.NoRequest;
+        Check(received.AsSpan(0, length).SequenceEqual(TestScope.SampleRequest),
+            "Unexpected request bytes at loopback upstream");
+        await stream.WriteAsync("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"u8.ToArray(), stop);
+        return Observation.OneAuthenticatedRequest;
+    }
+    catch (Exception exception) when (
+        rejectingHandshake && length == 0 && !stop.IsCancellationRequested &&
+        exception is AuthenticationException or IOException or SocketException)
+    {
+        // TLS implementations can report the client's certificate rejection as an alert or EOF.
+        return Observation.NoRequest;
+    }
+    finally
+    {
+        CryptographicOperations.ZeroMemory(received);
+    }
+}
+
+static Task AuthenticateClient(
+    SslStream transport, string targetHost, X509Certificate2? root, CancellationToken stop)
+{
+    var chain = new X509ChainPolicy
+    {
+        TrustMode = X509ChainTrustMode.CustomRootTrust,
+        RevocationMode = X509RevocationMode.NoCheck,
+        DisableCertificateDownloads = true,
+    };
+    if (root is not null)
+        chain.CustomTrustStore.Add(root);
+    return transport.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+    {
+        TargetHost = targetHost,
+        CertificateChainPolicy = chain,
+    }, stop);
+}
+
+static async Task RejectHandshake(
+    X509Certificate2 root, X509Certificate2 leaf, string scenario, bool trustRoot)
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    CancellationToken stop = deadline.Token;
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var allowRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    Task<Observation> upstream = Observe(listener, leaf, allowRead.Task, stop, rejectingHandshake: true);
+
+    try
+    {
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var client = new TcpClient(AddressFamily.InterNetwork);
+        await client.ConnectAsync(IPAddress.Loopback, port, stop);
+        using var transport = new SslStream(client.GetStream());
+        bool failed = false;
+        try
+        {
+            await AuthenticateClient(
+                transport, trustRoot ? "not-localhost" : "localhost", trustRoot ? root : null, stop);
+        }
+        catch (AuthenticationException)
+        {
+            failed = true;
+        }
+
+        Check(failed, $"TLS accepted the {scenario}");
+        allowRead.SetResult();
+        await transport.DisposeAsync();
+        Check(await upstream.WaitAsync(stop) == Observation.NoRequest,
+            $"Loopback upstream received HTTP after {scenario} TLS rejection");
+    }
+    finally
+    {
+        allowRead.TrySetResult();
+        await deadline.CancelAsync();
+        try
+        {
+            await upstream;
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+        }
+    }
+}
+
+static void Check(bool condition, string message)
+{
+    if (!condition)
+        throw new InvalidOperationException(message);
+}
+
+enum RevocationPoint
+{
+    BeforeAdmission,
+    BeforeHandoff,
+    AfterHandoff,
+}
+
+enum Handoff
+{
+    Rejected,
+    CancelledBeforeTransport,
+    HandedToTransport,
+}
+
+enum Observation
+{
+    NoRequest,
+    OneAuthenticatedRequest,
+}
+
+sealed class TestScope : IDisposable
+{
+    public static ReadOnlySpan<byte> SampleRequest =>
+        "POST /v1/test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer synthetic-rt-02\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8;
+
+    private byte[]? requestTemplate = SampleRequest.ToArray();
+
+    private readonly object gate = new();
+
+    public bool Revoked
+    {
+        get
+        {
+            lock (gate)
+                return requestTemplate is null;
+        }
+    }
+
+    public byte[]? Admit()
+    {
+        lock (gate)
+            return requestTemplate?.ToArray();
+    }
+
+    public void Revoke()
+    {
+        byte[]? revokedRequest;
+        lock (gate)
+        {
+            revokedRequest = requestTemplate;
+            requestTemplate = null;
+        }
+        if (revokedRequest is not null)
+            CryptographicOperations.ZeroMemory(revokedRequest);
+    }
+
+    public void Dispose() => Revoke();
+}

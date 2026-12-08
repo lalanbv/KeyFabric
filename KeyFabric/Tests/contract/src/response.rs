@@ -1,0 +1,288 @@
+use std::num::NonZeroU64;
+
+use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
+use serde_json::value::RawValue;
+
+use crate::{Id16, Positive, Rejection, Text, Version, decode_frame, parse, parse_decimal};
+
+mod slot;
+
+pub const REVISION: &str = "credential-responses-2";
+
+#[derive(Clone, Copy)]
+enum WriteMethod {
+    Acquire,
+    Rotate,
+    Renew,
+    Release,
+}
+
+impl WriteMethod {
+    fn parse(method: &str) -> Option<Self> {
+        match method {
+            "Acquire" => Some(Self::Acquire),
+            "Rotate" => Some(Self::Rotate),
+            "Renew" => Some(Self::Renew),
+            "Release" => Some(Self::Release),
+            _ => None,
+        }
+    }
+}
+
+enum Request {
+    BindTarget,
+    GetSlot(slot::Target),
+    Write {
+        method: WriteMethod,
+        seq: NonZeroU64,
+    },
+    GetOperation {
+        original_method: WriteMethod,
+        seq: NonZeroU64,
+    },
+}
+
+pub struct Context {
+    id: NonZeroU64,
+    request: Request,
+}
+
+impl Context {
+    pub fn new(
+        method: &str,
+        id: &str,
+        seq: Option<&str>,
+        original_method: Option<&str>,
+        target: Option<&RawValue>,
+    ) -> Option<Self> {
+        let id = NonZeroU64::new(parse_decimal(id)?)?;
+        let request = match (method, seq, original_method, target) {
+            ("BindTarget", None, None, None) => Request::BindTarget,
+            ("GetSlot", None, None, Some(target)) => {
+                Request::GetSlot(slot::Target::decode(target).ok()?)
+            }
+            ("GetOperation", Some(seq), Some(original_method), None) => Request::GetOperation {
+                original_method: WriteMethod::parse(original_method)?,
+                seq: NonZeroU64::new(parse_decimal(seq)?)?,
+            },
+            (method, Some(seq), None, None) => Request::Write {
+                method: WriteMethod::parse(method)?,
+                seq: NonZeroU64::new(parse_decimal(seq)?)?,
+            },
+            _ => return None,
+        };
+        Some(Self { id, request })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    BadRequest,
+    Forbidden,
+    Busy,
+    LimitExceeded,
+    Unavailable,
+    SeqGap,
+    SeqReuse,
+    OutcomeExpired,
+    Conflict,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Accepted {
+    Bound,
+    Slot,
+    Complete {
+        rev: u64,
+        lease_id: Option<[u8; 16]>,
+    },
+    Conflict,
+    NotSeen,
+    OutcomeExpired,
+    Error(ErrorCode),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorObject {
+    #[serde(deserialize_with = "string_enum")]
+    code: ErrorCode,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Status {
+    Complete,
+    NotSeen,
+    OutcomeExpired,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Acquired {
+    rev: Version,
+    lease_id: Id16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    rev: Version,
+}
+
+pub fn evaluate(prefix: &[u8], body: &[u8], context: &Context) -> Result<Accepted, Rejection> {
+    let text = decode_frame(prefix, body)?;
+    let response: Envelope<'_> = parse(text)?;
+    if response.id.0 != context.id {
+        return Err(Rejection::BadRequest);
+    }
+
+    match (response.result.0, response.error.0) {
+        (None, Some(error)) => decode_error(error, &context.request),
+        (Some(result), None) => decode_result(result, &context.request),
+        _ => Err(Rejection::BadRequest),
+    }
+}
+
+// Each present value is captured literally, including null. A missing field
+// alone gets the default. This also preserves Serde's duplicate-field checks.
+#[derive(Default)]
+struct Present<'frame>(Option<&'frame RawValue>);
+
+impl<'frame: 'out, 'out> Deserialize<'frame> for Present<'out> {
+    fn deserialize<D: Deserializer<'frame>>(deserializer: D) -> Result<Self, D::Error> {
+        <&RawValue>::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+fn string_enum<'frame, D: Deserializer<'frame>, T: Deserialize<'frame>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let Text(text) = Text::deserialize(deserializer)?;
+    T::deserialize(text.as_ref().into_deserializer())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope<'frame> {
+    id: Positive,
+    #[serde(borrow, default)]
+    result: Present<'frame>,
+    #[serde(borrow, default)]
+    error: Present<'frame>,
+}
+
+fn object<'frame, T: Deserialize<'frame>>(raw: &'frame RawValue) -> Result<T, Rejection> {
+    if !raw.get().starts_with('{') {
+        return Err(Rejection::BadRequest);
+    }
+    parse(raw.get())
+}
+
+fn decode_error(raw: &RawValue, request: &Request) -> Result<Accepted, Rejection> {
+    use ErrorCode::*;
+
+    let ErrorObject { code } = object(raw)?;
+    let allowed = match code {
+        BadRequest | Forbidden | Busy | LimitExceeded | Unavailable => true,
+        SeqGap => matches!(
+            request,
+            Request::Write { .. } | Request::GetOperation { .. }
+        ),
+        SeqReuse | OutcomeExpired => matches!(request, Request::Write { .. }),
+        Conflict => false,
+    };
+    if allowed {
+        Ok(Accepted::Error(code))
+    } else {
+        Err(Rejection::BadRequest)
+    }
+}
+
+fn decode_result(raw: &RawValue, request: &Request) -> Result<Accepted, Rejection> {
+    let (method, expected_seq, is_query) = match *request {
+        Request::BindTarget => {
+            object::<Empty>(raw)?;
+            return Ok(Accepted::Bound);
+        }
+        Request::GetSlot(ref target) => {
+            slot::validate(raw, target)?;
+            return Ok(Accepted::Slot);
+        }
+        Request::Write { method, seq } => (method, seq, false),
+        Request::GetOperation {
+            original_method,
+            seq,
+        } => (original_method, seq, true),
+    };
+
+    let operation: OperationResult<'_> = object(raw)?;
+    if operation.seq.0 != expected_seq {
+        return Err(Rejection::BadRequest);
+    }
+
+    match (operation.status, operation.outcome.0) {
+        (Status::Complete, Some(outcome)) => decode_outcome(outcome, method),
+        (Status::NotSeen, None) if is_query => Ok(Accepted::NotSeen),
+        (Status::OutcomeExpired, None) if is_query => Ok(Accepted::OutcomeExpired),
+        _ => Err(Rejection::BadRequest),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperationResult<'frame> {
+    #[serde(deserialize_with = "string_enum")]
+    status: Status,
+    seq: Positive,
+    #[serde(borrow, default)]
+    outcome: Present<'frame>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperationOutcome<'frame> {
+    #[serde(borrow, default)]
+    result: Present<'frame>,
+    #[serde(borrow, default)]
+    error: Present<'frame>,
+}
+
+fn decode_outcome(raw: &RawValue, method: WriteMethod) -> Result<Accepted, Rejection> {
+    let outcome: OperationOutcome<'_> = object(raw)?;
+    let result = match (outcome.result.0, outcome.error.0) {
+        (Some(result), None) => result,
+        (None, Some(error)) => {
+            let ErrorObject { code } = object(error)?;
+            return if code == ErrorCode::Conflict {
+                Ok(Accepted::Conflict)
+            } else {
+                Err(Rejection::BadRequest)
+            };
+        }
+        _ => return Err(Rejection::BadRequest),
+    };
+
+    let (revision_number, lease_id) = match method {
+        WriteMethod::Acquire => {
+            let Acquired { rev, lease_id } = object(result)?;
+            (rev.0, Some(lease_id.0))
+        }
+        _ => {
+            let Revision { rev } = object(result)?;
+            (rev.0, None)
+        }
+    };
+    if !(1..u64::MAX).contains(&revision_number) {
+        return Err(Rejection::BadRequest);
+    }
+    Ok(Accepted::Complete {
+        rev: revision_number,
+        lease_id,
+    })
+}

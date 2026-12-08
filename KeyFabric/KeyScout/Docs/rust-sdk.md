@@ -1,0 +1,62 @@
+# KeyScout 应用 API
+
+以下是控制器 SDK 草案。当前示例符号待实现和验收。
+
+```rust
+let scout = ScoutBuilder::new().runtime_limits(limits).build()?;
+let discovery = scout.discover()?;
+let candidate = trusted_ui.select_candidate(&discovery)?;
+let pairing = scout.begin_pairing(candidate)?;
+let approval = trusted_ui.exchange_and_confirm(pairing.public_offer())?;
+let mut session = pairing.complete(approval)?;
+
+let snapshot = session.get_slot()?;
+let committed = session.acquire(AcquireRequest {
+    if_rev: snapshot.rev,
+    mode: AcquireMode::Unleased,
+    ttl: LeaseTtl::seconds(60),
+    secret: SecretInput::from_bytes(new_key),
+})?;
+```
+
+`discover` 只返回有界 `InstanceCandidate` 列表；私有目标走可信宿主交付的定向材料。核对包括实际认证绑定的批准、双向认证并 `BindTarget` 后返回 `TargetSession`。示例用于外写已开启且无活动 lease 的入口；替换他人的 lease 用 `AcquireMode::Replace`，以最新快照和用户确认提交。SDK 分开处理「未受理」「已受理的终局理由」和「结果未知」，后者按原序号查询，不另发新写。释放使用最新快照与本会话的现存 lease，不因历史 `committed.lease_id` 即认为仍持有；释放不撤权。
+
+`TargetSession::get_key_into(approval, &mut RevealBuffer)` 仅能用宿主当次批准，超时后不自动重试或把秘密保存在会话快照。异步 UI 必须能取消该次查看，并在实际显示前比对当前查看操作；不把密码交给无代际的回调。设置列表/预览、复制和改自己的对象分别检查目标能力和对象 ACL；`share`/`reuse` 的扩大授权由宿主确认。[取钥合同](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#4-getkey) · [设置所有权](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/15-visibility-getkey-sharing-hotreload.md#多-keyscout-共享与独立编辑)
+
+每个 `TargetSession` 独立拥有：
+
+- `TargetHandle`、`grantId`、本次配对的独立身份、服务端证书绑定和权限位；
+- SDK 内部的 `seq` 发号器、唯一待决写入、最近的快照与重连状态；
+- 固定容量的请求和响应缓冲区；仅在有界的未决期内保留重试所需的秘密输入，放弃时清理且不得继续发新写掩盖未知结果；
+- 独立的连接状态和提交结果；当前凭证是否曾准入按快照判断，不用连接状态或写入回执代替。
+
+多个 session 不共享这些资源。即使面向同一 slot，客户端缓存和 `seq` 也各自独立；它们观察同一个服务端 `rev`，不是每个会话维护自己的目标版本。`BatchController` 如需批量操作，只是有界调度器，每项以一个 `TargetSession` 提交，不实现跨目标事务、全局回滚或共用秘密缓冲区。
+
+同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
+
+若宿主同时装载两个 SDK，各用独立运行句柄、配对身份和秘密缓冲区；KeyNexus 本地管理句柄不能用于 KeyScout 目标会话，也不把入站 Key 用作出站默认值。两个运行期可分别停用，同进程不视为隔离沙箱。[双角色设计](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/14-existing-app-integration.md#5-同一个产品可同时做宿主和控制器)
+
+## 控制器插件
+
+外部控制器优先使用进程外 `keyscout-transport`，其次才是同进程受信 C ABI。插件 manifest 最少包含：
+
+```text
+pluginId, publisherId, pluginVersion
+wireVersions, sdkVersions
+platforms, architectures
+requestedCapabilities: inspect | write | renew | preview_config | edit_own_settings | get_key
+dataPlaneDeclaration: none | external
+```
+
+manifest 仅声明请求能力，不能允许明文读取。用户另行批准具体身份及 slot；`get_key` 仍需当次批准。无历史密钥、修改活动目的地或代理流量的扩展权限。校验制品签名；未知版本、能力和不匹配 publisher 拒绝加载。同进程插件必须受信，C ABI 不是沙箱。
+
+进程外插件通过 `keyfabric/0` 做认证控制，不共享 KeyNexus 的地址空间、秘密缓冲区或锁。控制器崩溃不影响其他 grant；如果它仍是当前持有者，宿主可撤销其 grant，或由 lease 到期停止使用该值。其他获准方可在此之前显式替换，不依赖进程断开的顺序。
+
+## KeyScout 会话与运行期
+
+```text
+Scout:   Created -> Running -> Draining -> Stopped
+目标:    Candidate -> Pairing -> Paired -> Closing -> Closed
+```
+
+发现不会阻塞其他目标。已经配对的会话允许重连，也可能有独立的待决操作。请求关闭一个会话时禁止新登记和交付许可；已开始的交付只在原查看操作仍有效、期限未过时完成。最终封闭后再无本地交付许可，已登记的迟到响应只清理；关闭会话不撤销宿主上的 grant 或 lease，也不证明待决写未提交。关闭整个 Scout 使用同样的门控和排空顺序覆盖全部会话。动态库可卸载前还须注销回调并确认无在途调用，不能在加载器回调或最终器中等待卸载。无法保证安全卸载的平台在该进程存续期保持库驻留。
