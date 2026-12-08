@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
+default-run = "keyfabric-contract-check"
 
 [dependencies]
 base64 = "0.22.1"

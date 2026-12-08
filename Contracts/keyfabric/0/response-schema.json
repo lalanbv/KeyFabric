@@ -1,0 +1,51 @@
+{
+  "revision": "credential-responses-1",
+  "requestRevision": "credential-requests-1",
+  "envelope": {
+    "success": {"id": "positiveU64", "result": "methodResult"},
+    "failure": {"id": "positiveU64", "error": "topLevelError"}
+  },
+  "types": {
+    "admittedRev": {"type": "string", "pattern": "[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551614"}
+  },
+  "objects": {
+    "bound": {},
+    "topLevelError": {"code": "methodErrorCode"},
+    "businessError": {"code": "businessErrorCode"}
+  },
+  "writeOutcome": {
+    "success": {"result": "originalMethodReceipt"},
+    "failure": {"error": "businessError"}
+  },
+  "sharedErrorCodes": ["BAD_REQUEST", "FORBIDDEN", "BUSY", "LIMIT_EXCEEDED", "UNAVAILABLE"],
+  "methods": {
+    "BindTarget": {"success": "bound", "errorCodes": []},
+    "Acquire": {
+      "success": "complete",
+      "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],
+      "receipt": {"rev": "admittedRev", "leaseId": "id16"}
+    },
+    "Rotate": {
+      "success": "complete",
+      "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],
+      "receipt": {"rev": "admittedRev"}
+    },
+    "Renew": {
+      "success": "complete",
+      "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],
+      "receipt": {"rev": "admittedRev"}
+    },
+    "Release": {
+      "success": "complete",
+      "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],
+      "receipt": {"rev": "admittedRev"}
+    },
+    "GetOperation": {"success": "operationStatus", "errorCodes": ["SEQ_GAP"]}
+  },
+  "operation": {
+    "complete": {"status": "complete", "seq": "positiveU64", "outcome": "writeOutcome"},
+    "notSeen": {"status": "notSeen", "seq": "positiveU64"},
+    "outcomeExpired": {"status": "outcomeExpired", "seq": "positiveU64"},
+    "businessErrorCodes": ["CONFLICT"]
+  }
+}

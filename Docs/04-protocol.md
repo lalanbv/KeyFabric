@@ -157,3 +157,5 @@ Scout 按该次读取操作的已认证会话、连接、请求 `id` 和预期�
 ```
 
 完整行为验证见 [发布验收](07-validation.md)。
+
+当前六个凭证方法的闭对象、应答关联、错误层级及复跑入口见 [凭证应答候选](../Contracts/keyfabric/0/credential-responses.md)。

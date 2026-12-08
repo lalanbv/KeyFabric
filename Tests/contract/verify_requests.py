@@ -66,8 +66,7 @@ def check_value(value, rule):
         raise Rejected("BAD_REQUEST")
 
 
-def decode(prefix, body, schema):
-    frame = schema["frame"]
+def read_frame(prefix, body, frame):
     if len(prefix) != frame["lengthBytes"]:
         raise Rejected("BAD_REQUEST")
     declared = int.from_bytes(prefix, "big")
@@ -80,10 +79,13 @@ def decode(prefix, body, schema):
     try:
         text = body.decode("utf-8")
         check_depth(text, frame["maxJsonDepth"])
-        request = json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
+        return json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
     except ValueError:
         raise Rejected("BAD_REQUEST") from None
 
+
+def decode(prefix, body, schema):
+    request = read_frame(prefix, body, schema["frame"])
     envelope = schema["request"]
     if not isinstance(request, dict) or request.keys() != envelope.keys():
         raise Rejected("BAD_REQUEST")

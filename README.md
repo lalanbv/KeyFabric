@@ -29,7 +29,7 @@ slot 公有/私有可切换。私有不自动发现、不允许外部 `GetKey`�
 
 开工前先核对 [M0 冻结产物](Docs/24-implementation-contract-audit.md#m0-冻结产物)、[运行时细化](Docs/27-runtime-lifecycle-contract.md) 和 [需求与工作项](Docs/28-requirements-delivery-breakdown.md)。这些是实施与验收合同，不是已实现能力。
 
-I0 首个可运行切片：[凭证请求契约候选](Contracts/keyfabric/0/)与[双解码器复跑说明](Tests/contract/)。候选尚未冻结，不是 SDK 互操作证明。
+I0 已有凭证请求、应答和未知写入恢复候选。第一轮核对六个方法的应答、请求关联与错误层级，使用 Rust 和 Python 复跑相同应答向量。完整 I0 冻结仍待验收。 [契约候选](Contracts/keyfabric/0/) · [复跑说明](Tests/contract/)
 
 所有变更先合并到 KeyFabric 的 `main`，再以 Git subtree 快进发布到两个镜像的 `main`。Git remote 和 GitHub App 的设置步骤详见 [镜像操作手册](Docs/08-mirrors.md)。
 

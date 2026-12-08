@@ -8,6 +8,8 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::value::RawValue;
 use sha2::Sha256;
 
+pub mod response;
+
 pub const REVISION: &str = "credential-requests-1";
 pub const MAX_BODY_BYTES: u32 = 16_384;
 const MAX_JSON_DEPTH: usize = 6;
@@ -138,19 +140,7 @@ struct ReleaseParams {
 }
 
 pub fn evaluate(prefix: &[u8], body: &[u8]) -> Result<Accepted, Rejection> {
-    let declared = u32::from_be_bytes(prefix.try_into().map_err(|_| Rejection::BadRequest)?);
-    if declared > MAX_BODY_BYTES {
-        return Err(Rejection::LimitExceeded);
-    }
-    if usize::try_from(declared).ok() != Some(body.len())
-        || body.first() != Some(&b'{')
-        || body.last() != Some(&b'}')
-    {
-        return Err(Rejection::BadRequest);
-    }
-
-    let text = str::from_utf8(body).map_err(|_| Rejection::BadRequest)?;
-    check_depth(body)?;
+    let text = decode_frame(prefix, body)?;
     let request: Envelope<'_> = parse(text)?;
     let params = request.params.get();
     let profile = &request.profile_id.0;
@@ -212,6 +202,23 @@ pub fn evaluate(prefix: &[u8], body: &[u8]) -> Result<Accepted, Rejection> {
     Ok(Accepted { method, write })
 }
 
+fn decode_frame<'frame>(prefix: &[u8], body: &'frame [u8]) -> Result<&'frame str, Rejection> {
+    let declared = u32::from_be_bytes(prefix.try_into().map_err(|_| Rejection::BadRequest)?);
+    if declared > MAX_BODY_BYTES {
+        return Err(Rejection::LimitExceeded);
+    }
+    if usize::try_from(declared).ok() != Some(body.len())
+        || body.first() != Some(&b'{')
+        || body.last() != Some(&b'}')
+    {
+        return Err(Rejection::BadRequest);
+    }
+
+    let text = str::from_utf8(body).map_err(|_| Rejection::BadRequest)?;
+    check_depth(body)?;
+    Ok(text)
+}
+
 impl Envelope<'_> {
     fn write_header(&self, seq: Positive, tag: u8, if_rev: Version, tail_len: usize) -> Vec<u8> {
         let profile = self.profile_id.0.as_bytes();
@@ -271,14 +278,17 @@ fn read_id<'frame, Input: Deserializer<'frame>>(input: Input) -> Result<[u8; 16]
 
 fn read_version<'frame, Input: Deserializer<'frame>>(input: Input) -> Result<u64, Input::Error> {
     let Text(text) = Text::deserialize(input)?;
+    parse_decimal(&text).ok_or_else(|| Input::Error::custom("invalid decimal u64"))
+}
+
+fn parse_decimal(text: &str) -> Option<u64> {
     if !(1..=20).contains(&text.len())
         || (text.len() > 1 && text.starts_with('0'))
         || !text.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return Err(Input::Error::custom("invalid decimal u64"));
+        return None;
     }
-    text.parse()
-        .map_err(|_| Input::Error::custom("decimal u64 out of range"))
+    text.parse().ok()
 }
 
 fn read_positive<'frame, Input: Deserializer<'frame>>(

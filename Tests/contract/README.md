@@ -1,6 +1,6 @@
-# I0 · 凭证请求与恢复检查
+# I0 · 凭证请求、应答与恢复检查
 
-KF-02 / KF-04 的首个可复跑切片。它验证 [请求契约候选](../../Contracts/keyfabric/0/README.md) 的帧边界、字段类型、规范字节和固定 MAC，不涉及真实 IPC、TLS、凭证、授权或状态提交。
+KF-02 / KF-04 的离线检查覆盖六个凭证方法的帧边界、字段类型、规范字节、固定 MAC 与应答关联。另用确定性夹具检查未知写入恢复。 [契约候选](../../Contracts/keyfabric/0/README.md)
 
 ## 请求向量
 
@@ -17,6 +17,20 @@ Rust 用类型化字段检查结构和字节布局。Python 用 `json` 的成员
 - 正向检查：六个请求方法、满帧长、最大 `u64`、四种凭证写的规范字节和 MAC。重排/转义/换连接编号仍等价；换 `Acquire.mode` 不等价。
 - 负向检查：截断、超长、尾随数据、嵌套、无效编码、重复成员、未知字段、错类型及非规范 ID 等。
 
+## 应答向量
+
+从仓库根目录复跑同一份固定预期。
+
+```text
+cargo run --manifest-path Tests/contract/Cargo.toml --locked --bin verify_responses
+python -B Tests/contract/verify_responses.py
+```
+
+Rust 按类型化结果独立校验，Python 读取候选 schema 校验闭对象。每条向量提供当前请求的本地上下文、长度前缀、精确正文和固定预期。两个工具均以向量名报告差异，并以非零状态退出。
+
+- 正向覆盖绑定、四种写成功回执、已受理冲突、查询原回执、未见及已过期，以及各方法可见的顶层拒绝。
+- 负向覆盖帧边界、重复或额外成员、空值、错误分层、错误请求 `id` 和 `seq` 以及不匹配原方法的回执。向量同时区分无法解码或关联的应答与合法的顶层错误。 [应答契约](../../Contracts/keyfabric/0/credential-responses.md)
+
 ## Rust 恢复验收
 
 ```text
@@ -31,4 +45,4 @@ cargo test --manifest-path Tests/contract/Cargo.toml --locked
 - 结果到期后须刷新并确认，撤权后恢复须匹配旧作用域的宿主证明，并完成新配对、刷新和确认。
 - 暂停外写时仍可按当前权限查询保留结果。结果池满保留序号，已受理冲突消耗序号，`u64` 序号耗尽后停止发号。
 
-该验收点覆盖离线请求向量及合成恢复顺序。完整 wire、跨端集成与独立评审仍属于 I0 冻结门禁。
+第一轮检查点以同一候选的请求、应答对照结果和合成恢复测试作为证据。完整 wire、平台证据和独立评审仍属于 I0 冻结门禁。 [M0 冻结产物](../../Docs/24-implementation-contract-audit.md#m0-冻结产物)
