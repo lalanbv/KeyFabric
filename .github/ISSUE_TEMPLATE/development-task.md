@@ -22,4 +22,4 @@ about: 确认依赖、写入范围、主备、排期与验收
 - 必过的正向、负向和回归用例 / 已知边界：
 - 待填：验收源 SHA / 检查或报告链接 / 下一责任人：
 
-按 [协作规则](https://github.com/lalanbv/KeyFabric/blob/main/Docs/25-team-collaboration.md) 处理阻塞、评审与交接。不要填写真实密钥、用户数据或私人行程。
+按 [协作规则](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/25-team-collaboration.md) 处理阻塞、评审与交接。不要填写真实密钥、用户数据或私人行程。
