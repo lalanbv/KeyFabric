@@ -4,7 +4,7 @@
 
 开工前按规范确认写入路径、SDK 依赖方向与变更对应的验收方式。涉及接口两端的工作使用同一基线联调。 [开发规范与 SDK 边界](KeyFabric/Docs/30-development-standards.md)
 
-1. 两人团队先按 [两人开发与维护计划](KeyFabric/Docs/29-two-person-development-plan.md) 确认责任边界，再从 [开发顺序与排期](KeyFabric/Docs/26-delivery-schedule.md) 找可开工项并核对依赖。没有条目时，按 [工作项模板](.github/ISSUE_TEMPLATE/development-task.md) 建议范围，不先占用共享路径。
+1. 两人团队先核对 [A、B 写入责任](KeyFabric/Docs/29-two-person-development-plan.md#2-写入责任与交界)，再按 [工作项与验收](KeyFabric/Docs/29-two-person-development-plan.md#3-工作项与验收) 选择依赖已满足的条目。新增事项按 [工作项模板](.github/ISSUE_TEMPLATE/development-task.md) 登记范围。
 2. 依据 [协作规则](KeyFabric/Docs/25-team-collaboration.md) 记录写入范围、基线、验收和代班人，从最新 `origin/main` 建短分支。涉及公共契约或敏感行为时先评审合同。
 3. 用 [PR 模板](.github/pull_request_template.md) 关联工作项、门禁与验证证据。离线前按 [出行交接](KeyFabric/Docs/25-team-collaboration.md#出行请假与断网交接) 留可复现的检查点；不为赶时间跳过审查。
 
