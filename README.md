@@ -25,7 +25,7 @@ slot 公有/私有可切换。私有不自动发现、不允许外部 `GetKey`�
 
 ## 开发和同步
 
-团队从 [参与开发](CONTRIBUTING.md) 进入，按 [分工与排期](Docs/26-delivery-schedule.md) 领工，按 [协作、评审与出行交接](Docs/25-team-collaboration.md) 合并和代班。
+两人团队按 [两人开发与维护计划](Docs/29-two-person-development-plan.md) 认领工作、安排联调和维护交接。通用开发流程见 [参与开发](CONTRIBUTING.md) 和 [协作、评审与出行交接](Docs/25-team-collaboration.md)。
 
 开工前先核对 [M0 冻结产物](Docs/24-implementation-contract-audit.md#m0-冻结产物)、[运行时细化](Docs/27-runtime-lifecycle-contract.md) 和 [需求与工作项](Docs/28-requirements-delivery-breakdown.md)。这些是实施与验收合同，不是已实现能力。
 
