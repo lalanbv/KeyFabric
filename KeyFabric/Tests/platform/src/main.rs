@@ -10,6 +10,8 @@
 
 #[cfg(windows)]
 mod pipe;
+// 非 Windows 目前只有不支持提示，报告方法尚未使用。
+#[cfg_attr(not(windows), allow(dead_code))]
 mod report;
 #[cfg(windows)]
 mod rundir;
