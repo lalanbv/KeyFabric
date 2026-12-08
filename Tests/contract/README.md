@@ -46,3 +46,7 @@ cargo test --manifest-path Tests/contract/Cargo.toml --locked
 - 暂停外写时仍可按当前权限查询保留结果。结果池满保留序号，已受理冲突消耗序号，`u64` 序号耗尽后停止发号。
 
 第一轮检查点以同一候选的请求、应答对照结果和合成恢复测试作为证据。完整 wire、平台证据和独立评审仍属于 I0 冻结门禁。 [M0 冻结产物](../../Docs/24-implementation-contract-audit.md#m0-冻结产物)
+
+## 运行时切片
+
+Rust 全套测试包括 RT-01 的确定性时间检查。RT-02 使用独立的 .NET 入口复跑本机 HTTPS 交接。 [时钟与 HTTPS 交接验收](../support/README.md)
