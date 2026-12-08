@@ -1,3 +1,4 @@
+import base64
 import json
 import re
 import sys
@@ -11,10 +12,12 @@ from verify_requests import (
     fixture_bytes,
     read_frame,
     read_frame_text,
+    reject_constant,
+    unique_object,
 )
 
 
-REVISION = "credential-responses-3"
+REVISION = "credential-responses-4"
 JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
 
 
@@ -47,7 +50,16 @@ def check_context(context, schema, types):
     if method["success"] == "keyRead":
         fields.update(schema["keyRead"]["match"].values())
 
+    method_with_settings = context.get("originalMethod", method_name)
+    if not isinstance(method_with_settings, str):
+        raise Rejected("BAD_REQUEST")
+    settings_fields = schema["settingsProjection"]["settingContext"].get(method_with_settings)
+    if settings_fields is not None:
+        fields.add("settings")
+
     require_fields(context, fields)
+    if settings_fields is not None:
+        check_settings_object(context["settings"], settings_fields, types)
     check_value(context["id"], types["positiveU64"])
     if "seq" in fields:
         check_value(context["seq"], types["positiveU64"])
@@ -168,6 +180,58 @@ def decode_slot(slot, target, schema, types):
     return {"kind": "slot"}
 
 
+def check_settings_object(value, fields, types):
+    require_fields(value, fields)
+    for field, type_name in fields.items():
+        if type_name.endswith("?") and value[field] is None:
+            continue
+        check_value(value[field], types[type_name.removesuffix("?")], types)
+
+
+def validate_setting(value, schema, types):
+    check_settings_object(value, schema["objects"]["setting"], types)
+    has_binding = value["bindingId"] is not None
+    if (value["providerId"] is not None) != has_binding or (value["endpointId"] is not None) != has_binding:
+        raise Rejected("BAD_REQUEST")
+    if value["credentialRelation"] == "target" and not has_binding:
+        raise Rejected("BAD_REQUEST")
+
+
+def decode_settings_result(result, context, method, schema, types):
+    success = method["success"]
+    settings = context["settings"]
+    if success == "setting":
+        validate_setting(result, schema, types)
+        if result["settingId"] != settings["settingId"]:
+            raise Rejected("BAD_REQUEST")
+        return {"kind": success}
+
+    page_schema = schema["objects"][success]
+    require_fields(result, page_schema)
+    items = result["items"]
+    next_cursor = result["nextCursor"]
+    check_value(next_cursor, types[page_schema["nextCursor"]], types)
+    if not isinstance(items, list) or len(items) > settings["limit"]:
+        raise Rejected("BAD_REQUEST")
+    if next_cursor is not None and (not items or next_cursor == settings["cursor"]):
+        raise Rejected("BAD_REQUEST")
+    if success == "settingModelsPage" and result["settingId"] != settings["settingId"]:
+        raise Rejected("BAD_REQUEST")
+
+    item_type = page_schema["items"].removesuffix("[]")
+    ids = []
+    id_field = schema["settingsProjection"]["pageIds"][success]
+    for item in items:
+        if item_type == "setting":
+            validate_setting(item, schema, types)
+        else:
+            check_settings_object(item, schema["objects"][item_type], types)
+        ids.append(base64.urlsafe_b64decode(item[id_field] + "=="))
+    if any(previous >= following for previous, following in zip(ids, ids[1:])):
+        raise Rejected("BAD_REQUEST")
+    return {"kind": success}
+
+
 def decode_result(result, context, method, schema, types):
     if method["success"] == "bound":
         require_fields(result, schema["objects"]["bound"])
@@ -204,15 +268,25 @@ def decode_result(result, context, method, schema, types):
     require_fields(outcome, outcome_shape["success"])
     write_result = outcome["result"]
     original_method = context.get("originalMethod", context["method"])
-    fields = schema["methods"][original_method]["receipt"]
-    require_fields(write_result, fields)
-    for field, type_name in fields.items():
-        check_value(write_result[field], types[type_name])
-    return {"kind": "complete", **write_result}
+    original = schema["methods"][original_method]
+    fields = original["receipt"]
+    if "settingId" not in fields:
+        check_settings_object(write_result, fields, types)
+        return {"kind": "complete", **write_result}
+
+    settings = context.get("settings", {})
+    if "receiptFieldsByChangeKind" in original:
+        fields = fields | original["receiptFieldsByChangeKind"].get(settings["changeKind"], {})
+    check_settings_object(write_result, fields, types)
+    if original_method == "CopySetting" and write_result["settingId"] == settings["settingId"]:
+        raise Rejected("BAD_REQUEST")
+    if original_method == "UpdateOwnSetting" and write_result["settingId"] != settings["settingId"]:
+        raise Rejected("BAD_REQUEST")
+    return {"kind": "settingComplete"}
 
 
-class KeyReadDecoder:
-    """Read only the objects and string fields that a GetKey reply permits."""
+class ResponseDecoder:
+    """Read an envelope with method-specific result handling."""
 
     def __init__(self, text):
         self.text = text
@@ -252,7 +326,7 @@ class KeyReadDecoder:
 
 
 def evaluate_key_read(text, context, method, schema, types):
-    decoder = KeyReadDecoder(text)
+    decoder = ResponseDecoder(text)
     key_fields = schema["objects"]["keyRead"]
 
     def validate_key():
@@ -290,6 +364,41 @@ def evaluate_key_read(text, context, method, schema, types):
     return response["result"]
 
 
+def evaluate_settings_read(text, context, method, schema, types):
+    response = ResponseDecoder(text)
+    decoder = json.JSONDecoder(
+        object_pairs_hook=unique_object, parse_constant=reject_constant, parse_int=read_integer
+    )
+
+    def read_value(maximum=None):
+        start = JSON_WHITESPACE.match(text, response.offset).end()
+        try:
+            value, response.offset = decoder.raw_decode(text, start)
+        except ValueError:
+            raise Rejected("BAD_REQUEST") from None
+        if maximum is not None and len(text[start:response.offset].encode("utf-8")) > maximum:
+            raise Rejected("BAD_REQUEST")
+        return value
+
+    page_schema = schema["settingsProjection"]
+    page_limit = page_schema["maxPageResultBytes"] if method["success"] in page_schema["pageIds"] else None
+    envelope = response.read_object({
+        "id": response.read_string,
+        "result": lambda: read_value(page_limit),
+        "error": read_value,
+    })
+    if response.offset != len(text) or envelope.get("id") != context["id"]:
+        raise Rejected("BAD_REQUEST")
+    if envelope.keys() == schema["envelope"]["failure"].keys():
+        errors = schema["sharedErrorCodes"]
+        if context["settings"].get("cursor") is not None:
+            errors = errors + method["errorCodes"]
+        code = read_error(envelope["error"], schema["objects"]["topLevelError"], errors)
+        return {"kind": "error", "code": code}
+    require_fields(envelope, schema["envelope"]["success"])
+    return decode_settings_result(envelope["result"], context, method, schema, types)
+
+
 def evaluate(prefix, body, context, request_schema, response_schema):
     types = request_schema["types"] | response_schema["types"]
     method = check_context(context, response_schema, types)
@@ -297,6 +406,9 @@ def evaluate(prefix, body, context, request_schema, response_schema):
         if method["success"] == "keyRead":
             text = read_frame_text(prefix, body, request_schema["frame"])
             return evaluate_key_read(text, context, method, response_schema, types)
+        if method["success"] in ("setting", "settingsPage", "settingModelsPage"):
+            text = read_frame_text(prefix, body, request_schema["frame"])
+            return evaluate_settings_read(text, context, method, response_schema, types)
         response = read_frame(prefix, body, request_schema["frame"], parse_int=read_integer)
         if not isinstance(response, dict) or response.get("id") != context["id"]:
             raise Rejected("BAD_REQUEST")

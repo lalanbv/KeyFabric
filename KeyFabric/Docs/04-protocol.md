@@ -91,6 +91,8 @@
 
 设置写要求当前 `inspect` 与 `previewConfig` 开关和相应 grant 能力、`edit_own_settings`、`writeConfig` 及相应对象授权；复制另需源对象 `copy`。`ifRev` 复核 slot 控制态，`ifSettingRev` 检验目标或复制源。业务成功结果为 `settingId, settingRev`，添加模型另返回 `modelEntryId`。初建 `settingRev="0"`；有效设置编辑推进 `settingRev`，不改 slot `rev` 或 `credentialRev`。复制从锁外准备的有界快照建新对象；提交复核源和目标授权、原版本与资源，不在锁内复制整目录。超出单次复制预算时拒绝且不留下半份草稿，用户可建空草稿后逐项添加。严格投影字段、操作枚举及极限向量在 M0 冻结。[所有权、复制与存储](15-visibility-getkey-sharing-hotreload.md#多-keyscout-共享与独立编辑)
 
+六个设置方法的完整闭对象、分页预算、操作枚举、写入规范字节与原结果关联见 [设置候选](Contracts/0/settings.md)。
+
 ## 4. GetKey
 
 宿主可本地调用 `get_key_into`，只在可信用户查看动作中读取当前值，不消费外部批准。外部读取须当前为公有、`getKey` 开启、grant 有 `get_key` 并且用户在宿主确认这一次交付。宿主提交 `ApproveKeyRead(grantId, expectedPolicyRev, expectedCredentialRev)` 后，经可信确认通道向该控制方交付 `readId` 和已确认的 `expectedCredentialRev`，无需先执行 `GetSlot`。每 grant 同时最多一份，有效期不超过 30 秒及当前 grant 和活动 lease（如有）的剩余有效期。批准绑定目标、证书身份、grant、`policyRev`、`credentialRev`；更换值、改变策略、撤权、关闭或超时均使旧批准失效。
@@ -160,4 +162,4 @@ Scout 按该次读取操作的已认证会话、连接、请求 `id` 和预期�
 
 完整行为验证见 [发布验收](07-validation.md)。
 
-当前八个凭证方法的闭对象、应答关联与错误层级见 [凭证应答候选](Contracts/0/credential-responses.md)、[槽位快照候选](Contracts/0/slot-snapshot.md) 和 [受控读取候选](Contracts/0/get-key.md)。
+当前十四个方法的闭对象、应答关联与错误层级见 [应答候选](Contracts/0/credential-responses.md)、[槽位快照候选](Contracts/0/slot-snapshot.md)、[受控读取候选](Contracts/0/get-key.md) 和 [设置候选](Contracts/0/settings.md)。

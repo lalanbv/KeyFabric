@@ -31,12 +31,20 @@ struct Request {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Intent {
     if_rev: u64,
-    tag: u8,
+    write: Write,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Write {
+    Credential(u8),
+    CopySetting { source_id: u8, if_setting_rev: u64 },
+    UpdateOwnSetting { setting_id: u8, if_setting_rev: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outcome {
     Applied,
+    Setting { setting_id: u8, setting_rev: u64 },
     Conflict,
 }
 
@@ -269,8 +277,16 @@ struct Ledger {
     any_write_permission: bool,
     original_permission: bool,
     writes_enabled: bool,
+    can_write_settings: bool,
+    can_view_copy_source: bool,
+    can_copy_source: bool,
+    can_view_copy_result: bool,
+    can_edit_owned_setting: bool,
     high_water: u64,
     rev: u64,
+    owned_setting_rev: u64,
+    copy_source_rev: u64,
+    next_copy_id: u8,
     results: [Option<Record>; 8],
 }
 
@@ -284,8 +300,16 @@ impl Ledger {
             any_write_permission: true,
             original_permission: true,
             writes_enabled: true,
+            can_write_settings: true,
+            can_view_copy_source: true,
+            can_copy_source: true,
+            can_view_copy_result: true,
+            can_edit_owned_setting: true,
             high_water: 0,
             rev: 0,
+            owned_setting_rev: 0,
+            copy_source_rev: 0,
+            next_copy_id: FIRST_COPY_ID,
             results: [None; 8],
         }
     }
@@ -302,13 +326,36 @@ impl Ledger {
             .copied()
     }
 
+    fn can_submit(&self, write: Write) -> bool {
+        match write {
+            Write::Credential(_) => self.original_permission,
+            Write::CopySetting { source_id, .. } => {
+                self.can_write_settings
+                    && self.can_view_copy_source
+                    && self.can_copy_source
+                    && source_id == COPY_SOURCE_ID
+            }
+            Write::UpdateOwnSetting { setting_id, .. } => {
+                self.can_write_settings && self.can_edit_owned_setting && setting_id == OWNED_ID
+            }
+        }
+    }
+
+    fn can_recover(&self, record: Record) -> bool {
+        self.can_submit(record.input.write)
+            && (!matches!(
+                (record.input.write, record.outcome),
+                (Write::CopySetting { .. }, Outcome::Setting { .. })
+            ) || self.can_view_copy_result)
+    }
+
     fn query(&self, request: Request, now: u64) -> Reply {
         assert_eq!(request.kind, Kind::Query);
         if !self.live(request, now) {
             return Reply::TopError(Error::Forbidden);
         }
         if let Some(record) = self.retained(request.seq, now) {
-            return if self.original_permission {
+            return if self.can_recover(record) {
                 Reply::Complete(record.outcome)
             } else {
                 Reply::TopError(Error::Forbidden)
@@ -329,18 +376,26 @@ impl Ledger {
 
     fn submit(&mut self, request: Request, input: Intent, now: u64) -> Reply {
         assert_ne!(request.kind, Kind::Query);
-        if !self.live(request, now) || !self.original_permission {
+        if !self.live(request, now) {
             return Reply::TopError(Error::Forbidden);
         }
         let seq = request.seq.get();
-        if seq <= self.high_water {
-            return match self.retained(request.seq, now) {
-                Some(record) if record.input == input => Reply::Complete(record.outcome),
-                Some(_) => Reply::TopError(Error::SeqReuse),
-                None => Reply::TopError(Error::OutcomeExpired),
+        if let Some(record) = self.retained(request.seq, now) {
+            return if !self.can_recover(record) {
+                Reply::TopError(Error::Forbidden)
+            } else if record.input == input {
+                Reply::Complete(record.outcome)
+            } else {
+                Reply::TopError(Error::SeqReuse)
             };
         }
-        if !self.writes_enabled {
+        if !self.can_submit(input.write) {
+            return Reply::TopError(Error::Forbidden);
+        }
+        if seq <= self.high_water {
+            return Reply::TopError(Error::OutcomeExpired);
+        }
+        if matches!(input.write, Write::Credential(_)) && !self.writes_enabled {
             return Reply::TopError(Error::Paused);
         }
         if self.high_water.checked_add(1) != Some(seq) {
@@ -348,19 +403,14 @@ impl Ledger {
         }
         let Some(slot) = self
             .results
-            .iter_mut()
-            .find(|slot| slot.is_none_or(|record| now >= record.expires))
+            .iter()
+            .position(|slot| slot.is_none_or(|record| now >= record.expires))
         else {
             return Reply::TopError(Error::Busy);
         };
-        let outcome = if self.rev == input.if_rev {
-            self.rev += 1;
-            Outcome::Applied
-        } else {
-            Outcome::Conflict
-        };
+        let outcome = self.apply(input);
         self.high_water = seq;
-        *slot = Some(Record {
+        self.results[slot] = Some(Record {
             seq: request.seq,
             input,
             outcome,
@@ -369,6 +419,37 @@ impl Ledger {
                 .min(self.grant_expires),
         });
         Reply::Complete(outcome)
+    }
+
+    fn apply(&mut self, input: Intent) -> Outcome {
+        if self.rev != input.if_rev {
+            return Outcome::Conflict;
+        }
+        match input.write {
+            Write::Credential(_) => {
+                self.rev += 1;
+                Outcome::Applied
+            }
+            Write::CopySetting { if_setting_rev, .. } if self.copy_source_rev == if_setting_rev => {
+                let setting_id = self.next_copy_id;
+                self.next_copy_id += 1;
+                Outcome::Setting {
+                    setting_id,
+                    setting_rev: 0,
+                }
+            }
+            Write::UpdateOwnSetting {
+                setting_id,
+                if_setting_rev,
+            } if self.owned_setting_rev == if_setting_rev => {
+                self.owned_setting_rev += 1;
+                Outcome::Setting {
+                    setting_id,
+                    setting_rev: self.owned_setting_rev,
+                }
+            }
+            _ => Outcome::Conflict,
+        }
     }
 
     fn revoke(&mut self) -> Fence {
@@ -385,7 +466,13 @@ const SCOPE: Scope = Scope {
 };
 const OTHER: Scope = Scope { grant: 2, ..SCOPE };
 const REOPENED: Scope = Scope { epoch: 2, ..SCOPE };
-const INPUT: Intent = Intent { if_rev: 0, tag: 1 };
+const COPY_SOURCE_ID: u8 = 1;
+const OWNED_ID: u8 = 2;
+const FIRST_COPY_ID: u8 = 3;
+const INPUT: Intent = Intent {
+    if_rev: 0,
+    write: Write::Credential(1),
+};
 
 fn original(seq: u64) -> Request {
     Request {
@@ -426,7 +513,14 @@ fn original_and_replay_have_one_effect_in_either_arrival_order() {
         }
         assert_eq!(client.next_seq(), Some(2));
         assert_eq!(
-            server.submit(replay, Intent { tag: 2, ..input }, 2),
+            server.submit(
+                replay,
+                Intent {
+                    write: Write::Credential(2),
+                    ..input
+                },
+                2
+            ),
             Reply::TopError(Error::SeqReuse)
         );
     }
@@ -709,4 +803,213 @@ fn full_result_pool_does_not_consume_a_sequence_but_business_conflict_does() {
     assert_eq!((server.high_water, server.rev), (9, 8));
     assert!(client.observe(replay, reply));
     assert_eq!(client.next_seq(), Some(10));
+}
+
+#[test]
+fn unknown_setting_edit_holds_the_next_credential_sequence_until_reconciled() {
+    for original_first in [true, false] {
+        let mut ledger = Ledger::new(SCOPE);
+        assert_eq!(
+            ledger.submit(original(1), INPUT, 0),
+            Reply::Complete(Outcome::Applied)
+        );
+        ledger.writes_enabled = false;
+        let edit = Intent {
+            if_rev: 1,
+            write: Write::UpdateOwnSetting {
+                setting_id: OWNED_ID,
+                if_setting_rev: 0,
+            },
+        };
+        let mut client = Recovery::from_unknown(original(2), edit, 0, 1);
+        let query = client.query(SCOPE, 2).unwrap();
+        assert_eq!(ledger.query(query, 1), Reply::NotSeen);
+        assert!(client.observe(query, Reply::NotSeen));
+        assert_eq!(client.next_seq(), None);
+        assert_eq!(
+            ledger.submit(original(2), Intent { if_rev: 1, ..INPUT }, 1),
+            Reply::TopError(Error::Paused)
+        );
+        let (replay, replay_input) = client.replay().unwrap();
+        assert_eq!((replay.seq, replay_input), (original(2).seq, edit));
+        let order = if original_first {
+            [original(2), replay]
+        } else {
+            [replay, original(2)]
+        };
+        for request in order {
+            let outcome = ledger.submit(request, replay_input, 2);
+            assert_eq!(
+                outcome,
+                Reply::Complete(Outcome::Setting {
+                    setting_id: OWNED_ID,
+                    setting_rev: 1
+                })
+            );
+            assert!(!client.observe(
+                Request {
+                    seq: original(1).seq,
+                    ..replay
+                },
+                outcome
+            ));
+            assert_eq!(client.observe(request, outcome), request == replay);
+            assert_eq!(
+                (ledger.high_water, ledger.rev, ledger.owned_setting_rev),
+                (2, 1, 1)
+            );
+        }
+        assert_eq!(client.next_seq(), Some(3));
+        ledger.writes_enabled = true;
+        let next = original(client.next_seq().unwrap());
+        assert_eq!(
+            ledger.submit(next, Intent { if_rev: 1, ..INPUT }, 3),
+            Reply::Complete(Outcome::Applied)
+        );
+        assert_eq!(
+            (ledger.high_water, ledger.rev, ledger.owned_setting_rev),
+            (3, 2, 1)
+        );
+    }
+}
+
+#[test]
+fn retained_copy_checks_original_authority_before_disclosing_result_or_reuse() {
+    let mut ledger = Ledger::new(SCOPE);
+    let copy = Intent {
+        if_rev: 0,
+        write: Write::CopySetting {
+            source_id: COPY_SOURCE_ID,
+            if_setting_rev: 0,
+        },
+    };
+    let denied_copy = Intent {
+        write: Write::CopySetting {
+            source_id: OWNED_ID,
+            if_setting_rev: 0,
+        },
+        ..copy
+    };
+    let outcome = Reply::Complete(Outcome::Setting {
+        setting_id: FIRST_COPY_ID,
+        setting_rev: 0,
+    });
+    let request = original(1);
+    let query = Request {
+        kind: Kind::Query,
+        connection: 2,
+        ..request
+    };
+    assert_eq!(
+        ledger.submit(request, denied_copy, 0),
+        Reply::TopError(Error::Forbidden)
+    );
+    assert_eq!(ledger.query(query, 0), Reply::NotSeen);
+    assert_eq!(ledger.submit(request, copy, 0), outcome);
+    ledger.rev = 2;
+    ledger.copy_source_rev = 4;
+    assert_eq!(ledger.submit(request, copy, 1), outcome);
+    assert_eq!(ledger.query(query, 1), outcome);
+    assert_eq!(
+        ledger.submit(request, INPUT, 1),
+        Reply::TopError(Error::SeqReuse)
+    );
+    assert_eq!(
+        (ledger.high_water, ledger.next_copy_id),
+        (1, FIRST_COPY_ID + 1)
+    );
+
+    for access in [
+        (true, true, true, false),
+        (true, true, false, true),
+        (true, false, true, true),
+        (false, true, true, true),
+    ] {
+        (
+            ledger.can_write_settings,
+            ledger.can_view_copy_source,
+            ledger.can_copy_source,
+            ledger.can_view_copy_result,
+        ) = access;
+        assert_eq!(ledger.query(query, 2), Reply::TopError(Error::Forbidden));
+        assert_eq!(
+            ledger.submit(request, copy, 2),
+            Reply::TopError(Error::Forbidden)
+        );
+        assert_eq!(
+            ledger.submit(request, INPUT, 2),
+            Reply::TopError(Error::Forbidden)
+        );
+    }
+}
+
+#[test]
+fn mixed_writes_share_eight_result_slots_and_consume_only_accepted_sequences() {
+    let mut ledger = Ledger::new(SCOPE);
+    for seq in 1..=8 {
+        let if_rev = ledger.rev;
+        let setting_rev = ledger.owned_setting_rev;
+        let (write, outcome) = if seq % 2 == 0 {
+            (
+                Write::UpdateOwnSetting {
+                    setting_id: OWNED_ID,
+                    if_setting_rev: setting_rev,
+                },
+                Outcome::Setting {
+                    setting_id: OWNED_ID,
+                    setting_rev: setting_rev + 1,
+                },
+            )
+        } else {
+            (INPUT.write, Outcome::Applied)
+        };
+        assert_eq!(
+            ledger.submit(original(seq), Intent { if_rev, write }, 0),
+            Reply::Complete(outcome)
+        );
+    }
+    let stale = Intent {
+        if_rev: 4,
+        write: Write::UpdateOwnSetting {
+            setting_id: OWNED_ID,
+            if_setting_rev: 3,
+        },
+    };
+    for input in [stale, Intent { if_rev: 4, ..INPUT }] {
+        assert_eq!(
+            ledger.submit(original(9), input, 1),
+            Reply::TopError(Error::Busy)
+        );
+    }
+    assert_eq!(
+        (ledger.high_water, ledger.rev, ledger.owned_setting_rev),
+        (8, 4, 4)
+    );
+    let query = Request {
+        kind: Kind::Query,
+        connection: 2,
+        ..original(9)
+    };
+    assert_eq!(ledger.query(query, 1), Reply::NotSeen);
+    assert_eq!(
+        ledger.submit(original(9), stale, RETENTION_MS),
+        Reply::Complete(Outcome::Conflict)
+    );
+    assert_eq!(
+        (ledger.high_water, ledger.rev, ledger.owned_setting_rev),
+        (9, 4, 4)
+    );
+    assert_eq!(
+        ledger.query(query, RETENTION_MS),
+        Reply::Complete(Outcome::Conflict)
+    );
+    ledger.can_edit_owned_setting = false;
+    assert_eq!(
+        ledger.query(query, RETENTION_MS),
+        Reply::TopError(Error::Forbidden)
+    );
+    assert_eq!(
+        ledger.submit(original(9), INPUT, RETENTION_MS),
+        Reply::TopError(Error::Forbidden)
+    );
 }

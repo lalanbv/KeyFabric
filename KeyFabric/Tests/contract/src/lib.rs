@@ -9,8 +9,9 @@ use serde_json::value::RawValue;
 use sha2::Sha256;
 
 pub mod response;
+mod settings_request;
 
-pub const REVISION: &str = "credential-requests-3";
+pub const REVISION: &str = "credential-requests-4";
 pub const MAX_BODY_BYTES: u32 = 16_384;
 const MAX_JSON_DEPTH: usize = 6;
 const MAX_KEY_BYTES: usize = 4_096;
@@ -192,7 +193,7 @@ pub fn evaluate(prefix: &[u8], body: &[u8]) -> Result<Accepted, Rejection> {
             let mut bytes = request.write_header(params.seq, 1, params.if_rev, 7 + key.len());
             bytes.push(mode);
             bytes.extend_from_slice(&params.ttl_ms.0.to_be_bytes());
-            append_sized_ascii(&mut bytes, key);
+            append_sized(&mut bytes, key);
             ("Acquire", Some(CanonicalWrite(bytes)))
         }
         "Rotate" => {
@@ -200,7 +201,7 @@ pub fn evaluate(prefix: &[u8], body: &[u8]) -> Result<Accepted, Rejection> {
             let key = credential(&params.api_key.0)?;
             let mut bytes = request.write_header(params.seq, 2, params.if_rev, 18 + key.len());
             bytes.extend_from_slice(&params.lease_id.0);
-            append_sized_ascii(&mut bytes, key);
+            append_sized(&mut bytes, key);
             ("Rotate", Some(CanonicalWrite(bytes)))
         }
         "Renew" => {
@@ -216,7 +217,7 @@ pub fn evaluate(prefix: &[u8], body: &[u8]) -> Result<Accepted, Rejection> {
             bytes.extend_from_slice(&params.lease_id.0);
             ("Release", Some(CanonicalWrite(bytes)))
         }
-        _ => return Err(Rejection::BadRequest),
+        _ => return settings_request::evaluate(&request),
     };
     Ok(Accepted { method, write })
 }
@@ -246,7 +247,7 @@ impl Envelope<'_> {
         bytes.extend_from_slice(WRITE_DOMAIN);
         bytes.extend_from_slice(&self.instance_id.0);
         bytes.extend_from_slice(&self.epoch.0);
-        append_sized_ascii(&mut bytes, profile);
+        append_sized(&mut bytes, profile);
         bytes.extend_from_slice(&self.slot_id.0);
         bytes.extend_from_slice(&self.grant_id.0);
         bytes.extend_from_slice(&seq.0.get().to_be_bytes());
@@ -332,7 +333,7 @@ fn credential(text: &str) -> Result<&[u8], Rejection> {
     Ok(bytes)
 }
 
-fn append_sized_ascii(output: &mut Vec<u8>, bytes: &[u8]) {
+fn append_sized(output: &mut Vec<u8>, bytes: &[u8]) {
     output.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
     output.extend_from_slice(bytes);
 }

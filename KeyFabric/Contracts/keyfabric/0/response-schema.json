@@ -1,6 +1,6 @@
 {
-  "revision": "credential-responses-3",
-  "requestRevision": "credential-requests-3",
+  "revision": "credential-responses-4",
+  "requestRevision": "credential-requests-4",
   "envelope": {
     "success": {"id": "positiveU64", "result": "methodResult"},
     "failure": {"id": "positiveU64", "error": "topLevelError"}
@@ -15,13 +15,22 @@
     "authMode": {"type": "string", "pattern": "api-key"},
     "boolean": {"type": "boolean"},
     "selfRelation": {"type": "string", "pattern": "self"},
-    "otherRelation": {"type": "string", "pattern": "other"}
+    "otherRelation": {"type": "string", "pattern": "other"},
+    "settingOwnerRelation": {"type": "string", "pattern": "self|shared"},
+    "credentialRelation": {"type": "string", "pattern": "none|target"},
+    "catalogEvidence": {"type": "string", "pattern": "unverified|publicCatalog|authenticatedCatalog"},
+    "settingChangeKind": {"type": "string", "pattern": "rename|addModel|renameModel|setModelEnabled|removeModel"},
+    "initialSettingRev": {"type": "string", "pattern": "0"}
   },
   "objects": {
     "bound": {},
     "keyRead": {"credentialRev": "admittedRev", "apiKey": "apiKey"},
     "topLevelError": {"code": "methodErrorCode"},
     "businessError": {"code": "businessErrorCode"},
+    "setting": {"settingId": "id16", "settingRev": "settingRev", "ownerRelation": "settingOwnerRelation", "bindingId": "id16?", "credentialRelation": "credentialRelation", "label": "settingLabel", "providerId": "profileId?", "endpointId": "profileId?"},
+    "settingModel": {"modelEntryId": "id16", "providerModelId": "providerModelId", "label": "settingLabel", "operations": "modelOperations", "enabled": "boolean", "catalogEvidence": "catalogEvidence"},
+    "settingsPage": {"items": "setting[]", "nextCursor": "settingsCursor"},
+    "settingModelsPage": {"settingId": "id16", "items": "settingModel[]", "nextCursor": "settingsCursor"},
     "slot": {
       "instanceId": "id16",
       "epoch": "id16",
@@ -60,6 +69,17 @@
       "other": {"relation": "otherRelation", "remainingMs": "remainingMs"}
     }
   },
+  "settingsProjection": {
+    "maxPageResultBytes": 12288,
+    "pageIds": {"settingsPage": "settingId", "settingModelsPage": "modelEntryId"},
+    "settingContext": {
+      "ListSettings": {"limit": "settingsLimit", "cursor": "settingsCursor"},
+      "PreviewConfig": {"settingId": "id16"},
+      "ListSettingModels": {"settingId": "id16", "limit": "settingsLimit", "cursor": "settingsCursor"},
+      "CopySetting": {"settingId": "id16"},
+      "UpdateOwnSetting": {"settingId": "id16", "changeKind": "settingChangeKind"}
+    }
+  },
   "writeOutcome": {
     "success": {"result": "originalMethodReceipt"},
     "failure": {"error": "businessError"}
@@ -88,6 +108,25 @@
       "success": "complete",
       "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],
       "receipt": {"rev": "admittedRev"}
+    },
+    "ListSettings": {"success": "settingsPage", "errorCodes": ["CURSOR_STALE"]},
+    "PreviewConfig": {"success": "setting", "errorCodes": []},
+    "ListSettingModels": {"success": "settingModelsPage", "errorCodes": ["CURSOR_STALE"]},
+    "CreateSetting": {
+      "success": "complete",
+      "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],
+      "receipt": {"settingId": "id16", "settingRev": "initialSettingRev"}
+    },
+    "CopySetting": {
+      "success": "complete",
+      "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],
+      "receipt": {"settingId": "id16", "settingRev": "initialSettingRev"}
+    },
+    "UpdateOwnSetting": {
+      "success": "complete",
+      "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],
+      "receipt": {"settingId": "id16", "settingRev": "admittedRev"},
+      "receiptFieldsByChangeKind": {"addModel": {"modelEntryId": "id16"}}
     },
     "GetOperation": {"success": "operationStatus", "errorCodes": ["SEQ_GAP"]}
   },

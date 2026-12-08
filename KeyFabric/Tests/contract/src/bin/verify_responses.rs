@@ -55,6 +55,8 @@ struct FixtureContext {
     target: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "optional_field")]
     expected_credential_rev: Option<String>,
+    #[serde(default, deserialize_with = "optional_field")]
+    settings: Option<Box<RawValue>>,
 }
 
 fn optional_field<'fixture, D: Deserializer<'fixture>, T: Deserialize<'fixture>>(
@@ -88,6 +90,7 @@ impl Vector {
             self.context.original_method.as_deref(),
             self.context.target.as_deref(),
             self.context.expected_credential_rev.as_deref(),
+            self.context.settings.as_deref(),
         )?;
         let prefix = hex::decode(&self.prefix_hex).ok()?;
         let body = self.body_bytes()?;
@@ -95,6 +98,10 @@ impl Vector {
             Ok(Accepted::Bound) => json!({"kind": "bound"}),
             Ok(Accepted::Slot) => json!({"kind": "slot"}),
             Ok(Accepted::KeyRead) => json!({"kind": "keyRead"}),
+            Ok(Accepted::SettingsPage) => json!({"kind": "settingsPage"}),
+            Ok(Accepted::Setting) => json!({"kind": "setting"}),
+            Ok(Accepted::SettingModelsPage) => json!({"kind": "settingModelsPage"}),
+            Ok(Accepted::SettingComplete) => json!({"kind": "settingComplete"}),
             Ok(Accepted::Complete { rev, lease_id }) => {
                 let mut accepted = json!({"kind": "complete", "rev": rev.to_string()});
                 if let Some(lease_id) = lease_id {

@@ -8,7 +8,7 @@ using System.Text.Json;
 using JsonDocument fixtures = JsonDocument.Parse(File.ReadAllBytes(RequestVectorPath()));
 JsonElement fixtureRoot = fixtures.RootElement;
 JsonElement vectors = fixtureRoot.GetProperty("vectors");
-if (!fixtureRoot.GetProperty("revision").ValueEquals("credential-requests-3") || vectors.GetArrayLength() == 0)
+if (!fixtureRoot.GetProperty("revision").ValueEquals("credential-requests-4") || vectors.GetArrayLength() == 0)
 {
     Console.Error.WriteLine("C#: incompatible or empty fixture set");
     return 1;
@@ -110,6 +110,19 @@ static Dictionary<string, string> Decode(JsonElement request, byte[] macKey)
             RequireFields(parameters, "seq");
             ReadVersion(parameters.GetProperty("seq"), nonzero: true);
             return result;
+        case "ListSettings":
+            RequireFields(parameters, "cursor", "limit");
+            ReadPageParameters(parameters);
+            return result;
+        case "PreviewConfig":
+            RequireFields(parameters, "settingId");
+            ReadId(parameters.GetProperty("settingId"));
+            return result;
+        case "ListSettingModels":
+            RequireFields(parameters, "settingId", "cursor", "limit");
+            ReadId(parameters.GetProperty("settingId"));
+            ReadPageParameters(parameters);
+            return result;
         case "Acquire":
             RequireFields(parameters, "seq", "ifRev", "mode", "ttlMs", "apiKey");
             break;
@@ -122,16 +135,21 @@ static Dictionary<string, string> Decode(JsonElement request, byte[] macKey)
         case "Release":
             RequireFields(parameters, "seq", "ifRev", "leaseId");
             break;
+        case "CreateSetting":
+            RequireFields(parameters, "seq", "ifRev", "label");
+            break;
+        case "CopySetting":
+            RequireFields(parameters, "seq", "ifRev", "settingId", "ifSettingRev", "label");
+            break;
+        case "UpdateOwnSetting":
+            RequireFields(parameters, "seq", "ifRev", "settingId", "ifSettingRev", "change");
+            break;
         default:
             throw new JsonException();
     }
 
     ulong sequence = ReadVersion(parameters.GetProperty("seq"), nonzero: true);
     ulong revision = ReadVersion(parameters.GetProperty("ifRev"));
-    byte? mode = method == "Acquire" ? ReadMode(parameters.GetProperty("mode")) : null;
-    byte[]? lease = method != "Acquire" ? ReadId(parameters.GetProperty("leaseId")) : null;
-    uint? ttl = method is "Acquire" or "Renew" ? ReadTtl(parameters.GetProperty("ttlMs")) : null;
-    string? credential = method is "Acquire" or "Rotate" ? ReadCredential(parameters.GetProperty("apiKey")) : null;
 
     using MemoryStream canonical = new();
     canonical.Write("keyfabric/0/write\0"u8);
@@ -141,25 +159,156 @@ static Dictionary<string, string> Decode(JsonElement request, byte[] macKey)
     canonical.Write(slot);
     canonical.Write(grant);
     WriteVersion(canonical, sequence);
-    canonical.WriteByte(method switch { "Acquire" => 1, "Rotate" => 2, "Renew" => 3, "Release" => 4, _ => throw new JsonException() });
-    WriteVersion(canonical, revision);
-    if (mode is byte modeTag)
-        canonical.WriteByte(modeTag);
-    if (lease is not null)
-        canonical.Write(lease);
-    if (ttl is uint milliseconds)
+    canonical.WriteByte(method switch
     {
-        Span<byte> data = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(data, milliseconds);
-        canonical.Write(data);
-    }
-    if (credential is not null)
-        WriteSizedAscii(canonical, credential);
+        "Acquire" => 1,
+        "Rotate" => 2,
+        "Renew" => 3,
+        "Release" => 4,
+        "CreateSetting" => 5,
+        "CopySetting" => 6,
+        "UpdateOwnSetting" => 7,
+        _ => throw new JsonException()
+    });
+    WriteVersion(canonical, revision);
+    if (method is "Acquire" or "Rotate" or "Renew" or "Release")
+        WriteCredentialFields(canonical, parameters, method);
+    else
+        WriteSettingFields(canonical, parameters, method);
 
     byte[] bytes = canonical.ToArray();
     result["canonicalHex"] = Convert.ToHexStringLower(bytes);
     result["macHex"] = Convert.ToHexStringLower(HMACSHA256.HashData(macKey, bytes));
     return result;
+}
+
+static void WriteCredentialFields(Stream canonical, JsonElement parameters, string method)
+{
+    if (method == "Acquire")
+        canonical.WriteByte(ReadMode(parameters.GetProperty("mode")));
+    else
+        canonical.Write(ReadId(parameters.GetProperty("leaseId")));
+    if (method is "Acquire" or "Renew")
+    {
+        uint milliseconds = ReadTtl(parameters.GetProperty("ttlMs"));
+        Span<byte> data = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(data, milliseconds);
+        canonical.Write(data);
+    }
+    if (method is "Acquire" or "Rotate")
+        WriteSizedAscii(canonical, ReadCredential(parameters.GetProperty("apiKey")));
+}
+
+static void ReadPageParameters(JsonElement parameters)
+{
+    JsonElement cursor = parameters.GetProperty("cursor");
+    if (cursor.ValueKind != JsonValueKind.Null)
+    {
+        string value = ReadString(cursor);
+        if (value.Length is < 1 or > 256 || value.Any(character => character is < '!' or > '~'))
+            throw new JsonException();
+    }
+    JsonElement limit = parameters.GetProperty("limit");
+    if (limit.ValueKind != JsonValueKind.Number || !limit.TryGetUInt32(out uint items) || items is < 1 or > 16)
+        throw new JsonException();
+}
+
+static void WriteSettingFields(Stream canonical, JsonElement parameters, string method)
+{
+    if (method is "CopySetting" or "UpdateOwnSetting")
+    {
+        canonical.Write(ReadId(parameters.GetProperty("settingId")));
+        ulong settingRev = ReadVersion(parameters.GetProperty("ifSettingRev"));
+        if (settingRev == ulong.MaxValue)
+            throw new JsonException();
+        WriteVersion(canonical, settingRev);
+    }
+
+    if (method == "UpdateOwnSetting")
+        WriteSettingChange(canonical, parameters.GetProperty("change"));
+    else
+        WriteSettingsText(canonical, parameters.GetProperty("label"), 64);
+}
+
+static void WriteSettingChange(Stream canonical, JsonElement change)
+{
+    if (change.ValueKind != JsonValueKind.Object || !change.TryGetProperty("kind", out JsonElement kind))
+        throw new JsonException();
+    switch (ReadString(kind))
+    {
+        case "rename":
+            RequireFields(change, "kind", "label");
+            canonical.WriteByte(1);
+            WriteSettingsText(canonical, change.GetProperty("label"), 64);
+            break;
+        case "addModel":
+            RequireFields(change, "kind", "providerModelId", "label", "operations");
+            canonical.WriteByte(2);
+            WriteSettingsText(canonical, change.GetProperty("providerModelId"), 256);
+            WriteSettingsText(canonical, change.GetProperty("label"), 64);
+            WriteOperationSet(canonical, change.GetProperty("operations"));
+            break;
+        case "renameModel":
+            RequireFields(change, "kind", "modelEntryId", "label");
+            canonical.WriteByte(3);
+            canonical.Write(ReadId(change.GetProperty("modelEntryId")));
+            WriteSettingsText(canonical, change.GetProperty("label"), 64);
+            break;
+        case "setModelEnabled":
+            RequireFields(change, "kind", "modelEntryId", "enabled");
+            canonical.WriteByte(4);
+            canonical.Write(ReadId(change.GetProperty("modelEntryId")));
+            canonical.WriteByte(change.GetProperty("enabled").ValueKind switch
+            {
+                JsonValueKind.False => 0,
+                JsonValueKind.True => 1,
+                _ => throw new JsonException()
+            });
+            break;
+        case "removeModel":
+            RequireFields(change, "kind", "modelEntryId");
+            canonical.WriteByte(5);
+            canonical.Write(ReadId(change.GetProperty("modelEntryId")));
+            break;
+        default:
+            throw new JsonException();
+    }
+}
+
+static void WriteOperationSet(Stream canonical, JsonElement value)
+{
+    if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() is < 1 or > 5)
+        throw new JsonException();
+    HashSet<byte> tags = [];
+    foreach (JsonElement item in value.EnumerateArray())
+    {
+        byte tag = ReadString(item) switch
+        {
+            "openai.responses" => 1,
+            "openai.chat_completions" => 2,
+            "anthropic.messages" => 3,
+            "gemini.generate_content" => 4,
+            "gemini.embed_content" => 5,
+            _ => throw new JsonException()
+        };
+        if (!tags.Add(tag))
+            throw new JsonException();
+    }
+    canonical.WriteByte((byte)tags.Count);
+    foreach (byte tag in tags.Order())
+        canonical.WriteByte(tag);
+}
+
+static void WriteSettingsText(Stream canonical, JsonElement value, int maximumBytes)
+{
+    string text = ReadString(value);
+    if (text.Any(character => char.IsControl(character) || character is
+        '\u061C' or >= '\u200E' and <= '\u200F' or >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069'))
+        throw new JsonException();
+    byte[] bytes = Encoding.UTF8.GetBytes(text);
+    if (bytes.Length == 0 || bytes.Length > maximumBytes)
+        throw new JsonException();
+    WriteSizedBytes(canonical, bytes);
 }
 
 static void RequireFields(JsonElement value, params string[] fields)
@@ -231,10 +380,12 @@ static void WriteVersion(Stream output, ulong number)
     output.Write(data);
 }
 
-static void WriteSizedAscii(Stream output, string text)
+static void WriteSizedAscii(Stream output, string text) => WriteSizedBytes(output, Encoding.ASCII.GetBytes(text));
+
+static void WriteSizedBytes(Stream output, ReadOnlySpan<byte> data)
 {
     Span<byte> length = stackalloc byte[2];
-    BinaryPrimitives.WriteUInt16BigEndian(length, checked((ushort)text.Length));
+    BinaryPrimitives.WriteUInt16BigEndian(length, checked((ushort)data.Length));
     output.Write(length);
-    output.Write(Encoding.ASCII.GetBytes(text));
+    output.Write(data);
 }
