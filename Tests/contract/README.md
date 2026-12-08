@@ -49,4 +49,4 @@ cargo test --manifest-path Tests/contract/Cargo.toml --locked
 
 ## 运行时切片
 
-Rust 全套测试包括 RT-01 的确定性时间检查。RT-02 使用独立的 .NET 入口复跑本机 HTTPS 交接。 [时钟与 HTTPS 交接验收](../support/README.md)
+Rust 全套测试包括 RT-01 的确定性时间检查和 RT-03 至 RT-05 的代际、容量与排空模型。RT-02 使用独立的 .NET 入口复跑本机 HTTPS 交接。 [运行时切片复跑说明](../support/README.md)

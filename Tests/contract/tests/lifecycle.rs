@@ -33,6 +33,37 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+enum ChildPhase {
+    #[default]
+    New,
+    Reserved,
+    OwnsCleanup,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+enum CallbackPhase {
+    #[default]
+    New,
+    Queued,
+    Running,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainWait {
+    Busy,
+    WouldWaitForSelf,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Waiter {
+    External,
+    Callback,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 struct Gate {
     stopping: bool,
     registrations: u8,
@@ -51,6 +82,8 @@ struct State {
     gates: [Gate; 2],
     jobs: [Phase; 2],
     blocked: [bool; 2],
+    child: ChildPhase,
+    callback: CallbackPhase,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +94,12 @@ enum Event {
     Decide(Job),
     ReleasePermits(Job),
     ReleaseControlRegistration,
+    ReserveChild,
+    HandoffChild,
+    FinishChild,
+    QueueCallback,
+    StartCallback,
+    FinishCallback,
     Finish(Job),
     Block(Job),
     Stop(Scope),
@@ -74,6 +113,18 @@ impl State {
 
     fn phase(self, job: Job) -> Phase {
         self.jobs[job as usize]
+    }
+
+    fn wait_for_stop(self, scope: Scope, waiter: Waiter) -> DrainWait {
+        assert!(self.gate(scope).stopping);
+        if waiter == Waiter::Callback && self.callback == CallbackPhase::Running {
+            return DrainWait::WouldWaitForSelf;
+        }
+        if self.gate(scope).disposed {
+            DrainWait::Stopped
+        } else {
+            DrainWait::Busy
+        }
     }
 
     fn step(mut self, event: Event) -> Option<Self> {
@@ -123,10 +174,59 @@ impl State {
                 self.jobs[job as usize] = Phase::Cleaning;
             }
             Event::ReleaseControlRegistration
-                if self.jobs[Job::Controlled as usize] == Phase::Cleaning =>
+                if self.jobs[Job::Controlled as usize] == Phase::Cleaning
+                    && self.child != ChildPhase::Reserved =>
             {
                 control.registrations -= 1;
                 self.jobs[Job::Controlled as usize] = Phase::HostOnly;
+            }
+            Event::ReserveChild
+                if self.jobs[Job::Controlled as usize] == Phase::Cleaning
+                    && self.child == ChildPhase::New
+                    && !host.stopping
+                    && !control.stopping =>
+            {
+                host.registrations += 1;
+                control.registrations += 1;
+                self.child = ChildPhase::Reserved;
+            }
+            Event::HandoffChild if self.child == ChildPhase::Reserved => {
+                // The child already has both registrations. Ownership moves
+                // before the parent can return its registrations. After stop,
+                // the previously reserved child can only perform cleanup.
+                self.child = ChildPhase::OwnsCleanup;
+                self.jobs[Job::Controlled as usize] = Phase::Finished;
+                host.registrations -= 1;
+                control.registrations -= 1;
+            }
+            Event::FinishChild
+                if matches!(self.child, ChildPhase::Reserved | ChildPhase::OwnsCleanup) =>
+            {
+                host.registrations -= 1;
+                control.registrations -= 1;
+                self.child = ChildPhase::Finished;
+            }
+            Event::QueueCallback
+                if self.callback == CallbackPhase::New && !host.stopping && !control.stopping =>
+            {
+                host.registrations += 1;
+                control.registrations += 1;
+                self.callback = CallbackPhase::Queued;
+            }
+            Event::StartCallback
+                if self.callback == CallbackPhase::Queued
+                    && !host.stopping
+                    && !control.stopping =>
+            {
+                self.callback = CallbackPhase::Running;
+            }
+            Event::FinishCallback
+                if self.callback == CallbackPhase::Running
+                    || (self.callback == CallbackPhase::Queued && control.stopping) =>
+            {
+                host.registrations -= 1;
+                control.registrations -= 1;
+                self.callback = CallbackPhase::Finished;
             }
             Event::Finish(job) => {
                 match (job, self.jobs[job as usize]) {
@@ -161,7 +261,16 @@ fn ready_to_dispose(gate: Gate) -> bool {
 }
 
 fn events() -> Vec<Event> {
-    let mut events = vec![Event::AcquireControl, Event::ReleaseControlRegistration];
+    let mut events = vec![
+        Event::AcquireControl,
+        Event::ReleaseControlRegistration,
+        Event::ReserveChild,
+        Event::HandoffChild,
+        Event::FinishChild,
+        Event::QueueCallback,
+        Event::StartCallback,
+        Event::FinishCallback,
+    ];
     for job in JOBS {
         events.extend([
             Event::Register(job),
@@ -184,14 +293,26 @@ fn assert_ownership(state: State) {
     let [local, controlled] = state.jobs;
     let active = |phase| !matches!(phase, Phase::New | Phase::Finished);
     let deciding = |phase| matches!(phase, Phase::Permitted | Phase::Decided { .. });
+    let child_registered = matches!(state.child, ChildPhase::Reserved | ChildPhase::OwnsCleanup);
+    let callback_registered = matches!(
+        state.callback,
+        CallbackPhase::Queued | CallbackPhase::Running
+    );
+    let shared_registrations = u8::from(child_registered) + u8::from(callback_registered);
     assert_eq!(
         host.registrations,
-        u8::from(active(local)) + u8::from(active(controlled))
+        u8::from(active(local)) + u8::from(active(controlled)) + shared_registrations
     );
     assert_eq!(
         control.registrations,
-        u8::from(active(controlled) && controlled != Phase::HostOnly)
+        u8::from(active(controlled) && controlled != Phase::HostOnly) + shared_registrations
     );
+    if state.child == ChildPhase::Reserved {
+        assert_eq!(controlled, Phase::Cleaning);
+    }
+    if state.child == ChildPhase::OwnsCleanup {
+        assert_eq!(controlled, Phase::Finished);
+    }
     assert_eq!(
         host.permits,
         u8::from(deciding(local))
@@ -330,4 +451,116 @@ fn stop_before_a_permit_and_block_before_admission_both_reject() {
         blocked.phase(Job::Local),
         Phase::Decided { admitted: false }
     );
+}
+
+#[test]
+fn child_cleanup_handoff_requires_both_registrations() {
+    use Event::*;
+    let parent = after(
+        State::default(),
+        &[
+            Register(Job::Controlled),
+            AcquireHost(Job::Controlled),
+            AcquireControl,
+            Decide(Job::Controlled),
+            ReleasePermits(Job::Controlled),
+        ],
+    );
+    assert!(parent.step(HandoffChild).is_none());
+
+    let reserved = after(parent, &[ReserveChild]);
+    assert_eq!(reserved.gate(Scope::Host).registrations, 2);
+    assert_eq!(reserved.gate(Scope::Control).registrations, 2);
+    assert!(reserved.step(ReleaseControlRegistration).is_none());
+
+    for order in [
+        [HandoffChild, Stop(Scope::Control)],
+        [Stop(Scope::Control), HandoffChild],
+    ] {
+        let handed_off = after(reserved, &order);
+        assert_eq!(handed_off.phase(Job::Controlled), Phase::Finished);
+        assert!(handed_off.gate(Scope::Control).sealed());
+        assert_eq!(handed_off.gate(Scope::Control).registrations, 1);
+        assert_eq!(
+            handed_off.wait_for_stop(Scope::Control, Waiter::External),
+            DrainWait::Busy
+        );
+        assert!(handed_off.step(Dispose(Scope::Control)).is_none());
+        let joined = after(handed_off, &[FinishChild, Dispose(Scope::Control)]);
+        assert_eq!(
+            joined.wait_for_stop(Scope::Control, Waiter::External),
+            DrainWait::Stopped
+        );
+    }
+
+    let stopping = after(parent, &[Stop(Scope::Control)]);
+    assert!(stopping.step(ReserveChild).is_none());
+    assert!(stopping.step(HandoffChild).is_none());
+    assert!(stopping.step(Dispose(Scope::Control)).is_none());
+
+    let cancelled = after(reserved, &[Stop(Scope::Control), FinishChild]);
+    assert!(cancelled.step(HandoffChild).is_none());
+    assert_eq!(cancelled.phase(Job::Controlled), Phase::Cleaning);
+    assert_eq!(cancelled.gate(Scope::Control).registrations, 1);
+    assert!(cancelled.step(Dispose(Scope::Control)).is_none());
+    let cleaned = after(
+        cancelled,
+        &[ReleaseControlRegistration, Dispose(Scope::Control)],
+    );
+    assert_eq!(
+        cleaned.wait_for_stop(Scope::Control, Waiter::External),
+        DrainWait::Stopped
+    );
+}
+
+#[test]
+fn a_callback_can_request_stop_without_waiting_for_its_own_return() {
+    use Event::*;
+    let queued = after(State::default(), &[QueueCallback]);
+    let stopping = after(queued, &[StartCallback, Stop(Scope::Host)]);
+    for scope in SCOPES {
+        assert!(stopping.gate(scope).sealed());
+        assert_eq!(
+            stopping.wait_for_stop(scope, Waiter::Callback),
+            DrainWait::WouldWaitForSelf
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                stopping.wait_for_stop(scope, Waiter::External),
+                DrainWait::Busy
+            );
+        }
+        assert!(stopping.step(Dispose(scope)).is_none());
+    }
+    let drained = after(
+        stopping,
+        &[
+            FinishCallback,
+            Dispose(Scope::Control),
+            Dispose(Scope::Host),
+        ],
+    );
+    for scope in SCOPES {
+        assert_eq!(
+            drained.wait_for_stop(scope, Waiter::External),
+            DrainWait::Stopped
+        );
+    }
+
+    let stopped_before_dispatch = after(queued, &[Stop(Scope::Control)]);
+    assert!(stopped_before_dispatch.step(StartCallback).is_none());
+    assert_eq!(
+        stopped_before_dispatch.wait_for_stop(Scope::Control, Waiter::External),
+        DrainWait::Busy
+    );
+    let discarded = after(
+        stopped_before_dispatch,
+        &[FinishCallback, Dispose(Scope::Control)],
+    );
+    assert_eq!(
+        discarded.wait_for_stop(Scope::Control, Waiter::External),
+        DrainWait::Stopped
+    );
+    let stop_before_queue = after(State::default(), &[Stop(Scope::Control)]);
+    assert!(stop_before_queue.step(QueueCallback).is_none());
 }

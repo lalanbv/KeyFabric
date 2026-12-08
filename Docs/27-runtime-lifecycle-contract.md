@@ -82,4 +82,4 @@ M0 用 `固定开销 + Σ(池上限 × 单项峰值) + 有界共存/清理开销
 
 TLA+/TLC 对照可观察顺序，Loom 检查有限线程、计数和内存交错，属性和屏障测试覆盖实际 Rust/FFI；实机和假上游负责 OS、时钟、IPC 与交付边界。记录模型约束、反例及代码对应，不把有限模型、平均延迟或静态文档检查当实现证明。[验收](07-validation.md) · [开发拆分](28-requirements-delivery-breakdown.md)
 
-RT-01 合成时钟与 RT-02 本机 HTTPS 已有可复跑支架。 [运行时切片复跑说明](../Tests/support/README.md)
+RT-01 至 RT-05 已有本地复跑支架。 [运行时切片复跑说明](../Tests/support/README.md)

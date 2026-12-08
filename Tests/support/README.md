@@ -1,6 +1,6 @@
-# I0 · 可控时钟与 HTTPS 交接验收
+# I0 · 运行时切片验收
 
-KF-03 / KF-05 的本地验收切片覆盖 RT-01 的合成时间判定，以及 RT-02 在本机 HTTPS 连接上的准入、取消与接收记录。从仓库根目录使用 Rust 1.85+ 和 .NET 10 SDK 复跑以下检查。
+KF-03 / KF-05 的本地验收切片覆盖合成时间判定、回环 HTTPS 交接、代际隔离、资源池满额与停机排空。从仓库根目录使用 Rust 1.85+ 和 .NET 10 SDK 复跑以下检查。
 
 ## RT-01 · 可控时间
 
@@ -26,4 +26,16 @@ dotnet run --file Tests/support/VerifyHttpsHandoff.cs
 
 三种顺序中的撤权都须阻断后续尝试取得旧值。主机名不匹配和证书链不受信任时，握手须失败，接收方得到零条 HTTP 请求。
 
-完整 I0 仍需实机挂起及唤醒证据、运行时容量证据、剩余 wire 契约和独立评审。 [运行时向量](../../Docs/27-runtime-lifecycle-contract.md#5-首批可复现反例) · [M0 冻结产物](../../Docs/24-implementation-contract-audit.md#m0-冻结产物)
+## RT-03 至 RT-05 · 代际、容量与排空
+
+```text
+cargo test --manifest-path Tests/contract/Cargo.toml --locked --test runtime_identity --test runtime_capacity --test lifecycle
+```
+
+| 向量 | 夹具观察 |
+|---|---|
+| RT-03 | 同名、同版本重建且复用池下标时，旧任务无法提交。迟到回调只归还原登记，旧引用要等最后一个持有者归还才可回收。更换宿主运行期后，旧任务不能使用编号相同的新登记。 |
+| RT-04 | 已发 ID 记录耗尽时拒绝新批准，仍能查询有效 grant 的原回执。退休投影池满时暂缓发布，本地急停可独立提交。读者和清理任务以任一顺序归还后，最后一次归还才释放额度。 |
+| RT-05 | 子任务须先取得宿主和控制两边的登记才能接手清理。停止请求、短许可归零和清理结束分别观察。回调可以请求停止，等待会拒绝包含自身的排空。控制域排空后，宿主可继续跟踪已完成认证交接的业务。 |
+
+这些 Rust 夹具使用缩小的合成池和确定性事件，以有限状态探索检查登记、许可和停止的交错。完整 I0 仍需实机挂起和唤醒、实际实现的容量及性能证据、剩余 wire 契约和独立评审。 [运行时向量](../../Docs/27-runtime-lifecycle-contract.md#5-首批可复现反例) · [M0 冻结产物](../../Docs/24-implementation-contract-audit.md#m0-冻结产物)
