@@ -3,11 +3,13 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use serde_json::value::RawValue;
 
-use crate::{Id16, Positive, Rejection, Text, Version, decode_frame, parse, parse_decimal};
+use crate::{
+    Id16, Positive, Rejection, Text, Version, credential, decode_frame, parse, parse_decimal,
+};
 
 mod slot;
 
-pub const REVISION: &str = "credential-responses-2";
+pub const REVISION: &str = "credential-responses-3";
 
 #[derive(Clone, Copy)]
 enum WriteMethod {
@@ -32,6 +34,7 @@ impl WriteMethod {
 enum Request {
     BindTarget,
     GetSlot(slot::Target),
+    GetKey(NonZeroU64),
     Write {
         method: WriteMethod,
         seq: NonZeroU64,
@@ -54,18 +57,34 @@ impl Context {
         seq: Option<&str>,
         original_method: Option<&str>,
         target: Option<&RawValue>,
+        expected_credential_rev: Option<&str>,
     ) -> Option<Self> {
         let id = NonZeroU64::new(parse_decimal(id)?)?;
-        let request = match (method, seq, original_method, target) {
-            ("BindTarget", None, None, None) => Request::BindTarget,
-            ("GetSlot", None, None, Some(target)) => {
+        let request = match (
+            method,
+            seq,
+            original_method,
+            target,
+            expected_credential_rev,
+        ) {
+            ("BindTarget", None, None, None, None) => Request::BindTarget,
+            ("GetSlot", None, None, Some(target), None) => {
                 Request::GetSlot(slot::Target::decode(target).ok()?)
             }
-            ("GetOperation", Some(seq), Some(original_method), None) => Request::GetOperation {
-                original_method: WriteMethod::parse(original_method)?,
-                seq: NonZeroU64::new(parse_decimal(seq)?)?,
-            },
-            (method, Some(seq), None, None) => Request::Write {
+            ("GetKey", None, None, None, Some(expected_revision)) => {
+                let revision = NonZeroU64::new(parse_decimal(expected_revision)?)?;
+                if revision.get() == u64::MAX {
+                    return None;
+                }
+                Request::GetKey(revision)
+            }
+            ("GetOperation", Some(seq), Some(original_method), None, None) => {
+                Request::GetOperation {
+                    original_method: WriteMethod::parse(original_method)?,
+                    seq: NonZeroU64::new(parse_decimal(seq)?)?,
+                }
+            }
+            (method, Some(seq), None, None, None) => Request::Write {
                 method: WriteMethod::parse(method)?,
                 seq: NonZeroU64::new(parse_decimal(seq)?)?,
             },
@@ -93,6 +112,7 @@ pub enum ErrorCode {
 pub enum Accepted {
     Bound,
     Slot,
+    KeyRead,
     Complete {
         rev: u64,
         lease_id: Option<[u8; 16]>,
@@ -133,6 +153,14 @@ struct Acquired {
 #[serde(deny_unknown_fields)]
 struct Revision {
     rev: Version,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct KeyRead<'frame> {
+    credential_rev: Positive,
+    #[serde(borrow)]
+    api_key: Text<'frame>,
 }
 
 pub fn evaluate(prefix: &[u8], body: &[u8], context: &Context) -> Result<Accepted, Rejection> {
@@ -213,6 +241,14 @@ fn decode_result(raw: &RawValue, request: &Request) -> Result<Accepted, Rejectio
         Request::GetSlot(ref target) => {
             slot::validate(raw, target)?;
             return Ok(Accepted::Slot);
+        }
+        Request::GetKey(expected_revision) => {
+            let key_read: KeyRead<'_> = object(raw)?;
+            if key_read.credential_rev.0 != expected_revision {
+                return Err(Rejection::BadRequest);
+            }
+            credential(&key_read.api_key.0)?;
+            return Ok(Accepted::KeyRead);
         }
         Request::Write { method, seq } => (method, seq, false),
         Request::GetOperation {

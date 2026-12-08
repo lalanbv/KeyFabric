@@ -8,7 +8,7 @@ using System.Text.Json;
 using JsonDocument fixtures = JsonDocument.Parse(File.ReadAllBytes(RequestVectorPath()));
 JsonElement fixtureRoot = fixtures.RootElement;
 JsonElement vectors = fixtureRoot.GetProperty("vectors");
-if (!fixtureRoot.GetProperty("revision").ValueEquals("credential-requests-2") || vectors.GetArrayLength() == 0)
+if (!fixtureRoot.GetProperty("revision").ValueEquals("credential-requests-3") || vectors.GetArrayLength() == 0)
 {
     Console.Error.WriteLine("C#: incompatible or empty fixture set");
     return 1;
@@ -99,6 +99,12 @@ static Dictionary<string, string> Decode(JsonElement request, byte[] macKey)
         case "BindTarget":
         case "GetSlot":
             RequireFields(parameters);
+            return result;
+        case "GetKey":
+            RequireFields(parameters, "readId", "expectedCredentialRev");
+            ReadId(parameters.GetProperty("readId"));
+            if (ReadVersion(parameters.GetProperty("expectedCredentialRev"), nonzero: true) == ulong.MaxValue)
+                throw new JsonException();
             return result;
         case "GetOperation":
             RequireFields(parameters, "seq");

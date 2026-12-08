@@ -1,5 +1,5 @@
 {
-  "revision": "credential-requests-2",
+  "revision": "credential-requests-3",
   "alpn": "keyfabric/0",
   "frame": {"lengthBytes": 4, "minBodyBytes": 1, "maxBodyBytes": 16384, "maxJsonDepth": 6},
   "request": {
@@ -14,6 +14,7 @@
   },
   "types": {
     "positiveU64": {"type": "string", "pattern": "[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551615", "encoding": "u64be"},
+    "credentialRev": {"type": "string", "pattern": "[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551614"},
     "u64": {"type": "string", "pattern": "0|[1-9][0-9]{0,19}", "maxDecimal": "18446744073709551615", "encoding": "u64be"},
     "id16": {"type": "string", "pattern": "[A-Za-z0-9_-]{21}[AQgw]", "encoding": "id16"},
     "profileId": {"type": "string", "pattern": "[A-Za-z0-9._-]{1,64}", "encoding": "lp16-ascii"},
@@ -24,6 +25,7 @@
   "methods": {
     "BindTarget": {"fields": []},
     "GetSlot": {"fields": []},
+    "GetKey": {"fields": [["readId", "id16"], ["expectedCredentialRev", "credentialRev"]]},
     "Acquire": {"tag": 1, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["mode", "mode"], ["ttlMs", "ttlMs"], ["apiKey", "apiKey"]]},
     "Rotate": {"tag": 2, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["leaseId", "id16"], ["apiKey", "apiKey"]]},
     "Renew": {"tag": 3, "fields": [["seq", "positiveU64"], ["ifRev", "u64"], ["leaseId", "id16"], ["ttlMs", "ttlMs"]]},

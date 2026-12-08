@@ -1,6 +1,6 @@
 {
-  "revision": "credential-responses-2",
-  "requestRevision": "credential-requests-2",
+  "revision": "credential-responses-3",
+  "requestRevision": "credential-requests-3",
   "envelope": {
     "success": {"id": "positiveU64", "result": "methodResult"},
     "failure": {"id": "positiveU64", "error": "topLevelError"}
@@ -19,6 +19,7 @@
   },
   "objects": {
     "bound": {},
+    "keyRead": {"credentialRev": "admittedRev", "apiKey": "apiKey"},
     "topLevelError": {"code": "methodErrorCode"},
     "businessError": {"code": "businessErrorCode"},
     "slot": {
@@ -44,6 +45,7 @@
       "lease": "lease?"
     }
   },
+  "keyRead": {"match": {"credentialRev": "expectedCredentialRev"}},
   "slot": {
     "target": {"instanceId": "id16", "epoch": "id16", "profileId": "profileId", "slotId": "id16"},
     "capabilities": ["inspect", "write", "renew", "get_key", "preview_config", "edit_own_settings"],
@@ -66,6 +68,7 @@
   "methods": {
     "BindTarget": {"success": "bound", "errorCodes": []},
     "GetSlot": {"success": "slot", "errorCodes": []},
+    "GetKey": {"success": "keyRead", "errorCodes": []},
     "Acquire": {
       "success": "complete",
       "errorCodes": ["SEQ_GAP", "SEQ_REUSE", "OUTCOME_EXPIRED"],

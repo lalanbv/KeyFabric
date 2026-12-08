@@ -1,6 +1,6 @@
 # I0 · 凭证应答候选
 
-`credential-responses-2` 待评审，覆盖 `credential-requests-2` 的七个方法。固定向量使用合成数据。 [本机协议](../../04-protocol.md#2-帧与数据类型) · [应答 schema](../../../Contracts/keyfabric/0/response-schema.json) · [固定向量](../../../Contracts/keyfabric/0/response-vectors.json)
+`credential-responses-3` 待评审，覆盖 `credential-requests-3` 的八个方法。固定向量使用合成数据。 [本机协议](../../04-protocol.md#2-帧与数据类型) · [应答 schema](../../../Contracts/keyfabric/0/response-schema.json) · [固定向量](../../../Contracts/keyfabric/0/response-vectors.json)
 
 ## 帧和当前请求
 
@@ -16,6 +16,7 @@
 |---|---|---|
 | `BindTarget` | 空对象 `{}`。 | 该连接的首帧。核对对端身份、精确目标和有效 grant，并成功占用绑定额度。 |
 | `GetSlot` | 关联当前请求目标的非秘密快照。 | 已绑定连接。核对当前 grant、目标和时限，以及 `inspect` 开关与能力。 [快照候选](slot-snapshot.md) |
+| `GetKey` | 专用秘密结果 `{credentialRev, apiKey}`。 | 已绑定连接。公有目标开启 `getKey`，当前 grant 有 `get_key`，本次批准有效并可单次消费。 [受控读取候选](get-key.md) |
 | `Acquire` | `complete`。业务成功为 `outcome.result={rev, leaseId}`。 | 新写需要有效 `inspect`、`write` 能力及凭证写门控。受理后检查 `ifRev`、`mode` 对应的状态以及可分配的租期。 |
 | `Rotate`、`Release` | `complete`。业务成功为 `outcome.result={rev}`。 | 新写需要有效 `inspect`、`write` 能力及凭证写门控。受理后检查 `ifRev`、活动 lease 和持有 grant。 |
 | `Renew` | `complete`。业务成功为 `outcome.result={rev}`。 | 另需有效 `renew` 能力，受理后同时检查续租时限。 |
@@ -35,13 +36,12 @@
 | 4 | 新写先检查方法开关、临时门控和权限，再判断序号、结果容量和处理期限。查询先校验适用权限，再解释未受理的序号。 | 因权限拒绝为 `FORBIDDEN`，暂停外写为 `UNAVAILABLE`。获准检查时，越过下一序号返回 `SEQ_GAP`，查询恰好落在下一序号返回 `result.status=notSeen`。结果池满或处理期限已到为 `BUSY`，硬配额为 `LIMIT_EXCEEDED`。 |
 | 5 | 只有具备结果槽和提交资格的新写才检查业务 CAS 与 lease 前置条件。 | 新受理结果用 `complete`，包括已受理的 `CONFLICT`。安全计数器触发作用域终止时返回 `UNAVAILABLE`，并按协议结算。 |
 
-七个方法的顶层错误共用 `BAD_REQUEST`、`FORBIDDEN`、`BUSY`、`LIMIT_EXCEEDED`、`UNAVAILABLE`。四个写方法另允许 `SEQ_GAP`、`SEQ_REUSE`、`OUTCOME_EXPIRED`，`GetOperation` 另允许 `SEQ_GAP`。顶层错误与已受理业务结果分开，收到顶层错误后仍按恢复合同处理先前未知的写入。
+八个方法的顶层错误共用 `BAD_REQUEST`、`FORBIDDEN`、`BUSY`、`LIMIT_EXCEEDED`、`UNAVAILABLE`。四个写方法另允许 `SEQ_GAP`、`SEQ_REUSE`、`OUTCOME_EXPIRED`，`GetOperation` 另允许 `SEQ_GAP`。顶层错误与已受理业务结果分开，收到顶层错误后仍按恢复合同处理先前未知的写入。
 
 ## 后续契约项
 
 | 待补方法或材料 | 冻结前需确定 |
 |---|---|
-| `GetKey` | 版本关联、单次批准、专用秘密编解码和三段交付栅栏的向量。 |
 | 设置目录与设置写 | 精确结果投影、游标类型和错误、逐方法权限、设置写的规范字节和混合操作回执。 |
 | 发现及定向配对 | 清单、提议、批准和可信材料的机器可读格式，以及平台端点和握手拒绝向量。 |
 

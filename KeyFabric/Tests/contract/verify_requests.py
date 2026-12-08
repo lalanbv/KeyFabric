@@ -66,7 +66,7 @@ def check_value(value, rule):
         raise Rejected("BAD_REQUEST")
 
 
-def read_frame(prefix, body, frame, *, parse_int=int):
+def read_frame_text(prefix, body, frame):
     if len(prefix) != frame["lengthBytes"]:
         raise Rejected("BAD_REQUEST")
     declared = int.from_bytes(prefix, "big")
@@ -78,7 +78,15 @@ def read_frame(prefix, body, frame, *, parse_int=int):
         raise Rejected("BAD_REQUEST")
     try:
         text = body.decode("utf-8")
-        check_depth(text, frame["maxJsonDepth"])
+    except UnicodeDecodeError:
+        raise Rejected("BAD_REQUEST") from None
+    check_depth(text, frame["maxJsonDepth"])
+    return text
+
+
+def read_frame(prefix, body, frame, *, parse_int=int):
+    text = read_frame_text(prefix, body, frame)
+    try:
         return json.loads(
             text,
             object_pairs_hook=unique_object,

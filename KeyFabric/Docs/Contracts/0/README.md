@@ -1,6 +1,6 @@
 # `keyfabric/0` · 凭证请求与应答契约候选
 
-**`credential-requests-2`，待评审。** 已覆盖 `BindTarget`、`GetSlot`、`Acquire`、`Rotate`、`Renew`、`Release`、`GetOperation` 的请求帧及四种凭证写的内存幂等输入。 [本机协议](../../04-protocol.md)
+**`credential-requests-3`，待评审。** 在 `BindTarget`、`GetSlot`、`Acquire`、`Rotate`、`Renew`、`Release`、`GetOperation` 的基础上加入 `GetKey`。四种凭证写沿用原内存幂等输入。 [本机协议](../../04-protocol.md) · [受控读取候选](get-key.md)
 
 ## 请求帧
 

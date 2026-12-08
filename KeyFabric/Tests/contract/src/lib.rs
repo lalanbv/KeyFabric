@@ -10,7 +10,7 @@ use sha2::Sha256;
 
 pub mod response;
 
-pub const REVISION: &str = "credential-requests-2";
+pub const REVISION: &str = "credential-requests-3";
 pub const MAX_BODY_BYTES: u32 = 16_384;
 const MAX_JSON_DEPTH: usize = 6;
 const MAX_KEY_BYTES: usize = 4_096;
@@ -94,6 +94,14 @@ struct Envelope<'frame> {
 struct EmptyParams {}
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct GetKeyParams {
+    #[serde(rename = "readId")]
+    _read_id: Id16,
+    expected_credential_rev: Positive,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueryParams {
     #[serde(rename = "seq")]
@@ -161,6 +169,13 @@ pub fn evaluate(prefix: &[u8], body: &[u8]) -> Result<Accepted, Rejection> {
         "GetSlot" => {
             parse::<EmptyParams>(params)?;
             ("GetSlot", None)
+        }
+        "GetKey" => {
+            let params: GetKeyParams = parse(params)?;
+            if params.expected_credential_rev.0.get() == u64::MAX {
+                return Err(Rejection::BadRequest);
+            }
+            ("GetKey", None)
         }
         "GetOperation" => {
             parse::<QueryParams>(params)?;

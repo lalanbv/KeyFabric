@@ -1,6 +1,8 @@
 import json
+import re
 import sys
 import unicodedata
+from json.decoder import scanstring
 
 from verify_requests import (
     CONTRACT,
@@ -8,10 +10,12 @@ from verify_requests import (
     check_value,
     fixture_bytes,
     read_frame,
+    read_frame_text,
 )
 
 
-REVISION = "credential-responses-2"
+REVISION = "credential-responses-3"
+JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
 
 
 def require_fields(value, fields):
@@ -40,6 +44,8 @@ def check_context(context, schema, types):
         fields.add("originalMethod")
     if method["success"] == "slot":
         fields.add("target")
+    if method["success"] == "keyRead":
+        fields.update(schema["keyRead"]["match"].values())
 
     require_fields(context, fields)
     check_value(context["id"], types["positiveU64"])
@@ -55,6 +61,10 @@ def check_context(context, schema, types):
         require_fields(target, target_fields)
         for field, type_name in target_fields.items():
             check_value(target[field], types[type_name])
+    if method["success"] == "keyRead":
+        for result_field, context_field in schema["keyRead"]["match"].items():
+            type_name = schema["objects"]["keyRead"][result_field]
+            check_value(context[context_field], types[type_name])
     return method
 
 
@@ -201,10 +211,92 @@ def decode_result(result, context, method, schema, types):
     return {"kind": "complete", **write_result}
 
 
+class KeyReadDecoder:
+    """Read only the objects and string fields that a GetKey reply permits."""
+
+    def __init__(self, text):
+        self.text = text
+        self.offset = 0
+
+    def take(self, token):
+        self.offset = JSON_WHITESPACE.match(self.text, self.offset).end()
+        if not self.text.startswith(token, self.offset):
+            return False
+        self.offset += len(token)
+        return True
+
+    def require(self, token):
+        if not self.take(token):
+            raise Rejected("BAD_REQUEST")
+
+    def read_string(self):
+        self.require('"')
+        try:
+            value, self.offset = scanstring(self.text, self.offset, True)
+        except ValueError:
+            raise Rejected("BAD_REQUEST") from None
+        return value
+
+    def read_object(self, readers):
+        self.require("{")
+        fields = {}
+        while True:
+            name = self.read_string()
+            if name not in readers or name in fields:
+                raise Rejected("BAD_REQUEST")
+            self.require(":")
+            fields[name] = readers[name]()
+            if self.take("}"):
+                return fields
+            self.require(",")
+
+
+def evaluate_key_read(text, context, method, schema, types):
+    decoder = KeyReadDecoder(text)
+    key_fields = schema["objects"]["keyRead"]
+
+    def validate_key():
+        check_value(decoder.read_string(), types[key_fields["apiKey"]])
+
+    def read_key_result():
+        result = decoder.read_object({
+            "credentialRev": decoder.read_string,
+            "apiKey": validate_key,
+        })
+        require_fields(result, key_fields)
+        for result_field, context_field in schema["keyRead"]["match"].items():
+            check_value(result[result_field], types[key_fields[result_field]])
+            if result[result_field] != context[context_field]:
+                raise Rejected("BAD_REQUEST")
+        return {"kind": "keyRead"}
+
+    def read_key_error():
+        allowed = schema["sharedErrorCodes"] + method["errorCodes"]
+        error = decoder.read_object({"code": decoder.read_string})
+        code = read_error(error, schema["objects"]["topLevelError"], allowed)
+        return {"kind": "error", "code": code}
+
+    response = decoder.read_object({
+        "id": decoder.read_string,
+        "result": read_key_result,
+        "error": read_key_error,
+    })
+    if decoder.offset != len(text) or response.get("id") != context["id"]:
+        raise Rejected("BAD_REQUEST")
+    envelope = schema["envelope"]
+    if response.keys() == envelope["failure"].keys():
+        return response["error"]
+    require_fields(response, envelope["success"])
+    return response["result"]
+
+
 def evaluate(prefix, body, context, request_schema, response_schema):
     types = request_schema["types"] | response_schema["types"]
     method = check_context(context, response_schema, types)
     try:
+        if method["success"] == "keyRead":
+            text = read_frame_text(prefix, body, request_schema["frame"])
+            return evaluate_key_read(text, context, method, response_schema, types)
         response = read_frame(prefix, body, request_schema["frame"], parse_int=read_integer)
         if not isinstance(response, dict) or response.get("id") != context["id"]:
             raise Rejected("BAD_REQUEST")
