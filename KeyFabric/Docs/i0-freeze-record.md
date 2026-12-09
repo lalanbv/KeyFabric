@@ -1,10 +1,10 @@
 # KF-07 · I0 冻结候选与放行记录
 
-2026-12-09（北京时间）。**A 线候选已整理并完成 Windows x64 本地复跑，I0 / M0 待冻结。** 完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
+2026-12-09（北京时间）。**A 线候选已整理并完成 Windows x64 本地复跑，I0 / M0 待冻结。** 当前候选包含主线已合入的 PR #13、#14、#15，完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
 
 ## 源版本与公共制品
 
-- 本次复跑的源码为 `3eb4db9cd2fc7689ae0a4c5f92fd9f31f5860de2`。它以 `origin/main` 的 `61fe531bcd223ea5080323386edcf07657fe4d52` 为基础，纳入 A 线 KF-03 的 `ecee44d02dfb8d94b23e7339d7428b6edc94d0da`。合入主分支后的验收需记录实际合入 SHA 和复跑结果。
+- 本轮 A 线语义修订基于 `763ded65d088750642802c15b252d948606be581`，并以主线 `f9dd6d38ffded8bc4f8130841cc40d8bb4c4330f` 合入为候选提交 `ca599def782aea224ecafaf9a6794cab57deb0dc`。该提交包含 B 侧独立配对边界、RT-02 接收端观测和 Linux x64 平台探针。冻结决定仍须以最终合入源 SHA 重跑适用门禁。
 - ALPN 为 `keyfabric/0`。未知写入恢复候选为 `write-recovery-2`，由 [状态机](Contracts/0/write-recovery.md) 和同 SHA 的 [Rust 恢复夹具](../Tests/contract/tests/recovery.rs) 固定。下表是 [机器可读候选目录](../Contracts/keyfabric/0) 中原始 LF 文件的 SHA-256。若 SDK 构建要消费共享输入，须按协作规则从冻结源码生成版本化制品，再由两侧锁定并核对摘要。该源码的三个 Rust 清单用于公共契约、宿主和平台验证。
 
 | 候选版本 | 文件 | SHA-256 |
@@ -32,11 +32,11 @@
 | 前置项 | 已有证据与剩余工作 |
 |---|---|
 | KF-01 基线 | B 已在 Windows 11 x64 从干净的 `d0d749398ad622c45107d9fee4811b384bd0360e` 复跑并记录取得写权限。A 确认以本页的集成候选作为本轮复跑目标，待决事项见本页的前置项和门禁记录。团队仍需确认 A 的代班与工时、两平台环境、独立审查者、仓库规则和镜像维护者。 [基线 Issue](https://github.com/lalanbv/KeyFabric/issues/3) · [权限结果](https://github.com/lalanbv/KeyFabric/issues/3#issuecomment-7524370274) |
-| KF-02 Wire | A 已提交取钥、设置与恢复、登记与配对三组候选。B 已在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 核对，候选经 PR #2 合入。当前集成源码仍需同源复跑和审核。 [PR #2 审核](https://github.com/lalanbv/KeyFabric/pull/2#pullrequestreview-6245886376) |
-| KF-03 宿主 | A 已纳入发送、重开和逐池预算。Windows 本次通过 35 项运行时检查。B 仍需对同源 RT-01 至 RT-05、发送和重开进行独立复核，并评审资源上限。 |
-| KF-04 独立互操作 | B 在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 复跑三语言请求、双语言应答及配对，并提交独立推导、边界案例及故意改错的对照。A 将三组共 189 个补充案例保留为独立对照，当前固定向量及摘要继续使用表中版本。最终证据记录独立预期来源、候选 SHA、差异处置及离线覆盖范围。 [独立对照](https://github.com/lalanbv/KeyFabric/issues/4) · [第三轮记录](https://github.com/lalanbv/KeyFabric/issues/4#issuecomment-7525214642) |
-| KF-05 证据支架 | PR #8 自动检查及故意失败对照有效。KF-05 PR #12 合入分配计数与时延方法。本候选 Windows x64 上 Rust stable/MSRV 运行时测试各 53 项通过；合成 `StandInSlot` release 样本按 660,000 次计数逐操作零分配，并检出 100/100 个分配对照。B 的 PR #14（尚未合入）在 Windows 与 Linux 各 5/5 通过 RT-02，并报告假 HTTPS 接收端的请求数、字节数、TLS 版本和认证头观察；断言未变，失败原因不依赖平台异常类型。该证据不构成生产基线。 [KF-05 Issue](https://github.com/lalanbv/KeyFabric/issues/7) · [性能方法](../KeyNexus/Docs/i0-runtime-checks.md#性能基线方法) · [RT-02 PR #14](https://github.com/lalanbv/KeyFabric/pull/14) · [Windows/Linux CI](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360) |
-| KF-06 平台 | Windows 物理机 S3/S4 与 Linux PR #13 托管 Azure runner 的有限证据已整理。PR #13 记录 0 项 FAIL，覆盖 Unix socket、目录权限、`SO_PEERCRED` 和时钟连续读取；runner 没有实际挂起。可信误差界、Linux 实机 `s2idle`/`deep`、Modern Standby、虚拟机暂停恢复、另一交互会话及生产传输仍待取证。 [Windows 探针报告](../Tests/platform/README.md#windows-x64-实测记录) · [KF-06 Issue](https://github.com/lalanbv/KeyFabric/issues/5) · [Linux 探针 PR #13](https://github.com/lalanbv/KeyFabric/pull/13) · [Linux runner 记录](https://github.com/lalanbv/KeyFabric/actions/runs/48247111047) |
+| KF-02 Wire | A 已提交取钥、设置与恢复、登记与配对三组候选。B 已在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 核对，候选经 PR #2 合入。本候选已在主线合入后复跑受影响的配对向量和运行时夹具。 [PR #2 审核](https://github.com/lalanbv/KeyFabric/pull/2#pullrequestreview-6245886376) |
+| KF-03 宿主 | A 已纳入发送、重开和逐池预算。本候选 Windows x64 上稳定版和 MSRV 运行时各通过 75 项，包含 RT-01 至 RT-05、发送、重开及配对边界。B 仍需在干净 checkout 对同源 RT-01 至 RT-05、发送和重开进行独立复核，并评审资源上限。 |
+| KF-04 独立互操作 | B 在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 复跑三语言请求、双语言应答及配对，并提交独立推导、边界案例及故意改错的对照。A 将三组共 189 个补充案例保留为独立对照，主线现已包含 PR #15 的 20 项登记、配对和绑定边界夹具。最终证据记录独立预期来源、候选 SHA、差异处置及离线覆盖范围。 [独立对照](https://github.com/lalanbv/KeyFabric/issues/4) · [第三轮记录](https://github.com/lalanbv/KeyFabric/issues/4#issuecomment-7525214642) · [PR #15](https://github.com/lalanbv/KeyFabric/pull/15) |
+| KF-05 证据支架 | PR #8 自动检查及故意失败对照有效。KF-05 PR #12 合入分配计数与时延方法。本候选 Windows x64 上 Rust stable/MSRV 运行时各 75 项通过，其中 A 侧 `control_pairing` 10 项、B 侧独立 `pairing_boundaries` 20 项；合成 `StandInSlot` release 样本按 660,000 次计数逐操作零分配，并检出 100/100 个分配对照。PR #14 已由主线 `e8b3b23` 合入，在 Windows 与 Linux 各 5/5 通过 RT-02，并报告假 HTTPS 接收端的请求数、字节数、TLS 版本和认证头观察；断言未变，失败原因不依赖平台异常类型。该证据不构成生产基线。 [KF-05 Issue](https://github.com/lalanbv/KeyFabric/issues/7) · [性能方法](../KeyNexus/Docs/i0-runtime-checks.md#性能基线方法) · [RT-02 PR #14](https://github.com/lalanbv/KeyFabric/pull/14) · [Windows/Linux CI](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360) |
+| KF-06 平台 | Windows 物理机 S3/S4 与 Linux PR #13 托管 Azure runner 的有限证据已整理。PR #13 已合入主线并记录 0 项 FAIL，覆盖 Unix socket、目录权限、`SO_PEERCRED` 和时钟连续读取；本候选 Windows 探针重跑 0 项 FAIL，runner 没有实际挂起。可信误差界、Linux 实机 `s2idle`/`deep`、Modern Standby、虚拟机暂停恢复、另一交互会话及生产传输仍待取证。 [Windows 探针报告](../Tests/platform/README.md#windows-x64-实测记录) · [KF-06 Issue](https://github.com/lalanbv/KeyFabric/issues/5) · [Linux 探针 PR #13](https://github.com/lalanbv/KeyFabric/pull/13) · [Linux runner 记录](https://github.com/lalanbv/KeyFabric/actions/runs/48247111047) |
 
 ### PR #15 独立配对边界处置
 
@@ -55,7 +55,7 @@ KF-04 的候选解释沿用现有语义。错误码按 JSON 解码后的字符�
 ### 平台判定
 
 - Windows 11 x64 build 26200 的物理机对 S3、S4 各取一组数据。`QueryInterruptTimePrecise` 两次与墙钟观测的偏差均为 0.0 ms。QPC 在 S4 后多计约 2.8 s。该样本支持保留 Windows 候选时钟，可信误差界仍未确定。托管 Windows 探针允许失败，其成功工作流也只作为对应源码的自动回归记录。
-- 在本次 Windows 10 x64 build 19045 复跑中，连续单调性及命名管道的自动检查通过。目录 DACL 回读使探针退出 1。它按完整 SID 文本匹配，系统将同一账户 SID 显示为 `LA`。另用 Windows 安全描述符解析核对为同一 SID、同一掩码与继承标志、单一允许 ACE 和受保护 DACL。KF-06 仍须复验探针的目录判定并取得其他身份边界的证据，生产运行目录由 KF-12 验证。
+- 在本次 Windows 10 x64 build 19045 复跑中，连续单调性、命名管道和运行目录自动检查均通过。运行目录 DACL 回读按系统规范化后的安全描述符比较，当前用户 SID 显示为 `LA` 别名。另用 Windows 安全描述符解析核对为同一 SID、同一掩码与继承标志、单一允许 ACE 和受保护 DACL。KF-06 仍须取得其他身份边界的证据，生产运行目录由 KF-12 验证。
 - Linux x64 的 KF-06 候选已在 PR #13 的 ubuntu 托管 runner 记录 0 项 FAIL。运行环境为 Azure VM、仅列出 `s2idle` 且未实际挂起。`SO_PEERCRED` 在读首帧前取得并匹配同 UID 子进程，`nobody` 在连接时因 `0700` 目录权限被拒绝；这是该 runner 上的合成同机 IPC 证据，不代表 Linux 实机挂起或生产传输。路径验收按原始 Unix 路径字节计算，并要求 `路径字节数 + 终止 NUL <= sizeof(sun_path)`。超限须在 `bind` 前拒绝，禁止截断、换名或退回通用临时目录。PR #13 探针在长度检查后仍继续调用 `bind`，因此当前标准长度样本不能证明超长分支会在 bind 前短路；需在探针或 KF-12 加超长路径负向用例，断言 bind 未被调用。runner 报告的 95 字节路径含探针自己的额外临时目录段，不能直接当作生产布局长度；KF-12 必须以最终 `XDG_RUNTIME_DIR/keyfabric/sock/<32 hex>.sock` 的实际字节重算。
 - Linux socket 的 `0600` 作为发布前置条件接受 bind 后设置，但 listener 在 `chmod` 成功且权限回读确认前不得 `accept`、对外发布或启用控制。绑定在已验证、由可信目录句柄锚定的 `0700` 运行目录中；设置或回读失败即关闭 listener、保持控制关闭，并仅清理可证明由本次创建的端点。不得为此在已有多线程进程中临时更改进程级 `umask`。PR #13 探针先 bind、回读 umask 产生的模式、chmod 到 `0600` 并回读，然后才执行客户端连接检查；KF-12 仍需对生产实现验证上述发布栅栏、目录句柄和失败清理。
 - 可信误差界应由所支持平台的时钟语义及可论证的量化、换算与取样误差得出。B 按 OS 版本、设备和电源模式用独立经过时间参照反复测试挂起、恢复和边界故障，记录分辨率、参照误差、最大观测差及失信行为，交 A 复核候选上界和适用范围。样本最大值、墙钟偏差或 p99 单独不足以确定这一上界。Linux 平台仍需对应实机证据。
@@ -72,7 +72,7 @@ KF-04 的候选解释沿用现有语义。错误码按 JSON 解码后的字符�
 
 ## 复跑命令与本机结果
 
-环境为 Windows 10 x64 build 19045，Rust/Cargo 1.100.1、Python 3.14.7、.NET SDK 10.0.403。以下从仓库根目录执行。B 可先取同一 SHA 的干净 checkout，再按 [公共契约验收](i0-contract-checks.md) 与 [宿主验收](../KeyNexus/Docs/i0-runtime-checks.md) 复跑。
+环境为 Windows 10 x64 build 19045，Rust/Cargo 1.100.1、Python 3.14.7、.NET SDK 10.0.405。以下从仓库根目录执行。B 可先取同一 SHA 的干净 checkout，再按 [公共契约验收](i0-contract-checks.md) 与 [宿主验收](../KeyNexus/Docs/i0-runtime-checks.md) 复跑。
 
 ```powershell
 $contract = "KeyFabric/Tests/contract/Cargo.toml"
@@ -102,8 +102,8 @@ Get-FileHash -Algorithm SHA256 -Path KeyFabric/Contracts/keyfabric/0/*.json
 python -B KeyFabric/Tools/check_doc_links.py .
 ```
 
-- 三个 Rust 清单格式和 Clippy 均通过。集成候选复跑为契约 stable/MSRV 各 36 项、宿主 stable/MSRV 各 53 项、回环 HTTPS 5 项。Rust/Python/C# 各通过 129 条请求，Rust/Python 各通过 277 条应答和 101 条配对。六份候选摘要保持一致。契约与宿主均从本机集成 checkout 运行，未在干净 B 线 checkout 独立重跑。
-- 当前工作树文档链接 676/676 通过。Linux PR #13 只有 Azure 托管 runner 的未挂起记录；Windows 仍只有单台物理设备每种 S3/S4 各一次。不同交互会话、生产 SDK、双进程控制连接、生产线程及生产准入性能尚无实测结果。
+- 三个 Rust 清单格式和 Clippy 均通过。候选复跑为契约 stable/MSRV 各 36 项、宿主 stable/MSRV 各 75 项、B 侧独立配对边界 stable/MSRV 各 20 项、回环 HTTPS 5 项，平台 stable/MSRV 构建通过且 Windows 探针 0 项 FAIL。Rust/Python/C# 各通过 129 条请求，Rust/Python 各通过 277 条应答和 101 条配对。六份候选摘要保持一致。契约与宿主均从当前集成 checkout 运行，B 侧干净 checkout 独立复跑和 Linux 实机挂起仍待执行。
+- 当前候选文档链接 684/684 通过。Linux PR #13 只有 Azure 托管 runner 的未挂起记录；Windows 仍只有单台物理设备每种 S3/S4 各一次。不同交互会话、生产 SDK、双进程控制连接、生产线程及生产准入性能尚无实测结果。
 
 在 `f396f3a` 基线上追加的 [KF-08 验收夹具](../Tests/model/README.md#kf-08-验收夹具) 已在 Windows x64 通过 9 项本地状态检查和 4 项 Loom 检查。新增的双运行期交错验证控制停止与第二份许可竞争、控制许可拒绝时归还已取宿主许可且不作部分决定，以及控制停止期间不依赖控制许可的本地决定仍可用。两项负向对照分别遗漏宿主许可归还和在控制拒绝时错误提交，均触发预期断言。Loom 夹具仍是有限合成门控，生产线程、多等待者、分配、实机平台及独立复跑仍需按原门禁取证。
 
@@ -111,7 +111,7 @@ KF-05 性能方法已合入本地候选，包含逐操作分配计数和独立�
 
 ## 冻结决定与下一阶段
 
-**待冻结。** B 需按当前候选从干净 checkout 复跑并完成 KF-01 至 KF-06 适用记录，现有分歧与缺失证据见上表。合同和验收须记录 Nexus、Scout 双侧确认及适用的独立审查。涉及协议、权限、取钥、准入与关停的变更须由至少两名不同的非作者批准，其中一名具相应安全或发行审查资格。当前候选仍缺同源 B 线复跑、两侧确认、适用独立审批、Linux 实机挂起和可论证的可信时钟误差界。性能支架与样本已补齐，但生产基线留待实现后取证。合入后按最终源 SHA 复跑适用门禁，确认版本与摘要，再记录冻结决定。 [合并与验收规则](25-team-collaboration.md#从开工到合并)
+**待冻结。** PR #13、#14、#15 已合入当前主线并纳入本候选。仍需 B 按候选 `ca599def782aea224ecafaf9a6794cab57deb0dc` 从干净 checkout 复跑并完成 KF-01 至 KF-06 适用记录，收集 Nexus、Scout 双侧确认和适用独立审批。当前候选仍缺 B 侧干净复跑、Linux 实机挂起和可论证的可信时钟误差界。性能支架与样本已补齐，但生产基线留待实现后取证。冻结决定须在最终合入源 SHA 上复跑适用门禁，确认版本与摘要后记录。 [合并与验收规则](25-team-collaboration.md#从开工到合并)
 
 - **I1。** KF-07 冻结后，A 从 KF-08 的独立 Nexus 本地状态核开工，再由 KF-09 以两个本地设置、合成 Key、零模型及多模型、非流式假 HTTPS 的实际收件与关停/重开验证本地闭环。
 - **KF-06 A 线评审决定。** Linux socket 必须按含终止 NUL 的原始字节长度在 `bind` 前验证 `sun_path` 容量，超限关闭控制且不截断、不换名、不回退。接受 bind 后设置 `0600`，但必须在 `accept`、发布登记和开放控制前成功回读；失败关闭 listener 并安全清理本次创建的端点。该规则已写入 [协议](04-protocol.md#1-登记发现配对) 与 [平台安全合同](05-security.md#配对与平台约束)，生产实现按 KF-12 实测。
