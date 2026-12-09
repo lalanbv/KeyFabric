@@ -1,6 +1,6 @@
 # I0 · 运行时切片验收
 
-KF-03 / KF-05 的本地验收切片覆盖合成时间判定、回环 HTTPS 交接、代际隔离、资源池满额与停机排空。下列命令适用于主仓库的 `KeyFabric/KeyNexus/` 目录和独立镜像的根目录，使用 Rust 1.85+ 和 .NET 10 SDK。
+KF-03 / KF-05 的本地验收切片覆盖合成时间判定、回环 HTTPS 交接、代际隔离、资源池满额与停机排空，另附性能基线的量测方法。下列命令适用于主仓库的 `KeyFabric/KeyNexus/` 目录和独立镜像的根目录，使用 Rust 1.85+ 和 .NET 10 SDK。
 
 ```text
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked
@@ -27,13 +27,15 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_cloc
 
 客户端在回环地址上建立连接，按测试信任链和 TLS 主机名验证接收方，再在同一连接交接单次合成请求。人工屏障固定撤权与交接的先后顺序。接收方记录实际收到的请求，输出仅包含用例结果。
 
-| 撤权时点 | 验收结果 |
-|---|---|
-| 准入前 | 当前尝试被拒绝。 |
-| 准入后、交接前的可取消点 | 当前尝试取消并清理认证缓冲，假上游接收计数为零。 |
-| 客户端完成 TLS 写入后，接收方读取前 | 放行假上游读取后，记录一次带合成认证的请求。 |
+| 场景 | 客户端判定 | 接收端观测 |
+|---|---|---|
+| 准入前撤权 | 拒绝当前尝试 | 0 条 HTTP 请求 |
+| 准入后、TLS 写入前撤权 | 取消当前尝试并清理认证缓冲 | 0 条 HTTP 请求 |
+| TLS 写入完成后、接收方读取前撤权 | 已完成交接 | 放行读取后收到 1 条字节完全匹配的合成认证请求，返回 HTTP 204 |
+| 主机名不匹配 | TLS 握手失败 | 0 条 HTTP 请求 |
+| 信任链校验失败 | TLS 握手失败 | 0 条 HTTP 请求 |
 
-三种顺序中的撤权都须阻断后续尝试取得旧值。主机名不匹配和证书链不受信任时，握手须失败，接收方得到零条 HTTP 请求。
+Windows x64 回环复跑 5 项全部通过。三种撤权顺序均阻断后续尝试取得旧值。交接前取消对应夹具明确控制的写入前屏障，部分写入和 I/O 超时后的交付结果仍可能未知。
 
 ## KF-03 · 发送准入与重开
 
@@ -62,3 +64,28 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_iden
 | RT-05 | 子任务须先取得宿主和控制两边的登记才能接手清理。停止请求、短许可归零和清理结束分别观察。回调可以请求停止，等待会拒绝包含自身的排空。控制域排空后，宿主可继续跟踪已完成认证交接的业务。 |
 
 这些 Rust 夹具使用缩小的合成池和确定性事件，以有限状态探索检查登记、许可和停止的交错。完整 I0 仍需实机挂起和唤醒、实际实现的容量及性能证据、剩余 wire 契约和独立评审。 [运行时向量](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#5-首批可复现反例) · [M0 冻结产物](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/24-implementation-contract-audit.md#m0-冻结产物)
+
+## 性能基线方法
+
+```text
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --release --test perf_method
+cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_alloc
+cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_latency
+```
+
+两个示例在命令末尾加 `-- --quick` 可做冒烟运行。轮数、样本数、预热次数和线程数可用 `--rounds`、`--samples`、`--ops`、`--warmup`、`--threads`、`--per-thread` 调整。输出为 Markdown 表格，只含场景名和计数，不输出 Key 或缓冲内容。
+
+SDK 尚未实现，目前的量测对象是标定用的 `StandInSlot`。它取 slot 锁、读真实单调时钟、检查撤权、空值和到期，把 Key 拷入调用方缓冲，更新一次观测计数。它不是 KeyNexus，数字只反映支架和本机的开销，不能当作 `admit_auth_into` 的结果。KeyNexus 准入实现后替换量测对象，方法和报告格式不变。
+
+| 环节 | 做法 |
+|---|---|
+| 场景 | 成功覆盖 256 字节和最长的 4096 字节 Key，拒绝覆盖空值、已到期和已撤权；另测 8 线程竞争同一 slot。每次操作都核对结果，场景出错时直接失败，避免把错误路径当成更快的结果。 |
+| 分配计数 | `perf_alloc` 安装计数分配器，按线程分别统计 `alloc`、`alloc_zeroed` 和 `realloc`，`dealloc` 只报告。预热后每次操作单独计数，任一次不为零即不通过。报告含分配的操作数、单次最多分配次数和首次出现位置，不取平均。运行前先确认计数器已生效，再用每次分配一次的对照确认能检出。量测对象若把工作交给其他线程，那些线程的分配须另行计入。 |
+| 时延 | `perf_latency` 不安装计数分配器，与分配计数分开运行。每轮重建 slot 并先预热；样本缓冲事先分配，记录过程中不扩容。单线程和同 slot 竞争各跑多轮。锁等待另设轮次，因为额外取时会拉长持锁时间，影响整次时延。 |
+| 统计 | 用最近秩法取百分位，rank = ⌈p × n⌉，不插值，因此报告值都是实际样本。每轮报告样本数、p50、p95、p99 和最大值；对照候选阈值时取各轮 p99 的最大值，不取平均。 |
+| 环境 | 报告自动记录系统、CPU、逻辑处理器数、运行时 `rustc -V` 和是否 release 构建。电源计划、频率策略、后台负载、是否固定核心和虚拟化须手工补记。调试构建的结果不能作为基线。 |
+| 计时粒度 | 报告开头给出空操作前后各取一次 `Instant::now()` 的分布和最小非零读数。Windows x64 实测粒度为 100 ns，短于此的单次操作无法分辨。相对 5 μs 和 30 μs 的候选阈值仍有足够余量。 |
+
+`perf_method` 检查支架本身：三种分配逐一计数、一万次中仅一次的分配也会被报出、预热不计入、空量测不算通过、其他线程的分配不计入当前窗口，以及最近秩边界、记录时不分配、缓冲不足时拒绝运行。它也检查标定对象在各场景和竞争下逐次零分配。
+
+尚未覆盖：RSS 峰值和回落、吞吐、控制面往返（`GetSlot` p99 ≤5 ms）、撤权到提交的时延、满池和慢连接对比、1 小时长跑，以及 Linux 实机数据（CI 只在调试构建下运行 `perf_method`）。这些依赖 KeyNexus 实现或 KF-03 的预算决定。 [性能预算](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md#性能预算待实测) · [零分配与延迟门禁](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#4-资源与性能的实施预算)

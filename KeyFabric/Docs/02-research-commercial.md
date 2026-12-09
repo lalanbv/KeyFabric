@@ -29,7 +29,7 @@
 | C23 | [Duolingo · GitHub](https://github.com/customer-stories/duolingo) | 用 GitHub Copilot 放大工程领域专长。 | 参考低摩擦体验，但管理能力仍须由用户主动授予而非提示词引导。 |
 | C24 | [Grupo Boticário · GitHub](https://github.com/customer-stories/grupoboticario) | 案例记录 GitHub Copilot 的采用。 | 对不同环境逐步放行；不在研发环境成功后默认开启所有团队。 |
 | C25 | [Cathay · GitHub](https://github.com/customer-stories/cathay) | 采用 GitHub 的 AI 研发流程并强调安全交付。 | 提供有界、可区分的撤销与失败结果，支持安全团队验收。 |
-| C26 | [Mercedes-Benz · GitHub](https://github.com/customer-stories/mercedes-benz) | 报道基于 GitHub 的开发体验和平台标准化。 | 主库收口和镜像自动发布适合统一开发体验；产品许可仍按分发对象判断。 |
+| C26 | [Mercedes-Benz · GitHub](https://github.com/customer-stories/mercedes-benz) | 报道基于 GitHub 的开发体验和平台标准化。 | 通过主库统一开发流程，按分发对象核对产品许可。 |
 | C27 | [WEX · GitHub](https://github.com/customer-stories/wex) | 在 GitHub 上标准化开发。 | 共享控制协议不等于共享密钥；各团队保留单独授权与访问范围。 |
 | C28 | [Rakuten · Anthropic](https://claude.com/customers/rakuten) | Anthropic 报道 Rakuten 将 Claude Code 用于研发。 | 多运行时和旧会话下先验证生效范围，再宣传跨工具兼容。 |
 | C29 | [Travelers · Anthropic](https://claude.com/customers/travelers) | Claude Code 用于风险经验相关业务。 | 区分企业选用的认证和个人 API key，禁止桥接替换组织管理的凭证。 |
