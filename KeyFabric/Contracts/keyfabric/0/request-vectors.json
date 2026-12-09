@@ -948,6 +948,578 @@
       "expect": {
         "error": "BAD_REQUEST"
       }
+    },
+    {
+      "name": "kf04-profile-64-chars",
+      "prefixHex": "0000014b",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"kf-test\"}}",
+      "expect": {
+        "method": "Acquire",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f004070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000000000000000101000000000000000000000003e800076b662d74657374",
+        "macHex": "8954327a43e394978210e0402b11ebb13c77f0eda9fe37223fd16952d82eba0b"
+      }
+    },
+    {
+      "name": "kf04-apikey-4096",
+      "prefixHex": "0000110c",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"}}",
+      "expect": {
+        "method": "Acquire",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000000000000000101000000000000000000000003e810006b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+        "macHex": "435fc187dc3293577fce9d91652b281ce50167e365bc5a0e3dc5712a84319ed6"
+      }
+    },
+    {
+      "name": "kf04-apikey-4096-decoded-from-escapes",
+      "prefixHex": "00002494",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006b\\u006bkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"}}",
+      "expect": {
+        "method": "Acquire",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000000000000000101000000000000000000000003e810006b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+        "macHex": "435fc187dc3293577fce9d91652b281ce50167e365bc5a0e3dc5712a84319ed6"
+      }
+    },
+    {
+      "name": "kf04-ifrev-u64-max",
+      "prefixHex": "00000117",
+      "body": "{\"id\":\"1\",\"method\":\"Release\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"4\",\"ifRev\":\"18446744073709551615\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\"}}",
+      "expect": {
+        "method": "Release",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000000000000000404ffffffffffffffff404142434445464748494a4b4c4d4e4f",
+        "macHex": "3155d7f7a86766fc14ddf21d88c31fd8b62f0b7e5f5039de0715b76f20b22437"
+      }
+    },
+    {
+      "name": "kf04-escaped-param-names",
+      "prefixHex": "00000128",
+      "body": "{\"id\":\"1\",\"method\":\"Rotate\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"\\u0073eq\":\"2\",\"if\\u0052ev\":\"5\",\"\\u006ceaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\",\"apiKey\":\"kf-rotated\"}}",
+      "expect": {
+        "method": "Rotate",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000002020000000000000005404142434445464748494a4b4c4d4e4f000a6b662d726f7461746564",
+        "macHex": "a06fbca6b9dcd3737248690664244523685f09be02c06fd15289c264648797a6"
+      }
+    },
+    {
+      "name": "kf04-internal-whitespace",
+      "prefixHex": "00000117",
+      "body": "{\"id\":\"1\",\"method\":\"Renew\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\t\"seq\" : \"3\" ,\r\n\"ifRev\":\"8\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\",\"ttlMs\":60000\n}}",
+      "expect": {
+        "method": "Renew",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000003030000000000000008404142434445464748494a4b4c4d4e4f0000ea60",
+        "macHex": "b368dabb8e95ebcfb23c1504bd6754ae17e1d570880d6ce415be1f8684d984ff"
+      }
+    },
+    {
+      "name": "kf04-envelope-id-u64-max",
+      "prefixHex": "000000e2",
+      "body": "{\"id\":\"18446744073709551615\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "method": "BindTarget"
+      }
+    },
+    {
+      "name": "kf04-prefix-ffffffff",
+      "prefixHex": "ffffffff",
+      "bodyHex": "",
+      "expect": {
+        "error": "LIMIT_EXCEEDED"
+      }
+    },
+    {
+      "name": "kf04-deep-nesting-within-frame",
+      "prefixHex": "00003783",
+      "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"p\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-profile-65-chars",
+      "prefixHex": "00000108",
+      "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-profile-empty",
+      "prefixHex": "000000c7",
+      "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-profile-illegal-char",
+      "prefixHex": "000000cd",
+      "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main/A\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-apikey-4097",
+      "prefixHex": "0000110d",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-apikey-escaped-nul",
+      "prefixHex": "00000115",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"kf\\u0000x\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-apikey-escaped-del",
+      "prefixHex": "00000115",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"kf\\u007fx\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-apikey-escaped-space",
+      "prefixHex": "00000115",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"kf\\u0020x\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-apikey-surrogate-pair",
+      "prefixHex": "0000011a",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"kf\\ud83d\\ude00\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-id16-21-chars",
+      "prefixHex": "000000ce",
+      "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uL\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-id16-23-chars",
+      "prefixHex": "000000d0",
+      "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLwA\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-id16-std-base64-plus",
+      "prefixHex": "000000cf",
+      "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0+Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-id16-with-padding",
+      "prefixHex": "000000d1",
+      "body": "{\"id\":\"1\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw==\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-envelope-id-overflow",
+      "prefixHex": "000000e2",
+      "body": "{\"id\":\"18446744073709551616\",\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-envelope-id-json-number",
+      "prefixHex": "000000cd",
+      "body": "{\"id\":1,\"method\":\"BindTarget\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-ifrev-overflow",
+      "prefixHex": "00000117",
+      "body": "{\"id\":\"1\",\"method\":\"Release\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"4\",\"ifRev\":\"18446744073709551616\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-ifrev-leading-zero",
+      "prefixHex": "00000105",
+      "body": "{\"id\":\"1\",\"method\":\"Release\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"4\",\"ifRev\":\"09\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-ifrev-json-number",
+      "prefixHex": "00000102",
+      "body": "{\"id\":\"1\",\"method\":\"Release\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"4\",\"ifRev\":9,\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-ttl-negative",
+      "prefixHex": "0000010d",
+      "body": "{\"id\":\"1\",\"method\":\"Renew\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"3\",\"ifRev\":\"8\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\",\"ttlMs\":-1}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-ttl-string",
+      "prefixHex": "00000112",
+      "body": "{\"id\":\"1\",\"method\":\"Renew\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"3\",\"ifRev\":\"8\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\",\"ttlMs\":\"60000\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-mode-wrong-case",
+      "prefixHex": "00000113",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"Unleased\",\"ttlMs\":1000,\"apiKey\":\"kf-test\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-method-wrong-case",
+      "prefixHex": "00000113",
+      "body": "{\"id\":\"1\",\"method\":\"acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"mode\":\"unleased\",\"ttlMs\":1000,\"apiKey\":\"kf-test\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-method-json-number",
+      "prefixHex": "000000c4",
+      "body": "{\"id\":\"1\",\"method\":1,\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-rotate-missing-lease",
+      "prefixHex": "000000f6",
+      "body": "{\"id\":\"1\",\"method\":\"Rotate\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"2\",\"ifRev\":\"5\",\"apiKey\":\"kf-rotated\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-renew-missing-ttl",
+      "prefixHex": "00000102",
+      "body": "{\"id\":\"1\",\"method\":\"Renew\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"3\",\"ifRev\":\"8\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-acquire-missing-mode",
+      "prefixHex": "00000101",
+      "body": "{\"id\":\"1\",\"method\":\"Acquire\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\",\"ttlMs\":1000,\"apiKey\":\"kf-test\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-release-extra-apikey",
+      "prefixHex": "00000117",
+      "body": "{\"id\":\"1\",\"method\":\"Release\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"4\",\"ifRev\":\"9\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\",\"apiKey\":\"kf-test\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-rotate-extra-ttl",
+      "prefixHex": "00000126",
+      "body": "{\"id\":\"1\",\"method\":\"Rotate\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"2\",\"ifRev\":\"5\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\",\"apiKey\":\"kf-rotated\",\"ttlMs\":1000}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-getoperation-extra-ifrev",
+      "prefixHex": "000000e6",
+      "body": "{\"id\":\"1\",\"method\":\"GetOperation\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"1\",\"ifRev\":\"0\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-getoperation-missing-seq",
+      "prefixHex": "000000d1",
+      "body": "{\"id\":\"1\",\"method\":\"GetOperation\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04-params-duplicate-escaped",
+      "prefixHex": "00000113",
+      "body": "{\"id\":\"1\",\"method\":\"Release\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"4\",\"\\u0073eq\":\"4\",\"ifRev\":\"9\",\"leaseId\":\"QEFCQ0RFRkdISUpLTE1OTw\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-create-label-64-utf8-mixed",
+      "prefixHex": "00000132",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"中中中中中中中中中中中中中中中中中中中中中a\"}}",
+      "expect": {
+        "method": "CreateSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00000000000000050500000000000000030040e4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ad61",
+        "macHex": "9dee359d6d630db1fbc819aa2dfd4aeec692b2d2490c1b7b1533150de8a67067"
+      }
+    },
+    {
+      "name": "kf04s-create-label-escaped-solidus",
+      "prefixHex": "000000f6",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"a\\/b\"}}",
+      "expect": {
+        "method": "CreateSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00000000000000050500000000000000030003612f62",
+        "macHex": "199195433bea10b0eea50e119adadb289de5aaf4507c0553fb5aeae0dd83393d"
+      }
+    },
+    {
+      "name": "kf04s-create-label-emoji-surrogate-pair",
+      "prefixHex": "000000ff",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"\\ud83c\\udf31x\"}}",
+      "expect": {
+        "method": "CreateSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00000000000000050500000000000000030005f09f8cb178",
+        "macHex": "8ac7a6d9e08a53ac7c126caa756d077e63b7ae5ef629e36775b9452407b4e192"
+      }
+    },
+    {
+      "name": "kf04s-create-label-65-utf8",
+      "prefixHex": "00000133",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"中中中中中中中中中中中中中中中中中中中中中ab\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-create-label-c1-nel",
+      "prefixHex": "000000fa",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"a\\u0085b\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-create-label-del",
+      "prefixHex": "000000fa",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"a\\u007fb\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-create-label-alm",
+      "prefixHex": "000000fa",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"a\\u061cb\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-create-label-lri",
+      "prefixHex": "000000fa",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"a\\u2066b\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-copy-ifrev-u64max-and-setting-rev-max",
+      "prefixHex": "00000152",
+      "body": "{\"id\":\"9\",\"method\":\"CopySetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"6\",\"ifRev\":\"18446744073709551615\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"18446744073709551614\",\"label\":\"copy\"}}",
+      "expect": {
+        "method": "CopySetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000000000000000606ffffffffffffffffa0a1a2a3a4a5a6a7a8a9aaabacadaeaffffffffffffffffe0004636f7079",
+        "macHex": "94081351b2750b63557248a0cb06a19fcd9181eaec87c871bfe957977c88d6d5"
+      }
+    },
+    {
+      "name": "kf04s-copy-setting-rev-u64max",
+      "prefixHex": "00000152",
+      "body": "{\"id\":\"9\",\"method\":\"CopySetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"6\",\"ifRev\":\"18446744073709551615\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"18446744073709551615\",\"label\":\"copy\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-add-model-kind-last-escaped-ops",
+      "prefixHex": "0000019f",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"operations\":[\"anthropic.messages\",\"openai.\\u0072esponses\"],\"label\":\"M\",\"providerModelId\":\"m-1\",\"kind\":\"addModel\"}}}",
+      "expect": {
+        "method": "UpdateOwnSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000007070000000000000003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf00000000000000040200036d2d3100014d020103",
+        "macHex": "69c7a73e64975d4a4e8246be4ec0c3db44ffe62d165a3c9543fe28fcf40e542f"
+      }
+    },
+    {
+      "name": "kf04s-add-model-single-op",
+      "prefixHex": "00000189",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"addModel\",\"providerModelId\":\"m-1\",\"label\":\"M\",\"operations\":[\"gemini.embed_content\"]}}}",
+      "expect": {
+        "method": "UpdateOwnSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000007070000000000000003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf00000000000000040200036d2d3100014d0105",
+        "macHex": "c47d875a8d57d827077454f482e42e4d87c62d898ffd856bae59fc1fc78f5280"
+      }
+    },
+    {
+      "name": "kf04s-add-model-id-256-utf8-escaped",
+      "prefixHex": "00000381",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"addModel\",\"providerModelId\":\"\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2d\\u4e2da\",\"label\":\"M\",\"operations\":[\"openai.responses\"]}}}",
+      "expect": {
+        "method": "UpdateOwnSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000007070000000000000003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0000000000000004020100e4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ade4b8ad6100014d0101",
+        "macHex": "3731d70641bb6b198d93fb486f4bb5fce8991c73632f81264705ce702c99172e"
+      }
+    },
+    {
+      "name": "kf04s-add-model-id-257-utf8",
+      "prefixHex": "00000283",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"addModel\",\"providerModelId\":\"中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中ab\",\"label\":\"M\",\"operations\":[\"openai.responses\"]}}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-rename-model",
+      "prefixHex": "00000176",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"renameModel\",\"label\":\"N\",\"modelEntryId\":\"sLGys7S1tre4ubq7vL2-vw\"}}}",
+      "expect": {
+        "method": "UpdateOwnSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000007070000000000000003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf000000000000000403b0b1b2b3b4b5b6b7b8b9babbbcbdbebf00014e",
+        "macHex": "b2f5869fb3a9b4fb4f5f69942d55e00c3f5e2d522f711e7bc9722849ab29c37b"
+      }
+    },
+    {
+      "name": "kf04s-kind-wrong-case",
+      "prefixHex": "00000149",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"Rename\",\"label\":\"x\"}}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-enabled-string",
+      "prefixHex": "0000017f",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"setModelEnabled\",\"modelEntryId\":\"sLGys7S1tre4ubq7vL2-vw\",\"enabled\":\"true\"}}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-operations-null",
+      "prefixHex": "00000173",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"addModel\",\"providerModelId\":\"m\",\"label\":\"M\",\"operations\":null}}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-operations-six-with-dup",
+      "prefixHex": "000001fb",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"addModel\",\"providerModelId\":\"m\",\"label\":\"M\",\"operations\":[\"openai.responses\",\"openai.chat_completions\",\"anthropic.messages\",\"gemini.generate_content\",\"gemini.embed_content\",\"openai.\\u0072esponses\"]}}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-remove-model-extra-label",
+      "prefixHex": "00000176",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"ifSettingRev\":\"4\",\"change\":{\"kind\":\"removeModel\",\"modelEntryId\":\"sLGys7S1tre4ubq7vL2-vw\",\"label\":\"x\"}}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-update-missing-if-setting-rev",
+      "prefixHex": "00000157",
+      "body": "{\"id\":\"9\",\"method\":\"UpdateOwnSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"7\",\"ifRev\":\"3\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"change\":{\"kind\":\"removeModel\",\"modelEntryId\":\"sLGys7S1tre4ubq7vL2-vw\"}}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-create-extra-setting-id",
+      "prefixHex": "00000118",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"x\",\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-list-models-null-cursor-limit-1",
+      "prefixHex": "00000112",
+      "body": "{\"id\":\"9\",\"method\":\"ListSettingModels\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"cursor\":null,\"limit\":1}}",
+      "expect": {
+        "method": "ListSettingModels"
+      }
+    },
+    {
+      "name": "kf04s-list-escaped-space-cursor",
+      "prefixHex": "000000ee",
+      "body": "{\"id\":\"9\",\"method\":\"ListSettings\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"cursor\":\"a\\u0020b\",\"limit\":4}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-list-negative-limit",
+      "prefixHex": "000000e9",
+      "body": "{\"id\":\"9\",\"method\":\"ListSettings\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"cursor\":null,\"limit\":-1}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-preview-extra-cursor",
+      "prefixHex": "00000104",
+      "body": "{\"id\":\"9\",\"method\":\"PreviewConfig\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"settingId\":\"oKGio6SlpqeoqaqrrK2urw\",\"cursor\":null}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-getkey-escaped-read-id-and-order",
+      "prefixHex": "0000010d",
+      "body": "{\"id\":\"9\",\"method\":\"GetKey\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"expectedCredentialRev\":\"1\",\"readId\":\"\\u0077MHCw8TFxsfIycrLzM3Ozw\"}}",
+      "expect": {
+        "method": "GetKey"
+      }
+    },
+    {
+      "name": "kf04s-getkey-empty-params",
+      "prefixHex": "000000cb",
+      "body": "{\"id\":\"9\",\"method\":\"GetKey\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
+    },
+    {
+      "name": "kf04s-getkey-std-base64-read-id",
+      "prefixHex": "00000109",
+      "body": "{\"id\":\"9\",\"method\":\"GetKey\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"readId\":\"wMHCw8TFxsfIycrLzM3Ozw+\",\"expectedCredentialRev\":\"1\"}}",
+      "expect": {
+        "error": "BAD_REQUEST"
+      }
     }
   ]
 }

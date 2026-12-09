@@ -307,6 +307,10 @@ impl SecurityDescriptor {
         Ok(Self(Local(sd)))
     }
 
+    pub fn dacl_sddl(&self) -> WinResult<String> {
+        sd_to_dacl_sddl(self.0.0)
+    }
+
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
