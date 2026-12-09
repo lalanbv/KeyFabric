@@ -202,7 +202,12 @@ impl Scenario {
 pub fn settle(outcome: Admission, expected: Admission, out: &mut [u8]) {
     assert_eq!(outcome, expected, "stand-in scenario drifted");
     if let Admission::Admitted(len) = outcome {
+        // Keep the successful copy observable before the caller buffer is
+        // wiped. This matters when the example and this crate are built with
+        // LTO, which can otherwise see through the copy-then-clear sequence.
+        std::hint::black_box(&out[..len]);
         out[..len].fill(0);
+        // Keep the wipe observable as well as the copied bytes above.
         std::hint::black_box(&*out);
     }
 }

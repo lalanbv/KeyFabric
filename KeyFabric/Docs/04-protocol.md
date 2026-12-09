@@ -16,6 +16,8 @@
 
 `<instance-hex>` 为 `instanceId` 解码后的 **32 个**小写十六进制字符，用于 Unix 的 `sock/<instance-hex>.sock` 和 Windows 的 `\\.\pipe\keyfabric-<instance-hex>`。登记名须与内容一致。Scout 只根据当前安全运行目录和该 ID 派生端点。公开清单字段禁止包含密钥、slot、URL、PID、路径或配对身份。
 
+Linux 路径型 Unix socket 必须在绑定前按文件系统路径的原始字节数检查 `sun_path`，包含结尾 NUL 后不得超过该目标 ABI 的 `sun_path` 容量。运行目录过长时，宿主拒绝启动控制运行期；不得截断、改写实例名、改用 abstract socket 或降级到通用临时目录。此检查使用最终派生路径，而非对 `$XDG_RUNTIME_DIR` 字符数作估算。
+
 ### 配对引导
 
 1. Scout 根据用户选择的候选，或可信宿主确认的 `versions, instanceId, epoch` 定向定位材料，生成短期提议与独立客户端 TLS 身份。公开提议含 `version`（`0`）、`offerId`、`instanceId`、`epoch`、`clientCaDer`、`clientLeafSha256`。具体 profile 和 slot 由用户在可信宿主界面选定，不允许远端自动枚举。

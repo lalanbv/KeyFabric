@@ -95,8 +95,12 @@ struct Permit<'a> {
 }
 
 impl Permit<'_> {
-    fn commit(&self, committed: &AtomicUsize) {
+    fn assert_unsealed(&self) {
         assert_eq!(self.gate.state.load(Acquire) & SEALED, 0);
+    }
+
+    fn commit(&self, committed: &AtomicUsize) {
+        self.assert_unsealed();
         committed.fetch_add(1, Relaxed);
     }
 
@@ -107,6 +111,23 @@ impl Permit<'_> {
             self.gate.changed.notify();
         }
     }
+}
+
+fn try_controlled_decision(
+    host_permit: Permit<'_>,
+    control: &mut Registration<'_>,
+    committed: &AtomicUsize,
+) -> bool {
+    let Some(control_permit) = control.permit() else {
+        host_permit.release();
+        return false;
+    };
+
+    host_permit.assert_unsealed();
+    control_permit.commit(committed);
+    control_permit.release();
+    host_permit.release();
+    true
 }
 
 #[test]
@@ -184,5 +205,76 @@ fn last_permit_wakes_seal_and_last_task_wakes_drain() {
         gate.drain();
         let observed_cleanups = cleaned.load(Relaxed);
         assert_eq!(observed_cleanups, 1 + usize::from(worker.join().unwrap()));
+    });
+}
+
+#[test]
+fn control_stop_races_second_permit_after_host_permit() {
+    loom::model(|| {
+        let host = Gate::new();
+        let control = Arc::new(Gate::new());
+        let committed = Arc::new(AtomicUsize::new(0));
+        let mut host_job = host.register().unwrap();
+        let mut control_job = control.register().unwrap();
+        let host_permit = host_job.permit().unwrap();
+
+        let stopper = {
+            let control = control.clone();
+            let committed = committed.clone();
+            thread::spawn(move || {
+                control.request_stop();
+                control.seal();
+                committed.load(Relaxed)
+            })
+        };
+
+        let admitted = try_controlled_decision(host_permit, &mut control_job, &committed);
+        assert_eq!(stopper.join().unwrap(), usize::from(admitted));
+        assert!(!control.is_drained());
+        control_job.finish();
+        assert!(control.is_drained());
+
+        host.request_stop();
+        assert!(host.try_seal(), "the decision returns its host permit");
+        assert!(!host.is_drained());
+        host_job.finish();
+        assert!(host.is_drained());
+    });
+}
+
+#[test]
+fn control_refusal_returns_host_permit_and_leaves_local_decisions_available() {
+    loom::model(|| {
+        let host = Gate::new();
+        let control = Gate::new();
+        let committed = AtomicUsize::new(0);
+        let mut host_job = host.register().unwrap();
+        let mut control_job = control.register().unwrap();
+        let host_permit = host_job.permit().unwrap();
+
+        control.request_stop();
+        assert!(!try_controlled_decision(
+            host_permit,
+            &mut control_job,
+            &committed
+        ));
+        assert_eq!(committed.load(Relaxed), 0, "no partial decision");
+        assert!(control.try_seal());
+        assert!(!control.is_drained());
+
+        let mut local_job = host.register().unwrap();
+        let local_permit = local_job.permit().unwrap();
+        local_permit.commit(&committed);
+        local_permit.release();
+        local_job.finish();
+        assert_eq!(committed.load(Relaxed), 1);
+
+        host.request_stop();
+        assert!(host.try_seal(), "control refusal returns the host permit");
+        assert!(!host.is_drained());
+        control_job.finish();
+        host_job.finish();
+        assert!(control.is_drained());
+        assert!(host.is_drained());
     });
 }
