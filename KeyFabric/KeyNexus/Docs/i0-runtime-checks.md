@@ -15,6 +15,12 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pair
 
 确定性夹具用合成身份、文件发布事件和可控时间检查监听就绪、残留登记、单次确认、容量拒绝、原批准重取、已用材料、代际与连接占位。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
 
+```text
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test pairing_boundaries
+```
+
+`pairing_boundaries` 是 B 侧的独立对照：只按 [27 §1 的决定点](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#登记配对和绑定的决定点)、[04 §1 与 §7](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#7-初始上限与握手验收) 和 [配对候选](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md#关联与操作顺序) 的文字推导，不参考上面的夹具，每个用例注明出处。覆盖 60 秒确认窗口的边界、每 slot 一份待确认、批准的整体提交与失败无残留、已用记录在撤权和到期后仍有效及其 2048 上限、原材料重取、`pair` 开关、两个连接池、首帧须为 `BindTarget`、绑定拒绝后关闭、每 grant 一条已绑定连接、断线后期限不变，以及新 epoch 拒绝旧 grant。文字未写明错误码的情形只断言结果，例如未绑定且连接关闭；与上面夹具判定不同的两处在用例注释中标出，由 A 判定。
+
 ## RT-01 · 可控时间
 
 ```text
@@ -25,7 +31,7 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_cloc
 
 ## RT-02 · HTTPS 准入与交接
 
-客户端在回环地址上建立连接，按测试信任链和 TLS 主机名验证接收方，再在同一连接交接单次合成请求。人工屏障固定撤权与交接的先后顺序。接收方记录实际收到的请求，输出仅包含用例结果。
+客户端在回环地址上建立连接，按测试信任链和 TLS 主机名验证接收方，再在同一连接交接单次合成请求。人工屏障固定撤权与交接的先后顺序。接收方记录实际收到的请求。每个用例输出一行结果和接收端观测：TLS 结果、请求数、字节数、是否带认证头、是否回应答，不输出请求内容。
 
 | 场景 | 客户端判定 | 接收端观测 |
 |---|---|---|
@@ -50,6 +56,22 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pair
 ```
 
 `control_pairing` 是配对工作项的宿主夹具，此处一并作为控制门控、旧 grant 退场和新控制代际显式授权的前置回归。
+
+### 接收端观测
+
+下表是假上游实际记到的内容。断言只检查请求数和请求字节；TLS 版本和握手失败时的异常类型随平台的 TLS 实现变化，只作记录。
+
+| 用例 | 准入与交接 | 接收端 · Windows x64（Schannel） | 接收端 · Linux x64（OpenSSL） |
+|---|---|---|---|
+| 准入前撤权 | 未准入，`Rejected` | TLS 1.3 完成；0 个请求，0 字节 | 同左 |
+| 交接前撤权 | 已准入，`CancelledBeforeTransport` | TLS 1.3 完成；0 个请求，0 字节 | 同左 |
+| 交接后撤权 | 已准入，`HandedToTransport` | TLS 1.3 完成；1 个请求，120 字节，带认证头，回 204 | 同左 |
+| 主机名不匹配 | 客户端拒绝握手 | 握手失败（`IOException`）；0 字节 | 握手失败（`AuthenticationException`）；0 字节 |
+| 根证书不受信任 | 客户端拒绝握手 | 握手失败（`IOException`）；0 字节 | 握手失败（`AuthenticationException`）；0 字节 |
+
+三种撤权顺序下，撤权后的新尝试都取不到旧值。交接后撤权时请求已交给 TLS，假上游仍会收到并处理，这与 [27 §3](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#3-准入不是送达) 的「已交给传输」一致：撤权不能撤回已交接的副本，也不能把结果报成未发送。客户端拒绝握手时，接收端不会收到任何 HTTP 字节。两个平台的差别只在接收端的失败形式：Linux 上报告为 `AuthenticationException`，Windows 上报告为 `IOException`。夹具未记录异常的具体原因，接收方不应依赖某一种失败形式判断客户端拒绝的原因。
+
+记录取自 2026-12-09（北京时间），.NET SDK 10.0.404：Windows 一列为本机 Windows 11 x64，并与 CI `windows-latest` 一致；Linux 一列为 [PR #14 的 `ubuntu-latest` 运行](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360)。
 
 ## RT-03 至 RT-05 · 代际、容量与排空
 
