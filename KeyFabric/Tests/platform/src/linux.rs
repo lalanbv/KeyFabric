@@ -123,7 +123,8 @@ pub fn peer_cred(socket: &impl AsRawFd) -> io::Result<PeerCred> {
     })
 }
 
-/// 以 `O_DIRECTORY | O_NOFOLLOW` 打开目录：最后一个路径分量是符号链接时失败（ELOOP）。
+/// 以 `O_DIRECTORY | O_NOFOLLOW` 打开目录：最后一个路径分量是符号链接时失败
+/// （同时带 `O_DIRECTORY` 时 Linux 返回 ENOTDIR，单独 `O_NOFOLLOW` 为 ELOOP）。
 /// 中间分量仍会跟随，逐级校验须对每一级用 openat。
 pub fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
     let c = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
