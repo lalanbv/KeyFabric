@@ -45,3 +45,29 @@ java -XX:+UseParallelGC -cp <JAR> tlc2.TLC -workers 2 -metadir <状态目录> -c
 | 停止与回收 | 屏障分别卡在登记、短许可、决定、许可归还和任务清理。控制期停止时另测无关本地操作。 [RT-01 至 RT-05](../../Docs/27-runtime-lifecycle-contract.md#5-首批可复现反例) · [宿主夹具](../../KeyNexus/Docs/i0-runtime-checks.md) |
 
 生产 Rust 实现仍须通过 Loom、属性测试和受控屏障对照模型。实际平台时钟、连接握手、秘密缓冲和性能由各自的实测验收覆盖。
+
+## KF-08 验收夹具
+
+冻结候选增加两组可独立复跑的 Rust 夹具，对应 KF-08 的 F01、F03 和 G1、G16、G17。 [工作项与验收追踪](../../Docs/28-requirements-delivery-breakdown.md#4-冻结与可分派切片)
+
+从仓库根目录运行，需 Rust 1.85 或更新版本。Loom 夹具使用锁定的 `loom 0.7.2`。
+
+```powershell
+$local = 'KeyFabric/Tests/model/local-slot/Cargo.toml'
+$loom = 'KeyFabric/Tests/model/loom/Cargo.toml'
+foreach ($manifest in $local, $loom) {
+    cargo fmt --manifest-path $manifest --check
+    cargo clippy --manifest-path $manifest --locked --all-targets -- -D warnings
+    cargo test --manifest-path $manifest --locked
+    cargo +1.85.0 test --manifest-path $manifest --locked
+}
+```
+
+| 夹具 | 验收判据 |
+|---|---|
+| 本地状态（9 项） | 空槽清除和急停也推进 `rev`，使之前准备的设值失败。设值先提交时，清除或急停撤下值并使旧准入失效。旧 `ClearLocal` 版本拒绝，另一槽仍可独立准入。版本耗尽后关闭槽，固定缓冲拒绝超长输入。相同字节重设推进 `credentialRev`，旧版本查看及短输出失败时清空输出，只有完整认证复制更新准入观测。 [宿主本地动作](../../Docs/04-protocol.md#宿主本地动作) · [G17 场景](../../Docs/07-validation.md#新增失效与过载向量) |
+| Loom 关停（2 项） | 停止请求与新登记、短许可取得排序。已有许可可完成决定，许可归还前不能封闭。封闭先于完全排空，最后的许可和任务分别唤醒等待者，排空报告能看到已完成的清理。 [运行时所有权](../../Docs/27-runtime-lifecycle-contract.md#1-提交域与工作所有权) · [关停可观察点](../../Docs/24-implementation-contract-audit.md#关停可观察点) |
+
+2026-12-09（北京时间），Windows x64 build 19045，Rust 1.100.1 和 1.85.0 分别通过两组共 11 项检查。稳定工具链的格式和 Clippy 检查通过。临时副本中，跳过空槽清除的版本推进或允许旧许可未归还就封闭，均触发预期断言。
+
+本地状态夹具使用合成值和确定的 slot 锁内事件，假定外围政策、登记、选择和连接已核对。Loom 遍历单运行期、两个工作登记及一个等待者的并发交错。实际 KeyNexus 开发时需把同一判据应用于宿主入口，另测双运行期、多等待者、清理与固定容量，以及已初始化 release 路径的成功和失败分配。 [Rust 线性化点](../../Docs/12-rust-sdk.md#线性化点) · [逐池预算](../../Docs/Contracts/0/runtime-budgets.md) · [性能预算](../../Docs/07-validation.md#性能预算待实测)

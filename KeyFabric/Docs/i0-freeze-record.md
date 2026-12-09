@@ -5,7 +5,7 @@
 ## 源版本与公共制品
 
 - 本次复跑的源码为 `3eb4db9cd2fc7689ae0a4c5f92fd9f31f5860de2`。它以 `origin/main` 的 `61fe531bcd223ea5080323386edcf07657fe4d52` 为基础，纳入 A 线 KF-03 的 `ecee44d02dfb8d94b23e7339d7428b6edc94d0da`。合入主分支后的验收需记录实际合入 SHA 和复跑结果。
-- ALPN 为 `keyfabric/0`。未知写入恢复候选为 `write-recovery-2`，由 [状态机](Contracts/0/write-recovery.md) 和同 SHA 的 [Rust 恢复夹具](../Tests/contract/tests/recovery.rs) 固定。下表是 [机器可读候选目录](../Contracts/keyfabric/0) 中原始 LF 文件的 SHA-256。若 SDK 构建要消费共享输入，须按协作规则从冻结源码生成版本化制品，再由两侧锁定并核对摘要。当前三个 Rust 清单用于公共契约、宿主和平台验证。
+- ALPN 为 `keyfabric/0`。未知写入恢复候选为 `write-recovery-2`，由 [状态机](Contracts/0/write-recovery.md) 和同 SHA 的 [Rust 恢复夹具](../Tests/contract/tests/recovery.rs) 固定。下表是 [机器可读候选目录](../Contracts/keyfabric/0) 中原始 LF 文件的 SHA-256。若 SDK 构建要消费共享输入，须按协作规则从冻结源码生成版本化制品，再由两侧锁定并核对摘要。该源码的三个 Rust 清单用于公共契约、宿主和平台验证。
 
 | 候选版本 | 文件 | SHA-256 |
 |---|---|---|
@@ -89,6 +89,8 @@ python -B KeyFabric/Tools/check_doc_links.py .
 
 - 三个 Rust 清单的格式和 Clippy 均通过。契约 36 项、宿主 35 项、C# 回环 HTTPS 5 项通过。Rust/Python/C# 各通过 129 条请求，Rust/Python 各通过 277 条应答和 101 条配对。Rust 1.85.0 的契约和宿主测试同样通过，平台探针构建通过。六份候选摘要一致。 另用 `git archive` 从该 SHA 单独导出 `KeyFabric/KeyNexus` 子树，按宿主文档从导出根目录运行 Rust 测试和 C# 回环 HTTPS，同样通过 35 项与 5 项。
 - 候选源码的文档链接 627/627 通过。Windows 探针的目录判定如上。候选未有 Linux 运行记录、本次实机挂起、不同交互会话或远程客户端结果。生产 SDK、双进程控制连接、生产线程及热路径性能尚无实测结果。
+
+在 `f396f3a` 基线上追加的 [KF-08 验收夹具](../Tests/model/README.md#kf-08-验收夹具) 已在 Windows x64 通过 9 项本地状态检查和 2 项 Loom 关停检查。该证据覆盖合成槽位行为和单运行期交错，生产线程、分配、实机平台及独立复跑仍需按原门禁取证。
 
 ## 冻结决定与下一阶段
 
