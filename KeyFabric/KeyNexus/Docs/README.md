@@ -9,6 +9,6 @@ KeyNexus 负责宿主侧本地配置、授权受理和逐请求准入。Rust SDK
 | [Base URL、协议测试与模型目录](16-provider-catalog.md) | 认证绑定、可信连接、操作证据及模型分页。 |
 | [原生路由兼容](11-routing.md) | 路由投影、绑定叶子和实际发送边界。 |
 | [对话固定与热路由](21-conversation-continuity.md) | 模型固定、回合变更及上下文迁移。 |
-| [I0 运行时验收](i0-runtime-checks.md) | 时钟、HTTPS 交接、代际、容量和排空的复跑命令。 |
+| [I0 运行时验收](i0-runtime-checks.md) | 时钟、HTTPS 交接、代际、容量和排空的复跑命令，以及性能基线方法。 |
 
 接入两侧的通用设计和互操作要求见 [KeyFabric 文档](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/README.md)。
