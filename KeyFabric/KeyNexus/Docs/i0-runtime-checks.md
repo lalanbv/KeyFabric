@@ -35,6 +35,20 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_cloc
 
 三种顺序中的撤权都须阻断后续尝试取得旧值。主机名不匹配和证书链不受信任时，握手须失败，接收方得到零条 HTTP 请求。
 
+## KF-03 · 发送准入与重开
+
+```text
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test send_admission --test runtime_reopen
+```
+
+`send_admission` 用合成拨号记录检查实际对端、认证绑定、凭证版本和控制代际是否属于同一尝试。它交错撤权、最终取时、连接变化和认证缓冲交接。`runtime_reopen` 检查只重开控制期时保留本地 slot、基线、选择和 `rev`，并验证旧外部状态失效。宿主重开创建新的运行代际，旧任务只能清理原登记。真实 RSS、平台挂起误差和生产传输性能留待后续实测。
+
+```text
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pairing
+```
+
+`control_pairing` 是配对工作项的宿主夹具，此处一并作为控制门控、旧 grant 退场和新控制代际显式授权的前置回归。
+
 ## RT-03 至 RT-05 · 代际、容量与排空
 
 ```text

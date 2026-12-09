@@ -78,3 +78,12 @@ cargo test --manifest-path KeyFabric/Tests/contract/Cargo.toml --locked
 第一轮检查点以同一候选的请求、应答对照结果和合成恢复测试作为证据。完整 wire、平台证据和独立评审仍属于 I0 冻结门禁。 [M0 冻结产物](24-implementation-contract-audit.md#m0-冻结产物)
 
 RT-01 至 RT-05 在 KeyNexus 的宿主运行时验收中复跑。 [运行时切片复跑说明](../KeyNexus/Docs/i0-runtime-checks.md)
+
+## KF-03 发送、预算和重开验收
+
+```text
+cargo test --manifest-path KeyFabric/KeyNexus/Tests/runtime/Cargo.toml --locked --test send_admission --test runtime_reopen
+cargo test --manifest-path KeyFabric/KeyNexus/Tests/runtime/Cargo.toml --locked --test control_pairing
+```
+
+发送夹具覆盖实际对端与可信绑定的关联、锁内最终时间与权限复核、认证缓冲单次交接以及重拨重新准入。重开夹具覆盖控制期和宿主期的代际、排空、基线保留及迟到清理。逐池归属、计量和满额处置见 [运行预算候选](Contracts/0/runtime-budgets.md)。真实平台时钟、OS 身份、TLS/ALPN 和生产线程仍按 KF-05、KF-06、KF-12 取证。
