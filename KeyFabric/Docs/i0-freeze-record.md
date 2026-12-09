@@ -4,7 +4,7 @@
 
 ## 源版本与公共制品
 
-- 本轮 A 线语义修订基于 `763ded65d088750642802c15b252d948606be581`，并以主线 `f9dd6d38ffded8bc4f8130841cc40d8bb4c4330f` 合入为候选提交 `ca599def782aea224ecafaf9a6794cab57deb0dc`。该提交包含 B 侧独立配对边界、RT-02 接收端观测和 Linux x64 平台探针。冻结决定仍须以最终合入源 SHA 重跑适用门禁。
+- A 线配对语义修订 `763ded65d088750642802c15b252d948606be581` 与主线 `f9dd6d38ffded8bc4f8130841cc40d8bb4c4330f` 整合为基线 `ca599def782aea224ecafaf9a6794cab57deb0dc`，包含 B 侧独立配对边界、RT-02 接收端观测和 Linux x64 平台探针。A 侧固定复跑候选为 `d38b82069ea1b16c7b7a7d50ca142d97c352f531`，相对整合基线补充双等待者关停夹具和文档。冻结决定仍须以最终合入源 SHA 重跑适用门禁。
 - ALPN 为 `keyfabric/0`。未知写入恢复候选为 `write-recovery-2`，由 [状态机](Contracts/0/write-recovery.md) 和同 SHA 的 [Rust 恢复夹具](../Tests/contract/tests/recovery.rs) 固定。下表是 [机器可读候选目录](../Contracts/keyfabric/0) 中原始 LF 文件的 SHA-256。若 SDK 构建要消费共享输入，须按协作规则从冻结源码生成版本化制品，再由两侧锁定并核对摘要。该源码的三个 Rust 清单用于公共契约、宿主和平台验证。
 
 | 候选版本 | 文件 | SHA-256 |
@@ -22,7 +22,7 @@
 |---|---|---|
 | Wire schema 与方法表 | 八个凭证方法、六个设置方法、五类登记与配对材料。已明确帧界、字段与投影、精确目标、权限、受理点、拒绝优先级与扩展策略。合成分帧验证拆包、合包、截断以及读取正文之前的超限拒绝。 [协议](04-protocol.md) · [配对候选](Contracts/0/pairing.md) | 当前候选双方确认。平台身份按 KF-06 取证，实际双进程帧、TLS 和 ALPN 按 KF-12 验收。 |
 | 字节与未知结果 | 七种写操作固定规范编码和 HMAC。混合写夹具验证共享序号和结果池、原请求关联、两种到达顺序、写阻断和重配后解除条件。 `GetKey` 夹具验证单次批准与交付边界。 [请求](Contracts/0/README.md) · [应答](Contracts/0/credential-responses.md) · [恢复](Contracts/0/write-recovery.md) · [取钥](Contracts/0/get-key.md) | B 对当前候选作独立对照，真实断线和迟到回复在 I2 核对。 |
-| 生命周期与资源 | RT-01 至 RT-05 及新增发送、重开夹具覆盖最终取时、短许可、迟到清理、两类代际、池满时本地急停、停止请求/封闭/排空。KF-08 合成 Loom 夹具扩至单门控与双运行期门控共 4 项。 [运行时矩阵](27-runtime-lifecycle-contract.md#1-提交域与工作所有权) · [逐池预算](Contracts/0/runtime-budgets.md) | B 复跑交错并核对候选预留、满额行为和相应资源证据。生产线程、池水位与峰值按实际实现实测。 |
+| 生命周期与资源 | RT-01 至 RT-05 及新增发送、重开夹具覆盖最终取时、短许可、迟到清理、两类代际、池满时本地急停、停止请求/封闭/排空。KF-08 合成 Loom 夹具扩至单门控、双运行期门控和双等待者关停共 5 项。 [运行时矩阵](27-runtime-lifecycle-contract.md#1-提交域与工作所有权) · [逐池预算](Contracts/0/runtime-budgets.md) | B 复跑交错并核对候选预留、满额行为和相应资源证据。生产线程、池水位与峰值按实际实现实测。 |
 | 平台时间 | Windows 候选 `QueryInterruptTimePrecise`，以 100 ns 为单位。Linux 候选 `CLOCK_BOOTTIME`，将 `timespec` 以检查溢出的整数运算换算为统一经过时间。宿主在业务锁和短许可内使用同一份最后样本。区间样本以 `earliest + TTL` 建立期限，仅当 `latest < deadline` 才放行。 [时间合同](27-runtime-lifecycle-contract.md#2-到期时间与平台合同) | Windows 仅有单台 S3/S4 样本，Linux 只有不挂起的 Azure VM 记录。可信误差界、声明支持的 OS/电源状态和虚拟化类别仍待按下文取证。 |
 | 请求绑定与适配器 | 规范目的地、固定操作模板、同一次拨号和 TLS 对端、验证依据失效与重用、带 Key 交接和重新准入已有合同。路由合成场景覆盖精确别名、显式默认、组成员、意图代际与发布逆序。公开目录只作目录证据，计费探测需明确确认。 [认证与探测模板](../KeyNexus/Docs/16-provider-catalog.md#认证绑定) · [路由合同](../KeyNexus/Docs/11-routing.md#2-rust-宿主模型与适配器) · [路由验收场景](07-validation.md#路由适配器验收向量) | 实际绑定验证、真实发送、方言、路由安装栅栏及第三方接线按相应阶段实测。 |
 | 证据与性能 | 回环测试以受信本地假 HTTPS 的实际收件和屏障为证，区分准入、认证交接及上游接收。运行时与协议说明分别定义保存、提交、已应用、准入、交接和上游结果。KF-05 已交付 release 逐操作分配计数、分轮时延统计和合成样本。 [运行时复跑](../KeyNexus/Docs/i0-runtime-checks.md) · [性能验收](07-validation.md#性能预算待实测) | 生产准入实现后量测成功、拒绝和争用，计入锁、短许可与清理，记录环境、样本数、p50/p95/p99、最大值、各池水位和额外 RSS。网络、TLS、FFI、系统存储分别测量。 |
@@ -102,16 +102,16 @@ Get-FileHash -Algorithm SHA256 -Path KeyFabric/Contracts/keyfabric/0/*.json
 python -B KeyFabric/Tools/check_doc_links.py .
 ```
 
-- 三个 Rust 清单格式和 Clippy 均通过。候选复跑为契约 stable/MSRV 各 36 项、宿主 stable/MSRV 各 75 项、B 侧独立配对边界 stable/MSRV 各 20 项、回环 HTTPS 5 项，平台 stable/MSRV 构建通过且 Windows 探针 0 项 FAIL。Rust/Python/C# 各通过 129 条请求，Rust/Python 各通过 277 条应答和 101 条配对。六份候选摘要保持一致。当前 Windows 10 本机的 .NET 回环夹具记录协商到 TLS 1.2，未把该本机结果写作 TLS 1.3 证明；PR #14 的 Windows/Linux CI 记录提供 TLS 1.3 观测。契约与宿主已从当前集成 checkout 及干净候选 checkout 运行，Linux 实机挂起仍待执行。
+- 在整合基线 `ca599de` 上，三个 Rust 清单格式和 Clippy 均通过。契约 stable/MSRV 各通过 36 项，宿主各通过 75 项，其中 B 侧独立配对边界夹具各通过 20 项。回环 HTTPS 通过 5 项，平台 stable/MSRV 构建通过且 Windows 探针 0 项 FAIL。Rust/Python/C# 各通过 129 条请求，Rust/Python 各通过 277 条应答和 101 条配对。六份候选摘要核对一致。Windows 10 本机的 .NET 回环夹具协商到 TLS 1.2，PR #14 的 Windows/Linux CI 提供 TLS 1.3 观测。契约与宿主在 A 侧工作树和干净检出中复跑。Linux 实机挂起仍待执行。
 - 当前候选文档链接 684/684 通过。Linux PR #13 只有 Azure 托管 runner 的未挂起记录；Windows 仍只有单台物理设备每种 S3/S4 各一次。不同交互会话、生产 SDK、双进程控制连接、生产线程及生产准入性能尚无实测结果。
 
-在 `f396f3a` 基线上追加的 [KF-08 验收夹具](../Tests/model/README.md#kf-08-验收夹具) 已在 Windows x64 通过 9 项本地状态检查和 4 项 Loom 检查。新增的双运行期交错验证控制停止与第二份许可竞争、控制许可拒绝时归还已取宿主许可且不作部分决定，以及控制停止期间不依赖控制许可的本地决定仍可用。两项负向对照分别遗漏宿主许可归还和在控制拒绝时错误提交，均触发预期断言。Loom 夹具仍是有限合成门控，生产线程、多等待者、分配、实机平台及独立复跑仍需按原门禁取证。
+固定复跑候选 `d38b820` 的 [KF-08 验收夹具](../Tests/model/README.md#kf-08-验收夹具) 已在 Windows x64 用 Rust stable 与 MSRV 各通过 9 项本地状态检查和 5 项 Loom 检查。双运行期用例验证控制停止与第二份许可竞争、控制许可拒绝时归还已取宿主许可且不作部分决定，以及控制停止期间独立的本地决定仍可用。新增用例在最多两次抢占的范围内验证两个关停等待者分别观察到封闭与排空。只唤醒一个等待者和在等待锁外通知的变体均由 Loom 报告死锁。生产线程、分配及实机行为按相应门禁取证。
 
 KF-05 性能方法已合入本地候选，包含逐操作分配计数和独立分轮时延统计。Release 复跑对 660,000 次合成操作逐次零分配，并检出 100 次故意分配。五轮 100,000 样本的 `StandInSlot` 单线程成功/拒绝场景最高 p99 为 200 ns，同槽八线程整次 p99 最高 20.8 μs，最小非零计时观察为 100 ns；该最小观察值只是报告下限，不是已证明的计时粒度或可信误差界。样本预热后独立重建，环境为 Windows 10 Pro 19045 x64、Core i5-13400F、16 逻辑处理器、平衡电源，系统背景负载未量化。为避免 LTO 消除合成成功拷贝，夹具在清零缓冲前对输出字节执行 `black_box`；默认 Release 与 Fat-LTO 汇编均保留 `memcpy`。以上只验证支架和该机器上的合成标定对象，不是生产准入或发布性能基线。
 
 ## 冻结决定与下一阶段
 
-**待冻结。** PR #13、#14、#15 已合入当前主线并纳入本候选。仍需 B 按候选 `ca599def782aea224ecafaf9a6794cab57deb0dc` 从干净 checkout 复跑并完成 KF-01 至 KF-06 适用记录，收集 Nexus、Scout 双侧确认和适用独立审批。当前候选仍缺 B 侧干净复跑、Linux 实机挂起和可论证的可信时钟误差界。性能支架与样本已补齐，但生产基线留待实现后取证。冻结决定须在最终合入源 SHA 上复跑适用门禁，确认版本与摘要后记录。 [合并与验收规则](25-team-collaboration.md#从开工到合并)
+**待冻结。** B 需在干净环境复跑固定候选 `d38b82069ea1b16c7b7a7d50ca142d97c352f531`，完成 KF-01 至 KF-06 的适用记录。团队需确认 Nexus 与 Scout 双侧接口，取得适用的独立审批，并按平台范围补齐 Linux 实机挂起与可信时钟误差界。冻结决定须在最终合入源 SHA 上复跑适用门禁，确认合同版本与制品摘要后记录。生产性能基线在实现阶段取证。 [合并与验收规则](25-team-collaboration.md#从开工到合并)
 
 - **I1。** KF-07 冻结后，A 从 KF-08 的独立 Nexus 本地状态核开工，再由 KF-09 以两个本地设置、合成 Key、零模型及多模型、非流式假 HTTPS 的实际收件与关停/重开验证本地闭环。
 - **KF-06 A 线评审决定。** Linux socket 必须按含终止 NUL 的原始字节长度在 `bind` 前验证 `sun_path` 容量，超限关闭控制且不截断、不换名、不回退。接受 bind 后设置 `0600`，但必须在 `accept`、发布登记和开放控制前成功回读；失败关闭 listener 并安全清理本次创建的端点。该规则已写入 [协议](04-protocol.md#1-登记发现配对) 与 [平台安全合同](05-security.md#配对与平台约束)，生产实现按 KF-12 实测。
