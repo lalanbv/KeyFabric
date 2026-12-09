@@ -27,6 +27,8 @@
 
 **同一应用的多条配置。** 一个 Scout 可在本地分组并管理同一实例的多个 `TargetSession`。可信宿主可在同一界面审核多份独立提议，按行新建配置与 slot 并批准 grant；已建条目也可分别配对。新条目的授权、审批摘要和失败回执各自绑定原 `offerId` 与目标，不能互换。此流程不新增应用级 wire 会话、全目录查询或以旧 grant 创建其他目标的权限；对外仍用单目标配对材料和帧。[建档与批准流程](17-multi-config-catalog.md#3-从新增到可用)
 
+五类材料的闭对象、关联检查与拒绝顺序见 [登记与定向配对候选](Contracts/0/pairing.md)。
+
 ## 2. 帧与数据类型
 
 - IPC 是**有序字节流**上的 TLS 1.3，ALPN 为 `keyfabric/0`。未协商到同版本则关闭。每条连接同一时刻至多一个未完成请求，响应沿用请求 `id`。写入发送后超时或断线，调用方按结果未知处理。
@@ -91,6 +93,8 @@
 
 设置写要求当前 `inspect` 与 `previewConfig` 开关和相应 grant 能力、`edit_own_settings`、`writeConfig` 及相应对象授权；复制另需源对象 `copy`。`ifRev` 复核 slot 控制态，`ifSettingRev` 检验目标或复制源。业务成功结果为 `settingId, settingRev`，添加模型另返回 `modelEntryId`。初建 `settingRev="0"`；有效设置编辑推进 `settingRev`，不改 slot `rev` 或 `credentialRev`。复制从锁外准备的有界快照建新对象；提交复核源和目标授权、原版本与资源，不在锁内复制整目录。超出单次复制预算时拒绝且不留下半份草稿，用户可建空草稿后逐项添加。严格投影字段、操作枚举及极限向量在 M0 冻结。[所有权、复制与存储](15-visibility-getkey-sharing-hotreload.md#多-keyscout-共享与独立编辑)
 
+六个设置方法的完整闭对象、分页预算、操作枚举、写入规范字节与原结果关联见 [设置候选](Contracts/0/settings.md)。
+
 ## 4. GetKey
 
 宿主可本地调用 `get_key_into`，只在可信用户查看动作中读取当前值，不消费外部批准。外部读取须当前为公有、`getKey` 开启、grant 有 `get_key` 并且用户在宿主确认这一次交付。宿主提交 `ApproveKeyRead(grantId, expectedPolicyRev, expectedCredentialRev)` 后，经可信确认通道向该控制方交付 `readId` 和已确认的 `expectedCredentialRev`，无需先执行 `GetSlot`。每 grant 同时最多一份，有效期不超过 30 秒及当前 grant 和活动 lease（如有）的剩余有效期。批准绑定目标、证书身份、grant、`policyRev`、`credentialRev`；更换值、改变策略、撤权、关闭或超时均使旧批准失效。
@@ -100,6 +104,8 @@
 专用编解码不经通用 JSON 树、日志或回执历史。编码后的秘密响应仅由该在途操作持有，不进共享发送队列。交给 TLS 前须再次在原 slot 锁内取得所需运行期的短许可，核对绑定连接与 grant、有效访问策略和组织策略、`policyRev`、`credentialRev` 与原读取截止时间；续租不延长原批准。复核失败则清理、关闭该次连接，不恢复已消费批准。这是**发送准入**，不在锁内 I/O。越过该栅栏后只能尽力取消正在交付的响应，不能保证拦下已经交给传输的字节。
 
 Scout 按该次读取操作的已认证会话、连接、请求 `id` 和预期凭证版本校验完整响应，在本地交付点再检查查看操作仍有效、未取消、会话未关闭且未超过本地 deadline；只有通过才向调用者交付。若取消或关闭先赢得本地栅栏，迟到响应只清理、不交付。在可信 UI 中关闭或切换查看视图也使旧查看操作失效。超时、截断、取消或发送失败均不输出部分值、不重发；需查看时另行批准。客户端无法确认自己尚未观测到的服务端撤权；已越过本地交付栅栏的明文由可信调用者清理。审计记录准许返回，不证明交付或显示成功。
+
+请求的 `expectedCredentialRev` 和成功结果的 `credentialRev` 均为 `1..18446744073709551614` 的规范十进制字符串。请求与成功结果各使用封闭对象，按普通请求 `id` 和已批准的凭证版本关联。字段、拒绝顺序及复跑用例见 [受控读取候选](Contracts/0/get-key.md)。
 
 ## 5. 版本、时钟和幂等
 
@@ -158,4 +164,4 @@ Scout 按该次读取操作的已认证会话、连接、请求 `id` 和预期�
 
 完整行为验证见 [发布验收](07-validation.md)。
 
-当前七个凭证方法的闭对象、应答关联与错误层级见 [凭证应答候选](Contracts/0/credential-responses.md) 和 [槽位快照候选](Contracts/0/slot-snapshot.md)。
+当前十四个方法的闭对象、应答关联与错误层级见 [应答候选](Contracts/0/credential-responses.md)、[槽位快照候选](Contracts/0/slot-snapshot.md)、[受控读取候选](Contracts/0/get-key.md) 和 [设置候选](Contracts/0/settings.md)。

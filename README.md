@@ -32,7 +32,7 @@ slot 公有/私有可切换。私有不自动发现、不允许外部 `GetKey`�
 
 开工前先核对 [M0 冻结产物](KeyFabric/Docs/24-implementation-contract-audit.md#m0-冻结产物)、[运行时细化](KeyFabric/Docs/27-runtime-lifecycle-contract.md) 和 [需求与工作项](KeyFabric/Docs/28-requirements-delivery-breakdown.md)。这些是实施与验收合同，不是已实现能力。
 
-I0 已有七个凭证方法的请求与应答候选，包括 `GetSlot` 非秘密快照。Rust、Python 和 C# 对照请求向量，Rust 和 Python 对照应答向量。完整 I0 冻结仍待验收。 [契约候选](KeyFabric/Docs/Contracts/0/README.md) · [公共契约复跑](KeyFabric/Docs/i0-contract-checks.md) · [宿主运行时复跑](KeyFabric/KeyNexus/Docs/i0-runtime-checks.md)
+I0 已有八个凭证方法、六个设置方法及五类登记与配对材料的候选。Rust、Python 和 C# 对照请求向量，Rust 和 Python 对照应答及配对材料向量。完整 I0 冻结仍待验收。 [契约候选](KeyFabric/Docs/Contracts/0/README.md) · [公共契约复跑](KeyFabric/Docs/i0-contract-checks.md) · [宿主运行时复跑](KeyFabric/KeyNexus/Docs/i0-runtime-checks.md)
 
 所有变更先合并到 KeyFabric 的 `main`，再以 Git subtree 快进发布到两个镜像的 `main`。Git remote 和 GitHub App 的设置步骤详见 [镜像操作手册](KeyFabric/Docs/08-mirrors.md)。
 

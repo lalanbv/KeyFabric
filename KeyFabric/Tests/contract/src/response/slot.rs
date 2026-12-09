@@ -88,7 +88,7 @@ struct Lease<'frame> {
 }
 
 // Force the field to be present even when its value is null.
-fn nullable<'frame, D: Deserializer<'frame>, T: Deserialize<'frame>>(
+pub(super) fn nullable<'frame, D: Deserializer<'frame>, T: Deserialize<'frame>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     Option::<T>::deserialize(deserializer)
@@ -143,7 +143,7 @@ impl Snapshot<'_> {
     }
 }
 
-fn valid_label(label: &str, allow_plus: bool) -> bool {
+pub(super) fn valid_label(label: &str, allow_plus: bool) -> bool {
     (1..=64).contains(&label.len())
         && label.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()

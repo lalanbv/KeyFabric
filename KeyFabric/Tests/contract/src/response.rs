@@ -3,11 +3,14 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use serde_json::value::RawValue;
 
-use crate::{Id16, Positive, Rejection, Text, Version, decode_frame, parse, parse_decimal};
+use crate::{
+    Id16, Positive, Rejection, Text, Version, credential, decode_frame, parse, parse_decimal,
+};
 
+mod settings;
 mod slot;
 
-pub const REVISION: &str = "credential-responses-2";
+pub const REVISION: &str = "credential-responses-4";
 
 #[derive(Clone, Copy)]
 enum WriteMethod {
@@ -15,15 +18,32 @@ enum WriteMethod {
     Rotate,
     Renew,
     Release,
+    CreateSetting,
+    CopySetting([u8; 16]),
+    UpdateOwnSetting {
+        setting_id: [u8; 16],
+        adds_model: bool,
+    },
 }
 
 impl WriteMethod {
-    fn parse(method: &str) -> Option<Self> {
-        match method {
-            "Acquire" => Some(Self::Acquire),
-            "Rotate" => Some(Self::Rotate),
-            "Renew" => Some(Self::Renew),
-            "Release" => Some(Self::Release),
+    fn parse(method: &str, context: Option<&RawValue>) -> Option<Self> {
+        match (method, context) {
+            ("Acquire", None) => Some(Self::Acquire),
+            ("Rotate", None) => Some(Self::Rotate),
+            ("Renew", None) => Some(Self::Renew),
+            ("Release", None) => Some(Self::Release),
+            ("CreateSetting", None) => Some(Self::CreateSetting),
+            ("CopySetting", Some(context)) => {
+                Some(Self::CopySetting(settings::requested_id(context).ok()?))
+            }
+            ("UpdateOwnSetting", Some(context)) => {
+                let (setting_id, adds_model) = settings::requested_update(context).ok()?;
+                Some(Self::UpdateOwnSetting {
+                    setting_id,
+                    adds_model,
+                })
+            }
             _ => None,
         }
     }
@@ -32,6 +52,8 @@ impl WriteMethod {
 enum Request {
     BindTarget,
     GetSlot(slot::Target),
+    GetKey(NonZeroU64),
+    ReadSettings(settings::Read),
     Write {
         method: WriteMethod,
         seq: NonZeroU64,
@@ -54,21 +76,42 @@ impl Context {
         seq: Option<&str>,
         original_method: Option<&str>,
         target: Option<&RawValue>,
+        expected_credential_rev: Option<&str>,
+        settings: Option<&RawValue>,
     ) -> Option<Self> {
         let id = NonZeroU64::new(parse_decimal(id)?)?;
-        let request = match (method, seq, original_method, target) {
-            ("BindTarget", None, None, None) => Request::BindTarget,
-            ("GetSlot", None, None, Some(target)) => {
+        let request = match (
+            method,
+            seq,
+            original_method,
+            target,
+            expected_credential_rev,
+            settings,
+        ) {
+            ("BindTarget", None, None, None, None, None) => Request::BindTarget,
+            ("GetSlot", None, None, Some(target), None, None) => {
                 Request::GetSlot(slot::Target::decode(target).ok()?)
             }
-            ("GetOperation", Some(seq), Some(original_method), None) => Request::GetOperation {
-                original_method: WriteMethod::parse(original_method)?,
+            ("GetKey", None, None, None, Some(expected_revision), None) => {
+                let revision = NonZeroU64::new(parse_decimal(expected_revision)?)?;
+                if revision.get() == u64::MAX {
+                    return None;
+                }
+                Request::GetKey(revision)
+            }
+            ("GetOperation", Some(seq), Some(original_method), None, None, settings) => {
+                Request::GetOperation {
+                    original_method: WriteMethod::parse(original_method, settings)?,
+                    seq: NonZeroU64::new(parse_decimal(seq)?)?,
+                }
+            }
+            (method, Some(seq), None, None, None, settings) => Request::Write {
+                method: WriteMethod::parse(method, settings)?,
                 seq: NonZeroU64::new(parse_decimal(seq)?)?,
             },
-            (method, Some(seq), None, None) => Request::Write {
-                method: WriteMethod::parse(method)?,
-                seq: NonZeroU64::new(parse_decimal(seq)?)?,
-            },
+            (method, None, None, None, None, Some(settings)) => {
+                Request::ReadSettings(settings::Read::parse(method, settings)?)
+            }
             _ => return None,
         };
         Some(Self { id, request })
@@ -86,6 +129,7 @@ pub enum ErrorCode {
     SeqGap,
     SeqReuse,
     OutcomeExpired,
+    CursorStale,
     Conflict,
 }
 
@@ -93,6 +137,11 @@ pub enum ErrorCode {
 pub enum Accepted {
     Bound,
     Slot,
+    KeyRead,
+    SettingsPage,
+    Setting,
+    SettingModelsPage,
+    SettingComplete,
     Complete {
         rev: u64,
         lease_id: Option<[u8; 16]>,
@@ -133,6 +182,14 @@ struct Acquired {
 #[serde(deny_unknown_fields)]
 struct Revision {
     rev: Version,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct KeyRead<'frame> {
+    credential_rev: Positive,
+    #[serde(borrow)]
+    api_key: Text<'frame>,
 }
 
 pub fn evaluate(prefix: &[u8], body: &[u8], context: &Context) -> Result<Accepted, Rejection> {
@@ -195,6 +252,7 @@ fn decode_error(raw: &RawValue, request: &Request) -> Result<Accepted, Rejection
             Request::Write { .. } | Request::GetOperation { .. }
         ),
         SeqReuse | OutcomeExpired => matches!(request, Request::Write { .. }),
+        CursorStale => matches!(request, Request::ReadSettings(settings) if settings.has_cursor()),
         Conflict => false,
     };
     if allowed {
@@ -214,6 +272,15 @@ fn decode_result(raw: &RawValue, request: &Request) -> Result<Accepted, Rejectio
             slot::validate(raw, target)?;
             return Ok(Accepted::Slot);
         }
+        Request::GetKey(expected_revision) => {
+            let key_read: KeyRead<'_> = object(raw)?;
+            if key_read.credential_rev.0 != expected_revision {
+                return Err(Rejection::BadRequest);
+            }
+            credential(&key_read.api_key.0)?;
+            return Ok(Accepted::KeyRead);
+        }
+        Request::ReadSettings(ref settings) => return settings.validate(raw),
         Request::Write { method, seq } => (method, seq, false),
         Request::GetOperation {
             original_method,
@@ -273,9 +340,15 @@ fn decode_outcome(raw: &RawValue, method: WriteMethod) -> Result<Accepted, Rejec
             let Acquired { rev, lease_id } = object(result)?;
             (rev.0, Some(lease_id.0))
         }
-        _ => {
+        WriteMethod::Rotate | WriteMethod::Renew | WriteMethod::Release => {
             let Revision { rev } = object(result)?;
             (rev.0, None)
+        }
+        WriteMethod::CreateSetting
+        | WriteMethod::CopySetting(_)
+        | WriteMethod::UpdateOwnSetting { .. } => {
+            settings::validate_receipt(result, method)?;
+            return Ok(Accepted::SettingComplete);
         }
     };
     if !(1..u64::MAX).contains(&revision_number) {
