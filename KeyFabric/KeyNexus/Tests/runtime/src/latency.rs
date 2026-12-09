@@ -104,13 +104,21 @@ where
         let workers: Vec<_> = (0..threads)
             .map(|index| {
                 scope.spawn(move || {
-                    let mut state = init(index);
-                    let mut buf = Vec::with_capacity(per_thread);
+                    let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (init(index), Vec::with_capacity(per_thread))
+                    }));
                     barrier.wait();
-                    for _ in 0..warmup {
-                        std::hint::black_box(op(&mut state));
-                    }
+                    let warmed = ready.and_then(|(mut state, buf)| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            for _ in 0..warmup {
+                                std::hint::black_box(op(&mut state));
+                            }
+                            (state, buf)
+                        }))
+                    });
                     barrier.wait();
+                    let (mut state, mut buf) =
+                        warmed.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
                     sample(&mut buf, 0, per_thread, || op(&mut state))
                         .expect("buffer was reserved for the round");
                     buf
