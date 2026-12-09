@@ -20,12 +20,44 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Check mirror publishing configuration
+        id: configuration
+        shell: bash
+        env:
+          HAS_APP_ID: ${{ vars.KEYFABRIC_MIRROR_APP_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.KEYFABRIC_MIRROR_APP_PRIVATE_KEY != '' }}
+        run: |
+          missing=()
+          if [[ "$HAS_APP_ID" != 'true' ]]; then
+            missing+=('variable KEYFABRIC_MIRROR_APP_ID')
+          fi
+          if [[ "$HAS_PRIVATE_KEY" != 'true' ]]; then
+            missing+=('secret KEYFABRIC_MIRROR_APP_PRIVATE_KEY')
+          fi
+          if (( ${#missing[@]} == 0 )); then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo 'ready=false' >> "$GITHUB_OUTPUT"
+          {
+            echo '### SDK mirrors were not published'
+            printf '\nConfigure the following in KeyFabric under Settings → Secrets and variables → Actions.\n\n'
+            printf -- '- %s\n' "${missing[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
+            printf '::error::Missing mirror publishing configuration: %s\n' "${missing[*]}"
+            exit 1
+          fi
+          printf '::notice::SDK mirror publishing skipped. Missing configuration: %s\n' "${missing[*]}"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        if: steps.configuration.outputs.ready == 'true'
         with:
           ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
       - id: mirror-token
+        if: steps.configuration.outputs.ready == 'true'
         uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859
         with:
           app-id: ${{ vars.KEYFABRIC_MIRROR_APP_ID }}
@@ -34,6 +66,7 @@ jobs:
           repositories: KeyNexus,KeyScout
           permission-contents: write
       - name: Publish and verify subtree mirrors
+        if: steps.configuration.outputs.ready == 'true'
         shell: bash
         env:
           KEYFABRIC_MIRROR_TOKEN: ${{ steps.mirror-token.outputs.token }}

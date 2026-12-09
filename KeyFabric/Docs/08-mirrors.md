@@ -42,15 +42,16 @@ bash sync.sh push
 
 ## 启用 GitHub Actions
 
-1. 为镜像创建专用 GitHub App，给仓库 `Contents: Read and write`，只安装到 `lalanbv/KeyNexus`、`lalanbv/KeyScout`。按最小权限设置镜像规则：维护者不能日常直写；允许此 App 做正常快进，不放开强推和删分支。
-2. 在 KeyFabric Actions 仓库变量设置 `KEYFABRIC_MIRROR_APP_ID`，在仓库 secret 设置 `KEYFABRIC_MIRROR_APP_PRIVATE_KEY`。保护 KeyFabric `main` 和工作流变更；私钥仅保存在批准的管理系统，不放 Git 历史或日志。无配置时工作流会失败，不会自动授权或同步。
+1. 在 `lalanbv` 账号下创建专用 GitHub App。主页 URL 可填 KeyFabric 仓库地址，关闭 Webhook，选择 `Only on this account`，将仓库 `Contents` 设为 `Read and write`。安装时选 `Only select repositories`，仅选择 `KeyNexus` 和 `KeyScout`。镜像规则应允许此 App 正常快进，并继续禁止强推和删分支。 [注册 GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
+2. 在 App 设置中记录数字 `App ID`，并生成 `.pem` 私钥。在 KeyFabric 的 Actions 仓库变量中设置 `KEYFABRIC_MIRROR_APP_ID`，把完整 PEM（含首尾标记与换行）保存为仓库 secret `KEYFABRIC_MIRROR_APP_PRIVATE_KEY`。保护 KeyFabric `main` 和工作流变更，私钥备份放在批准的凭证管理系统。 [仓库变量](https://github.com/lalanbv/KeyFabric/settings/variables/actions) · [仓库密钥](https://github.com/lalanbv/KeyFabric/settings/secrets/actions)
 3. 合并 [工作流](../../.github/workflows/publish-mirrors.yml) 到 `main` 后，主分支 push、手工运行和每日 `03:17 UTC`（北京时间 `11:17`，可能延迟）触发。工作流使用安装令牌、固定 action revision、串行发布和完整历史；只在 `lalanbv/KeyFabric` 的 `main` 发布，遇主库移动需重跑。当前公共源可直接读取；如转为私有，另配只读源凭证，不扩大镜像 App 安装范围。
-4. 第一次使用手动运行验证。以 job 成功且两镜像 `check` 通过为准。订阅工作流失败通知或由维护者维护监控；不把定时执行视为 SLA。默认 App 只写仓库内容；若未来子目录内放置镜像 Actions 文件，先评审 GitHub 的额外写入权限，优先把 CI 留在 KeyFabric。
+4. 首次配置后，在 Actions 的 `Publish SDK mirrors` 页面选择 `Run workflow`，分支选 `main`。确认 `Publish and verify subtree mirrors` 步骤成功并在日志中回读两个镜像，或在仓库根目录用 `bash sync.sh check` 独立核对。订阅工作流失败通知或由维护者维护监控；不把定时执行视为 SLA。默认 App 只写仓库内容；若未来子目录内放置镜像 Actions 文件，先评审 GitHub 的额外写入权限，优先把 CI 留在 KeyFabric。
 
 ## 故障处置
 
 | 可见结果 | 处理 |
 |---|---|
+| 运行摘要显示 `SDK mirrors were not published` | 根据摘要补齐仓库变量或密钥，再从 `main` 手动运行验证。缺配置时，推送和定时运行会跳过发布，手动运行会失败并列出缺项。 |
 | 源分支移动 / checkout 与 `origin/main` 不符 | 停止本次发布，按最新主分支重跑；不能改用本地分支或较旧提交强推。 |
 | 一侧发布成功、另一侧拒绝或网络错误 | 先 `check` 确认漂移，修复权限/分支规则/可达性并重跑。成功一侧可跳过，失败一侧只做快进；不要强行回滚成功仓库。 |
 | 镜像分叉，或镜像有需保留的修复 | 冻结发布，评审镜像独有提交；将正确修复作为 PR 进入源，并由维护者另行审阅合并历史/镜像引导方案。仅复制文件通常不能恢复祖先关系；不使用自动反向 `subtree pull` 或强推。 |
