@@ -120,6 +120,17 @@ jobs:
         continue-on-error: true
         run: cargo run --manifest-path "$PLATFORM" --locked -q -- all
 
+      - name: Linux platform probe (evidence only)
+        if: runner.os == 'Linux' && hashFiles('KeyFabric/Tests/platform/src/unix.rs') != ''
+        # 托管 runner 是虚拟机且不会挂起；time mark/compare 只作无挂起对照，结果不阻断合并。
+        continue-on-error: true
+        run: |
+          cargo run --manifest-path "$PLATFORM" --locked -q -- all
+          mark="$RUNNER_TEMP/kf06-time.mark"
+          cargo run --manifest-path "$PLATFORM" --locked -q -- time mark "$mark"
+          sleep 2
+          cargo run --manifest-path "$PLATFORM" --locked -q -- time compare "$mark"
+
   msrv:
     name: msrv (Rust 1.85)
     runs-on: windows-latest
