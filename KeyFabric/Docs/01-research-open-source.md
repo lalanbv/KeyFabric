@@ -1,6 +1,6 @@
 # 01 · 开源生态与设计依据
 
-快照：2026-11-30。以下按不同仓库去重：**35 个高星开源项目（GitHub 星标 ≥ 10,000）＋ 31 个不与前组重叠的开源工程参考**。GitHub 官方仓库及其 README、文档或包许可证是证据入口；星标按千位约数表示，只用于说明关注度，不代表安全审计、市场份额、支持状态或推荐引入依赖。许可是所列仓库或具名包的观察值，二次分发前必须按锁定版本检查文件和传递依赖。
+快照：2026-11-30。以下按不同仓库去重：**35 个高星开源项目（GitHub 星标 ≥ 10,000）＋ 30 个不与前组重叠的开源工程参考**。GitHub 官方仓库及其 README、文档或包许可证是证据入口；星标按千位约数表示，只用于说明关注度，不代表安全审计、市场份额、支持状态或推荐引入依赖。许可是所列仓库或具名包的观察值，二次分发前必须按锁定版本检查文件和传递依赖。
 
 2026-12-03 设计审查保留上述历史样本，不刷新星标或把后续补充链接重复计数。复核时分别记录「上游如何配置」「实际发送在哪」「如何生效」「谁有权限用或读 Key」「何处能撤销」；产品文档缺项只记未知。转为依赖或接入候选后，须记录锁定版本、具体配置/发送入口、许可证和可复验用例，不能从分支主页推导当前发布版行为。
 
@@ -44,7 +44,7 @@
 | H34 | [PyO3](https://github.com/PyO3/pyo3) | 16 / Apache-2.0 | Rust/Python 边界可稳定复用核心；动态语言对象和 FFI 成本必须单列，不能承诺整体 0GC。 |
 | H35 | [Portkey Gateway](https://github.com/Portkey-AI/gateway) | 13 / MIT | 网关面向路由和故障转移；KeyFabric 不转发推理流量，也不把凭证撤销解释为网关自动换供应商。 |
 
-## 独立工程参考：31 个
+## 独立工程参考：30 个
 
 | ID | 官方项目 / 许可 | 用于决策的实践与局限 |
 |---|---|---|
@@ -64,7 +64,6 @@
 | O14 | [Loom](https://github.com/tokio-rs/loom) · MIT | 枚举小规模 Rust 并发交错；覆盖 revoke/rotate/admit，不把模型结果说成整个系统无竞态。 |
 | O15 | [Proptest](https://github.com/proptest-rs/proptest) · Apache-2.0 | 生成状态序列并收缩反例；将失败序列固化为回归用例。 |
 | O16 | [nix](https://github.com/nix-rust/nix) · MIT | Unix 系统调用封装可缩小 `unsafe` 边界；Linux/macOS 对端身份与路径仍需各自测试。 |
-| O17 | [GitHub App Token Action](https://github.com/actions/create-github-app-token) · MIT | 安装令牌可限制目标仓库与权限；镜像发布不使用个人长期 PAT。 |
 | O18 | [TypeChat](https://github.com/microsoft/TypeChat) · MIT | 结构验证有用但不等于授权；模型输出通过 schema 也不能代替用户批准。 |
 | O19 | [OpenTelemetry Specification](https://github.com/open-telemetry/opentelemetry-specification) · Apache-2.0 | 将 trace/metric 当独立数据出口；只白名单记录结果码和耗时，不采集控制消息体。 |
 | O20 | [serde_json](https://github.com/serde-rs/json) · Apache-2.0 / MIT | 适合冷路径协议原型；实现必须拒绝重复字段，防止含秘密的临时 `Value` 树或 `Debug` 输出。 |
@@ -80,7 +79,7 @@
 | O30 | [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) · MIT / Apache-2.0 | 针对帧解析与状态机输入做模糊测试；仅用无真实凭证的合成语料。 |
 | O31 | [Rust bindgen](https://github.com/rust-lang/rust-bindgen) · BSD-3-Clause | 外部 ABI 绑定需要版本和目标架构；导出句柄与缓冲区所有权，不跨 ABI 传递 Rust 类型。 |
 
-## 点名与相邻产品：独立列举，不计入 66 个
+## 点名与相邻产品：独立列举，不计入 65 个
 
 | 参考 | 观察与可迁移机制 | 不可推出 |
 |---|---|---|
