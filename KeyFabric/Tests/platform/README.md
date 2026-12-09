@@ -1,16 +1,16 @@
 # KF-06 · 平台证据探针
 
-KF-06 的跨组件平台用例。首批覆盖 Windows x64 的时间源、命名管道和运行目录，用合成数据核对 [到期时间与平台合同](../../Docs/27-runtime-lifecycle-contract.md#2-到期时间与平台合同)、[端点命名](../../Docs/04-protocol.md#1-登记发现配对) 和 [平台约束](../../Docs/05-security.md#配对与平台约束)。探针不是生产 transport，不处理真实凭证，不建立 TLS。Linux x64（Unix socket、`SO_PEERCRED`、目录权限、`CLOCK_BOOTTIME`）待补。
+KF-06 的跨组件平台用例。覆盖 Windows x64 的时间源、命名管道和运行目录，以及 Linux x64 的时间源、Unix socket 和运行目录，用合成数据核对 [到期时间与平台合同](../../Docs/27-runtime-lifecycle-contract.md#2-到期时间与平台合同)、[端点命名](../../Docs/04-protocol.md#1-登记发现配对) 和 [平台约束](../../Docs/05-security.md#配对与平台约束)。探针不是生产 transport，不处理真实凭证，不建立 TLS。FFI 只在 `src/win.rs` 与 `src/linux.rs` 中。
 
 ## 复跑
 
-从仓库根目录执行，需要 Rust 1.85+ 和 Windows 10/11 x64。
+从仓库根目录执行，需要 Rust 1.85+，以及 Windows 10/11 x64 或 Linux x64。
 
 ```text
 cargo run --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked -- all
 ```
 
-输出每行一个判定：`PASS`、`FAIL`、`INFO`（记录观察值）、`MANUAL`（需要人工环境）。有 `FAIL` 时退出码为 1。也可以分项运行 `env`、`time resolution`、`pipe`、`rundir`。
+输出每行一个判定：`PASS`、`FAIL`、`INFO`（记录观察值）、`MANUAL`（需要人工环境）。有 `FAIL` 时退出码为 1。也可以分项运行 `env`、`time resolution`、`rundir`，以及 Windows 的 `pipe` 或 Linux 的 `sock`。
 
 ### 睡眠与休眠（需人工操作）
 
@@ -20,7 +20,7 @@ cargo run --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked -- time m
 cargo run --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked -- time compare <标记文件>
 ```
 
-`compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptTimePrecise` 估算挂起时长，再把各时钟的差值与墙钟对照。挂起不足 5 秒时只记作无睡眠对照。墙钟可能被 NTP 调整，容差取 2 秒或 0.5% 中的较大者。睡眠（S3）与休眠（S4）分别记录一次。
+Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptTimePrecise` 估算挂起时长；Linux 上用 `CLOCK_BOOTTIME − CLOCK_MONOTONIC`，以 `systemctl suspend` 挂起，并核对 `boot_id` 以排除中途重启。两端都把各时钟的差值与墙钟对照。挂起不足 5 秒时只记作无睡眠对照。墙钟可能被 NTP 调整，容差取 2 秒或 0.5% 中的较大者。Windows 的睡眠（S3）与休眠（S4）分别记录一次。
 
 ## 判定与合同
 
@@ -38,6 +38,23 @@ cargo run --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked -- time c
 | `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端核对 PID、会话、用户 SID 和登录 SID；读到首帧前不能模拟客户端。 | 05：核验对端令牌，客户端不请求通用写权限。 |
 | `dacl.other_logon_denied` | 去掉登录 SID 的同用户令牌打开被拒绝，近似另一登录会话。 | 05：登录 SID 边界。 |
 | `rundir.*` | 在 `%TEMP%` 下建立同构的 `KeyFabric\run\<logon-sid>`，受保护 DACL 仅授予当前用户，回读后删除。 | 05：Local AppData 运行目录。 |
+
+### Linux 判定
+
+| 项目 | 判定 | 对应合同 |
+|---|---|---|
+| `clock.*.monotonic`、`clock.read_failure` | 连续读取不倒退、不出错，记录 `clock_getres`、步进与读取开销；无效时钟 ID 必须返回错误。 | 27 §2；05：测试时钟读失败。 |
+| `since_boot.sleep_bias`、`namespace.time_offsets` | 开机以来 `BOOTTIME − MONOTONIC` 的累计 suspend；time namespace 偏移。 | 27 §2：区分含 suspend 的时钟，测容器边界。 |
+| `time.boottime.includes_sleep`、`time.monotonic.excludes_sleep` | 挂起前后 `CLOCK_BOOTTIME` 差值与墙钟一致，`CLOCK_MONOTONIC`（即 `std::time::Instant`）少计挂起时长。 | 27 §2：Linux 候选须含 suspend。 |
+| `xdg_runtime_dir` | `$XDG_RUNTIME_DIR` 存在、是目录而非链接、属当前 UID、组和其他用户无权限；不满足时宿主须拒绝启用，不降级到临时目录。 | 05：经验证的 `$XDG_RUNTIME_DIR/keyfabric`。 |
+| `rundir.mode_0700`、`rundir.open_handle` | `keyfabric/` 与 `sock/` 以 0700 创建并回读；以 `O_DIRECTORY\|O_NOFOLLOW` 打开后按句柄核对属主和权限。 | 05：目录 0700，按受信目录句柄打开。 |
+| `rundir.symlink_rejected`、`rundir.symlink_intermediate` | 最后一级为符号链接时打开失败；记录中间分量仍会被跟随，实现须逐级 `openat`。 | 05：不跟随符号链接。 |
+| `endpoint.name` | `sock/<32 位小写十六进制>.sock`，路径长度小于 `sun_path` 容量。 | 04 §1 |
+| `sock.mode_0600` | bind 后 chmod 0600 并回读；另记录 bind 时由 umask 决定的权限。 | 05：候选 0600。 |
+| `squat.*` | 同一路径二次 bind、名称被普通文件占用、监听关闭后的残留 socket，宿主均不能直接 bind，也不删除未知文件。 | 05：端点占用和残留清理只对本实例。 |
+| `peer.cred_before_read`、`peer.roundtrip` | 同 UID 子进程连接后，读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与子进程一致。 | 05：`SO_PEERCRED`；PID 可复用，不作认证。 |
+| `peer.other_uid_denied` | 有免密 sudo 时以 `nobody` 连接，须在 connect 时因 0700 目录被拒绝（EACCES）；否则为 `MANUAL`。 | 05：以用户为发现边界。 |
+| `sock.abstract` | 记录 abstract socket 不对应文件、不受目录权限约束。 | 05：禁止 abstract socket。 |
 
 `MANUAL` 项需要第二台机器、第二个账户或另一交互会话，探针只列出待验证内容。真实 TLS/ALPN、实际连接上限和重解析点处理在 KF-12 验收。
 
@@ -72,12 +89,43 @@ cargo run --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked -- time c
 
 本机注册表 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\AwayModeEnabled` 为 `1` 时，开始菜单的「睡眠」三次都进入离开模式（Kernel-Power 59），系统保持 S0 运行。这期间 `interrupt − unbiased` 恒为 0，各时钟与墙钟一致，没有误判为挂起。`powercfg /requests` 另显示远程桌面类程序和 USB 音频流的 SYSTEM 请求。S3 数据是在管理员临时将该值改为 `0` 后取得的，测试后已恢复。宿主不能把用户点击「睡眠」当作发生了挂起，时间判定只依据时钟本身。
 
-### 待补与阻断
+## Linux x64 实测记录（CI 托管 runner）
+
+2026-12-09（北京时间），PR #13 的 [ubuntu-latest 运行](https://github.com/lalanbv/KeyFabric/actions/runs/48247111047)：Ubuntu 26.04.1 LTS，内核 `7.0.0-1020-azure`，x86_64。CPUID hypervisor 位为 1，`systemd-detect-virt` 报告 `microsoft`（Azure 虚拟机），初始 user namespace，无容器标记。`/sys/power/state` 为 `freeze mem disk`，`mem_sleep` 仅 `[s2idle]`。runner 不会挂起，以下不是 suspend 证据。
+
+### 连续读取
+
+| 时钟 | `clock_getres` | 步进 | 单次读取 | 倒退 / 读错 |
+|---|---|---|---|---|
+| `CLOCK_BOOTTIME` | 1 ns | 最小 20 ns | 约 31 ns | 0 / 0 |
+| `CLOCK_MONOTONIC`（`std::time::Instant`） | 1 ns | 最小 20 ns | 约 31 ns | 0 / 0 |
+| `CLOCK_MONOTONIC_RAW` | 1 ns | 最小 20 ns | 约 31 ns | 0 / 0 |
+| `CLOCK_MONOTONIC_COARSE` | 1 ms | 约 1 ms | 约 35 ns | 0 / 0 |
+
+无效时钟 ID 返回 `EINVAL`。开机以来 `BOOTTIME − MONOTONIC` 为 0，time namespace 偏移为 0。间隔 2 秒的 mark/compare 中四个时钟与墙钟的偏差均为 0.0 ms，只作无挂起对照。
+
+### 运行目录与 socket
+
+| 项目 | 观察 |
+|---|---|
+| `$XDG_RUNTIME_DIR` | `/run/user/<uid>`，目录、非链接、属当前 UID、权限 `700`，满足合同前提。 |
+| `keyfabric/`、`sock/` | 以 `0700` 创建，回读 `700`；按句柄 `fstat` 核对通过。umask 为 `022`。 |
+| 符号链接 | 最后一级为链接时 `O_DIRECTORY\|O_NOFOLLOW` 打开失败（`ENOTDIR`）；中间分量仍被跟随。 |
+| 端点 | 本次路径 95 字节，`sun_path` 容量 108，余量 12。较长的 `$XDG_RUNTIME_DIR` 可能超限，实现须在 bind 前检查。 |
+| socket 权限 | bind 后为 `755`（由 umask 决定），chmod 后回读 `600`。 |
+| 抢占与残留 | 二次 bind、普通文件占用均报 `EADDRINUSE`；残留 socket 连接被拒绝（`ECONNREFUSED`），直接 bind 仍失败。 |
+| 对端身份 | 读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与同 UID 子进程一致；ping/pong 完成。 |
+| 其他 UID | 以 `nobody` 连接在 connect 时被拒绝（`EACCES`）。 |
+| abstract socket | 可直接创建，不对应文件、不受目录权限约束。 |
+
+结论：在这台虚拟机上，`0700` 目录在 connect 前挡住了其他 UID，`SO_PEERCRED` 在读首帧前即可核对，与 Windows 须先读首帧再模拟客户端不同。`CLOCK_BOOTTIME` 是否计入 suspend 仍须在实机上验证；`s2idle` 与 `deep` 应分别记录。
+
+## 待补与阻断
 
 | 项目 | 状态 |
 |---|---|
-| Linux x64：Unix socket、`SO_PEERCRED`、`0700`/`0600` 目录、`CLOCK_BOOTTIME`、suspend | 未实现，无可用环境 |
+| Linux x64：实机 suspend（`s2idle`、`deep`）、同 UID 的另一登录会话、容器与 user/time namespace、较长 `$XDG_RUNTIME_DIR` 下的路径超限 | 探针已实现，托管 runner 记录见上；挂起和多会话需要 Linux 实机 |
 | 其他 Windows 账户、其他交互会话、远程客户端 | `MANUAL`，需人工环境 |
 | 可信误差界 | 需要更多设备与重复样本。由 A 在 M0 冻结时决定取值和采样要求 |
 | 锁屏、混合睡眠、Modern Standby 设备、虚拟机暂停与快照恢复 | 未测 |
-| Rust 1.85 实际编译 | 未运行 |
+| Rust 1.85 实际编译 | Windows 目标由 CI 的 msrv 任务构建；Linux 目标在本地 `cargo +1.85.0 check` 通过 |

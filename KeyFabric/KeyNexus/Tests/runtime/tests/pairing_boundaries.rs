@@ -1,0 +1,841 @@
+#![forbid(unsafe_code)]
+
+// B-side independent boundary cases for registration, pairing and binding.
+//
+// Expectations are derived only from the written text, never from another
+// fixture: Docs/27 §1 「登记、配对和绑定的决定点」, Docs/04 §1 and §7, and
+// Contracts/0/pairing.md 「关联与操作顺序」 and 「拒绝与分帧」. Each test names
+// its source. Where the text fixes an outcome but not a wire code, the test
+// asserts only the outcome the text guarantees (for example "not bound and
+// closed") and the comment marks the open point.
+//
+// This is a deterministic model with synthetic IDs and a synthetic clock. It
+// does not exercise a transport, TLS or the platform.
+
+const CONFIRM_WINDOW_MS: u64 = 60_000; // 04 §1: 不超过 60 秒的本地确认窗口
+const PRE_BIND_CAP: usize = 4; // 04 §7: 最多 4 条握手或待 BindTarget
+const BOUND_CAP: usize = 12; // 04 §7: 12 条已绑定
+const GRANTS_PER_SLOT: usize = 8; // 04 §7: 每 slot 最多 8 个有效 grant
+const GRANTS_PER_INSTANCE: usize = 128; // 04 §7
+const USED_CAP: usize = 2048; // 04 §7: 提议和 leaf 的已用记录每 epoch 各 2048
+const SLOTS: usize = 2;
+const INSTANCE: u32 = 0x4b46;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Target {
+    instance: u32,
+    epoch: u32,
+    profile: u8,
+    slot: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Offer {
+    id: u32,
+    leaf: u32,
+    instance: u32,
+    epoch: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    offer: Offer,
+    seen_rev: u64,
+    deadline: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Grant {
+    id: u32,
+    target: Target,
+    leaf: u32,
+    deadline: u64,
+    revoked: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Material {
+    offer: u32,
+    grant: u32,
+    target: Target,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refusal {
+    /// Local approval refusals (ApproveGrant is a trusted local interface).
+    NoMatchingConfirmation,
+    ConfirmationPending,
+    ConfirmationExpired,
+    PairDisabled,
+    RevisionChanged,
+    AlreadyUsed,
+    UsedRecordsFull,
+    GrantCapacityFull,
+    /// Offer does not match the current instance and epoch.
+    WrongEpoch,
+    NotRetrievable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reply {
+    Bound,
+    Ok,
+    /// FORBIDDEN; for a binding attempt the connection is then closed.
+    Forbidden,
+    /// BUSY; for a binding attempt the connection is then closed.
+    Busy,
+    /// Closed without a reply.
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnState {
+    PreBind,
+    Bound(u32),
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Conn {
+    leaf: u32,
+    epoch: u32,
+    state: ConnState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Method {
+    BindTarget,
+    GetSlot,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegistrationFile {
+    epoch: u32,
+}
+
+struct Host {
+    epoch: u32,
+    now: u64,
+    listener_ready: bool,
+    control_open: bool,
+    discoverable_public: [bool; SLOTS],
+    pair_enabled: [bool; SLOTS],
+    slot_rev: [u64; SLOTS],
+    registration: Option<RegistrationFile>,
+    pending: [Option<Pending>; SLOTS],
+    grants: Vec<Grant>,
+    materials: Vec<Material>,
+    used_offers: Vec<u32>,
+    used_leaves: Vec<u32>,
+    next_grant: u32,
+    conns: Vec<Conn>,
+}
+
+fn target(epoch: u32, slot: u8) -> Target {
+    Target {
+        instance: INSTANCE,
+        epoch,
+        profile: 1,
+        slot,
+    }
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            epoch: 7,
+            now: 1_000_000,
+            listener_ready: true,
+            control_open: true,
+            discoverable_public: [true, false],
+            pair_enabled: [true; SLOTS],
+            slot_rev: [3; SLOTS],
+            registration: None,
+            pending: [None; SLOTS],
+            grants: Vec::new(),
+            materials: Vec::new(),
+            used_offers: Vec::new(),
+            used_leaves: Vec::new(),
+            next_grant: 1,
+            conns: Vec::new(),
+        }
+    }
+
+    fn offer(&self, id: u32) -> Offer {
+        Offer {
+            id,
+            leaf: 0x1000 + id,
+            instance: INSTANCE,
+            epoch: self.epoch,
+        }
+    }
+
+    fn advance(&mut self, ms: u64) {
+        self.now += ms;
+    }
+
+    fn valid(&self, g: &Grant) -> bool {
+        !g.revoked && self.now < g.deadline && g.target.epoch == self.epoch
+    }
+
+    fn valid_grants_on(&self, slot: u8) -> usize {
+        self.grants
+            .iter()
+            .filter(|g| g.target.slot == slot && self.valid(g))
+            .count()
+    }
+
+    // --- registration (27 §1 发布或撤下登记; 04 §1 登记) ---
+
+    fn publish(&mut self) -> bool {
+        let any = self.discoverable_public.iter().any(|&d| d);
+        if self.listener_ready && self.control_open && any {
+            self.registration = Some(RegistrationFile { epoch: self.epoch });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stops control: the authoritative gate closes first, then the task
+    /// removes the registration only if it can confirm the file is its own.
+    fn stop_control(&mut self) {
+        self.control_open = false;
+        if self.registration == Some(RegistrationFile { epoch: self.epoch }) {
+            self.registration = None;
+        }
+    }
+
+    // --- confirmation and approval (27 §1 确认和批准; pairing.md 2–3) ---
+
+    fn import_offer(&mut self, slot: u8, offer: Offer) -> Result<(), Refusal> {
+        if offer.instance != INSTANCE || offer.epoch != self.epoch {
+            return Err(Refusal::WrongEpoch);
+        }
+        let s = usize::from(slot);
+        if let Some(p) = self.pending[s] {
+            if self.now < p.deadline {
+                return Err(Refusal::ConfirmationPending);
+            }
+            self.pending[s] = None; // expired confirmations are cleared
+        }
+        self.pending[s] = Some(Pending {
+            offer,
+            seen_rev: self.slot_rev[s],
+            deadline: self.now + CONFIRM_WINDOW_MS,
+        });
+        Ok(())
+    }
+
+    fn approve(&mut self, slot: u8, offer_id: u32, ttl_ms: u64) -> Result<u32, Refusal> {
+        let s = usize::from(slot);
+        let p = match self.pending[s] {
+            Some(p) if p.offer.id == offer_id => p,
+            _ => return Err(Refusal::NoMatchingConfirmation),
+        };
+        // Exact synthetic clock: now >= deadline rejects (27 §2).
+        if self.now >= p.deadline {
+            self.pending[s] = None;
+            return Err(Refusal::ConfirmationExpired);
+        }
+        if !self.pair_enabled[s] {
+            return Err(Refusal::PairDisabled);
+        }
+        if p.seen_rev != self.slot_rev[s] {
+            return Err(Refusal::RevisionChanged);
+        }
+        if self.used_offers.contains(&p.offer.id) || self.used_leaves.contains(&p.offer.leaf) {
+            return Err(Refusal::AlreadyUsed);
+        }
+        if self.used_offers.len() >= USED_CAP || self.used_leaves.len() >= USED_CAP {
+            return Err(Refusal::UsedRecordsFull);
+        }
+        let instance_valid = self.grants.iter().filter(|g| self.valid(g)).count();
+        if self.valid_grants_on(slot) >= GRANTS_PER_SLOT || instance_valid >= GRANTS_PER_INSTANCE {
+            return Err(Refusal::GrantCapacityFull);
+        }
+        // One commit: grant, original material and used records together.
+        let id = self.next_grant;
+        self.next_grant += 1;
+        let t = target(self.epoch, slot);
+        self.grants.push(Grant {
+            id,
+            target: t,
+            leaf: p.offer.leaf,
+            deadline: self.now + ttl_ms,
+            revoked: false,
+        });
+        self.materials.push(Material {
+            offer: p.offer.id,
+            grant: id,
+            target: t,
+        });
+        self.used_offers.push(p.offer.id);
+        self.used_leaves.push(p.offer.leaf);
+        self.pending[s] = None;
+        Ok(id)
+    }
+
+    /// Re-fetch of the original approval after an interrupted trusted delivery
+    /// (27 §1 批准结果重取). Never creates a grant or records.
+    fn refetch(&self, offer: Offer, slot: u8) -> Result<Material, Refusal> {
+        let m = self
+            .materials
+            .iter()
+            .find(|m| m.offer == offer.id)
+            .ok_or(Refusal::NotRetrievable)?;
+        let g = self
+            .grants
+            .iter()
+            .find(|g| g.id == m.grant)
+            .ok_or(Refusal::NotRetrievable)?;
+        if !self.valid(g) || g.leaf != offer.leaf || g.target != target(self.epoch, slot) {
+            return Err(Refusal::NotRetrievable);
+        }
+        Ok(*m)
+    }
+
+    fn revoke(&mut self, grant: u32) {
+        if let Some(g) = self.grants.iter_mut().find(|g| g.id == grant) {
+            g.revoked = true;
+        }
+    }
+
+    fn grant(&self, id: u32) -> Grant {
+        *self
+            .grants
+            .iter()
+            .find(|g| g.id == id)
+            .expect("grant exists")
+    }
+
+    // --- connections and binding (27 §1 认证与绑定 / 已绑定请求; 04 §7) ---
+
+    fn pre_bind(&self) -> usize {
+        self.conns
+            .iter()
+            .filter(|c| c.state == ConnState::PreBind)
+            .count()
+    }
+
+    fn bound(&self) -> usize {
+        self.conns
+            .iter()
+            .filter(|c| matches!(c.state, ConnState::Bound(_)))
+            .count()
+    }
+
+    fn connect(&mut self, leaf: u32) -> Option<usize> {
+        if self.pre_bind() >= PRE_BIND_CAP {
+            return None; // 04 §7: 握手满载可直接关闭
+        }
+        self.conns.push(Conn {
+            leaf,
+            epoch: self.epoch,
+            state: ConnState::PreBind,
+        });
+        Some(self.conns.len() - 1)
+    }
+
+    fn close(&mut self, c: usize) {
+        self.conns[c].state = ConnState::Closed;
+    }
+
+    fn first_request(&mut self, c: usize, method: Method, t: Target, grant: u32) -> Reply {
+        assert_eq!(self.conns[c].state, ConnState::PreBind);
+        if method != Method::BindTarget {
+            // pairing.md 4: 认证成功后的首帧为 BindTarget. The code for a
+            // different first frame is not written; the connection must not
+            // bind, so this model closes it without a reply.
+            self.close(c);
+            return Reply::Closed;
+        }
+        let conn = self.conns[c];
+        let authorized = self.grants.iter().find(|g| g.id == grant).is_some_and(|g| {
+            self.valid(g) && g.target == t && g.leaf == conn.leaf && conn.epoch == self.epoch
+        });
+        if !authorized || t.instance != INSTANCE || t.epoch != self.epoch {
+            self.close(c);
+            return Reply::Forbidden;
+        }
+        let grant_bound = self
+            .conns
+            .iter()
+            .any(|x| x.state == ConnState::Bound(grant));
+        if grant_bound || self.bound() >= BOUND_CAP {
+            // Pool full: BUSY then close (04 §7, pairing.md). A second
+            // connection for an already bound grant is modelled the same way;
+            // the text fixes "at most one" but not the code.
+            self.close(c);
+            return Reply::Busy;
+        }
+        self.conns[c].state = ConnState::Bound(grant);
+        Reply::Bound
+    }
+
+    fn request(&mut self, c: usize, t: Target) -> Reply {
+        let ConnState::Bound(grant) = self.conns[c].state else {
+            return Reply::Closed;
+        };
+        let g = self.grant(grant);
+        if self.valid(&g) && g.target == t && g.leaf == self.conns[c].leaf {
+            Reply::Ok
+        } else {
+            Reply::Forbidden
+        }
+    }
+
+    /// New control epoch after a controlled stop: external grants do not
+    /// survive, used records restart with the epoch.
+    fn new_epoch(&mut self) {
+        for c in 0..self.conns.len() {
+            self.close(c);
+        }
+        self.epoch += 1;
+        self.used_offers.clear();
+        self.used_leaves.clear();
+        self.pending = [None; SLOTS];
+        self.control_open = true;
+    }
+}
+
+/// Imports and approves `id` on `slot`, returning the grant.
+fn pair(h: &mut Host, slot: u8, id: u32, ttl_ms: u64) -> u32 {
+    let offer = h.offer(id);
+    h.import_offer(slot, offer).expect("import");
+    h.approve(slot, id, ttl_ms).expect("approve")
+}
+
+fn bind(h: &mut Host, slot: u8, grant: u32) -> (usize, Reply) {
+    let leaf = h.grant(grant).leaf;
+    let c = h.connect(leaf).expect("pre-bind slot free");
+    let t = target(h.epoch, slot);
+    let reply = h.first_request(c, Method::BindTarget, t, grant);
+    (c, reply)
+}
+
+const HOUR: u64 = 3_600_000;
+
+// 27 §1 发布或撤下登记; 04 §1 登记: publish only with a ready listener and at
+// least one discoverable public slot.
+#[test]
+fn registration_needs_ready_listener_and_a_discoverable_public_slot() {
+    let mut h = Host::new();
+    h.listener_ready = false;
+    assert!(!h.publish());
+    h.listener_ready = true;
+    h.discoverable_public = [false; SLOTS];
+    assert!(!h.publish());
+    h.discoverable_public = [false, true];
+    assert!(h.publish());
+    assert_eq!(h.registration, Some(RegistrationFile { epoch: h.epoch }));
+}
+
+// 27 §1: 停止或撤下先改变宿主权威门控，旧任务仅可清理确认仍属自己的文件。残留文件只作为发现候选。
+#[test]
+fn stopping_closes_the_gate_first_and_leaves_foreign_files() {
+    let mut h = Host::new();
+    assert!(h.publish());
+    h.stop_control();
+    assert!(!h.control_open);
+    assert_eq!(h.registration, None);
+    assert!(!h.publish(), "a stopped control must not republish");
+
+    // A residue from another run is not ours to remove.
+    let mut h = Host::new();
+    h.registration = Some(RegistrationFile { epoch: h.epoch - 1 });
+    h.stop_control();
+    assert_eq!(
+        h.registration,
+        Some(RegistrationFile { epoch: h.epoch - 1 })
+    );
+}
+
+// pairing.md 2: 宿主只给匹配现行实例和 epoch 的提议建立确认。
+#[test]
+fn offers_for_another_epoch_or_instance_get_no_confirmation() {
+    let mut h = Host::new();
+    let mut old = h.offer(1);
+    old.epoch -= 1;
+    assert_eq!(h.import_offer(0, old), Err(Refusal::WrongEpoch));
+    let mut other = h.offer(2);
+    other.instance ^= 1;
+    assert_eq!(h.import_offer(0, other), Err(Refusal::WrongEpoch));
+    assert!(h.pending.iter().all(Option::is_none));
+}
+
+// 27 §1: 每 slot 同时最多一份待确认。
+// Open point for A: this derivation refuses a second offer while the first is
+// pending; control_pairing lets the newer offer replace it. Both satisfy "at
+// most one"; they differ in who can displace a confirmation the user is
+// looking at.
+#[test]
+fn one_pending_confirmation_per_slot() {
+    let mut h = Host::new();
+    let (a, b, c) = (h.offer(1), h.offer(2), h.offer(3));
+    h.import_offer(0, a).unwrap();
+    assert_eq!(h.import_offer(0, b), Err(Refusal::ConfirmationPending));
+    h.import_offer(1, c).expect("other slot is independent");
+    assert_eq!(h.approve(0, 2, HOUR), Err(Refusal::NoMatchingConfirmation));
+    h.approve(0, 1, HOUR)
+        .expect("the pending offer is still approvable");
+    h.import_offer(0, b).expect("slot free after approval");
+}
+
+// 27 §1 最多 60 秒 + 27 §2 精确合成时钟 now >= deadline 拒绝; 过期及失效确认清退。
+// Open point for A: this derivation clears the expired confirmation at the
+// refused approval; control_pairing keeps it after a refusal at the deadline.
+#[test]
+fn confirmation_window_ends_at_sixty_seconds() {
+    let mut early = Host::new();
+    early.import_offer(0, early.offer(1)).unwrap();
+    early.advance(CONFIRM_WINDOW_MS - 1);
+    early
+        .approve(0, 1, HOUR)
+        .expect("one millisecond before the end");
+
+    let mut h = Host::new();
+    h.import_offer(0, h.offer(1)).unwrap();
+    h.advance(CONFIRM_WINDOW_MS);
+    assert_eq!(h.approve(0, 1, HOUR), Err(Refusal::ConfirmationExpired));
+    assert!(h.pending[0].is_none(), "expired confirmation is cleared");
+    assert!(h.grants.is_empty() && h.used_offers.is_empty());
+    let b = h.offer(2);
+    h.import_offer(0, b).expect("a new confirmation may start");
+}
+
+// 27 §1: 复核原提议、对端、所见版本……; pairing.md 3: 当时可见的 rev。
+#[test]
+fn approval_rechecks_the_revision_the_user_saw() {
+    let mut h = Host::new();
+    let a = h.offer(1);
+    h.import_offer(0, a).unwrap();
+    h.slot_rev[0] += 1;
+    assert_eq!(h.approve(0, 1, HOUR), Err(Refusal::RevisionChanged));
+    assert!(h.grants.is_empty() && h.materials.is_empty() && h.used_offers.is_empty());
+}
+
+// 27 §1: 消费本地确认并同时写入 grant、原材料与已用记录。
+#[test]
+fn approval_commits_grant_material_and_used_records_together() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    assert_eq!(h.grants.len(), 1);
+    assert_eq!(
+        h.materials,
+        vec![Material {
+            offer: 1,
+            grant: g,
+            target: target(h.epoch, 0)
+        }]
+    );
+    assert_eq!((h.used_offers.len(), h.used_leaves.len()), (1, 1));
+    assert!(h.pending[0].is_none(), "the local confirmation is consumed");
+}
+
+// 27 §1: 失败释放预约; 04 §7: 满额时保留现有授权并拒绝新批准。
+#[test]
+fn a_full_slot_refuses_without_leaving_partial_records() {
+    let mut h = Host::new();
+    for id in 1..=GRANTS_PER_SLOT as u32 {
+        pair(&mut h, 0, id, HOUR);
+    }
+    let extra = h.offer(100);
+    h.import_offer(0, extra).unwrap();
+    let before = (
+        h.grants.len(),
+        h.materials.len(),
+        h.used_offers.len(),
+        h.used_leaves.len(),
+    );
+    assert_eq!(h.approve(0, 100, HOUR), Err(Refusal::GrantCapacityFull));
+    let after = (
+        h.grants.len(),
+        h.materials.len(),
+        h.used_offers.len(),
+        h.used_leaves.len(),
+    );
+    assert_eq!(before, after);
+    assert_eq!(
+        h.valid_grants_on(0),
+        GRANTS_PER_SLOT,
+        "existing grants kept"
+    );
+}
+
+// 04 §1: 对成功提交的 offerId 和 leaf 保留本 epoch 内的已用记录，撤销或过期后不得再兑现。
+#[test]
+fn used_offer_and_leaf_stay_used_after_revocation_and_expiry() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    h.revoke(g);
+    let again = h.offer(1);
+    h.import_offer(0, again).unwrap();
+    assert_eq!(h.approve(0, 1, HOUR), Err(Refusal::AlreadyUsed));
+
+    // Same leaf under a fresh offer ID is also spent.
+    let mut h = Host::new();
+    pair(&mut h, 0, 1, 1_000);
+    h.advance(1_000);
+    let mut reused_leaf = h.offer(2);
+    reused_leaf.leaf = h.offer(1).leaf;
+    h.import_offer(0, reused_leaf).unwrap();
+    assert_eq!(h.approve(0, 2, HOUR), Err(Refusal::AlreadyUsed));
+}
+
+// 27 §1 + 04 §7: 已用记录达到上限时停止新批准，保留有效 grant，不清表继续。
+#[test]
+fn used_record_limit_stops_new_approvals_but_keeps_valid_grants() {
+    let mut h = Host::new();
+    let mut kept = 0;
+    for id in 1..=USED_CAP as u32 {
+        let g = pair(&mut h, 0, id, HOUR);
+        if id == USED_CAP as u32 {
+            kept = g;
+        } else {
+            h.revoke(g); // grant capacity is free; used records are not
+        }
+    }
+    assert_eq!(h.valid_grants_on(0), 1);
+    let next = h.offer(USED_CAP as u32 + 1);
+    h.import_offer(0, next).unwrap();
+    assert_eq!(h.approve(0, next.id, HOUR), Err(Refusal::UsedRecordsFull));
+    assert_eq!(h.used_offers.len(), USED_CAP, "records are not evicted");
+    let (c, reply) = bind(&mut h, 0, kept);
+    assert_eq!(reply, Reply::Bound);
+    assert_eq!(h.request(c, target(h.epoch, 0)), Reply::Ok);
+}
+
+// 27 §1 批准结果重取: 确认仍有效时只交付原材料; pairing.md 3。
+#[test]
+fn refetch_returns_only_the_original_material_while_still_valid() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let offer = h.offer(1);
+    let records = (h.grants.len(), h.used_offers.len());
+    let m = h.refetch(offer, 0).expect("still valid");
+    assert_eq!((m.offer, m.grant), (1, g));
+    assert_eq!(
+        (h.grants.len(), h.used_offers.len()),
+        records,
+        "no new grant or record"
+    );
+
+    let mut other_leaf = offer;
+    other_leaf.leaf ^= 0xff;
+    assert_eq!(h.refetch(other_leaf, 0), Err(Refusal::NotRetrievable));
+    assert_eq!(
+        h.refetch(offer, 1),
+        Err(Refusal::NotRetrievable),
+        "exact target"
+    );
+    h.revoke(g);
+    assert_eq!(h.refetch(offer, 0), Err(Refusal::NotRetrievable));
+}
+
+// 27 §1 已绑定请求 / pairing.md 5: `pair` 开关只参与新批准。
+#[test]
+fn turning_pair_off_blocks_only_new_approvals() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    h.pair_enabled[0] = false;
+    let next = h.offer(2);
+    h.import_offer(0, next).unwrap();
+    assert_eq!(h.approve(0, 2, HOUR), Err(Refusal::PairDisabled));
+    let (c, reply) = bind(&mut h, 0, g);
+    assert_eq!(reply, Reply::Bound);
+    assert_eq!(h.request(c, target(h.epoch, 0)), Reply::Ok);
+}
+
+// 04 §7: 最多 4 条握手或待 BindTarget; BindTarget 成功前从预绑定池切换到已绑定池。
+#[test]
+fn pre_bind_pool_is_bounded_and_binding_moves_the_slot() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let leaf = h.grant(g).leaf;
+    let conns: Vec<usize> = (0..PRE_BIND_CAP)
+        .map(|_| h.connect(leaf).expect("within pre-bind cap"))
+        .collect();
+    assert_eq!(h.connect(leaf), None, "fifth handshake is closed");
+    let t = target(h.epoch, 0);
+    assert_eq!(
+        h.first_request(conns[0], Method::BindTarget, t, g),
+        Reply::Bound
+    );
+    assert_eq!((h.pre_bind(), h.bound()), (PRE_BIND_CAP - 1, 1));
+    assert!(h.connect(leaf).is_some(), "the moved slot is free again");
+}
+
+// pairing.md 4: 认证成功后的首帧为 BindTarget。
+#[test]
+fn a_first_frame_other_than_bind_target_never_binds() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let c = h.connect(h.grant(g).leaf).unwrap();
+    let reply = h.first_request(c, Method::GetSlot, target(h.epoch, 0), g);
+    assert_ne!(reply, Reply::Bound);
+    assert_eq!(h.conns[c].state, ConnState::Closed);
+    assert_eq!((h.pre_bind(), h.bound()), (0, 0));
+}
+
+// pairing.md 拒绝与分帧: 错目标、错身份、旧代际或失效 grant → FORBIDDEN，绑定失败后关闭;
+// 27 §1: 失败归还预绑定额度。
+#[test]
+fn binding_with_wrong_target_identity_or_dead_grant_is_forbidden_and_closed() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let leaf = h.grant(g).leaf;
+    let good = target(h.epoch, 0);
+    let mut cases = vec![
+        ("wrong slot", leaf, target(h.epoch, 1)),
+        ("wrong identity", leaf ^ 0xff, good),
+        ("old epoch", leaf, target(h.epoch - 1, 0)),
+    ];
+    let mut other_instance = good;
+    other_instance.instance ^= 1;
+    cases.push(("other instance", leaf, other_instance));
+    for (name, conn_leaf, t) in cases {
+        let c = h.connect(conn_leaf).unwrap();
+        assert_eq!(
+            h.first_request(c, Method::BindTarget, t, g),
+            Reply::Forbidden,
+            "{name}"
+        );
+        assert_eq!(h.conns[c].state, ConnState::Closed, "{name}");
+        assert_eq!(h.pre_bind(), 0, "{name}: pre-bind slot returned");
+    }
+    let before = h.grant(g);
+
+    h.advance(HOUR);
+    let c = h.connect(leaf).unwrap();
+    assert_eq!(
+        h.first_request(c, Method::BindTarget, good, g),
+        Reply::Forbidden,
+        "expired"
+    );
+    assert_eq!(
+        h.grant(g).deadline,
+        before.deadline,
+        "a refused bind changes no grant"
+    );
+
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    h.revoke(g);
+    let (c, reply) = bind(&mut h, 0, g);
+    assert_eq!(
+        (reply, h.conns[c].state),
+        (Reply::Forbidden, ConnState::Closed),
+        "revoked"
+    );
+}
+
+// 04 §7 / 27 §1: 已绑定池满时安全应答 BUSY 后关闭; 不改 grant。
+#[test]
+fn a_full_bound_pool_answers_busy_and_closes() {
+    let mut h = Host::new();
+    let mut grants = Vec::new();
+    for id in 1..=(BOUND_CAP as u32 + 1) {
+        let slot = u8::from(id > GRANTS_PER_SLOT as u32);
+        grants.push((slot, pair(&mut h, slot, id, HOUR)));
+    }
+    for &(slot, g) in &grants[..BOUND_CAP] {
+        assert_eq!(bind(&mut h, slot, g).1, Reply::Bound);
+    }
+    let (slot, last) = grants[BOUND_CAP];
+    let before = h.grant(last);
+    let (c, reply) = bind(&mut h, slot, last);
+    assert_eq!(reply, Reply::Busy);
+    assert_eq!(h.conns[c].state, ConnState::Closed);
+    assert_eq!((h.pre_bind(), h.bound()), (0, BOUND_CAP));
+    let after = h.grant(last);
+    assert!(after.deadline == before.deadline && !after.revoked && h.valid(&after));
+}
+
+// 27 §1 / 04 §7: 每 grant 同时最多一条已绑定连接。The refusal code is not
+// written; the second connection must not bind and the first stays bound.
+#[test]
+fn a_grant_has_at_most_one_bound_connection() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let (first, reply) = bind(&mut h, 0, g);
+    assert_eq!(reply, Reply::Bound);
+    let (second, reply) = bind(&mut h, 0, g);
+    assert_ne!(reply, Reply::Bound);
+    assert_eq!(h.conns[second].state, ConnState::Closed);
+    assert_eq!(h.conns[first].state, ConnState::Bound(g));
+    assert_eq!(h.bound(), 1);
+}
+
+// 27 §1 已绑定请求: 每次复核原连接、目标、grant、期限及对应方法权限。
+#[test]
+fn every_bound_request_rechecks_target_grant_and_deadline() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, 10_000);
+    let (c, _) = bind(&mut h, 0, g);
+    assert_eq!(h.request(c, target(h.epoch, 0)), Reply::Ok);
+    assert_eq!(
+        h.request(c, target(h.epoch, 1)),
+        Reply::Forbidden,
+        "other target"
+    );
+    h.advance(9_999);
+    assert_eq!(h.request(c, target(h.epoch, 0)), Reply::Ok);
+    h.advance(1);
+    assert_eq!(
+        h.request(c, target(h.epoch, 0)),
+        Reply::Forbidden,
+        "at the deadline"
+    );
+
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let (c, _) = bind(&mut h, 0, g);
+    h.revoke(g);
+    assert_eq!(
+        h.request(c, target(h.epoch, 0)),
+        Reply::Forbidden,
+        "revoked"
+    );
+}
+
+// 27 §1: 断线任务释放所属连接占位和缓冲，grant 与 lease 继续按原期限处理;
+// 04 §7: 断开不撤销 grant，不因重连扩大容量。
+#[test]
+fn disconnect_frees_the_bound_slot_and_keeps_the_original_deadline() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let deadline = h.grant(g).deadline;
+    let (c, _) = bind(&mut h, 0, g);
+    h.close(c);
+    assert_eq!(h.bound(), 0);
+    h.advance(1_000);
+    let (c2, reply) = bind(&mut h, 0, g);
+    assert_eq!(reply, Reply::Bound);
+    assert_eq!(h.grant(g).deadline, deadline, "reconnect does not extend");
+    h.advance(HOUR);
+    assert_eq!(h.request(c2, target(h.epoch, 0)), Reply::Forbidden);
+}
+
+// 04 §7: 受控停机后开新 epoch; 不变量: 外部 grant 不跨重启; 已用记录随 epoch。
+#[test]
+fn a_new_epoch_refuses_old_grants_and_restarts_used_records() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let old_leaf = h.grant(g).leaf;
+    h.new_epoch();
+    let c = h.connect(old_leaf).unwrap();
+    let old_target = target(h.epoch - 1, 0);
+    assert_eq!(
+        h.first_request(c, Method::BindTarget, old_target, g),
+        Reply::Forbidden
+    );
+    let c = h.connect(old_leaf).unwrap();
+    let new_target = target(h.epoch, 0);
+    assert_eq!(
+        h.first_request(c, Method::BindTarget, new_target, g),
+        Reply::Forbidden
+    );
+    assert!(h.used_offers.is_empty());
+    pair(&mut h, 0, 1, HOUR); // the same synthetic offer ID is fresh in the new epoch
+}

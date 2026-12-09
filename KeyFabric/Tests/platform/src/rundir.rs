@@ -50,15 +50,22 @@ pub fn run(r: &mut Report) {
     let dir_s = dir.to_string_lossy().to_string();
     // 受保护 DACL：仅当前用户完全控制，子对象继承。
     let sddl = format!("D:P(A;OICI;FA;;;{})", me.user_sid);
-    let result = SecurityDescriptor::from_sddl(&sddl).and_then(|sd| win::create_dir(&dir_s, &sd));
-    match result {
+    let sd = match SecurityDescriptor::from_sddl(&sddl) {
+        Ok(sd) => sd,
+        Err(e) => return r.fail("rundir.dacl.expected", format!("{e}")),
+    };
+    let expected_dacl = match sd.dacl_sddl() {
+        Ok(dacl) => dacl,
+        Err(e) => return r.fail("rundir.dacl.expected", format!("{e}")),
+    };
+    match win::create_dir(&dir_s, &sd) {
         Ok(()) => {
             r.pass("rundir.create", format!("{dir_s}（显式 {sddl}）"));
             match win::path_dacl_sddl(&dir_s) {
                 Ok(d) => r.check(
                     "rundir.dacl.readback",
-                    d.starts_with("D:P") && d.contains(&me.user_sid) && !has_broad(&d),
-                    format!("{d}（受保护、不继承父目录、无宽泛主体）"),
+                    d == expected_dacl && d.starts_with("D:P") && !has_broad(&d),
+                    format!("{d}（规范化后应与当前用户 DACL {expected_dacl} 完全一致）"),
                 ),
                 Err(e) => r.fail("rundir.dacl.readback", format!("{e}")),
             }

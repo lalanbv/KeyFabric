@@ -6,6 +6,8 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 // A bounded loopback fixture for RT-02. The scope and attempt are test doubles.
+// Each line reports the case result and what the loopback receiver observed
+// (TLS outcome, request and byte counts, header presence); never request bytes.
 using RSA rootKey = RSA.Create(2048);
 using RSA leafKey = RSA.Create(2048);
 DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -35,13 +37,13 @@ using X509Certificate2 leaf = ImportServerCertificate(pfx);
 
 foreach (RevocationPoint point in Enum.GetValues<RevocationPoint>())
 {
-    await Exercise(point, root, leaf);
-    Console.WriteLine($"RT-02 {point}: passed");
+    string observed = await Exercise(point, root, leaf);
+    Console.WriteLine($"RT-02 {point}: passed ({observed})");
 }
-await RejectHandshake(root, leaf, "wrong target", trustRoot: true);
-Console.WriteLine("RT-02 WrongTarget: passed");
-await RejectHandshake(root, leaf, "untrusted root", trustRoot: false);
-Console.WriteLine("RT-02 UntrustedRoot: passed");
+string wrongTarget = await RejectHandshake(root, leaf, "wrong target", trustRoot: true);
+Console.WriteLine($"RT-02 WrongTarget: passed ({wrongTarget})");
+string untrustedRoot = await RejectHandshake(root, leaf, "untrusted root", trustRoot: false);
+Console.WriteLine($"RT-02 UntrustedRoot: passed ({untrustedRoot})");
 
 static X509Certificate2 ImportServerCertificate(byte[] pfx)
 {
@@ -55,7 +57,7 @@ static X509Certificate2 ImportServerCertificate(byte[] pfx)
     }
 }
 
-static async Task Exercise(RevocationPoint point, X509Certificate2 root, X509Certificate2 leaf)
+static async Task<string> Exercise(RevocationPoint point, X509Certificate2 root, X509Certificate2 leaf)
 {
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
     CancellationToken stop = deadline.Token;
@@ -64,7 +66,7 @@ static async Task Exercise(RevocationPoint point, X509Certificate2 root, X509Cer
     listener.Start();
 
     var allowRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    Task<Observation> upstream = Observe(listener, leaf, allowRead.Task, stop);
+    Task<Received> upstream = Observe(listener, leaf, allowRead.Task, stop);
     Task<Handoff>? attempt = null;
     try
     {
@@ -112,11 +114,12 @@ static async Task Exercise(RevocationPoint point, X509Certificate2 root, X509Cer
 
         allowRead.SetResult();
         await transport.ShutdownAsync().WaitAsync(stop);
-        Observation observed = await upstream.WaitAsync(stop);
+        Received observed = await upstream.WaitAsync(stop);
         Observation expectedObservation = point == RevocationPoint.AfterHandoff
             ? Observation.OneAuthenticatedRequest
             : Observation.NoRequest;
-        Check(observed == expectedObservation, "Unexpected request at loopback upstream");
+        Check(observed.Kind == expectedObservation, "Unexpected request at loopback upstream");
+        return $"admitted={(admitted ? "yes" : "no")}, handoff={actual}, next-attempt=denied; {Describe(observed)}";
     }
     finally
     {
@@ -158,7 +161,7 @@ static async Task<Handoff> RunAttempt(
     }
 }
 
-static async Task<Observation> Observe(
+static async Task<Received> Observe(
     TcpListener listener, X509Certificate2 leaf, Task allowRead, CancellationToken stop,
     bool rejectingHandshake = false)
 {
@@ -171,6 +174,7 @@ static async Task<Observation> Observe(
     {
         await stream.AuthenticateAsServerAsync(
             new SslServerAuthenticationOptions { ServerCertificate = leaf }, stop);
+        string tls = stream.SslProtocol.ToString();
         await allowRead.WaitAsync(stop);
 
         while (length < received.Length)
@@ -182,18 +186,20 @@ static async Task<Observation> Observe(
         }
 
         if (length == 0)
-            return Observation.NoRequest;
+            return new Received(Observation.NoRequest, tls, 0, Authorization: false, Responded: false);
         Check(received.AsSpan(0, length).SequenceEqual(TestScope.SampleRequest),
             "Unexpected request bytes at loopback upstream");
+        bool authorization = received.AsSpan(0, length).IndexOf("\r\nAuthorization: "u8) >= 0;
         await stream.WriteAsync("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"u8.ToArray(), stop);
-        return Observation.OneAuthenticatedRequest;
+        return new Received(Observation.OneAuthenticatedRequest, tls, length, authorization, Responded: true);
     }
     catch (Exception exception) when (
         rejectingHandshake && length == 0 && !stop.IsCancellationRequested &&
         exception is AuthenticationException or IOException or SocketException)
     {
         // TLS implementations can report the client's certificate rejection as an alert or EOF.
-        return Observation.NoRequest;
+        return new Received(
+            Observation.NoRequest, $"failed({exception.GetType().Name})", 0, Authorization: false, Responded: false);
     }
     finally
     {
@@ -219,7 +225,7 @@ static Task AuthenticateClient(
     }, stop);
 }
 
-static async Task RejectHandshake(
+static async Task<string> RejectHandshake(
     X509Certificate2 root, X509Certificate2 leaf, string scenario, bool trustRoot)
 {
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -227,7 +233,7 @@ static async Task RejectHandshake(
     using var listener = new TcpListener(IPAddress.Loopback, 0);
     listener.Start();
     var allowRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    Task<Observation> upstream = Observe(listener, leaf, allowRead.Task, stop, rejectingHandshake: true);
+    Task<Received> upstream = Observe(listener, leaf, allowRead.Task, stop, rejectingHandshake: true);
 
     try
     {
@@ -249,8 +255,10 @@ static async Task RejectHandshake(
         Check(failed, $"TLS accepted the {scenario}");
         allowRead.SetResult();
         await transport.DisposeAsync();
-        Check(await upstream.WaitAsync(stop) == Observation.NoRequest,
+        Received observed = await upstream.WaitAsync(stop);
+        Check(observed.Kind == Observation.NoRequest,
             $"Loopback upstream received HTTP after {scenario} TLS rejection");
+        return $"client-tls=rejected; {Describe(observed)}";
     }
     finally
     {
@@ -265,6 +273,11 @@ static async Task RejectHandshake(
         }
     }
 }
+
+static string Describe(Received r) =>
+    $"receiver: tls={r.Tls}, requests={(r.Kind == Observation.OneAuthenticatedRequest ? 1 : 0)}, " +
+    $"bytes={r.Bytes}, authorization={(r.Authorization ? "present" : "absent")}, " +
+    $"response={(r.Responded ? "204" : "none")}";
 
 static void Check(bool condition, string message)
 {
@@ -291,6 +304,9 @@ enum Observation
     NoRequest,
     OneAuthenticatedRequest,
 }
+
+// What the loopback receiver saw: counts and TLS outcome only, never the bytes.
+sealed record Received(Observation Kind, string Tls, int Bytes, bool Authorization, bool Responded);
 
 sealed class TestScope : IDisposable
 {
