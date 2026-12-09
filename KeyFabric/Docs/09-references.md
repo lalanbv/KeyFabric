@@ -29,7 +29,7 @@
 | freedesktop.org [Secret Service API](https://specifications.freedesktop.org/secret-service/latest/) | Linux 桌面持久化是可选能力；headless/锁定后端不降级至文件。 |
 | [Node-API](https://nodejs.org/api/n-api.html)、[PyO3](https://pyo3.rs/)、[Rust](https://www.rust-lang.org/) | 分离原生核心与语言适配的性能、ABI 和内存所有权；不把宿主 GC 部分计为 0GC。 |
 | [Rustonomicon · FFI](https://doc.rust-lang.org/nomicon/ffi.html)、[`zeroize`](https://docs.rs/zeroize/latest/zeroize/)（2026-12-01 增补） | 用平台 C ABI、固定布局和不透明句柄明确所有权。卸载前排空回调；限制 panic 与异常越过 ABI；零化仅覆盖被清理的内存，不回收重分配和第三方副本。 |
-| [git subtree](https://github.com/git/git/tree/master/contrib/subtree)、[git push](https://git-scm.com/docs/git-push)、[Actions 安全](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions)、[GitHub App 安装令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/making-authenticated-api-requests-with-a-github-app-in-a-github-actions-workflow) | 单一源拆分、Git fast-forward、固定 action 版本和最小发布权限；不以两个仓库的 Git refs 充当跨仓事务。 |
+| [git subtree](https://github.com/git/git/tree/master/contrib/subtree)、[git push](https://git-scm.com/docs/git-push)、[Actions 安全](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions) | 镜像从单一源拆分并快进，逐侧回读。PR 检查固定 action 版本并使用最小权限。 |
 
 ## 多目标控制与外部数据面的补充调研
 
@@ -53,7 +53,7 @@
 
 ## 受控查看、目录与热更新补充
 
-2026-12-03 增补。参考已有 35 个高星开源项目、31 个独立开源工程样本和 34 个商业采用案例的工程观察，下表专门核对本轮争议；不重新计数，也不把资料可用性当成 KeyFabric 的商用验证。
+2026-12-03 增补。参考已有 35 个高星开源项目、30 个独立开源工程样本和 34 个商业采用案例的工程观察，下表专门核对本轮争议；不重新计数，也不把资料可用性当成 KeyFabric 的商用验证。
 
 | 来源 | 可借鉴的机制 | 不引入的行为 |
 |---|---|---|

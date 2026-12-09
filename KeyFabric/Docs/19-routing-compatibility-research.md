@@ -1,6 +1,6 @@
 # 19 · 路由、聚合与路由组调研
 
-**初查：2026-12-03；CC Switch 复查：2026-12-04。** CC Switch 和 magpie 对照固定源码快照与同快照手册；其他项目对照一手文档。表中「拟接入」是设计，不是实测、已发布功能或第三方认可。不重复计入 [66 个开源样本](01-research-open-source.md) 或 [34 个商业案例](02-research-commercial.md)。规范与验收以 [11 · 原生路由兼容](../KeyNexus/Docs/11-routing.md) 和 [07 · 发布门禁](07-validation.md) 为准。
+**初查：2026-12-03；CC Switch 复查：2026-12-04。** CC Switch 和 magpie 对照固定源码快照与同快照手册；其他项目对照一手文档。表中「拟接入」是设计，不是实测、已发布功能或第三方认可。不重复计入 [65 个开源样本](01-research-open-source.md) 或 [34 个商业案例](02-research-commercial.md)。规范与验收以 [11 · 原生路由兼容](../KeyNexus/Docs/11-routing.md) 和 [07 · 发布门禁](07-validation.md) 为准。
 
 ## CC Switch：三个模式，不是三个名称
 

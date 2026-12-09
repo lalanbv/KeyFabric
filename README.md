@@ -22,7 +22,7 @@ slot 公有/私有可切换。私有不自动发现、不允许外部 `GetKey`�
 
 ## 文档
 
-历史调研涵盖 66 个开源项目（含 35 个高星项目）与 34 个商业采用案例，不是兼容或背书证明。两个 SDK 计划提供原生 Rust crate 和版本化 C ABI。Rust 核心无追踪式 GC；每次零堆分配只作为已初始化准入热路径的实测门槛，不覆盖全应用。[统一设计与实施基线](KeyFabric/Docs/23-integrated-baseline.md) · [文档索引](KeyFabric/Docs/README.md) · [验收门禁](KeyFabric/Docs/07-validation.md)
+历史调研涵盖 65 个开源项目（含 35 个高星项目）与 34 个商业采用案例，不是兼容或背书证明。两个 SDK 计划提供原生 Rust crate 和版本化 C ABI。Rust 核心无追踪式 GC；每次零堆分配只作为已初始化准入热路径的实测门槛，不覆盖全应用。[统一设计与实施基线](KeyFabric/Docs/23-integrated-baseline.md) · [文档索引](KeyFabric/Docs/README.md) · [验收门禁](KeyFabric/Docs/07-validation.md)
 
 ## 开发和同步
 
@@ -34,10 +34,10 @@ slot 公有/私有可切换。私有不自动发现、不允许外部 `GetKey`�
 
 I0 已有八个凭证方法、六个设置方法及五类登记与配对材料的候选。Rust、Python 和 C# 对照请求向量，Rust 和 Python 对照应答及配对材料向量。完整 I0 冻结仍待验收。 [契约候选](KeyFabric/Docs/Contracts/0/README.md) · [公共契约复跑](KeyFabric/Docs/i0-contract-checks.md) · [宿主运行时复跑](KeyFabric/KeyNexus/Docs/i0-runtime-checks.md)
 
-所有变更先合并到 KeyFabric 的 `main`，再以 Git subtree 快进发布到两个镜像的 `main`。Git remote 和 GitHub App 的设置步骤详见 [镜像操作手册](KeyFabric/Docs/08-mirrors.md)。
+所有变更先合并到 KeyFabric 的 `main`。需要同步时，由有权限的维护者在本地将 Git subtree 快进发布到两个镜像的 `main`。Git remote 和发布步骤见 [镜像操作手册](KeyFabric/Docs/08-mirrors.md)。
 
 - `bash sync.sh check` 比较远端源与两个镜像的文件树。
 - `bash sync.sh plan` 在本地预检两侧的快进路径。
-- `bash sync.sh push` 发布并校验两个镜像，可由配置后的 Actions 执行。
+- `bash sync.sh push` 手动发布并校验两个镜像。
 
 发布只使用已推送到源主分支的内容。每次发布后回读两个镜像以验证最终一致性。
