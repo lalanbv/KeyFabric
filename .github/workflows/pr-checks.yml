@@ -15,8 +15,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-checks-${{ github.ref }}
-  cancel-in-progress: true
+  # 同一 PR 仅保留最新检查。主分支推送和手动运行各自保留完整的验收结果。
+  group: pr-checks-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: never
