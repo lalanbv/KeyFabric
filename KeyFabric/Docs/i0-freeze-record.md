@@ -35,7 +35,7 @@
 | KF-02 Wire | A 已提交取钥、设置与恢复、登记与配对三组候选。B 已在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 核对，候选经 PR #2 合入。当前集成源码仍需同源复跑和审核。 [PR #2 审核](https://github.com/lalanbv/KeyFabric/pull/2#pullrequestreview-6245886376) |
 | KF-03 宿主 | A 已纳入发送、重开和逐池预算。Windows 本次通过 35 项运行时检查。B 仍需对同源 RT-01 至 RT-05、发送和重开进行独立复核，并评审资源上限。 |
 | KF-04 独立互操作 | B 在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 复跑三语言请求、双语言应答及配对，并提交独立推导、边界案例及故意改错的对照。A 将三组共 189 个补充案例保留为独立对照，当前固定向量及摘要继续使用表中版本。最终证据记录独立预期来源、候选 SHA、差异处置及离线覆盖范围。 [独立对照](https://github.com/lalanbv/KeyFabric/issues/4) · [第三轮记录](https://github.com/lalanbv/KeyFabric/issues/4#issuecomment-7525214642) |
-| KF-05 证据支架 | PR #8 已提供自动检查，故意失败及恢复对照有效。主线 `61fe531bcd223ea5080323386edcf07657fe4d52` 的 Windows/Linux 托管回归和 Windows MSRV 成功。集成候选的同源 CI、B 的失效/过载/排空复跑、性能支架及制品同源核对待补。 [KF-05 Issue](https://github.com/lalanbv/KeyFabric/issues/7) · [CI 失败对照](https://github.com/lalanbv/KeyFabric/actions/runs/48133698525) · [主线 CI](https://github.com/lalanbv/KeyFabric/actions/runs/48224942417) |
+| KF-05 证据支架 | PR #8 已提供自动检查，故意失败及恢复对照有效。主线 `61fe531bcd223ea5080323386edcf07657fe4d52` 的 Windows/Linux 托管回归和 Windows MSRV 成功。B 另记载 PR #8 在 `984202f` 的 Linux 托管回环 HTTPS 通过 5 项。集成候选的同源 CI、B 的失效/过载/排空复跑、性能支架及制品同源核对待补。 [KF-05 Issue](https://github.com/lalanbv/KeyFabric/issues/7) · [CI 失败对照](https://github.com/lalanbv/KeyFabric/actions/runs/48133698525) · [B 复跑记录](https://github.com/lalanbv/KeyFabric/issues/7#issuecomment-7527406651) · [主线 CI](https://github.com/lalanbv/KeyFabric/actions/runs/48224942417) |
 | KF-06 平台 | B 的 Windows 实机挂起证据来自 `b418b3a392065be232685b972b02807099371a83` 的探针，已随 PR #6 合入。可信误差、另一交互会话、账户和远程客户端，以及 Linux 的实际 Unix socket、UID、目录权限和挂起待取证。 [平台报告](../Tests/platform/README.md#windows-x64-实测记录) · [KF-06 Issue](https://github.com/lalanbv/KeyFabric/issues/5) |
 
 KF-04 的候选解释沿用现有语义。错误码按 JSON 解码后的字符串匹配，合法转义等价。快照显示字段、登记 `label`、设置及模型 `label` 和 `providerModelId` 使用各自合同的 UTF-8 长度与空值规则，字符禁用表均为 Unicode `Cc` 和列明的双向格式控制。U+200D 和 U+2028 在禁用表之外，原字符序列保留。非尾页的 `nextCursor` 必须是新游标，和本次请求游标相同的应答应拒绝。 [应答规则](Contracts/0/credential-responses.md) · [快照](Contracts/0/slot-snapshot.md#快照字段) · [登记标签](Contracts/0/pairing.md#材料编码) · [设置与分页](Contracts/0/settings.md#可见投影与分页)
@@ -51,7 +51,7 @@ KF-04 的候选解释沿用现有语义。错误码按 JSON 解码后的字符�
 
 | 门禁 | 当前源版本的证据 | 后续要验证的范围 |
 |---|---|---|
-| G1 顺序模型 | 公共恢复夹具限制 grant、序号、结果池和离散事件顺序。宿主夹具用可控时间和缩小的池检查旧代际、短许可、许可归零、最后所有者与两种重开，覆盖过期及取样后失信。交接用例用屏障固定撤权先后。 | 记录 TLA+/TLC 的两 slot、多 grant 和状态空间，验证无串权、回绕、重复受理、撤权后旧值准入或错误选择。用 Loom、属性测试和故障屏障把相关性质映射到实际 Rust 决定点。 |
+| G1 顺序模型 | [TLA+ 顺序模型](../Tests/model/README.md) 已按两 slot、三 grant 的有限范围完成 TLC 搜索。覆盖 345,864 个不同状态，最大深度 29，五个临时改动均触发预期反例。公共恢复夹具限制 grant、序号、结果池和离散事件顺序。宿主夹具用可控时间和缩小的池检查旧代际、短许可、许可归零、最后所有者与两种重开，覆盖过期及取样后失信。交接用例用屏障固定撤权先后。 | B 按候选复跑模型并核对假设。用 Loom、属性测试和故障屏障把相关性质映射到实际 Rust 决定点，补齐全宿主停机及生产线程交错。 |
 | G2 互操作 | 三语言独立请求实现，双语言应答和配对实现，使用同一批固定输入。核对帧界、重复字段、`BindTarget`、`GetKey`、错误作用域、关联和规范 MAC。 | 当前候选的 B 独立预期核对及双平台同源自动回归。真实 TLS/ALPN、对端身份、隐身配对、换 grant 和重连由 KF-12 双进程验收。 |
 | G4 安全与资源 | 合成输入验证错目标、字段拒绝、取钥取消与短缓冲、错 TLS 对端、撤权与实际回环收件的先后、满额和急停。Windows IPC 和 DACL 证据按 KF-06 的平台范围使用。 | 完成适用的 ACL、身份和目录验证。按实际实现检查合成 Key 哨兵、池上限、零分配热路径、RSS 和长跑，确认过载时本地撤销仍可提交。 |
 
