@@ -102,7 +102,7 @@ Get-FileHash -Algorithm SHA256 -Path KeyFabric/Contracts/keyfabric/0/*.json
 python -B KeyFabric/Tools/check_doc_links.py .
 ```
 
-- 三个 Rust 清单格式和 Clippy 均通过。候选复跑为契约 stable/MSRV 各 36 项、宿主 stable/MSRV 各 75 项、B 侧独立配对边界 stable/MSRV 各 20 项、回环 HTTPS 5 项，平台 stable/MSRV 构建通过且 Windows 探针 0 项 FAIL。Rust/Python/C# 各通过 129 条请求，Rust/Python 各通过 277 条应答和 101 条配对。六份候选摘要保持一致。契约与宿主均从当前集成 checkout 运行，B 侧干净 checkout 独立复跑和 Linux 实机挂起仍待执行。
+- 三个 Rust 清单格式和 Clippy 均通过。候选复跑为契约 stable/MSRV 各 36 项、宿主 stable/MSRV 各 75 项、B 侧独立配对边界 stable/MSRV 各 20 项、回环 HTTPS 5 项，平台 stable/MSRV 构建通过且 Windows 探针 0 项 FAIL。Rust/Python/C# 各通过 129 条请求，Rust/Python 各通过 277 条应答和 101 条配对。六份候选摘要保持一致。当前 Windows 10 本机的 .NET 回环夹具记录协商到 TLS 1.2，未把该本机结果写作 TLS 1.3 证明；PR #14 的 Windows/Linux CI 记录提供 TLS 1.3 观测。契约与宿主已从当前集成 checkout 及干净候选 checkout 运行，Linux 实机挂起仍待执行。
 - 当前候选文档链接 684/684 通过。Linux PR #13 只有 Azure 托管 runner 的未挂起记录；Windows 仍只有单台物理设备每种 S3/S4 各一次。不同交互会话、生产 SDK、双进程控制连接、生产线程及生产准入性能尚无实测结果。
 
 在 `f396f3a` 基线上追加的 [KF-08 验收夹具](../Tests/model/README.md#kf-08-验收夹具) 已在 Windows x64 通过 9 项本地状态检查和 4 项 Loom 检查。新增的双运行期交错验证控制停止与第二份许可竞争、控制许可拒绝时归还已取宿主许可且不作部分决定，以及控制停止期间不依赖控制许可的本地决定仍可用。两项负向对照分别遗漏宿主许可归还和在控制拒绝时错误提交，均触发预期断言。Loom 夹具仍是有限合成门控，生产线程、多等待者、分配、实机平台及独立复跑仍需按原门禁取证。
