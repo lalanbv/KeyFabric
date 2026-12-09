@@ -59,6 +59,8 @@ foreach ($manifest in $local, $loom) {
     cargo fmt --manifest-path $manifest --check
     cargo clippy --manifest-path $manifest --locked --all-targets -- -D warnings
     cargo test --manifest-path $manifest --locked
+    cargo +1.85.0 fmt --manifest-path $manifest --check
+    cargo +1.85.0 clippy --manifest-path $manifest --locked --all-targets -- -D warnings
     cargo +1.85.0 test --manifest-path $manifest --locked
 }
 ```
@@ -66,8 +68,8 @@ foreach ($manifest in $local, $loom) {
 | 夹具 | 验收判据 |
 |---|---|
 | 本地状态（9 项） | 空槽清除和急停也推进 `rev`，使之前准备的设值失败。设值先提交时，清除或急停撤下值并使旧准入失效。旧 `ClearLocal` 版本拒绝，另一槽仍可独立准入。版本耗尽后关闭槽，固定缓冲拒绝超长输入。相同字节重设推进 `credentialRev`，旧版本查看及短输出失败时清空输出，只有完整认证复制更新准入观测。 [宿主本地动作](../../Docs/04-protocol.md#宿主本地动作) · [G17 场景](../../Docs/07-validation.md#新增失效与过载向量) |
-| Loom 关停（4 项） | 停止请求与新登记、短许可取得排序。已有许可可完成决定，许可归还前不能封闭。封闭先于完全排空，最后的许可和任务分别唤醒等待者，排空报告能看到已完成的清理。双运行期用例覆盖控制停止与第二份许可竞争、拒绝后归还宿主许可、无部分提交，以及控制期关闭时独立本地决定仍可用。 [运行时所有权](../../Docs/27-runtime-lifecycle-contract.md#1-提交域与工作所有权) · [关停可观察点](../../Docs/24-implementation-contract-audit.md#关停可观察点) |
+| Loom 关停（5 项） | 停止请求与新登记、短许可取得排序。已有许可可完成决定，许可归还前不能封闭。双等待者用例要求两个等待者都在最后一份许可归还后观察到封闭，并在最后一个任务清理后观察到排空。条件检查和广播通知共用等待锁。双运行期用例覆盖控制停止与第二份许可竞争、拒绝后归还宿主许可、无部分提交，以及控制期关闭时独立本地决定仍可用。 [运行时所有权](../../Docs/27-runtime-lifecycle-contract.md#1-提交域与工作所有权) · [关停可观察点](../../Docs/24-implementation-contract-audit.md#关停可观察点) |
 
-2026-12-09（北京时间），Windows x64 build 19045，Rust 1.100.1 和 1.85.0 分别通过本地状态 9 项与 Loom 4 项检查。稳定工具链的格式和 Clippy 检查通过。临时副本中，跳过空槽清除的版本推进或允许旧许可未归还就封闭，均触发预期断言。双运行期负向副本中，遗漏宿主许可归还或在控制许可拒绝时仍提交，也分别触发预期断言。
+2026-12-09（北京时间），Windows x64 build 19045，Rust 1.100.1 和 1.85.0 各通过 9 项本地状态和 5 项 Loom 检查，以及格式和 Clippy 检查。临时副本中，跳过空槽清除的版本推进或允许旧许可未归还就封闭，均触发预期断言。双运行期负向副本中，遗漏宿主许可归还或在控制许可拒绝时仍提交，也分别触发预期断言。双等待者用例的两份变体分别只唤醒一个等待者或在等待锁外通知，Loom 均报告关停死锁。Windows 上可用 `-- --nocapture` 读取死锁诊断。
 
-本地状态夹具使用合成值和确定的 slot 锁内事件，假定外围政策、登记、选择和连接已核对。Loom 覆盖单运行期登记/许可和一个停止等待者，以及宿主与控制两个独立门控的短许可排序；不建模生产锁、时钟、回调、I/O，也未穷举多等待者和实际清理线程。实际 KeyNexus 开发时需把同一判据应用于宿主入口，另测生产线程、多等待者、清理与固定容量，以及已初始化 release 路径的成功和失败分配。 [Rust 线性化点](../../Docs/12-rust-sdk.md#线性化点) · [逐池预算](../../Docs/Contracts/0/runtime-budgets.md) · [性能预算](../../Docs/07-validation.md#性能预算待实测)
+本地状态夹具使用合成值和确定的 slot 锁内事件，假定外围政策、登记、选择和连接已核对。Loom 覆盖单运行期登记/许可、两个并行停止等待者，以及宿主与控制两个独立门控的短许可排序；不建模生产锁、时钟、回调、I/O，也未穷举生产清理线程。双等待者用例将抢占边界限制为两次以保持本地复跑可控，保留了通知丢失的关键交错。实际 KeyNexus 开发时需把同一判据应用于宿主入口，另测生产线程、多等待者、清理与固定容量，以及已初始化 release 路径的成功和失败分配。 [Rust 线性化点](../../Docs/12-rust-sdk.md#线性化点) · [逐池预算](../../Docs/Contracts/0/runtime-budgets.md) · [性能预算](../../Docs/07-validation.md#性能预算待实测)

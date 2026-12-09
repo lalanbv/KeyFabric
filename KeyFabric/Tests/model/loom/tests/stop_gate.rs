@@ -1,5 +1,5 @@
-use loom::sync::atomic::{AtomicUsize, Ordering::*};
-use loom::sync::{Arc, Notify};
+use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use loom::sync::{Arc, Condvar, Mutex, mpsc};
 use loom::thread;
 
 const STOP_REQUESTED: usize = 1;
@@ -8,18 +8,21 @@ const REGISTRATION: usize = 1 << 2;
 const PERMIT: usize = 1 << 4;
 const REGISTRATIONS: usize = PERMIT - REGISTRATION;
 
-// The stop flags and both counts share one modification order. This finite
-// fixture has at most two worker registrations and one shutdown waiter.
+// The stop flags and both counts share one modification order. The mutex
+// pairs each predicate check with parking so a final transition cannot be
+// missed between the check and the wait.
 struct Gate {
     state: AtomicUsize,
-    changed: Notify,
+    wait_lock: Mutex<()>,
+    changed: Condvar,
 }
 
 impl Gate {
     fn new() -> Self {
         Self {
             state: AtomicUsize::new(0),
-            changed: Notify::new(),
+            wait_lock: Mutex::new(()),
+            changed: Condvar::new(),
         }
     }
 
@@ -54,15 +57,22 @@ impl Gate {
     }
 
     fn seal(&self) {
+        let mut guard = self.wait_lock.lock().unwrap();
         while !self.try_seal() {
-            self.changed.wait();
+            guard = self.changed.wait(guard).unwrap();
         }
     }
 
     fn drain(&self) {
+        let mut guard = self.wait_lock.lock().unwrap();
         while !self.is_drained() {
-            self.changed.wait();
+            guard = self.changed.wait(guard).unwrap();
         }
+    }
+
+    fn wake_waiters(&self) {
+        let _guard = self.wait_lock.lock().unwrap();
+        self.changed.notify_all();
     }
 }
 
@@ -85,7 +95,7 @@ impl Registration<'_> {
         let state = self.gate.state.fetch_sub(REGISTRATION, AcqRel);
         assert!(state & REGISTRATIONS >= REGISTRATION);
         if state & STOP_REQUESTED != 0 && state & REGISTRATIONS == REGISTRATION {
-            self.gate.changed.notify();
+            self.gate.wake_waiters();
         }
     }
 }
@@ -108,7 +118,7 @@ impl Permit<'_> {
         let state = self.gate.state.fetch_sub(PERMIT, AcqRel);
         assert!(state >= PERMIT);
         if state & STOP_REQUESTED != 0 && state / PERMIT == 1 {
-            self.gate.changed.notify();
+            self.gate.wake_waiters();
         }
     }
 }
@@ -205,6 +215,48 @@ fn last_permit_wakes_seal_and_last_task_wakes_drain() {
         gate.drain();
         let observed_cleanups = cleaned.load(Relaxed);
         assert_eq!(observed_cleanups, 1 + usize::from(worker.join().unwrap()));
+    });
+}
+
+#[test]
+fn both_shutdown_waiters_finish_after_the_last_task_cleans_up() {
+    let mut model = loom::model::Builder::new();
+    model.max_threads = 3;
+    // Bound preemptions so this regression remains practical in debug builds.
+    model.preemption_bound = Some(2);
+    model.check(|| {
+        let gate = Arc::new(Gate::new());
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let (sealed, observed_seal) = mpsc::channel();
+        let mut task = gate.register().unwrap();
+        let permit = task.permit().unwrap();
+        gate.request_stop();
+
+        let waiters: [_; 2] = std::array::from_fn(|_| {
+            let gate = gate.clone();
+            let cleaned = cleaned.clone();
+            let sealed = sealed.clone();
+            thread::spawn(move || {
+                gate.seal();
+                sealed.send(()).unwrap();
+                gate.drain();
+                assert!(cleaned.load(Relaxed));
+            })
+        });
+
+        assert!(!gate.try_seal());
+        permit.release();
+        // Neither waiter may need the later cleanup notification to seal.
+        for _ in &waiters {
+            observed_seal.recv().unwrap();
+        }
+        assert!(!gate.is_drained());
+        cleaned.store(true, Relaxed);
+        task.finish();
+
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
     });
 }
 
