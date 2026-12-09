@@ -89,11 +89,42 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 
 本机注册表 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\AwayModeEnabled` 为 `1` 时，开始菜单的「睡眠」三次都进入离开模式（Kernel-Power 59），系统保持 S0 运行。这期间 `interrupt − unbiased` 恒为 0，各时钟与墙钟一致，没有误判为挂起。`powercfg /requests` 另显示远程桌面类程序和 USB 音频流的 SYSTEM 请求。S3 数据是在管理员临时将该值改为 `0` 后取得的，测试后已恢复。宿主不能把用户点击「睡眠」当作发生了挂起，时间判定只依据时钟本身。
 
-### 待补与阻断
+## Linux x64 实测记录（CI 托管 runner）
+
+2026-12-09（北京时间），PR #13 的 [ubuntu-latest 运行](https://github.com/lalanbv/KeyFabric/actions/runs/48247111047)：Ubuntu 26.04.1 LTS，内核 `7.0.0-1020-azure`，x86_64。CPUID hypervisor 位为 1，`systemd-detect-virt` 报告 `microsoft`（Azure 虚拟机），初始 user namespace，无容器标记。`/sys/power/state` 为 `freeze mem disk`，`mem_sleep` 仅 `[s2idle]`。runner 不会挂起，以下不是 suspend 证据。
+
+### 连续读取
+
+| 时钟 | `clock_getres` | 步进 | 单次读取 | 倒退 / 读错 |
+|---|---|---|---|---|
+| `CLOCK_BOOTTIME` | 1 ns | 最小 20 ns | 约 31 ns | 0 / 0 |
+| `CLOCK_MONOTONIC`（`std::time::Instant`） | 1 ns | 最小 20 ns | 约 31 ns | 0 / 0 |
+| `CLOCK_MONOTONIC_RAW` | 1 ns | 最小 20 ns | 约 31 ns | 0 / 0 |
+| `CLOCK_MONOTONIC_COARSE` | 1 ms | 约 1 ms | 约 35 ns | 0 / 0 |
+
+无效时钟 ID 返回 `EINVAL`。开机以来 `BOOTTIME − MONOTONIC` 为 0，time namespace 偏移为 0。间隔 2 秒的 mark/compare 中四个时钟与墙钟的偏差均为 0.0 ms，只作无挂起对照。
+
+### 运行目录与 socket
+
+| 项目 | 观察 |
+|---|---|
+| `$XDG_RUNTIME_DIR` | `/run/user/<uid>`，目录、非链接、属当前 UID、权限 `700`，满足合同前提。 |
+| `keyfabric/`、`sock/` | 以 `0700` 创建，回读 `700`；按句柄 `fstat` 核对通过。umask 为 `022`。 |
+| 符号链接 | 最后一级为链接时 `O_DIRECTORY\|O_NOFOLLOW` 打开失败（`ENOTDIR`）；中间分量仍被跟随。 |
+| 端点 | 本次路径 95 字节，`sun_path` 容量 108，余量 12。较长的 `$XDG_RUNTIME_DIR` 可能超限，实现须在 bind 前检查。 |
+| socket 权限 | bind 后为 `755`（由 umask 决定），chmod 后回读 `600`。 |
+| 抢占与残留 | 二次 bind、普通文件占用均报 `EADDRINUSE`；残留 socket 连接被拒绝（`ECONNREFUSED`），直接 bind 仍失败。 |
+| 对端身份 | 读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与同 UID 子进程一致；ping/pong 完成。 |
+| 其他 UID | 以 `nobody` 连接在 connect 时被拒绝（`EACCES`）。 |
+| abstract socket | 可直接创建，不对应文件、不受目录权限约束。 |
+
+结论：在这台虚拟机上，`0700` 目录在 connect 前挡住了其他 UID，`SO_PEERCRED` 在读首帧前即可核对，与 Windows 须先读首帧再模拟客户端不同。`CLOCK_BOOTTIME` 是否计入 suspend 仍须在实机上验证；`s2idle` 与 `deep` 应分别记录。
+
+## 待补与阻断
 
 | 项目 | 状态 |
 |---|---|
-| Linux x64：实机 suspend、同 UID 的另一登录会话、容器与 user/time namespace | 探针已实现。CI 托管 runner 只能提供不挂起的对照，需要 Linux 实机 |
+| Linux x64：实机 suspend（`s2idle`、`deep`）、同 UID 的另一登录会话、容器与 user/time namespace、较长 `$XDG_RUNTIME_DIR` 下的路径超限 | 探针已实现，托管 runner 记录见上；挂起和多会话需要 Linux 实机 |
 | 其他 Windows 账户、其他交互会话、远程客户端 | `MANUAL`，需人工环境 |
 | 可信误差界 | 需要更多设备与重复样本。由 A 在 M0 冻结时决定取值和采样要求 |
 | 锁屏、混合睡眠、Modern Standby 设备、虚拟机暂停与快照恢复 | 未测 |
