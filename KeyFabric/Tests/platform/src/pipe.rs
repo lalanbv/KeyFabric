@@ -1,15 +1,42 @@
 //! 命名管道探针。合同见 04-protocol.md §1（端点名）与 05-security.md「配对与平台约束」：
 //! 显式 DACL、登录 SID、PIPE_REJECT_REMOTE_CLIENTS，核验对端 OS 身份，客户端不请求 GENERIC_WRITE。
 
-use std::process::{Command, Stdio};
+use std::io;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, ERROR_TIMEOUT};
 
 use crate::lower_hex;
 use crate::report::Report;
 use crate::win::{self, PipeOptions, SecurityDescriptor};
 
-const ERROR_ACCESS_DENIED: u32 = 5;
 const PING: &[u8; 8] = b"kf06ping";
 const PONG: &[u8; 8] = b"kf06pong";
+const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for_child(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+fn stop_child(child: &mut Child, report: &mut Report) {
+    let kill = child.kill();
+    if let Err(error) = wait_for_child(child, Instant::now() + PEER_TIMEOUT) {
+        report.fail(
+            "peer.cleanup",
+            format!("子进程未确认退出：{error}（终止请求 {kill:?}）"),
+        );
+    }
+}
 
 /// 公开主体在 SDDL 中的缩写：Everyone、Anonymous、Authenticated Users、Builtin Users、Interactive。
 fn broad_principals(sddl: &str) -> Vec<&'static str> {
@@ -160,15 +187,16 @@ pub fn run(r: &mut Report) {
     };
     let mut child = match Command::new(exe)
         .args(["pipe-client", &name])
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .spawn()
     {
         Ok(c) => c,
         Err(e) => return r.fail("peer.spawn", format!("{e}")),
     };
     let child_pid = child.id();
-    if let Err(e) = win::connect_pipe(&host) {
-        let _ = child.kill();
+    let deadline = Instant::now() + PEER_TIMEOUT;
+    if let Err(e) = win::connect_pipe(&host, deadline) {
+        stop_child(&mut child, r);
         return r.fail("peer.connect", format!("ConnectNamedPipe 失败：{e}"));
     }
     r.pass(
@@ -186,8 +214,11 @@ pub fn run(r: &mut Report) {
         Ok(_) => r.info("peer.impersonate_before_read", "读数据前即可模拟客户端"),
     }
     let mut buf = [0u8; 8];
-    let first = win::read_exact(&host, &mut buf);
-    match win::peer_info(&host) {
+    if let Err(error) = win::read_exact(&host, &mut buf, Some(deadline)) {
+        stop_child(&mut child, r);
+        return r.fail("peer.read", format!("未收到完整的探测数据：{error}"));
+    }
+    let verified = match win::peer_info(&host) {
         Ok(p) => {
             r.check(
                 "peer.pid",
@@ -212,22 +243,44 @@ pub fn run(r: &mut Report) {
                 p.identity.logon_sid == me.logon_sid,
                 format!("客户端登录 SID {:?}", p.identity.logon_sid),
             );
+            p.pid == child_pid
+                && p.session_id == me.session_id
+                && p.identity.user_sid == me.user_sid
+                && p.identity.logon_sid == me.logon_sid
         }
-        Err(e) => r.fail("peer.identity", format!("读取对端身份失败：{e}")),
+        Err(e) => {
+            r.fail("peer.identity", format!("读取对端身份失败：{e}"));
+            false
+        }
+    };
+    let sent = if !verified {
+        Err(ERROR_ACCESS_DENIED)
+    } else if &buf != PING {
+        Err(ERROR_INVALID_DATA)
+    } else if Instant::now() >= deadline {
+        Err(ERROR_TIMEOUT)
+    } else {
+        win::write_all(&host, PONG)
+    };
+    if let Err(error) = sent {
+        stop_child(&mut child, r);
+        return r.fail("peer.roundtrip", format!("未完成安全交接：{error}"));
     }
-    let io = first.and_then(|()| {
-        if &buf == PING {
-            win::write_all(&host, PONG)
-        } else {
-            Err(0)
+    let status = match wait_for_child(&mut child, deadline) {
+        Ok(status) => status,
+        Err(error) => {
+            stop_child(&mut child, r);
+            return r.fail("peer.roundtrip", format!("等待客户端退出失败：{error}"));
         }
-    });
-    let status = child.wait();
+    };
     r.check(
         "peer.roundtrip",
-        io.is_ok() && status.as_ref().is_ok_and(|s| s.success()),
-        format!("8 字节往返：服务端 {io:?}，客户端退出 {status:?}"),
+        status.success(),
+        format!("8 字节往返：服务端已交接，客户端退出 {status}"),
     );
+    if !status.success() {
+        return;
+    }
 
     // 去掉登录 SID 的同用户令牌（近似另一登录会话）须被 DACL 拒绝。
     match win::create_pipe(
@@ -273,12 +326,47 @@ pub fn client(name: &str) -> i32 {
         }
     };
     let mut buf = [0u8; 8];
-    match win::write_all(&h, PING).and_then(|()| win::read_exact(&h, &mut buf)) {
+    match win::write_all(&h, PING).and_then(|()| win::read_exact(&h, &mut buf, None)) {
         Ok(()) if &buf == PONG => 0,
         Ok(()) => 3,
         Err(e) => {
             eprintln!("pipe-client: io failed {e}");
             4
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_client_and_incomplete_read_report_timeout() {
+        let id = win::random_bytes::<16>().unwrap();
+        let name = format!(r"\\.\pipe\kf06-test-{}", lower_hex(&id));
+        let server = win::create_pipe(
+            &name,
+            &PipeOptions {
+                first_instance: true,
+                reject_remote: true,
+                max_instances: 1,
+                sd: None,
+            },
+        )
+        .unwrap();
+        let short = Duration::from_millis(20);
+        assert_eq!(
+            win::connect_pipe(&server, Instant::now() + short),
+            Err(ERROR_TIMEOUT)
+        );
+
+        let client = win::open_pipe_client(&name).unwrap();
+        win::connect_pipe(&server, Instant::now() + PEER_TIMEOUT).unwrap();
+        win::write_all(&client, &PING[..3]).unwrap();
+        let mut received = [0; PING.len()];
+        assert_eq!(
+            win::read_exact(&server, &mut received, Some(Instant::now() + short)),
+            Err(ERROR_TIMEOUT)
+        );
     }
 }

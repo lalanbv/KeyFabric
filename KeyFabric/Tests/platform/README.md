@@ -38,7 +38,7 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 | `pipe.create`、`dacl.readback` | 首实例、拒绝远程、受保护 DACL 仅授予登录 SID。 | 05：显式 DACL、登录 SID、`PIPE_REJECT_REMOTE_CLIENTS`。 |
 | `squat.*` | 同名二次创建、名称被他人抢先占用时，宿主创建均失败。 | 05：端点占用只对本实例。 |
 | `dacl.default` | 记录不指定安全描述符时的默认 DACL。 | 说明显式 DACL 的必要性。 |
-| `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端核对 PID、会话、用户 SID 和登录 SID；读到首帧前不能模拟客户端。 | 05：核验对端令牌，客户端不请求通用写权限。 |
+| `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端读取后核对 PID、会话、用户 SID 和登录 SID，核对失败不返回探测数据。连接、读取和等待子进程共用 5 秒截止时间，失败则终止子进程并限时确认退出。 | 05：核验对端令牌，客户端不请求通用写权限。 |
 | `dacl.other_logon_denied` | 去掉登录 SID 的同用户令牌打开被拒绝，近似另一登录会话。 | 05：登录 SID 边界。 |
 | `rundir.*` | 在 `%TEMP%` 下建立同构的 `KeyFabric\run\<logon-sid>`，受保护 DACL 仅授予当前用户，回读后删除。 | 05：Local AppData 运行目录。 |
 

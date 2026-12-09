@@ -4,7 +4,7 @@
 //! wall-clock latency, lock wait or any other per-operation duration. Sample
 //! buffers are reserved before measuring and never grow inside a round.
 
-use std::sync::Barrier;
+use std::io;
 use std::time::Instant;
 
 /// Nanoseconds since `start`, saturating at `u64::MAX`.
@@ -82,69 +82,47 @@ pub fn sample(
     Ok(())
 }
 
-/// Runs `op` on `threads` threads that start each phase together: all finish
-/// `warmup` before any records, then each records `per_thread` samples. Each
-/// thread builds its own state with `init(thread_index)` before the first
-/// phase, so per-thread buffers need no sharing. Returns the per-thread
-/// sample vectors in thread order.
-pub fn sample_contended<S, I, F>(
+/// All workers initialize and finish warming up before any record samples.
+/// Returns the sample vectors in worker order, or an error for a failed round.
+pub fn sample_contended<State>(
     threads: usize,
     warmup: usize,
     per_thread: usize,
-    init: I,
-    op: F,
-) -> Vec<Vec<u64>>
-where
-    I: Fn(usize) -> S + Sync,
-    F: Fn(&mut S) -> u64 + Sync,
-{
-    let barrier = Barrier::new(threads);
-    let (barrier, init, op) = (&barrier, &init, &op);
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|index| {
-                scope.spawn(move || {
-                    let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        (init(index), Vec::with_capacity(per_thread))
-                    }));
-                    barrier.wait();
-                    let warmed = ready.and_then(|(mut state, buf)| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            for _ in 0..warmup {
-                                std::hint::black_box(op(&mut state));
-                            }
-                            (state, buf)
-                        }))
-                    });
-                    barrier.wait();
-                    let (mut state, mut buf) =
-                        warmed.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-                    sample(&mut buf, 0, per_thread, || op(&mut state))
-                        .expect("buffer was reserved for the round");
-                    buf
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|worker| worker.join().expect("sampling thread panicked"))
-            .collect()
-    })
+    init: impl Fn(usize) -> State + Sync,
+    op: impl Fn(&mut State) -> u64 + Sync,
+) -> io::Result<Vec<Vec<u64>>> {
+    crate::contention::run(
+        threads,
+        |index| {
+            let mut state = init(index);
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(per_thread)
+                .map_err(io::Error::other)?;
+            for _ in 0..warmup {
+                std::hint::black_box(op(&mut state));
+            }
+            Ok((state, buf))
+        },
+        |(mut state, mut buf)| {
+            sample(&mut buf, 0, per_thread, || op(&mut state))
+                .expect("buffer was reserved for the round");
+            buf
+        },
+    )
 }
 
 /// Cost and granularity of one `Instant` pair around an empty body.
 pub struct TimerFloor {
     pub summary: Summary,
-    /// Smallest non-zero reading: the clock's effective tick on this machine,
-    /// if any reading was non-zero. Samples are multiples of it, so operations
-    /// shorter than one tick cannot be resolved individually.
+    /// Smallest non-zero sample observed in this round, not a clock guarantee.
     pub granularity: Option<u64>,
 }
 
 /// Measures [`TimerFloor`]. Report it next to every round: results close to
 /// it measure the timer, not the subject.
 pub fn timer_floor(warmup: usize, n: usize) -> Option<TimerFloor> {
-    let mut buf = Vec::with_capacity(n);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(n).ok()?;
     sample(&mut buf, warmup, n, || {
         let start = Instant::now();
         std::hint::black_box(());

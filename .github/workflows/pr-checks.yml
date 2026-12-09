@@ -114,6 +114,13 @@ jobs:
           cargo test --manifest-path Tests/runtime/Cargo.toml --locked
           dotnet run --file Tests/runtime/VerifyHttpsHandoff.cs
 
+      - name: Release benchmark harness smoke
+        working-directory: KeyFabric/KeyNexus
+        run: |
+          cargo test --manifest-path Tests/runtime/Cargo.toml --locked --release --lib --test perf_method
+          cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_alloc -- --quick
+          cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_latency -- --quick
+
       - name: Platform probe regression tests
         run: cargo test --manifest-path "$PLATFORM" --locked
 
@@ -155,6 +162,4 @@ jobs:
         run: |
           cargo +1.85.0 test --manifest-path "$CONTRACT" --locked
           cargo +1.85.0 test --manifest-path "$RUNTIME" --locked
-          if [ -f "$PLATFORM" ]; then
-            cargo +1.85.0 build --manifest-path "$PLATFORM" --locked
-          fi
+          cargo +1.85.0 test --manifest-path "$PLATFORM" --locked

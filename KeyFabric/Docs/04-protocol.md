@@ -79,7 +79,7 @@
 - `ClearLocal(ifRev)` 移除现行 `baseline` 并转为 `blocked`，同时关闭临时外写门控。在 `blocked` 也可提交：推进 `rev`，防止清空前准备的 `SetLocal` 或保存后应用迟到。处于 `leased` 时返回 `CONFLICT`，用撤权或紧急阻断处理外部值。不删除保存项；支持自动恢复的宿主在清空栅栏废止旧恢复许可，耐久结果另报。[可选的本地自动恢复](18-implementation-review.md#可选的本地自动恢复)
 - `SetAccessPolicy(ifRev, policy)` 复核可信本地意图、组织策略和版本，提交整份策略。切至私有须关闭 `discover`、`getKey`；关闭 `inspect` 或 `writeCredential` 时同时关闭临时写门控。变化推进 `rev` 与 `policyRev`，作废待批准的配对和秘密读取，已有 grant 按当前开关检查。普通操作开关收紧不等于撤下活动值；如果组织策略不再允许向该受众使用该值，须在真实准入处同步拒绝并启动撤下流程。登记在锁外协调，不用文件生效作为授权边界。
 - `PauseExternal(ifRev)` 只关临时外写门控，不中断合规的现行 lease 或配置写。`AllowExternal(ifRev)` 须控制已就绪、`inspect` 与 `writeCredential` 均开启、组织允许且没有自动恢复许可或待决转换；先提示哪些仍有效的授权会恢复。门控发生改变才推进 `rev`，不复活旧 lease。
-- `ApproveGrant(ifRev, approval)` 在 `pair` 开启时消费宿主本地确认，复核提议、对端、绑定、目标、用户所见 `rev`、所批能力当前允许、时限及配额。临时写门控不参与批准。每 slot 同时一份待确认，最多 60 秒，使用、被替换、`rev` 改变或紧急阻断时作废。成功时同时记录已用提议和 grant；证书、批准材料和回执容量在提交前准备好，提交后才交付。丢失批准只可在可信宿主重取原有效材料，不能再创建 grant。
+- `ApproveGrant(ifRev, approval)` 在 `pair` 开启时消费宿主本地确认，复核提议、对端、绑定、目标、用户所见 `rev`、所批能力当前允许、时限及配额。临时写门控不参与批准。每 slot 同时一份待确认，最多 60 秒；成功使用、可信宿主用户取消或切换提议、`rev` 改变或紧急阻断时作废。导入另一提议不会替换有效确认。成功时同时记录已用提议和 grant；证书、批准材料和回执容量在提交前准备好，提交后才交付。丢失批准只可在可信宿主重取原有效材料，不能再创建 grant。
 - `RemoveGrant(expectedGrantId)` 仅撤销该 slot 内与参数匹配的 grant，不需有效时钟。清除其操作结果及序号状态，不撤销其他 grant 或清除其结果。仅当它持有当前 lease 时才清除外部值并进入 `blocked`，否则当前值不变。门控不变。不匹配不移除任何 grant，保持 `rev`。
 - `BlockAndDisarm()` 无条件关闭全部外部开关及临时写门控，撤销该 slot 全部 grant，作废待批准事项，清理活动 lease 与值并进入 `blocked`。无需有效时钟、存储、审计或 IPC；即使已阻断也推进 `rev`，使旧版本的待应用值失效。对 `closed` 返回已终止。`CloseSlot` 由宿主执行同样的阻断并进入不可逆 `closed`；引用随后整理，不能因清理未完成而推迟阻断，也不能让旧句柄命中新 slot。已发布的引用在准入时拒绝。耐久停用和删除是另外的可信宿主流程。[停用的影响范围](20-release-readiness.md#宿主操作和影响范围)
 

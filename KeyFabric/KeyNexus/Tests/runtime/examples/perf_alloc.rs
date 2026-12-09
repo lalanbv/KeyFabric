@@ -5,7 +5,6 @@
 //! cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_alloc
 
 use std::process::ExitCode;
-use std::sync::Barrier;
 
 use keynexus_runtime_check::alloc_count::{self, CountingAllocator, GateCount};
 use keynexus_runtime_check::cli::Args;
@@ -35,7 +34,7 @@ fn settings(args: &Args) -> Result<Settings, String> {
     Ok(Settings {
         ops: as_u64(args.count("--ops", pick(100_000, 1_000))?)?,
         warmup: as_u64(args.count("--warmup", pick(1_000, 100))?)?,
-        threads: args.count("--threads", 8)?,
+        threads: args.threads(8)?,
         per_thread: as_u64(args.count("--per-thread", pick(20_000, 500))?)?,
     })
 }
@@ -56,29 +55,16 @@ fn row(name: &str, threads: usize, result: &GateCount, verdict: &str) {
     );
 }
 
-fn contended(settings: &Settings) -> GateCount {
+fn contended(settings: &Settings) -> std::io::Result<GateCount> {
     let slot = Scenario::Admit256.prepare();
     let expected = Scenario::Admit256.expected();
-    let barrier = Barrier::new(settings.threads);
-    let (slot, barrier) = (&slot, &barrier);
-    let mut merged = GateCount::default();
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..settings.threads)
-            .map(|_| {
-                scope.spawn(move || {
-                    let mut out = vec![0_u8; KEY_CAPACITY];
-                    barrier.wait();
-                    alloc_count::count_per_op(settings.warmup, settings.per_thread, || {
-                        admit_and_clear(slot, &mut out, expected);
-                    })
-                })
-            })
-            .collect();
-        for worker in workers {
-            merged.merge(&worker.join().expect("counting thread panicked"));
-        }
-    });
-    merged
+    alloc_count::count_contended(
+        settings.threads,
+        settings.warmup,
+        settings.per_thread,
+        |_| [0_u8; KEY_CAPACITY],
+        |out| admit_and_clear(&slot, out, expected),
+    )
 }
 
 fn main() -> ExitCode {
@@ -128,7 +114,13 @@ fn main() -> ExitCode {
         );
     }
 
-    let result = contended(&settings);
+    let result = match contended(&settings) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("竞争轮次未完成，本次结果无效：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let passes = result.passes();
     subject_passes &= passes;
     row(

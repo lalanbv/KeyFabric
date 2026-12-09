@@ -30,6 +30,17 @@ impl Args {
         }
     }
 
+    pub fn threads(&self, default: usize) -> Result<usize, String> {
+        let threads = self.count("--threads", default)?;
+        if threads > crate::contention::MAX_WORKERS {
+            return Err(format!(
+                "--threads 不得超过 {}",
+                crate::contention::MAX_WORKERS
+            ));
+        }
+        Ok(threads)
+    }
+
     /// Rejects anything other than the listed flags and options with values.
     pub fn check_known(&self, flags: &[&str], options: &[&str]) -> Result<(), String> {
         let mut rest = self.args.iter();

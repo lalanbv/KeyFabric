@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use keynexus_runtime_check::alloc_count::{self, CountingAllocator, GateCount};
 use keynexus_runtime_check::latency::{self, CapacityTooSmall, Summary};
 use keynexus_runtime_check::stand_in::{
-    Admission, KEY_CAPACITY, Rejection, Scenario, StandInSlot, admit_and_clear, synthetic_key,
+    Admission, KEY_CAPACITY, Rejection, Scenario, admit_and_clear, synthetic_key,
 };
 
 #[global_allocator]
@@ -110,6 +110,7 @@ fn merged_contention_results_keep_any_offending_thread() {
     merged.merge(&clean);
     assert_eq!(merged.ops, 23);
     assert_eq!(merged.ops_with_allocations, 3);
+    assert_eq!(merged.first_offending_op, Some(10));
     assert!(!merged.passes());
 }
 
@@ -187,7 +188,8 @@ fn a_round_that_would_grow_the_buffer_is_refused() {
 
 #[test]
 fn contended_sampling_returns_every_threads_samples() {
-    let per_thread = latency::sample_contended(4, 5, 100, |index| index as u64, |state| *state);
+    let per_thread =
+        latency::sample_contended(4, 5, 100, |index| index as u64, |state| *state).unwrap();
     assert_eq!(per_thread.len(), 4);
     for (index, samples) in per_thread.iter().enumerate() {
         assert_eq!(samples.len(), 100);
@@ -269,23 +271,14 @@ fn stand_in_is_allocation_free_under_same_slot_contention() {
     const THREADS: usize = 8;
     let slot = Scenario::Admit256.prepare();
     let expected = Scenario::Admit256.expected();
-    let barrier = Barrier::new(THREADS);
-    let (slot, barrier): (&StandInSlot, &Barrier) = (&slot, &barrier);
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..THREADS)
-            .map(|_| {
-                scope.spawn(move || {
-                    let mut out = vec![0_u8; KEY_CAPACITY];
-                    barrier.wait();
-                    alloc_count::count_per_op(50, 500, || {
-                        admit_and_clear(slot, &mut out, expected);
-                    })
-                })
-            })
-            .collect();
-        for worker in workers {
-            let result = worker.join().expect("counting thread");
-            assert!(result.passes(), "{result:?}");
-        }
-    });
+    let result = alloc_count::count_contended(
+        THREADS,
+        50,
+        500,
+        |_| [0_u8; KEY_CAPACITY],
+        |out| admit_and_clear(&slot, out, expected),
+    )
+    .unwrap();
+    assert_eq!(result.ops, THREADS as u64 * 500);
+    assert!(result.passes(), "{result:?}");
 }

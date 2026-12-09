@@ -10,6 +10,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
+use std::io;
 
 /// Calls into the global allocator observed on one thread.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -122,7 +123,7 @@ pub struct GateCount {
     pub ops_with_allocations: u64,
     /// Largest number of allocations in a single operation's window.
     pub max_allocations_per_op: u64,
-    /// Zero-based index of the first offending measured operation.
+    /// Zero-based index in measurement order (thread merge order for a group).
     pub first_offending_op: Option<u64>,
     /// Sums over all measured windows, `dealloc` included.
     pub total: AllocCounts,
@@ -137,7 +138,7 @@ impl GateCount {
     /// Combines per-thread results of one contended run.
     pub fn merge(&mut self, other: &Self) {
         if self.first_offending_op.is_none() {
-            self.first_offending_op = other.first_offending_op;
+            self.first_offending_op = other.first_offending_op.map(|index| self.ops + index);
         }
         self.ops += other.ops;
         self.ops_with_allocations += other.ops_with_allocations;
@@ -171,6 +172,32 @@ pub fn count_per_op(warmup: u64, ops: u64, mut op: impl FnMut()) -> GateCount {
         }
     }
     result
+}
+
+/// Counts a contended round only once every worker has finished warming up.
+pub fn count_contended<State>(
+    threads: usize,
+    warmup: u64,
+    ops: u64,
+    init: impl Fn(usize) -> State + Sync,
+    op: impl Fn(&mut State) + Sync,
+) -> io::Result<GateCount> {
+    let results = crate::contention::run(
+        threads,
+        |index| {
+            let mut state = init(index);
+            for _ in 0..warmup {
+                op(&mut state);
+            }
+            Ok(state)
+        },
+        |mut state| count_per_op(0, ops, || op(&mut state)),
+    )?;
+    let mut merged = GateCount::default();
+    for result in results {
+        merged.merge(&result);
+    }
+    Ok(merged)
 }
 
 #[cfg(test)]
