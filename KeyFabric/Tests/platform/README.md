@@ -7,10 +7,13 @@ KF-06 的跨组件平台用例。覆盖 Windows x64 的时间源、命名管道�
 从仓库根目录执行，需要 Rust 1.85+，以及 Windows 10/11 x64 或 Linux x64。
 
 ```text
+cargo test --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked
 cargo run --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked -- all
 ```
 
 输出每行一个判定：`PASS`、`FAIL`、`INFO`（记录观察值）、`MANUAL`（需要人工环境）。有 `FAIL` 时退出码为 1。也可以分项运行 `env`、`time resolution`、`rundir`，以及 Windows 的 `pipe` 或 Linux 的 `sock`。
+
+探针先独占创建临时根目录；名称已占用时拒绝使用，不清理已有目录。正常结束时会报告清理失败。回归测试核对同名目录及其内容不受影响，以及提前退出时清理已创建的临时树。这不替代生产运行目录的句柄与链接检查。
 
 ### 睡眠与休眠（需人工操作）
 

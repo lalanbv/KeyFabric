@@ -114,6 +114,9 @@ jobs:
           cargo test --manifest-path Tests/runtime/Cargo.toml --locked
           dotnet run --file Tests/runtime/VerifyHttpsHandoff.cs
 
+      - name: Platform probe regression tests
+        run: cargo test --manifest-path "$PLATFORM" --locked
+
       - name: Windows platform probe (evidence only)
         if: runner.os == 'Windows' && hashFiles('KeyFabric/Tests/platform/Cargo.toml') != ''
         # 托管 runner 的会话与令牌和交互桌面不同，结果只作环境记录，不阻断合并。

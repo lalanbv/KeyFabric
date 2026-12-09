@@ -1,6 +1,7 @@
 //! 时间源探针。合同见 KeyFabric/Docs/27-runtime-lifecycle-contract.md §2：
 //! Windows 优先候选为含睡眠偏差的 QueryInterruptTimePrecise。
 
+use std::cmp::Ordering;
 use std::fs;
 use std::time::Instant;
 
@@ -79,12 +80,14 @@ pub fn resolution(r: &mut Report) {
         while reads < READS || (changes < MIN_CHANGES && start.elapsed().as_secs_f64() < MAX_SECS) {
             let v = (c.read)();
             reads += 1;
-            if v < prev {
-                backwards += 1;
-            } else if v > prev {
-                changes += 1;
-                min_step = min_step.min(v - prev);
-                max_step = max_step.max(v - prev);
+            match v.cmp(&prev) {
+                Ordering::Less => backwards += 1,
+                Ordering::Greater => {
+                    changes += 1;
+                    min_step = min_step.min(v - prev);
+                    max_step = max_step.max(v - prev);
+                }
+                Ordering::Equal => {}
             }
             prev = v;
         }

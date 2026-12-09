@@ -19,6 +19,8 @@ mod pipe;
 mod report;
 #[cfg(windows)]
 mod rundir;
+#[cfg(any(windows, target_os = "linux"))]
+mod scratch;
 #[cfg(windows)]
 mod time;
 #[cfg(target_os = "linux")]
@@ -29,6 +31,17 @@ mod unix;
 mod win;
 
 use std::process::ExitCode;
+
+#[cfg(any(windows, target_os = "linux"))]
+fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
 
 #[cfg(not(target_os = "linux"))]
 const USAGE: &str = "用法: keyfabric-platform-probe <all | env | time resolution | time mark <文件> | time compare <文件> | pipe | rundir>";

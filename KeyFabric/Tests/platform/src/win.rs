@@ -1,6 +1,8 @@
 //! Windows FFI 封装。所有 `unsafe` 集中在本模块，对外只暴露安全函数。
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
@@ -23,7 +25,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_WRITE_DATA, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, RemoveDirectoryW, WriteFile,
+    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Pipes::{
@@ -53,6 +55,13 @@ fn last_error() -> u32 {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// 拥有一个内核句柄，离开作用域时关闭。
@@ -361,8 +370,8 @@ pub fn handle_dacl_sddl(h: &Handle) -> WinResult<String> {
     sd_to_dacl_sddl(sd)
 }
 
-pub fn path_dacl_sddl(path: &str) -> WinResult<String> {
-    let w = wide(path);
+pub fn path_dacl_sddl(path: &Path) -> WinResult<String> {
+    let w = wide_path(path);
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: 路径以 0 结尾，只请求 DACL。
     let rc = unsafe {
@@ -573,21 +582,11 @@ pub fn with_logon_sid_disabled<R>(f: impl FnOnce() -> R) -> WinResult<R> {
 
 // ---------------- 目录 ----------------
 
-pub fn create_dir(path: &str, sd: &SecurityDescriptor) -> WinResult<()> {
-    let w = wide(path);
+pub fn create_dir(path: &Path, sd: &SecurityDescriptor) -> WinResult<()> {
+    let w = wide_path(path);
     let sa = sd.attributes();
     // SAFETY: 路径以 0 结尾；sa 有效。
     if unsafe { CreateDirectoryW(w.as_ptr(), &sa) } == 0 {
-        Err(last_error())
-    } else {
-        Ok(())
-    }
-}
-
-pub fn remove_dir(path: &str) -> WinResult<()> {
-    let w = wide(path);
-    // SAFETY: 路径以 0 结尾。
-    if unsafe { RemoveDirectoryW(w.as_ptr()) } == 0 {
         Err(last_error())
     } else {
         Ok(())

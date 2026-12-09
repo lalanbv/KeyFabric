@@ -3,16 +3,13 @@
 
 use std::process::{Command, Stdio};
 
+use crate::lower_hex;
 use crate::report::Report;
 use crate::win::{self, PipeOptions, SecurityDescriptor};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const PING: &[u8; 8] = b"kf06ping";
 const PONG: &[u8; 8] = b"kf06pong";
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 /// 公开主体在 SDDL 中的缩写：Everyone、Anonymous、Authenticated Users、Builtin Users、Interactive。
 fn broad_principals(sddl: &str) -> Vec<&'static str> {
@@ -54,7 +51,7 @@ pub fn run(r: &mut Report) {
         Ok(b) => b,
         Err(e) => return r.fail("endpoint.random", format!("BCryptGenRandom 失败：{e:#x}")),
     };
-    let name = format!(r"\\.\pipe\keyfabric-{}", hex(&id));
+    let name = format!(r"\\.\pipe\keyfabric-{}", lower_hex(&id));
     r.check(
         "endpoint.name",
         name.len() == r"\\.\pipe\keyfabric-".len() + 32,
@@ -112,10 +109,11 @@ pub fn run(r: &mut Report) {
     }
 
     // 攻击者抢先占用名称（默认安全描述符、无首实例标志）；宿主随后创建须失败。
-    let squat_name = format!(
-        r"\\.\pipe\keyfabric-{}",
-        hex(&win::random_bytes::<16>().unwrap_or([0xEE; 16]))
-    );
+    let squat_id = match win::random_bytes::<16>() {
+        Ok(bytes) => bytes,
+        Err(error) => return r.fail("squat.random", format!("BCryptGenRandom 失败：{error:#x}")),
+    };
+    let squat_name = format!(r"\\.\pipe\keyfabric-{}", lower_hex(&squat_id));
     match win::create_pipe(
         &squat_name,
         &PipeOptions {

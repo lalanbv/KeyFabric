@@ -16,16 +16,18 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::linux;
+use crate::lower_hex;
 use crate::report::Report;
+use crate::scratch::ScratchDir;
 
 const PING: &[u8; 8] = b"kf06ping";
 const PONG: &[u8; 8] = b"kf06pong";
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn random_hex<const N: usize>() -> io::Result<String> {
-    let mut b = [0_u8; N];
-    File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+    let mut bytes = [0_u8; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(lower_hex(&bytes))
 }
 
 fn mode(path: &Path) -> io::Result<u32> {
@@ -77,7 +79,7 @@ fn validate_xdg(r: &mut Report) -> Option<PathBuf> {
 }
 
 /// 建立 `<base>/keyfabric`（0700）与其下的 `sock/`（0700），返回 (base, keyfabric)。
-fn make_tree(r: &mut Report, xdg: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+fn make_tree(r: &mut Report, xdg: Option<&Path>) -> Option<(ScratchDir, PathBuf)> {
     let tag = match random_hex::<8>() {
         Ok(t) => t,
         Err(e) => {
@@ -96,15 +98,22 @@ fn make_tree(r: &mut Report, xdg: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
         }
     };
     let base = parent.join(format!("kf06-probe-{tag}"));
-    let kf = base.join("keyfabric");
+    let scratch = match ScratchDir::create(base) {
+        Ok(scratch) => scratch,
+        Err(error) => {
+            r.fail("rundir.scratch", format!("临时目录创建失败：{error}"));
+            return None;
+        }
+    };
+    let kf = scratch.path().join("keyfabric");
     let mut b = DirBuilder::new();
     b.recursive(true).mode(0o700);
     if let Err(e) = b.create(kf.join("sock")) {
         r.fail("rundir.create", format!("{}: {e}", kf.display()));
-        let _ = fs::remove_dir_all(&base);
+        scratch.finish(r, "rundir.cleanup");
         return None;
     }
-    Some((base, kf))
+    Some((scratch, kf))
 }
 
 pub fn run_rundir(r: &mut Report) {
@@ -120,9 +129,10 @@ pub fn run_rundir(r: &mut Report) {
         ),
     );
     let xdg = validate_xdg(r);
-    let Some((base, kf)) = make_tree(r, xdg.as_deref()) else {
+    let Some((scratch, kf)) = make_tree(r, xdg.as_deref()) else {
         return;
     };
+    let base = scratch.path();
     for dir in [&kf, &kf.join("sock")] {
         let ok = fs::symlink_metadata(dir)
             .map(|m| m.is_dir() && m.uid() == linux::uid() && m.mode() & 0o7777 == 0o700)
@@ -132,7 +142,7 @@ pub fn run_rundir(r: &mut Report) {
             ok,
             format!(
                 "{}：权限 {:o}，属当前 UID（mode 0700 创建，umask 不能放宽）",
-                dir.strip_prefix(&base).unwrap_or(dir).display(),
+                dir.strip_prefix(base).unwrap_or(dir).display(),
                 mode(dir).unwrap_or(0)
             ),
         );
@@ -173,7 +183,7 @@ pub fn run_rundir(r: &mut Report) {
         }
         Err(e) => r.info("rundir.symlink_rejected", format!("无法创建符号链接：{e}")),
     }
-    let _ = fs::remove_dir_all(&base);
+    scratch.finish(r, "rundir.cleanup");
 }
 
 fn accept_with_timeout(listener: &UnixListener) -> io::Result<UnixStream> {
@@ -196,11 +206,11 @@ fn accept_with_timeout(listener: &UnixListener) -> io::Result<UnixStream> {
 pub fn run_sock(r: &mut Report) {
     r.section("Unix socket：端点、权限、抢占与对端身份");
     let xdg = validate_xdg(r);
-    let Some((base, kf)) = make_tree(r, xdg.as_deref()) else {
+    let Some((scratch, kf)) = make_tree(r, xdg.as_deref()) else {
         return;
     };
     sock_cases(r, &kf);
-    let _ = fs::remove_dir_all(&base);
+    scratch.finish(r, "rundir.cleanup");
 }
 
 fn sock_cases(r: &mut Report, kf: &Path) {
@@ -352,11 +362,21 @@ fn peer_other_uid(r: &mut Report, path: &Path) {
     let Ok(tag) = random_hex::<8>() else {
         return r.manual("peer.other_uid_denied", "无法生成临时名");
     };
-    let copy = PathBuf::from("/tmp").join(format!("kf06-client-{tag}"));
-    let prepared = fs::copy(&exe, &copy)
-        .and_then(|_| fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)));
+    let base = Path::new("/tmp").join(format!("kf06-client-{tag}"));
+    let scratch = match ScratchDir::create(base) {
+        Ok(scratch) => scratch,
+        Err(error) => {
+            return r.manual(
+                "peer.other_uid_denied",
+                format!("无法创建客户端临时目录：{error}"),
+            );
+        }
+    };
+    let copy = scratch.path().join("client");
+    let prepared = stage_peer_client(&exe, &copy)
+        .and_then(|()| fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o711)));
     if let Err(e) = prepared {
-        let _ = fs::remove_file(&copy);
+        scratch.finish(r, "peer.client_cleanup");
         return r.manual("peer.other_uid_denied", format!("无法准备客户端副本：{e}"));
     }
     let out = Command::new("sudo")
@@ -366,7 +386,7 @@ fn peer_other_uid(r: &mut Report, path: &Path) {
         .arg(path)
         .stderr(Stdio::null())
         .output();
-    let _ = fs::remove_file(&copy);
+    scratch.finish(r, "peer.client_cleanup");
     let text = out
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
@@ -383,6 +403,16 @@ fn peer_other_uid(r: &mut Report, path: &Path) {
             format!("nobody 客户端未给出可判定结果：{text:?}"),
         );
     }
+}
+
+fn stage_peer_client(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut source = File::open(source)?;
+    let mut destination = File::options()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    io::copy(&mut source, &mut destination)?;
+    destination.set_permissions(fs::Permissions::from_mode(0o755))
 }
 
 /// 子进程客户端：连接、发送合成 ping，打印结果供父进程判定。
