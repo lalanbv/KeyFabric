@@ -25,7 +25,7 @@
 | 生命周期与资源 | RT-01 至 RT-05 及新增发送、重开夹具覆盖最终取时、短许可、迟到清理、两类代际、池满时本地急停、停止请求/封闭/排空。KF-08 合成 Loom 夹具扩至单门控与双运行期门控共 4 项。 [运行时矩阵](27-runtime-lifecycle-contract.md#1-提交域与工作所有权) · [逐池预算](Contracts/0/runtime-budgets.md) | B 复跑交错并核对候选预留、满额行为和相应资源证据。生产线程、池水位与峰值按实际实现实测。 |
 | 平台时间 | Windows 候选 `QueryInterruptTimePrecise`，以 100 ns 为单位。Linux 候选 `CLOCK_BOOTTIME`，将 `timespec` 以检查溢出的整数运算换算为统一经过时间。宿主在业务锁和短许可内使用同一份最后样本。区间样本以 `earliest + TTL` 建立期限，仅当 `latest < deadline` 才放行。 [时间合同](27-runtime-lifecycle-contract.md#2-到期时间与平台合同) | Windows 仅有单台 S3/S4 样本，Linux 只有不挂起的 Azure VM 记录。可信误差界、声明支持的 OS/电源状态和虚拟化类别仍待按下文取证。 |
 | 请求绑定与适配器 | 规范目的地、固定操作模板、同一次拨号和 TLS 对端、验证依据失效与重用、带 Key 交接和重新准入已有合同。路由合成场景覆盖精确别名、显式默认、组成员、意图代际与发布逆序。公开目录只作目录证据，计费探测需明确确认。 [认证与探测模板](../KeyNexus/Docs/16-provider-catalog.md#认证绑定) · [路由合同](../KeyNexus/Docs/11-routing.md#2-rust-宿主模型与适配器) · [路由验收场景](07-validation.md#路由适配器验收向量) | 实际绑定验证、真实发送、方言、路由安装栅栏及第三方接线按相应阶段实测。 |
-| 证据与性能 | 回环测试以受信本地假 HTTPS 的实际收件和屏障为证，区分准入、认证交接及上游接收。运行时与协议说明分别定义保存、提交、已应用、准入、交接和上游结果。性能方法采用 release 构建，预热后对成功、拒绝、争用分别计数分配并单独采样时延，含锁、短许可与清理。 [运行时复跑](../KeyNexus/Docs/i0-runtime-checks.md) · [性能验收](07-validation.md#性能预算待实测) | KF-05 的计数和统计支架、基线数据待补。记录环境、样本数、p50/p95/p99、最大值、各池水位和额外 RSS。网络、TLS、FFI、系统存储分别测量。 |
+| 证据与性能 | 回环测试以受信本地假 HTTPS 的实际收件和屏障为证，区分准入、认证交接及上游接收。运行时与协议说明分别定义保存、提交、已应用、准入、交接和上游结果。KF-05 已交付 release 逐操作分配计数、分轮时延统计和合成样本。 [运行时复跑](../KeyNexus/Docs/i0-runtime-checks.md) · [性能验收](07-validation.md#性能预算待实测) | 生产准入实现后量测成功、拒绝和争用，计入锁、短许可与清理，记录环境、样本数、p50/p95/p99、最大值、各池水位和额外 RSS。网络、TLS、FFI、系统存储分别测量。 |
 
 ## KF-01 至 KF-06 证据核对
 
@@ -35,8 +35,20 @@
 | KF-02 Wire | A 已提交取钥、设置与恢复、登记与配对三组候选。B 已在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 核对，候选经 PR #2 合入。当前集成源码仍需同源复跑和审核。 [PR #2 审核](https://github.com/lalanbv/KeyFabric/pull/2#pullrequestreview-6245886376) |
 | KF-03 宿主 | A 已纳入发送、重开和逐池预算。Windows 本次通过 35 项运行时检查。B 仍需对同源 RT-01 至 RT-05、发送和重开进行独立复核，并评审资源上限。 |
 | KF-04 独立互操作 | B 在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 复跑三语言请求、双语言应答及配对，并提交独立推导、边界案例及故意改错的对照。A 将三组共 189 个补充案例保留为独立对照，当前固定向量及摘要继续使用表中版本。最终证据记录独立预期来源、候选 SHA、差异处置及离线覆盖范围。 [独立对照](https://github.com/lalanbv/KeyFabric/issues/4) · [第三轮记录](https://github.com/lalanbv/KeyFabric/issues/4#issuecomment-7525214642) |
-| KF-05 证据支架 | PR #8 自动检查及故意失败对照有效。KF-05 PR #12 合入分配计数与时延方法。本候选 Windows x64 上 Rust stable/MSRV 运行时测试各 53 项通过；合成 `StandInSlot` release 样本按 660,000 次计数逐操作零分配，并检出 100/100 个分配对照。该证据不构成生产基线。 [KF-05 Issue](https://github.com/lalanbv/KeyFabric/issues/7) · [性能方法](../KeyNexus/Docs/i0-runtime-checks.md#性能基线方法) · [主线 CI](https://github.com/lalanbv/KeyFabric/actions/runs/48246289449) |
+| KF-05 证据支架 | PR #8 自动检查及故意失败对照有效。KF-05 PR #12 合入分配计数与时延方法。本候选 Windows x64 上 Rust stable/MSRV 运行时测试各 53 项通过；合成 `StandInSlot` release 样本按 660,000 次计数逐操作零分配，并检出 100/100 个分配对照。B 的 PR #14（尚未合入）在 Windows 与 Linux 各 5/5 通过 RT-02，并报告假 HTTPS 接收端的请求数、字节数、TLS 版本和认证头观察；断言未变，失败原因不依赖平台异常类型。该证据不构成生产基线。 [KF-05 Issue](https://github.com/lalanbv/KeyFabric/issues/7) · [性能方法](../KeyNexus/Docs/i0-runtime-checks.md#性能基线方法) · [RT-02 PR #14](https://github.com/lalanbv/KeyFabric/pull/14) · [Windows/Linux CI](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360) |
 | KF-06 平台 | Windows 物理机 S3/S4 与 Linux PR #13 托管 Azure runner 的有限证据已整理。PR #13 记录 0 项 FAIL，覆盖 Unix socket、目录权限、`SO_PEERCRED` 和时钟连续读取；runner 没有实际挂起。可信误差界、Linux 实机 `s2idle`/`deep`、Modern Standby、虚拟机暂停恢复、另一交互会话及生产传输仍待取证。 [Windows 探针报告](../Tests/platform/README.md#windows-x64-实测记录) · [KF-06 Issue](https://github.com/lalanbv/KeyFabric/issues/5) · [Linux 探针 PR #13](https://github.com/lalanbv/KeyFabric/pull/13) · [Linux runner 记录](https://github.com/lalanbv/KeyFabric/actions/runs/48247111047) |
+
+### PR #15 独立配对边界处置
+
+B 线独立推导了 20 项登记、配对和绑定模型用例，源提交为 `d6d663ff9a8ab1ffac81054036cefdea8a8c8cb7`。A 将以下五项决定写入合同和 `control_pairing` 夹具。 [B 线独立对照](https://github.com/lalanbv/KeyFabric/pull/15) · [配对合同](Contracts/0/pairing.md#关联与操作顺序)
+
+| 独立对照分歧 | A 线候选决定 | A 侧覆盖 |
+|---|---|---|
+| 同一 slot 已有待确认提议时再次导入 | 保留原待确认提议，新的导入返回 `BUSY`，不替换用户已看到的目标和 `rev`。 | `importing_an_offer_needs_the_current_runtime_and_preserves_live_confirmation` |
+| 确认窗口到期或确认失效后的处理 | 导入和批准时清退过期或因目标、代际、`rev` 变化失效的待确认。过期或失效的批准请求返回本地 `FORBIDDEN`，grant、材料和已用记录只随成功批准发布。 | `approval_rechecks_exact_confirmation_policy_revision_and_deadline` |
+| 批准、撤权与 slot `rev` | 成功批准和实际撤权各推进一次 slot `rev`，并清退原待确认。找不到匹配 grant 时保留当前 `rev` 和有效确认。 | `approval_rechecks_exact_confirmation_policy_revision_and_deadline`、`lost_reply_keeps_the_original_grant_and_used_material_survives_revocation` |
+| 预绑定池已满 | 允许在握手前直接关闭新连接。已认证的绑定遇已绑定池满且可安全应答时返回 `BUSY` 后关闭。 | `prebind_and_bound_pools_are_separate_and_duplicate_connections_keep_the_original` |
+| 首个完整请求的方法 | 首个请求须为 `BindTarget`。收到其他方法时关闭连接并归还预绑定占位，由新连接重新绑定。 | `a_non_binding_first_request_closes_and_releases_the_prebind_slot` |
 
 KF-04 的候选解释沿用现有语义。错误码按 JSON 解码后的字符串匹配，合法转义等价。快照显示字段、登记 `label`、设置及模型 `label` 和 `providerModelId` 使用各自合同的 UTF-8 长度与空值规则，字符禁用表均为 Unicode `Cc` 和列明的双向格式控制。U+200D 和 U+2028 在禁用表之外，原字符序列保留。非尾页的 `nextCursor` 必须是新游标，和本次请求游标相同的应答应拒绝。 [应答规则](Contracts/0/credential-responses.md) · [快照](Contracts/0/slot-snapshot.md#快照字段) · [登记标签](Contracts/0/pairing.md#材料编码) · [设置与分页](Contracts/0/settings.md#可见投影与分页)
 

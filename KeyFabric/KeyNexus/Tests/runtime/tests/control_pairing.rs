@@ -72,14 +72,17 @@ struct BoundConnection {
     peer: VerifiedPeer,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Method {
+    BindTarget,
     Inspect,
     GetKey,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Rejection {
+    // No wire response is sent.
+    Closed,
     Forbidden,
     Busy,
     LimitExceeded,
@@ -149,13 +152,41 @@ impl Control {
         self.confirmation = None;
     }
 
-    fn make_confirmation(&mut self, ticket: u16, offer: Offer, now: u64) -> Confirmation {
+    fn clear_stale_confirmation(&mut self, now: u64) {
+        if self.confirmation.is_some_and(|pending| {
+            now >= pending.deadline
+                || pending.rev != self.rev
+                || pending.target != self.target
+                || pending.offer.runtime != self.target.runtime
+        }) {
+            self.confirmation = None;
+        }
+    }
+
+    fn import_offer(
+        &mut self,
+        ticket: u16,
+        offer: Offer,
+        now: u64,
+    ) -> Result<Confirmation, Rejection> {
+        if !self.open || !self.listener_ready {
+            return Err(Rejection::Unavailable);
+        }
+        self.clear_stale_confirmation(now);
+        if offer.runtime != self.target.runtime {
+            return Err(Rejection::Forbidden);
+        }
+        if self.confirmation.is_some() {
+            return Err(Rejection::Busy);
+        }
         let confirmation = Confirmation {
             ticket,
             offer,
             target: self.target,
             rev: self.rev,
-            deadline: now.checked_add(CONFIRMATION_MS).unwrap(),
+            deadline: now
+                .checked_add(CONFIRMATION_MS)
+                .ok_or(Rejection::Unavailable)?,
             grant_ttl_ms: MAX_GRANT_TTL_MS,
             capabilities: Capabilities {
                 inspect: true,
@@ -164,7 +195,13 @@ impl Control {
             binding_confirmed: false,
         };
         self.confirmation = Some(confirmation);
-        confirmation
+        Ok(confirmation)
+    }
+
+    fn cancel_confirmation(&mut self, expected: Confirmation) {
+        if self.confirmation == Some(expected) {
+            self.confirmation = None;
+        }
     }
 
     fn approve(
@@ -177,19 +214,23 @@ impl Control {
         if !self.open || !self.listener_ready {
             return Err(Rejection::Unavailable);
         }
-        if self.confirmation != Some(confirmation)
-            || confirmation.rev != self.rev
-            || confirmation.target != self.target
-            || confirmation.offer.runtime != self.target.runtime
-            || now >= confirmation.deadline
-            || !self.pair
+        self.clear_stale_confirmation(now);
+        if self.confirmation != Some(confirmation) {
+            return Err(Rejection::Forbidden);
+        }
+        if !self.pair
             || (confirmation.capabilities.inspect && !self.allowed.inspect)
             || (confirmation.capabilities.get_key
                 && (!self.public || !self.allowed.get_key || !confirmation.binding_confirmed))
+            || self.used_offers.iter().any(|used| {
+                used.id == confirmation.offer.id
+                    || used.client_leaf == confirmation.offer.client_leaf
+            })
         {
+            self.confirmation = None;
             return Err(Rejection::Forbidden);
         }
-        self.check_approval_capacity(confirmation.offer, now)?;
+        self.check_approval_capacity(now)?;
         if !material_reserved {
             return Err(Rejection::Busy);
         }
@@ -210,16 +251,9 @@ impl Control {
         Ok(grant)
     }
 
-    fn check_approval_capacity(&self, offer: Offer, now: u64) -> Result<(), Rejection> {
-        if self
-            .used_offers
-            .iter()
-            .any(|used| used.id == offer.id || used.client_leaf == offer.client_leaf)
-        {
-            return Err(Rejection::Forbidden);
-        }
+    fn check_approval_capacity(&self, now: u64) -> Result<(), Rejection> {
         let live = self.grants.iter().filter(|grant| now < grant.expires);
-        if self.used_offers.len() == self.max_used
+        if self.used_offers.len() >= self.max_used
             || live.clone().count() >= MAX_GRANTS
             || live.filter(|grant| grant.target == self.target).count() >= MAX_SLOT_GRANTS
         {
@@ -234,8 +268,15 @@ impl Control {
     }
 
     fn revoke(&mut self, id: u16) {
-        self.grants.retain(|grant| grant.id != id);
-        self.rev += 1;
+        if let Some(index) = self
+            .grants
+            .iter()
+            .position(|grant| grant.id == id && grant.target == self.target)
+        {
+            self.grants.swap_remove(index);
+            self.confirmation = None;
+            self.rev += 1;
+        }
     }
 
     fn accept(&mut self, connection: u16) -> Result<(), Rejection> {
@@ -243,16 +284,17 @@ impl Control {
             return Err(Rejection::Unavailable);
         }
         if self.pending_connections.len() == MAX_PREBIND {
-            return Err(Rejection::Busy);
+            return Err(Rejection::Closed);
         }
         self.pending_connections.push(connection);
         Ok(())
     }
 
-    fn bind(
+    fn first_request(
         &mut self,
         connection: u16,
         peer: Option<VerifiedPeer>,
+        method: Method,
         target: Target,
         grant_id: u16,
         now: u64,
@@ -261,9 +303,12 @@ impl Control {
             .pending_connections
             .iter()
             .position(|value| *value == connection)
-            .ok_or(Rejection::Forbidden)?;
+            .ok_or(Rejection::Closed)?;
         self.pending_connections.swap_remove(pending);
-        let peer = peer.ok_or(Rejection::Forbidden)?;
+        let peer = peer.ok_or(Rejection::Closed)?;
+        if method != Method::BindTarget {
+            return Err(Rejection::Closed);
+        }
         self.authorized_grant(peer, target, grant_id, now)?;
         if self.bound_connections.len() == MAX_BOUND
             || self
@@ -326,6 +371,7 @@ impl Control {
             .ok_or(Rejection::Forbidden)?;
         let grant = self.authorized_grant(bound.peer, target, grant_id, now)?;
         let allowed = match method {
+            Method::BindTarget => false,
             Method::Inspect => self.allowed.inspect && grant.capabilities.inspect,
             Method::GetKey => self.public && self.allowed.get_key && grant.capabilities.get_key,
         };
@@ -375,7 +421,7 @@ fn publication_requires_listener_public_discovery_and_the_exact_open_runtime() {
     // Discovery has no effect on the first authenticated binding decision.
     host.accept(1).unwrap();
     assert_eq!(
-        host.bind(1, verified_peer(OFFER), TARGET, 1, 0),
+        host.first_request(1, verified_peer(OFFER), Method::BindTarget, TARGET, 1, 0),
         Err(Rejection::Forbidden)
     );
     host.stop();
@@ -406,12 +452,67 @@ fn publication_requires_listener_public_discovery_and_the_exact_open_runtime() {
 }
 
 #[test]
+fn importing_an_offer_needs_the_current_runtime_and_preserves_live_confirmation() {
+    let mut host = ready();
+    for runtime in [
+        Runtime {
+            instance: 9,
+            ..TARGET.runtime
+        },
+        Runtime {
+            epoch: 9,
+            ..TARGET.runtime
+        },
+    ] {
+        let wrong_runtime = Offer { runtime, ..OFFER };
+        assert_eq!(
+            host.import_offer(1, wrong_runtime, 0),
+            Err(Rejection::Forbidden)
+        );
+        assert!(host.confirmation.is_none());
+    }
+    let original = host.import_offer(1, OFFER, 0).unwrap();
+    let next_offer = Offer {
+        id: 7,
+        client_leaf: 8,
+        ..OFFER
+    };
+    assert_eq!(host.import_offer(2, next_offer, 1), Err(Rejection::Busy));
+    assert_eq!(host.confirmation, Some(original));
+
+    host.cancel_confirmation(original);
+    let next = host.import_offer(2, next_offer, 2).unwrap();
+    assert_eq!(
+        host.import_offer(3, OFFER, next.deadline - 1),
+        Err(Rejection::Busy)
+    );
+    let fresh = host.import_offer(3, OFFER, next.deadline).unwrap();
+    host.cancel_confirmation(next);
+    assert_eq!(
+        host.approve(next, 1, next.deadline, true),
+        Err(Rejection::Forbidden)
+    );
+    assert_eq!(host.confirmation, Some(fresh));
+    assert!(host.grants.is_empty());
+    assert!(host.used_offers.is_empty());
+    assert_eq!(host.rev, 0);
+    host.stop();
+    assert!(host.confirmation.is_none());
+    assert_eq!(
+        host.import_offer(4, OFFER, next.deadline),
+        Err(Rejection::Unavailable)
+    );
+}
+
+#[test]
 fn approval_rechecks_exact_confirmation_policy_revision_and_deadline() {
     let mut host = ready();
-    let replaced = host.make_confirmation(1, OFFER, 10);
-    let current = host.make_confirmation(2, OFFER, 10);
+    let current = host.import_offer(1, OFFER, 10).unwrap();
     for invalid in [
-        replaced,
+        Confirmation {
+            ticket: 2,
+            ..current
+        },
         Confirmation {
             offer: Offer {
                 client_leaf: 7,
@@ -432,28 +533,33 @@ fn approval_rechecks_exact_confirmation_policy_revision_and_deadline() {
             host.approve(invalid, 1, 10, true),
             Err(Rejection::Forbidden)
         );
+        assert_eq!(host.confirmation, Some(current));
     }
     host.pair = false;
     assert_eq!(
         host.approve(current, 1, 10, true),
         Err(Rejection::Forbidden)
     );
+    assert!(host.confirmation.is_none());
+
     host.pair = true;
+    let restricted = host.import_offer(2, OFFER, 11).unwrap();
     host.allowed.inspect = false;
     assert_eq!(
-        host.approve(current, 1, 10, true),
+        host.approve(restricted, 1, 11, true),
         Err(Rejection::Forbidden)
     );
+    assert!(host.confirmation.is_none());
+
     host.allowed.inspect = true;
+    let stale = host.import_offer(3, OFFER, 12).unwrap();
     host.rev += 1;
-    assert_eq!(
-        host.approve(current, 1, 10, true),
-        Err(Rejection::Forbidden)
-    );
+    assert_eq!(host.approve(stale, 1, 12, true), Err(Rejection::Forbidden));
+    assert!(host.confirmation.is_none());
     assert!(host.grants.is_empty());
     assert!(host.used_offers.is_empty());
 
-    let next = host.make_confirmation(3, OFFER, 20);
+    let next = host.import_offer(4, OFFER, 20).unwrap();
     assert_eq!(host.approve(next, 1, 20, false), Err(Rejection::Busy));
     assert_eq!(host.confirmation, Some(next));
     assert!(host.used_offers.is_empty());
@@ -462,19 +568,21 @@ fn approval_rechecks_exact_confirmation_policy_revision_and_deadline() {
         host.approve(next, 1, deadline, true),
         Err(Rejection::Forbidden)
     );
-    assert_eq!(host.confirmation, Some(next));
+    assert!(host.confirmation.is_none());
     assert!(host.used_offers.is_empty());
-    let fresh = host.make_confirmation(4, OFFER, deadline);
+    assert_eq!(host.rev, 1);
+    let fresh = host.import_offer(5, OFFER, deadline).unwrap();
     let grant = host.approve(fresh, 1, fresh.deadline - 1, true).unwrap();
-    assert_eq!(host.confirmation, None);
+    assert!(host.confirmation.is_none());
     assert_eq!(host.grants, [grant]);
     assert_eq!(host.used_offers, [OFFER]);
+    assert_eq!(host.rev, 2);
 }
 
 #[test]
 fn lost_reply_keeps_the_original_grant_and_used_material_survives_revocation() {
     let mut host = ready();
-    let confirmation = host.make_confirmation(1, OFFER, 0);
+    let confirmation = host.import_offer(1, OFFER, 0).unwrap();
     let original = host.approve(confirmation, 1, 0, true).unwrap();
     assert_eq!(host.redeliver(original, false, 1), None);
     assert_eq!(host.redeliver(original, true, 1), Some(original));
@@ -488,7 +596,21 @@ fn lost_reply_keeps_the_original_grant_and_used_material_survives_revocation() {
     assert_eq!(host.grants, [original]);
     assert_eq!(host.rev, 1);
 
+    let unused = Offer {
+        id: 8,
+        client_leaf: 9,
+        ..OFFER
+    };
+    let pending = host.import_offer(2, unused, 1).unwrap();
+    host.revoke(9);
+    assert_eq!(host.rev, 1);
+    assert_eq!(host.confirmation, Some(pending));
     host.revoke(original.id);
+    assert_eq!(host.rev, 2);
+    assert!(host.confirmation.is_none());
+    assert_eq!(host.approve(pending, 2, 1, true), Err(Rejection::Forbidden));
+    host.revoke(original.id);
+    assert_eq!(host.rev, 2);
     assert_eq!(host.redeliver(original, true, 1), None);
     let reused_offers = [
         Offer { id: 7, ..OFFER },
@@ -498,7 +620,7 @@ fn lost_reply_keeps_the_original_grant_and_used_material_survives_revocation() {
         },
     ];
     for offer in reused_offers {
-        let confirmation = host.make_confirmation(2, offer, 1);
+        let confirmation = host.import_offer(3, offer, 1).unwrap();
         assert_eq!(
             host.approve(confirmation, 2, 1, true),
             Err(Rejection::Forbidden)
@@ -512,14 +634,14 @@ fn lost_reply_keeps_the_original_grant_and_used_material_survives_revocation() {
 fn issued_material_limit_keeps_the_original_grant_and_leaves_new_approval_uncommitted() {
     let mut host = ready();
     host.max_used = 1;
-    let confirmation = host.make_confirmation(1, OFFER, 0);
+    let confirmation = host.import_offer(1, OFFER, 0).unwrap();
     let original = host.approve(confirmation, 1, 0, true).unwrap();
     let other_offer = Offer {
         id: 7,
         client_leaf: 8,
         ..OFFER
     };
-    let pending = host.make_confirmation(2, other_offer, 1);
+    let pending = host.import_offer(2, other_offer, 1).unwrap();
     assert_eq!(
         host.approve(pending, 2, 1, true),
         Err(Rejection::LimitExceeded)
@@ -534,7 +656,7 @@ fn issued_material_limit_keeps_the_original_grant_and_leaves_new_approval_uncomm
 #[test]
 fn first_binding_and_each_operation_use_the_exact_peer_target_and_grant() {
     let mut host = ready();
-    let confirmation = host.make_confirmation(1, OFFER, 0);
+    let confirmation = host.import_offer(1, OFFER, 0).unwrap();
     let grant = host.approve(confirmation, 1, 0, true).unwrap();
     host.pair = false;
     let wrong_epoch = Runtime {
@@ -545,8 +667,13 @@ fn first_binding_and_each_operation_use_the_exact_peer_target_and_grant() {
         runtime: wrong_epoch,
         ..TARGET
     };
+    host.accept(1).unwrap();
+    assert_eq!(
+        host.first_request(1, None, Method::BindTarget, TARGET, grant.id, 1),
+        Err(Rejection::Closed)
+    );
+    assert!(host.pending_connections.is_empty());
     for (peer, target, grant_id) in [
-        (None, TARGET, grant.id),
         (
             verified_peer(Offer {
                 runtime: wrong_epoch,
@@ -577,7 +704,7 @@ fn first_binding_and_each_operation_use_the_exact_peer_target_and_grant() {
     ] {
         host.accept(1).unwrap();
         assert_eq!(
-            host.bind(1, peer, target, grant_id, 1),
+            host.first_request(1, peer, Method::BindTarget, target, grant_id, 1),
             Err(Rejection::Forbidden)
         );
         assert!(host.pending_connections.is_empty());
@@ -588,8 +715,15 @@ fn first_binding_and_each_operation_use_the_exact_peer_target_and_grant() {
         Err(Rejection::Forbidden)
     );
     host.accept(1).unwrap();
-    host.bind(1, verified_peer(OFFER), TARGET, grant.id, 1)
-        .unwrap();
+    host.first_request(
+        1,
+        verified_peer(OFFER),
+        Method::BindTarget,
+        TARGET,
+        grant.id,
+        1,
+    )
+    .unwrap();
     assert_eq!(
         host.method_allowed(1, TARGET, grant.id, Method::Inspect, 1),
         Ok(())
@@ -619,6 +753,32 @@ fn first_binding_and_each_operation_use_the_exact_peer_target_and_grant() {
 }
 
 #[test]
+fn a_non_binding_first_request_closes_and_releases_the_prebind_slot() {
+    let mut host = ready();
+    let confirmation = host.import_offer(1, OFFER, 0).unwrap();
+    let grant = host.approve(confirmation, 1, 0, true).unwrap();
+    for connection in 1..=MAX_PREBIND as u16 {
+        host.accept(connection).unwrap();
+    }
+    let peer = verified_peer(OFFER);
+    assert_eq!(
+        host.first_request(1, peer, Method::Inspect, TARGET, grant.id, 1),
+        Err(Rejection::Closed)
+    );
+    assert_eq!(host.pending_connections.len(), MAX_PREBIND - 1);
+    assert!(host.bound_connections.is_empty());
+    assert_eq!(
+        host.first_request(1, peer, Method::BindTarget, TARGET, grant.id, 1),
+        Err(Rejection::Closed)
+    );
+    host.accept(5).unwrap();
+    host.first_request(5, peer, Method::BindTarget, TARGET, grant.id, 1)
+        .unwrap();
+    assert_eq!(host.grants, [grant]);
+    assert_eq!(host.rev, 1);
+}
+
+#[test]
 fn prebind_and_bound_pools_are_separate_and_duplicate_connections_keep_the_original() {
     let mut host = ready();
     let grants: Vec<_> = (1..=(MAX_BOUND + 1) as u16)
@@ -641,11 +801,13 @@ fn prebind_and_bound_pools_are_separate_and_duplicate_connections_keep_the_origi
     for connection in 1..=MAX_PREBIND as u16 {
         host.accept(connection).unwrap();
     }
-    assert_eq!(host.accept(5), Err(Rejection::Busy));
+    assert_eq!(host.accept(MAX_PREBIND as u16 + 1), Err(Rejection::Closed));
+    assert_eq!(host.pending_connections.len(), MAX_PREBIND);
     for grant in &grants[..MAX_PREBIND] {
-        host.bind(
+        host.first_request(
             grant.id,
             verified_peer(grant.offer),
+            Method::BindTarget,
             grant.target,
             grant.id,
             1,
@@ -656,7 +818,14 @@ fn prebind_and_bound_pools_are_separate_and_duplicate_connections_keep_the_origi
     let first = grants[0];
     host.accept(90).unwrap();
     assert_eq!(
-        host.bind(90, verified_peer(first.offer), first.target, first.id, 1),
+        host.first_request(
+            90,
+            verified_peer(first.offer),
+            Method::BindTarget,
+            first.target,
+            first.id,
+            1
+        ),
         Err(Rejection::Busy)
     );
     assert!(
@@ -667,9 +836,10 @@ fn prebind_and_bound_pools_are_separate_and_duplicate_connections_keep_the_origi
     assert!(host.pending_connections.is_empty());
     for grant in &grants[MAX_PREBIND..MAX_BOUND] {
         host.accept(grant.id).unwrap();
-        host.bind(
+        host.first_request(
             grant.id,
             verified_peer(grant.offer),
+            Method::BindTarget,
             grant.target,
             grant.id,
             1,
@@ -679,7 +849,14 @@ fn prebind_and_bound_pools_are_separate_and_duplicate_connections_keep_the_origi
     let last = grants[MAX_BOUND];
     host.accept(last.id).unwrap();
     assert_eq!(
-        host.bind(last.id, verified_peer(last.offer), last.target, last.id, 1),
+        host.first_request(
+            last.id,
+            verified_peer(last.offer),
+            Method::BindTarget,
+            last.target,
+            last.id,
+            1
+        ),
         Err(Rejection::Busy)
     );
     assert!(host.pending_connections.is_empty());
@@ -696,7 +873,7 @@ fn active_slot_limit_keeps_used_records_and_reports_no_partial_grant() {
             client_leaf: id,
             ..OFFER
         };
-        let confirmation = host.make_confirmation(id, offer, 0);
+        let confirmation = host.import_offer(id, offer, 0).unwrap();
         host.approve(confirmation, id, 0, true).unwrap();
     }
     let ninth = MAX_SLOT_GRANTS as u16 + 1;
@@ -705,7 +882,7 @@ fn active_slot_limit_keeps_used_records_and_reports_no_partial_grant() {
         client_leaf: ninth,
         ..OFFER
     };
-    let confirmation = host.make_confirmation(ninth, offer, 1);
+    let confirmation = host.import_offer(ninth, offer, 1).unwrap();
     assert_eq!(
         host.approve(confirmation, ninth, 1, true),
         Err(Rejection::LimitExceeded)
@@ -714,7 +891,7 @@ fn active_slot_limit_keeps_used_records_and_reports_no_partial_grant() {
     assert_eq!(host.used_offers.len(), MAX_SLOT_GRANTS);
     assert_eq!(host.rev, MAX_SLOT_GRANTS as u64);
     host.revoke(1);
-    let current = host.make_confirmation(ninth + 1, offer, 1);
+    let current = host.import_offer(ninth + 1, offer, 1).unwrap();
     assert_eq!(host.approve(current, ninth, 1, true).unwrap().offer, offer);
     assert_eq!(host.grants.len(), MAX_SLOT_GRANTS);
     assert_eq!(host.used_offers.len(), MAX_SLOT_GRANTS + 1);
@@ -729,19 +906,28 @@ fn get_key_capability_is_separate_from_inspect_and_rechecks_visibility() {
             inspect: false,
             get_key: true,
         },
-        ..host.make_confirmation(1, OFFER, 0)
+        ..host.import_offer(1, OFFER, 0).unwrap()
     };
     host.confirmation = Some(pending);
     assert_eq!(host.approve(pending, 1, 0, true), Err(Rejection::Forbidden));
+    assert!(host.confirmation.is_none());
     let confirmed = Confirmation {
+        capabilities: pending.capabilities,
         binding_confirmed: true,
-        ..pending
+        ..host.import_offer(2, OFFER, 0).unwrap()
     };
     host.confirmation = Some(confirmed);
     let grant = host.approve(confirmed, 1, 0, true).unwrap();
     host.accept(1).unwrap();
-    host.bind(1, verified_peer(OFFER), TARGET, grant.id, 0)
-        .unwrap();
+    host.first_request(
+        1,
+        verified_peer(OFFER),
+        Method::BindTarget,
+        TARGET,
+        grant.id,
+        0,
+    )
+    .unwrap();
     assert_eq!(
         host.method_allowed(1, TARGET, grant.id, Method::GetKey, 1),
         Ok(())

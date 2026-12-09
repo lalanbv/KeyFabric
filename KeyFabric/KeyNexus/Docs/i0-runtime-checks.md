@@ -13,7 +13,7 @@ dotnet run --file Tests/runtime/VerifyHttpsHandoff.cs
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pairing
 ```
 
-确定性夹具用合成身份、文件发布事件和可控时间检查监听就绪、残留登记、单次确认、容量拒绝、原批准重取、已用材料、代际与连接占位。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
+确定性夹具用合成身份和可控时间检查监听就绪、候选退场、单 slot 确认占位、精确截止、批准和撤权的 `rev`、原批准重取及已用材料。连接用例覆盖预绑定满额、首个完整请求不是 `BindTarget` 时回收占位，以及认证后按精确目标和 grant 转入已绑定池。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
 
 ## RT-01 · 可控时间
 
