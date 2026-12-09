@@ -15,6 +15,12 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pair
 
 确定性夹具用合成身份、文件发布事件和可控时间检查监听就绪、残留登记、单次确认、容量拒绝、原批准重取、已用材料、代际与连接占位。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
 
+```text
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test pairing_boundaries
+```
+
+`pairing_boundaries` 是 B 侧的独立对照：只按 [27 §1 的决定点](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#登记配对和绑定的决定点)、[04 §1 与 §7](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#7-初始上限与握手验收) 和 [配对候选](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md#关联与操作顺序) 的文字推导，不参考上面的夹具，每个用例注明出处。覆盖 60 秒确认窗口的边界、每 slot 一份待确认、批准的整体提交与失败无残留、已用记录在撤权和到期后仍有效及其 2048 上限、原材料重取、`pair` 开关、两个连接池、首帧须为 `BindTarget`、绑定拒绝后关闭、每 grant 一条已绑定连接、断线后期限不变，以及新 epoch 拒绝旧 grant。文字未写明错误码的情形只断言结果，例如未绑定且连接关闭；与上面夹具判定不同的两处在用例注释中标出，由 A 判定。
+
 ## RT-01 · 可控时间
 
 ```text
