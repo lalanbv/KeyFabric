@@ -13,7 +13,7 @@ dotnet run --file Tests/runtime/VerifyHttpsHandoff.cs
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pairing
 ```
 
-确定性夹具用合成身份、文件发布事件和可控时间检查监听就绪、残留登记、单次确认、容量拒绝、原批准重取、已用材料、代际与连接占位。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
+确定性夹具用合成身份和可控时间检查监听就绪、候选退场、单 slot 确认占位、精确截止、批准和撤权的 `rev`、原批准重取及已用材料。连接用例覆盖预绑定满额、首个完整请求不是 `BindTarget` 时回收占位，以及认证后按精确目标和 grant 转入已绑定池。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
 
 ```text
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test pairing_boundaries
@@ -43,20 +43,6 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_cloc
 
 Windows x64 回环复跑 5 项全部通过。三种撤权顺序均阻断后续尝试取得旧值。交接前取消对应夹具明确控制的写入前屏障，部分写入和 I/O 超时后的交付结果仍可能未知。
 
-## KF-03 · 发送准入与重开
-
-```text
-cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test send_admission --test runtime_reopen
-```
-
-`send_admission` 用合成拨号记录检查实际对端、认证绑定、凭证版本和控制代际是否属于同一尝试。它交错撤权、最终取时、连接变化和认证缓冲交接。`runtime_reopen` 检查只重开控制期时保留本地 slot、基线、选择和 `rev`，并验证旧外部状态失效。宿主重开创建新的运行代际，旧任务只能清理原登记。真实 RSS、平台挂起误差和生产传输性能留待后续实测。
-
-```text
-cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pairing
-```
-
-`control_pairing` 是配对工作项的宿主夹具，此处一并作为控制门控、旧 grant 退场和新控制代际显式授权的前置回归。
-
 ### 接收端观测
 
 下表是假上游实际记到的内容。断言只检查请求数和请求字节；TLS 版本和握手失败时的异常类型随平台的 TLS 实现变化，只作记录。
@@ -72,6 +58,16 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pair
 三种撤权顺序下，撤权后的新尝试都取不到旧值。交接后撤权时请求已交给 TLS，假上游仍会收到并处理，这与 [27 §3](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#3-准入不是送达) 的「已交给传输」一致：撤权不能撤回已交接的副本，也不能把结果报成未发送。客户端拒绝握手时，接收端不会收到任何 HTTP 字节。两个平台的差别只在接收端的失败形式：Linux 上报告为 `AuthenticationException`，Windows 上报告为 `IOException`。夹具未记录异常的具体原因，接收方不应依赖某一种失败形式判断客户端拒绝的原因。
 
 记录取自 2026-12-09（北京时间），.NET SDK 10.0.404：Windows 一列为本机 Windows 11 x64，并与 CI `windows-latest` 一致；Linux 一列为 [PR #14 的 `ubuntu-latest` 运行](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360)。
+
+## KF-03 · 发送准入与重开
+
+```text
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test send_admission --test runtime_reopen
+```
+
+`send_admission` 用合成拨号记录检查实际对端、认证绑定、凭证版本和控制代际是否属于同一尝试。它交错撤权、最终取时、连接变化和认证缓冲交接。`runtime_reopen` 检查只重开控制期时保留本地 slot、基线、选择和 `rev`，并验证旧外部状态失效。宿主重开创建新的运行代际，旧任务只能清理原登记。真实 RSS、平台挂起误差和生产传输性能留待后续实测。
+
+`control_pairing` 是 A 侧配对工作项的宿主夹具，此处一并作为控制门控、旧 grant 退场和新控制代际显式授权的前置回归。`pairing_boundaries` 是 B 侧独立对照，需在同一源 SHA 上单独运行。
 
 ## RT-03 至 RT-05 · 代际、容量与排空
 
@@ -106,7 +102,7 @@ SDK 尚未实现，目前的量测对象是标定用的 `StandInSlot`。它取 s
 | 时延 | `perf_latency` 不安装计数分配器，与分配计数分开运行。每轮重建 slot 并先预热；样本缓冲事先分配，记录过程中不扩容。单线程和同 slot 竞争各跑多轮。锁等待另设轮次，因为额外取时会拉长持锁时间，影响整次时延。 |
 | 统计 | 用最近秩法取百分位，rank = ⌈p × n⌉，不插值，因此报告值都是实际样本。每轮报告样本数、p50、p95、p99 和最大值；对照候选阈值时取各轮 p99 的最大值，不取平均。 |
 | 环境 | 报告自动记录系统、CPU、逻辑处理器数、运行时 `rustc -V` 和是否 release 构建。电源计划、频率策略、后台负载、是否固定核心和虚拟化须手工补记。调试构建的结果不能作为基线。 |
-| 计时对照 | 报告给出空操作计时分布和观测到的最小非零读数。与空操作处于同一数量级的结果不可据此精确比较，也不能用最小步进证明时钟误差界。 |
+| 计时对照 | 报告给出空操作计时分布和最小非零读数。与空操作处于同一数量级的结果不可据此精确比较。最小读数是当次报告的观测下限，不能证明计时粒度或可信误差界；生产实现另行实测。 |
 
 `perf_method` 检查支架本身：三种分配逐一计数、一万次中仅一次的分配也会被报出、预热不计入、空量测不算通过、其他线程的分配不计入当前窗口，以及最近秩边界、记录时不分配、缓冲不足时拒绝运行。它也检查标定对象在各场景和竞争下逐次零分配。
 

@@ -213,6 +213,19 @@ pub fn run_sock(r: &mut Report) {
     scratch.finish(r, "rundir.cleanup");
 }
 
+fn bind_checked<Listener>(
+    path: &Path,
+    bind: impl FnOnce(&Path) -> io::Result<Listener>,
+) -> io::Result<Listener> {
+    if path.as_os_str().len() >= linux::sun_path_capacity() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Unix socket 路径（含终止 NUL）超过 sun_path 容量",
+        ));
+    }
+    bind(path)
+}
+
 fn sock_cases(r: &mut Report, kf: &Path) {
     let hex = match random_hex::<16>() {
         Ok(h) => h,
@@ -221,27 +234,28 @@ fn sock_cases(r: &mut Report, kf: &Path) {
     let path = kf.join("sock").join(format!("{hex}.sock"));
     let len = path.as_os_str().len();
     let cap = linux::sun_path_capacity();
-    r.check(
-        "endpoint.name",
-        hex.len() == 32 && len < cap,
-        format!("sock/<32 位小写十六进制>.sock；本次路径 {len} 字节，sun_path 容量 {cap}（含 NUL），余量 {}", cap.saturating_sub(len + 1)),
+    let endpoint = format!(
+        "sock/<32 位小写十六进制>.sock；本次路径 {len} 字节，sun_path 容量 {cap}（含 NUL），余量 {}",
+        cap.saturating_sub(len + 1)
     );
-
-    let listener = match UnixListener::bind(&path) {
+    let listener = match bind_checked(&path, |path| UnixListener::bind(path)) {
         Ok(l) => l,
-        Err(e) => return r.fail("sock.bind", format!("{e}")),
+        Err(e) => return r.fail("sock.bind", format!("{endpoint}；{e}")),
     };
+    r.pass("endpoint.name", endpoint);
     let bound_mode = mode(&path).unwrap_or(0);
     r.info(
         "sock.mode_after_bind",
         format!("{bound_mode:o}（由 umask 决定；父目录 0700 已阻止其他 UID 访问）"),
     );
-    let chmod = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    r.check(
-        "sock.mode_0600",
-        chmod.is_ok() && mode(&path).unwrap_or(0) == 0o600,
-        format!("bind 后 chmod 0600，回读 {:o}", mode(&path).unwrap_or(0)),
-    );
+    if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+        return r.fail("sock.mode_0600", format!("chmod 0600 失败：{error}"));
+    }
+    match mode(&path) {
+        Ok(0o600) => r.pass("sock.mode_0600", "bind 后 chmod 0600，回读为 0600"),
+        Ok(actual) => return r.fail("sock.mode_0600", format!("回读为 {actual:04o}，应为 0600")),
+        Err(error) => return r.fail("sock.mode_0600", format!("回读失败：{error}")),
+    }
 
     match UnixListener::bind(&path) {
         Err(e) if e.kind() == ErrorKind::AddrInUse => r.pass(
@@ -436,5 +450,29 @@ pub fn client(path: &str) -> i32 {
             );
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn socket_path_limit_counts_raw_bytes_and_reserves_the_nul_before_bind() {
+        let capacity = linux::sun_path_capacity();
+        let mut bytes = vec![0x80; capacity - 1];
+        let path = Path::new(OsStr::from_bytes(&bytes));
+        assert_eq!(
+            bind_checked(path, |path| Ok(path.as_os_str().len())).unwrap(),
+            capacity - 1
+        );
+
+        bytes.push(b'x');
+        let path = Path::new(OsStr::from_bytes(&bytes));
+        let error = bind_checked::<()>(path, |_| panic!("must not bind an overlong socket path"))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }

@@ -33,6 +33,8 @@
 | macOS | 在 `confstr(_CS_DARWIN_USER_TEMP_DIR)` 返回的用户目录下使用 `keyfabric`，验证父目录和文件归属、权限、`getpeereid`，检查 socket 路径长度。 | `mach_continuous_time`；验证换算、睡眠与唤醒。未通过前不标支持。 |
 | Windows | Local AppData 的 `KeyFabric/run/<logon-sid>` 与本机 named pipe；用显式 DACL、登录 SID 和 `PIPE_REJECT_REMOTE_CLIENTS`，核验对端令牌/OS 身份。按[命名管道访问权限](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)审核访问位，客户端不请求通用写权限；仍需 mTLS 区分同登录会话内应用。 | 含休眠偏差的 `QueryInterruptTimePrecise`，不以 `QueryUnbiasedInterruptTimePrecise` 替代；测试挂起、休眠、锁屏、不同登录会话和不支持的系统。 |
 
+Linux 监听必须在经验证的 `0700` 运行目录中绑定。路径字节数加末尾 NUL 超过目标 ABI 的 `sun_path` 容量时，在 `bind` 前拒绝该控制运行期，不截断、不换端点名、不回退到临时目录。绑定后设置 socket 文件权限为 `0600` 并回读确认；成功前不得 `accept`、发布登记或启用控制。设置或回读失败时关闭本次 listener、保持控制关闭，且仅清理能证明归本次创建的端点。不得在多线程宿主中临时修改进程级 `umask` 来缩窄创建权限。
+
 Linux/macOS 以用户为发现边界，不保证隔离同 UID 的两个登录会话，仍须逐实例配对。三端都必须按受信目录句柄或经验证的等效机制打开登记文件，避免只检查路径后再跟随符号链接、junction 或重解析点；限制枚举量、名称与文件大小。监听创建、端点占用、清单清理只对本实例。清理崩溃残留须证明仍是原对象且未被活跃实例占用；不能证明则保留并忽略，不删除未知文件。不能可靠分辨前提的 OS/部署形态直接返回不支持。
 
 ## 风险、控制与剩余风险

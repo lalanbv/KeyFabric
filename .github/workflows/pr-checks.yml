@@ -26,6 +26,8 @@ env:
   CONTRACT: KeyFabric/Tests/contract/Cargo.toml
   RUNTIME: KeyFabric/KeyNexus/Tests/runtime/Cargo.toml
   PLATFORM: KeyFabric/Tests/platform/Cargo.toml
+  LOCAL_MODEL: KeyFabric/Tests/model/local-slot/Cargo.toml
+  LOOM_MODEL: KeyFabric/Tests/model/loom/Cargo.toml
 
 jobs:
   checks:
@@ -83,7 +85,7 @@ jobs:
 
       - name: Rust format and Clippy
         run: |
-          for m in "$CONTRACT" "$RUNTIME" "$PLATFORM"; do
+          for m in "$CONTRACT" "$RUNTIME" "$PLATFORM" "$LOCAL_MODEL" "$LOOM_MODEL"; do
             [ -f "$m" ] || continue
             echo "::group::$m"
             cargo fmt --manifest-path "$m" --check
@@ -124,6 +126,11 @@ jobs:
       - name: Platform probe regression tests
         run: cargo test --manifest-path "$PLATFORM" --locked
 
+      - name: Local lifecycle and shutdown models
+        run: |
+          cargo test --manifest-path "$LOCAL_MODEL" --locked
+          cargo test --manifest-path "$LOOM_MODEL" --locked
+
       - name: Windows platform probe (evidence only)
         if: runner.os == 'Windows' && hashFiles('KeyFabric/Tests/platform/Cargo.toml') != ''
         # 托管 runner 的会话与令牌和交互桌面不同，结果只作环境记录，不阻断合并。
@@ -163,3 +170,5 @@ jobs:
           cargo +1.85.0 test --manifest-path "$CONTRACT" --locked
           cargo +1.85.0 test --manifest-path "$RUNTIME" --locked
           cargo +1.85.0 test --manifest-path "$PLATFORM" --locked
+          cargo +1.85.0 test --manifest-path "$LOCAL_MODEL" --locked
+          cargo +1.85.0 test --manifest-path "$LOOM_MODEL" --locked

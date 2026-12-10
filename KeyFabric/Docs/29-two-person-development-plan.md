@@ -10,8 +10,8 @@
 |---|---|---|
 | 凭证方法、设置方法和配对材料 | `credential-requests-4` 与 `credential-responses-4` 覆盖八个凭证方法及六种设置操作。`pairing-materials-1` 覆盖五类登记与配对材料，另有宿主决定点和流式分帧夹具。 | KF-04 已将 182 条独立候选纳入回归：请求 197、应答 363、配对材料 129。Windows x64 的 Rust/Python/C# 请求与 Rust/Python 应答、配对检查均通过。四项文字推导语义仍待评审，不作为冻结依据。真实分帧、TLS/ALPN 和平台身份仍依 KF-06、KF-12 取证。完整 I0 冻结按 KF-01 至 KF-07 检查。 [契约候选](Contracts/0/README.md) · [配对材料](Contracts/0/pairing.md) |
 | 未知写入结果 | `write-recovery-2` 和 12 项 Rust 恢复模型检查覆盖凭证/设置混合写的共享序号及结果池、查询关联、截止、写阻断和重配确认。 | I2 将结果丢失、迟到回复及两种到达顺序接到真实双进程回归。 [恢复候选](Contracts/0/write-recovery.md) |
-| 宿主运行时 | KF-03 候选明确发送、停机、重开和逐池计量。Windows x64 复跑通过 53 项宿主运行时测试与 5 项 HTTPS 交接场景。性能方法单独以 release 配置通过 17 项检查。 | 平台挂起、多环境误差、生产线程、实际池上限和发送接线证据依各专项完成度登记。 [宿主验收命令](../KeyNexus/Docs/i0-runtime-checks.md) · [逐池预算](Contracts/0/runtime-budgets.md) |
-| 构建和发行 | 三个 Rust 清单用于公共契约、宿主运行时和平台探针。KeyNexus 与 KeyScout 各有设计文档，生产 SDK 清单与实现待开工。GitHub Actions 执行 PR 检查，SDK 镜像由维护者按手册发布。 | KF-01 核对仓库权限和现行检查。KF-07 记录冻结源 SHA、契约与向量版本和适用证据。SDK 进入交付时分别提供独立构建，配套发行使用同一已审源 SHA。 [镜像操作](08-mirrors.md) |
+| 宿主运行时 | KF-03 候选明确发送、停机、重开和逐池计量。Rust 夹具覆盖控制配对、发送、资源、时间及两种重开，另有 5 项回环 HTTPS 交接场景。 | B 独立复跑决定点并补平台挂起、时间误差、实际池上限、发送接线与生产性能证据。 [宿主验收命令](../KeyNexus/Docs/i0-runtime-checks.md) · [逐池预算](Contracts/0/runtime-budgets.md) |
+| 构建和发行 | 五个 Rust 清单用于公共契约、宿主、平台探针、本地状态和并发关停模型；生产 SDK 清单与实现待开工。GitHub Actions 执行 PR 与主分支检查。 | KF-01 核对实际仓库权限和检查。KF-07 记录冻结源 SHA、契约与向量版本和适用证据。SDK 独立构建；镜像由维护者从同一已审主线源按需发布。 [镜像操作](08-mirrors.md) |
 
 ## 2. 写入责任与交界
 
@@ -40,9 +40,9 @@ Nexus 工作区清单和锁文件由 A 落地，Scout 工作区清单和锁文�
 | KF-02 · **A** · 补齐 wire 候选 | KF-01 的契约和代码基线。 | A 按下方三组候选推进，给出每组的方法、schema、错误优先级与固定正负向量。B 独立核对字节与拒绝结果。已有七个方法在每组提交后回归。 |
 | KF-03 · **A** · 运行与发送合同 | KF-01 后可开始。与 KF-02 按 A 的主项容量分批交付。 | A 已提交运行/发送矩阵、逐池预算候选和发送、重开确定性夹具。B 复跑 RT-01 至 RT-05 的决定点并回传分歧。平台误差、真实连接与性能放行留给 KF-05/KF-06。 |
 | KF-04 · **B** · 独立互操作对照 | 可先复跑现有候选。新增用例取 KF-02 的固定版本。 | B 维护请求三套、应答两套验证入口。对每条变更记录期望来源、字节差异和离线边界。A 判断是规范缺口还是实现偏差。7 条涉及错误码转义、U+200D/U+2028、Unicode 规范化和分页游标重复的向量随对应语义保留待评审。 [独立对照记录](https://github.com/lalanbv/KeyFabric/issues/4) |
-| KF-05 · **B** · 时钟、交接与资源夹具 | 可先复跑现有模型。新证据按 KF-03 的决定点和预算补齐。 | PR 自动检查已在 Linux/Windows 托管 runner 验证成功和故意失败。计数分配器与分轮延迟方法已合入。Windows 复跑通过全量 53 项运行时测试与 5 项 RT-02 回环场景，并记录假 HTTPS 接收端观测。按 KF-03 最终决定点与逐池预算补齐差异，随 KF-07 核对同源制品。 [运行时验收](../KeyNexus/Docs/i0-runtime-checks.md#rt-02--https-准入与交接) · [托管运行记录](https://github.com/lalanbv/KeyFabric/issues/7#issuecomment-7527406651) |
+| KF-05 · **B** · 时钟、交接与资源夹具 | 可先复跑现有模型。新证据按 KF-03 的决定点和预算补齐。 | PR 自动检查已在 Linux/Windows 托管 runner 验证成功和故意失败。计数分配器与分轮延迟方法已合入，RT-02 有双平台假 HTTPS 接收端观测。按 KF-03 最终决定点与逐池预算补齐差异，随 KF-07 核对同源制品。 [运行时验收](../KeyNexus/Docs/i0-runtime-checks.md#rt-02--https-准入与交接) · [托管运行记录](https://github.com/lalanbv/KeyFabric/issues/7#issuecomment-7527406651) |
 | KF-06 · **B** · 平台证据 | 可先确认可用设备、runner 和工具链。探针使用 KF-03 的时间与身份合同。 | Windows x64 真机记录覆盖时间源、挂起前后样本、命名管道、DACL 和运行目录。Linux x64 探针覆盖 BOOTTIME、Unix socket、SO_PEERCRED、UID 与目录权限，Ubuntu 托管 runner 为 0 项 FAIL。Linux 实机 suspend 无可用环境；容器/namespace、多会话、其他 Windows 账户和电源场景，以及可信误差界仍待实测或 A 确认。A 审阅对租期和宿主门禁的影响。 |
-| KF-07 · **A** · 冻结放行 | KF-01 至 KF-06 的适用交付齐备。 | A 汇总 M0 六类产物、合同版本和摘要，列出适用 G1、G2、G4 的验收方法与证据。B 基于同一候选从干净环境复跑并收集相关侧确认和所需独立审核。冻结记录写明源 SHA、工具链、覆盖的平台和进入 I1/I2 的条件。 [M0 冻结产物](24-implementation-contract-audit.md#m0-冻结产物) |
+| KF-07 · **A** · 冻结放行 | KF-01 至 KF-06 的适用交付齐备。 | A 汇总 M0 六类产物、合同版本和摘要，列出适用 G1、G2、G4 的验收方法与证据。B 基于同一候选从干净环境复跑并收集相关侧确认和所需独立审核。冻结记录写明源 SHA、工具链、覆盖的平台和进入 I1/I2 的条件。 [M0 冻结产物](24-implementation-contract-audit.md#m0-冻结产物) · [当前冻结记录](i0-freeze-record.md) |
 
 KF-02 的候选按三组交付。每组都带一份可复跑的正向、拒绝和回归用例。
 
