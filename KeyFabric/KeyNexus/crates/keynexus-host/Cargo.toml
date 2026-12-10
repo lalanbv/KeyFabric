@@ -1,0 +1,16 @@
+[package]
+name = "keynexus-host"
+description = "Authoritative local host runtime, multi-config directory, explicit selection, and verified dispatch boundary for KeyNexus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+keynexus-core.workspace = true
+keynexus-types.workspace = true
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"

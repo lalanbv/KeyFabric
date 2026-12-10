@@ -1,0 +1,263 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use keynexus_core::{BoundedPool, RuntimeGate, SlotCore};
+use keynexus_types::limits::{
+    MAX_HOST_LOCAL_REGISTRATIONS, MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_LOCAL_ATTEMPTS,
+    MAX_LOCAL_VIEWS, MAX_LOCAL_WRITE_PREPARATIONS, MAX_SLOTS_PER_HOST,
+};
+use keynexus_types::{
+    ApplicationId, DisplayLabel, HostRunId, ModelEntryId, NexusError, ProfileId, ProviderBinding,
+    SettingId, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec, VersionLabel,
+};
+
+use crate::directory::{ModelEntry, ModelSpec, ProfileDirectory, SettingEntry};
+use crate::id_gen::{IssuedIdRegistry, next_unique_bytes};
+use crate::runtime::LocalNexusRuntime;
+use crate::subscription::SubscriptionHub;
+
+/// Specification for registering one independent local setting and its backing slot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalSettingSpec {
+    pub label: DisplayLabel,
+    pub slot_label: Option<SlotLabel>,
+    pub binding: ProviderBinding,
+    pub access_policy: SlotAccessPolicy,
+    /// Zero or more initial model definitions (`17-multi-config-catalog.md`).
+    pub initial_models: Vec<ModelSpec>,
+}
+
+/// Identifiers allocated for one local setting registered on [`NexusBuilder`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredLocalSetting {
+    pub profile_id: ProfileId,
+    pub setting_id: SettingId,
+    pub slot_id: SlotId,
+    pub model_entry_ids: Vec<ModelEntryId>,
+}
+
+struct PendingSetting {
+    setting_id: SettingId,
+    slot_id: SlotId,
+    spec: LocalSettingSpec,
+    models: Vec<(ModelEntryId, ModelSpec)>,
+}
+
+struct PendingProfile {
+    label: DisplayLabel,
+    settings: Vec<PendingSetting>,
+}
+
+/// Result returned by [`NexusBuilder::start_local`].
+pub struct StartedLocalNexus {
+    pub runtime: LocalNexusRuntime,
+    pub registered_settings: Vec<RegisteredLocalSetting>,
+}
+
+/// Builder for configuring a local-only KeyNexus host runtime (`rust-sdk.md`).
+///
+/// Starting a runtime with [`Self::start_local`] creates no IPC endpoints,
+/// control listeners, TLS server certificates, or discovery registries.
+pub struct NexusBuilder {
+    application_id: ApplicationId,
+    application_version: Option<VersionLabel>,
+    profiles: BTreeMap<ProfileId, PendingProfile>,
+    total_slots: usize,
+}
+
+impl NexusBuilder {
+    /// Creates a new builder for `application_id` in the `Created` state.
+    #[must_use]
+    pub fn new(application_id: ApplicationId) -> Self {
+        Self {
+            application_id,
+            application_version: None,
+            profiles: BTreeMap::new(),
+            total_slots: 0,
+        }
+    }
+
+    /// Sets the optional host application version label.
+    #[must_use]
+    pub fn application_version(mut self, version: VersionLabel) -> Self {
+        self.application_version = Some(version);
+        self
+    }
+
+    /// Registers a named profile in this builder.
+    pub fn register_profile(
+        &mut self,
+        profile_id: ProfileId,
+        label: DisplayLabel,
+    ) -> Result<ProfileId, NexusError> {
+        if self.profiles.contains_key(&profile_id) {
+            return Err(NexusError::AlreadyExists);
+        }
+        self.profiles.insert(
+            profile_id.clone(),
+            PendingProfile {
+                label,
+                settings: Vec::new(),
+            },
+        );
+        Ok(profile_id)
+    }
+
+    /// Registers an independent local setting backed by its own credential slot.
+    ///
+    /// Allows zero or multiple initial models. No secret bytes are accepted at
+    /// registration time (`rust-sdk.md`).
+    pub fn register_local_setting(
+        &mut self,
+        profile_id: &ProfileId,
+        spec: LocalSettingSpec,
+    ) -> Result<RegisteredLocalSetting, NexusError> {
+        if self.total_slots >= MAX_SLOTS_PER_HOST {
+            return Err(NexusError::CapacityExhausted);
+        }
+        spec.binding.validate()?;
+        spec.access_policy.validate()?;
+        for model in &spec.initial_models {
+            model.validate_against(&spec.binding)?;
+        }
+        let profile = self
+            .profiles
+            .get_mut(profile_id)
+            .ok_or(NexusError::NotFound)?;
+
+        let setting_id = SettingId::from_bytes(next_unique_bytes());
+        let slot_id = SlotId::from_bytes(next_unique_bytes());
+        let mut models = Vec::with_capacity(spec.initial_models.len());
+        let mut model_entry_ids = Vec::with_capacity(spec.initial_models.len());
+        for model_spec in &spec.initial_models {
+            let model_id = ModelEntryId::from_bytes(next_unique_bytes());
+            model_entry_ids.push(model_id);
+            models.push((model_id, model_spec.clone()));
+        }
+
+        profile.settings.push(PendingSetting {
+            setting_id,
+            slot_id,
+            spec,
+            models,
+        });
+        self.total_slots += 1;
+
+        Ok(RegisteredLocalSetting {
+            profile_id: profile_id.clone(),
+            setting_id,
+            slot_id,
+            model_entry_ids,
+        })
+    }
+
+    /// Transitions through `Starting` into `Serving` with a fresh `host_run_id`.
+    ///
+    /// All slots start in `Blocked` state at `rev = 0` with no active keys.
+    /// Re-calling `start_local` on a newly built configuration produces a distinct
+    /// `HostRunId` and fresh runtime slots with no implicit key resurrection.
+    pub fn start_local(self) -> Result<StartedLocalNexus, NexusError> {
+        let host_run_id = HostRunId::from_bytes(next_unique_bytes());
+        let host_gate = RuntimeGate::new(MAX_HOST_LOCAL_REGISTRATIONS);
+        let write_pool = BoundedPool::new(MAX_LOCAL_WRITE_PREPARATIONS);
+        let view_pool = BoundedPool::new(MAX_LOCAL_VIEWS);
+        let attempt_pool = BoundedPool::new(MAX_LOCAL_ATTEMPTS);
+        let subscriptions = SubscriptionHub::new();
+        let issued_slot_ids = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
+        let issued_attempt_ids = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
+
+        let mut slots = BTreeMap::new();
+        let mut profiles = BTreeMap::new();
+        let mut registered_settings = Vec::with_capacity(self.total_slots);
+
+        for (profile_id, pending_profile) in self.profiles {
+            let mut settings_map = BTreeMap::new();
+            for pending in pending_profile.settings {
+                issued_slot_ids.reserve_explicit(*pending.slot_id.as_bytes())?;
+                let slot_spec = SlotSpec {
+                    profile_id: profile_id.clone(),
+                    binding_id: pending.spec.binding.binding_id,
+                    provider_id: pending.spec.binding.provider_id.clone(),
+                    endpoint_id: pending.spec.binding.endpoint_id.clone(),
+                    slot_label: pending.spec.slot_label,
+                    auth_mode: pending.spec.binding.auth_mode,
+                    access_policy: pending.spec.access_policy,
+                };
+                let slot = Arc::new(SlotCore::new(
+                    host_run_id,
+                    pending.slot_id,
+                    slot_spec,
+                    Arc::clone(&host_gate),
+                )?);
+                slots.insert(pending.slot_id, slot);
+
+                let issued_models = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
+                let mut model_map = BTreeMap::new();
+                let mut model_entry_ids = Vec::with_capacity(pending.models.len());
+                for (model_id, model_spec) in pending.models {
+                    issued_models.reserve_explicit(*model_id.as_bytes())?;
+                    model_entry_ids.push(model_id);
+                    model_map.insert(
+                        model_id,
+                        ModelEntry {
+                            model_entry_id: model_id,
+                            provider_model_id: model_spec.provider_model_id,
+                            label: model_spec.label,
+                            operations: model_spec.operations,
+                            enabled: model_spec.enabled,
+                        },
+                    );
+                }
+
+                settings_map.insert(
+                    pending.setting_id,
+                    SettingEntry {
+                        setting_id: pending.setting_id,
+                        slot_id: pending.slot_id,
+                        binding: pending.spec.binding,
+                        label: pending.spec.label,
+                        setting_rev: 0,
+                        dispatch_rev: 0,
+                        local_disabled: false,
+                        models: model_map,
+                        issued_models,
+                    },
+                );
+
+                registered_settings.push(RegisteredLocalSetting {
+                    profile_id: profile_id.clone(),
+                    setting_id: pending.setting_id,
+                    slot_id: pending.slot_id,
+                    model_entry_ids,
+                });
+            }
+
+            let dir = Arc::new(ProfileDirectory::new(
+                host_run_id,
+                profile_id.clone(),
+                pending_profile.label,
+                settings_map,
+            ));
+            profiles.insert(profile_id, dir);
+        }
+
+        let runtime = LocalNexusRuntime::new(
+            host_run_id,
+            self.application_id,
+            self.application_version,
+            host_gate,
+            write_pool,
+            view_pool,
+            attempt_pool,
+            subscriptions,
+            issued_attempt_ids,
+            slots,
+            profiles,
+        );
+
+        Ok(StartedLocalNexus {
+            runtime,
+            registered_settings,
+        })
+    }
+}
