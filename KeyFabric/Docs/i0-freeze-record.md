@@ -1,0 +1,135 @@
+# KF-07 · I0 冻结候选与放行记录
+
+**I0 / M0 待冻结。** 2026-12-09（北京时间）的 A 线候选包含主线已合入的 PR #13、#14、#15。它的证据保留在本页，最新输入及结果见 [集成候选复跑](#集成候选复跑)。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
+
+## 源版本与公共制品
+
+- A 线配对语义修订 `763ded65d088750642802c15b252d948606be581` 与主线 `f9dd6d38ffded8bc4f8130841cc40d8bb4c4330f` 整合为基线 `ca599def782aea224ecafaf9a6794cab57deb0dc`，包含 B 侧独立配对边界、RT-02 接收端观测和 Linux x64 平台探针。A 侧固定复跑候选为 `d38b82069ea1b16c7b7a7d50ca142d97c352f531`，相对整合基线补充双等待者关停夹具和文档。冻结决定仍须以最终合入源 SHA 重跑适用门禁。
+- ALPN 为 `keyfabric/0`。未知写入恢复候选为 `write-recovery-2`，由 [状态机](Contracts/0/write-recovery.md) 和同 SHA 的 [Rust 恢复夹具](../Tests/contract/tests/recovery.rs) 固定。下表是固定复跑候选 `d38b820` 的 [机器可读制品](../Contracts/keyfabric/0) LF 原始字节 SHA-256。它不是集成候选的向量清单。若 SDK 构建要消费共享输入，须按协作规则从冻结源码生成版本化制品，再由两侧锁定并核对摘要。
+
+| 候选版本 | 文件 | SHA-256 |
+|---|---|---|
+| `credential-requests-4` | `request-schema.json` | `0fb488ab561082b816b0dc2c5efdd09db41dcb22478adc7ddc4a8be2c216b4bc` |
+| `credential-requests-4` | `request-vectors.json` | `a91b6c91aef41071ce9a16ec4c5bd481304a80232477eecc6e1fef0efe8da78f` |
+| `credential-responses-4` | `response-schema.json` | `27dd93c3321209baa8aa66e9a78102eed12bb1f7693786f2334f75b0b520d75a` |
+| `credential-responses-4` | `response-vectors.json` | `cddd813eb42a9980fafc93f59efe133d8500b2c887b1d22afc27ed6cd637d0f0` |
+| `pairing-materials-1` | `pairing-schema.json` | `44961fe6e55f8092c64c11f2d129897e5d83a4b03d39709a17b785af1bc45e02` |
+| `pairing-materials-1` | `pairing-vectors.json` | `02259cb7c78f1bdcb96b30f3ca9b4a12eb2f8fb31c2059b6810394c4b64cb8a2` |
+
+## M0 六类产物
+
+| 产物 | 当前候选与已取证范围 | 冻结前待补 |
+|---|---|---|
+| Wire schema 与方法表 | 八个凭证方法、六个设置方法、五类登记与配对材料。已明确帧界、字段与投影、精确目标、权限、受理点、拒绝优先级与扩展策略。合成分帧验证拆包、合包、截断以及读取正文之前的超限拒绝。 [协议](04-protocol.md) · [配对候选](Contracts/0/pairing.md) | 当前候选双方确认。平台身份按 KF-06 取证，实际双进程帧、TLS 和 ALPN 按 KF-12 验收。 |
+| 字节与未知结果 | 七种写操作固定规范编码和 HMAC。混合写夹具验证共享序号和结果池、原请求关联、两种到达顺序、写阻断和重配后解除条件。 `GetKey` 夹具验证单次批准与交付边界。 [请求](Contracts/0/README.md) · [应答](Contracts/0/credential-responses.md) · [恢复](Contracts/0/write-recovery.md) · [取钥](Contracts/0/get-key.md) | B 对当前候选作独立对照，真实断线和迟到回复在 I2 核对。 |
+| 生命周期与资源 | RT-01 至 RT-05 及新增发送、重开夹具覆盖最终取时、短许可、迟到清理、两类代际、池满时本地急停、停止请求/封闭/排空。KF-08 合成 Loom 夹具扩至单门控、双运行期门控和双等待者关停共 5 项。 [运行时矩阵](27-runtime-lifecycle-contract.md#1-提交域与工作所有权) · [逐池预算](Contracts/0/runtime-budgets.md) | B 复跑交错并核对候选预留、满额行为和相应资源证据。生产线程、池水位与峰值按实际实现实测。 |
+| 平台时间 | Windows 候选 `QueryInterruptTimePrecise`，以 100 ns 为单位。Linux 候选 `CLOCK_BOOTTIME`，将 `timespec` 以检查溢出的整数运算换算为统一经过时间。宿主在业务锁和短许可内使用同一份最后样本。区间样本以 `earliest + TTL` 建立期限，仅当 `latest < deadline` 才放行。 [时间合同](27-runtime-lifecycle-contract.md#2-到期时间与平台合同) | Windows 仅有单台 S3/S4 样本，Linux 只有不挂起的 Azure VM 记录。可信误差界、声明支持的 OS/电源状态和虚拟化类别仍待按下文取证。 |
+| 请求绑定与适配器 | 规范目的地、固定操作模板、同一次拨号和 TLS 对端、验证依据失效与重用、带 Key 交接和重新准入已有合同。路由合成场景覆盖精确别名、显式默认、组成员、意图代际与发布逆序。公开目录只作目录证据，计费探测需明确确认。 [认证与探测模板](../KeyNexus/Docs/16-provider-catalog.md#认证绑定) · [路由合同](../KeyNexus/Docs/11-routing.md#2-rust-宿主模型与适配器) · [路由验收场景](07-validation.md#路由适配器验收向量) | 实际绑定验证、真实发送、方言、路由安装栅栏及第三方接线按相应阶段实测。 |
+| 证据与性能 | 回环测试以受信本地假 HTTPS 的实际收件和屏障为证，区分准入、认证交接及上游接收。运行时与协议说明分别定义保存、提交、已应用、准入、交接和上游结果。KF-05 已交付 release 逐操作分配计数、分轮时延统计和合成样本。 [运行时复跑](../KeyNexus/Docs/i0-runtime-checks.md) · [性能验收](07-validation.md#性能预算待实测) | 生产准入实现后量测成功、拒绝和争用，计入锁、短许可与清理，记录环境、样本数、p50/p95/p99、最大值、各池水位和额外 RSS。网络、TLS、FFI、系统存储分别测量。 |
+
+## KF-01 至 KF-06 证据核对
+
+| 前置项 | 已有证据与剩余工作 |
+|---|---|
+| KF-01 基线 | B 已在 Windows 11 x64 从干净的 `d0d749398ad622c45107d9fee4811b384bd0360e` 复跑并记录取得写权限。A 确认以本页的集成候选作为本轮复跑目标，待决事项见本页的前置项和门禁记录。团队仍需确认 A 的代班与工时、两平台环境、独立审查者、仓库规则和镜像维护者。 [基线 Issue](https://github.com/lalanbv/KeyFabric/issues/3) · [权限结果](https://github.com/lalanbv/KeyFabric/issues/3#issuecomment-7524370274) |
+| KF-02 Wire | A 已提交取钥、设置与恢复、登记与配对三组候选。B 已在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 核对，候选经 PR #2 合入。本候选已在主线合入后复跑受影响的配对向量和运行时夹具。 [PR #2 审核](https://github.com/lalanbv/KeyFabric/pull/2#pullrequestreview-6245886376) |
+| KF-03 宿主 | A 已纳入发送、重开和逐池预算。本候选 Windows x64 上稳定版和 MSRV 运行时各通过 75 项，包含 RT-01 至 RT-05、发送、重开及配对边界。B 仍需在干净 checkout 对同源 RT-01 至 RT-05、发送和重开进行独立复核，并评审资源上限。 |
+| KF-04 独立互操作 | B 在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 复跑三语言请求、双语言应答及配对，并提交独立推导、边界案例及故意改错的对照。189 个补充案例中，182 个纳入集成候选，7 个随语义分歧保留待审。PR #15 原有 20 项独立登记、配对和绑定边界用例。最终证据记录独立预期来源、候选 SHA、差异处置及离线覆盖范围。 [独立对照](https://github.com/lalanbv/KeyFabric/issues/4) · [第三轮记录](https://github.com/lalanbv/KeyFabric/issues/4#issuecomment-7525214642) · [PR #15](https://github.com/lalanbv/KeyFabric/pull/15) |
+| KF-05 证据支架 | PR #8 自动检查及故意失败对照有效。KF-05 PR #12 合入分配计数与时延方法。本候选 Windows x64 上 Rust stable/MSRV 运行时各 75 项通过，其中 A 侧 `control_pairing` 10 项、B 侧独立 `pairing_boundaries` 20 项；合成 `StandInSlot` release 样本按 660,000 次计数逐操作零分配，并检出 100/100 个分配对照。PR #14 已由主线 `e8b3b23` 合入，在 Windows 与 Linux 各 5/5 通过 RT-02，并报告假 HTTPS 接收端的请求数、字节数、TLS 版本和认证头观察；断言未变，失败原因不依赖平台异常类型。该证据不构成生产基线。 [KF-05 Issue](https://github.com/lalanbv/KeyFabric/issues/7) · [性能方法](../KeyNexus/Docs/i0-runtime-checks.md#性能基线方法) · [RT-02 PR #14](https://github.com/lalanbv/KeyFabric/pull/14) · [Windows/Linux CI](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360) |
+| KF-06 平台 | Windows 物理机 S3/S4 与 Linux PR #13 托管 Azure runner 的有限证据已整理。PR #13 已合入主线并记录 0 项 FAIL，覆盖 Unix socket、目录权限、`SO_PEERCRED` 和时钟连续读取；本候选 Windows 探针重跑 0 项 FAIL，runner 没有实际挂起。可信误差界、Linux 实机 `s2idle`/`deep`、Modern Standby、虚拟机暂停恢复、另一交互会话及生产传输仍待取证。 [Windows 探针报告](../Tests/platform/README.md#windows-x64-实测记录) · [KF-06 Issue](https://github.com/lalanbv/KeyFabric/issues/5) · [Linux 探针 PR #13](https://github.com/lalanbv/KeyFabric/pull/13) · [Linux runner 记录](https://github.com/lalanbv/KeyFabric/actions/runs/48247111047) |
+
+### PR #15 独立配对边界处置
+
+B 线独立推导了 20 项登记、配对和绑定模型用例，源提交为 `d6d663ff9a8ab1ffac81054036cefdea8a8c8cb7`。A 将以下五项决定写入合同和 `control_pairing` 夹具。 [B 线独立对照](https://github.com/lalanbv/KeyFabric/pull/15) · [配对合同](Contracts/0/pairing.md#关联与操作顺序)
+
+| 独立对照分歧 | A 线候选决定 | A 侧覆盖 |
+|---|---|---|
+| 同一 slot 已有待确认提议时再次导入 | 保留原待确认提议，新的导入返回 `BUSY`，不替换用户已看到的目标和 `rev`。 | `importing_an_offer_needs_the_current_runtime_and_preserves_live_confirmation` |
+| 确认窗口到期或确认失效后的处理 | 导入和批准时清退过期或因目标、代际、`rev` 变化失效的待确认。过期或失效的批准请求返回本地 `FORBIDDEN`，grant、材料和已用记录只随成功批准发布。 | `approval_rechecks_exact_confirmation_policy_revision_and_deadline` |
+| 批准、撤权与 slot `rev` | 成功批准和实际撤权各推进一次 slot `rev`，并清退原待确认。找不到匹配 grant 时保留当前 `rev` 和有效确认。 | `approval_rechecks_exact_confirmation_policy_revision_and_deadline`、`lost_reply_keeps_the_original_grant_and_used_material_survives_revocation` |
+| 预绑定池已满 | 允许在握手前直接关闭新连接。已认证的绑定遇已绑定池满且可安全应答时返回 `BUSY` 后关闭。 | `prebind_and_bound_pools_are_separate_and_duplicate_connections_keep_the_original` |
+| 首个完整请求的方法 | 首个请求须为 `BindTarget`。收到其他方法时关闭连接并归还预绑定占位，由新连接重新绑定。 | `a_non_binding_first_request_closes_and_releases_the_prebind_slot` |
+
+KF-04 的候选解释沿用现有语义。错误码按 JSON 解码后的字符串匹配，合法转义等价。快照显示字段、登记 `label`、设置及模型 `label` 和 `providerModelId` 使用各自合同的 UTF-8 长度与空值规则，字符禁用表均为 Unicode `Cc` 和列明的双向格式控制。U+200D 和 U+2028 在禁用表之外，原字符序列保留。非尾页的 `nextCursor` 必须是新游标，和本次请求游标相同的应答应拒绝。 [应答规则](Contracts/0/credential-responses.md) · [快照](Contracts/0/slot-snapshot.md#快照字段) · [登记标签](Contracts/0/pairing.md#材料编码) · [设置与分页](Contracts/0/settings.md#可见投影与分页)
+
+### 平台判定
+
+- Windows 11 x64 build 26200 的物理机对 S3、S4 各取一组数据。`QueryInterruptTimePrecise` 两次与墙钟观测的偏差均为 0.0 ms。QPC 在 S4 后多计约 2.8 s。该样本支持保留 Windows 候选时钟，可信误差界仍未确定。托管 Windows 探针允许失败，其成功工作流也只作为对应源码的自动回归记录。
+- 在本次 Windows 10 x64 build 19045 复跑中，连续单调性、命名管道和运行目录自动检查均通过。运行目录 DACL 回读按系统规范化后的安全描述符比较，当前用户 SID 显示为 `LA` 别名。另用 Windows 安全描述符解析核对为同一 SID、同一掩码与继承标志、单一允许 ACE 和受保护 DACL。KF-06 仍须取得其他身份边界的证据，生产运行目录由 KF-12 验证。
+- Linux x64 的 KF-06 候选已在 PR #13 的 ubuntu 托管 runner 记录 0 项 FAIL。运行环境为 Azure VM、仅列出 `s2idle` 且未实际挂起。`SO_PEERCRED` 在读首帧前取得并匹配同 UID 子进程，`nobody` 在连接时因 `0700` 目录权限被拒绝；这是该 runner 上的合成同机 IPC 证据，不代表 Linux 实机挂起或生产传输。路径验收按原始 Unix 路径字节计算，并要求 `路径字节数 + 终止 NUL <= sizeof(sun_path)`。超限须在 `bind` 前拒绝，禁止截断、换名或退回通用临时目录。PR #13 探针在长度检查后仍继续调用 `bind`，因此当前标准长度样本不能证明超长分支会在 bind 前短路；需在探针或 KF-12 加超长路径负向用例，断言 bind 未被调用。runner 报告的 95 字节路径含探针自己的额外临时目录段，不能直接当作生产布局长度；KF-12 必须以最终 `XDG_RUNTIME_DIR/keyfabric/sock/<32 hex>.sock` 的实际字节重算。
+- Linux socket 的 `0600` 作为发布前置条件接受 bind 后设置，但 listener 在 `chmod` 成功且权限回读确认前不得 `accept`、对外发布或启用控制。绑定在已验证、由可信目录句柄锚定的 `0700` 运行目录中；设置或回读失败即关闭 listener、保持控制关闭，并仅清理可证明由本次创建的端点。不得为此在已有多线程进程中临时更改进程级 `umask`。PR #13 探针先 bind、回读 umask 产生的模式、chmod 到 `0600` 并回读，然后才执行客户端连接检查；KF-12 仍需对生产实现验证上述发布栅栏、目录句柄和失败清理。
+- 可信误差界应由所支持平台的时钟语义及可论证的量化、换算与取样误差得出。B 按 OS 版本、设备和电源模式用独立经过时间参照反复测试挂起、恢复和边界故障，记录分辨率、参照误差、最大观测差及失信行为，交 A 复核候选上界和适用范围。样本最大值、墙钟偏差或 p99 单独不足以确定这一上界。Linux 平台仍需对应实机证据。
+- 实机取证按将要声明支持的 OS、硬件/固件、电源状态和虚拟化类别分层。每个要支持的层都须有该层代表性设备上的挂起/恢复与故障复现；设备数和重复次数由预先声明的覆盖范围、目标置信度和独立参考源的不确定度推导，不使用一个对所有平台固定的样本数。记录 OS 构建、设备/固件类别、供电状态、睡眠日志、独立参考源校准与不确定度、来源读数区间、换算误差、最大残差和失信行为。Modern Standby、Linux `s2idle`/`deep` 和虚拟机暂停/恢复分别作为独立层，未完成验证的层明确列为不支持并关闭相关控制。经验最大值或置信区间不能替代平台语义与实现误差项所给出的可论证上界；无法给出该上界时相关控制保持关闭。
+- 启动时没有可信误差界则保持相关控制关闭。运行中检测时钟不可用、已知回滚或异常换代时，按一次性失信位与最终决定排序，封闭并清理该控制期。与其无关的本地准入与急停仍可用。 [取时和失信规则](27-runtime-lifecycle-contract.md#2-到期时间与平台合同)
+
+## G1、G2、G4 首轮核对
+
+| 门禁 | 当前源版本的证据 | 后续要验证的范围 |
+|---|---|---|
+| G1 顺序模型 | [TLA+ 顺序模型](../Tests/model/README.md) 已按两 slot、三 grant 的有限范围完成 TLC 搜索。覆盖 345,864 个不同状态，最大深度 29，五个临时改动均触发预期反例。公共恢复夹具限制 grant、序号、结果池和离散事件顺序。宿主夹具用可控时间和缩小的池检查旧代际、短许可、许可归零、最后所有者与两种重开，覆盖过期及取样后失信。交接用例用屏障固定撤权先后。 | B 按候选复跑模型并核对假设。用 Loom、属性测试和故障屏障把相关性质映射到实际 Rust 决定点，补齐全宿主停机及生产线程交错。 |
+| G2 互操作 | 三语言独立请求实现，双语言应答和配对实现，使用同一批固定输入。核对帧界、重复字段、`BindTarget`、`GetKey`、错误作用域、关联和规范 MAC。 | 当前候选的 B 独立预期核对及双平台同源自动回归。真实 TLS/ALPN、对端身份、隐身配对、换 grant 和重连由 KF-12 双进程验收。 |
+| G4 安全与资源 | 合成输入验证错目标、字段拒绝、取钥取消与短缓冲、错 TLS 对端、撤权与实际回环收件的先后、满额和急停。Windows IPC 和 DACL 证据按 KF-06 的平台范围使用。 | 完成适用的 ACL、身份和目录验证。按实际实现检查合成 Key 哨兵、池上限、零分配热路径、RSS 和长跑，确认过载时本地撤销仍可提交。 |
+
+## 复跑命令与本机结果
+
+环境为 Windows 10 x64 build 19045，Rust/Cargo 1.100.1、Python 3.14.7、.NET SDK 10.0.405。以下从仓库根目录执行。B 可先取同一 SHA 的干净 checkout，再按 [公共契约验收](i0-contract-checks.md) 与 [宿主验收](../KeyNexus/Docs/i0-runtime-checks.md) 复跑。
+
+```powershell
+$contract = "KeyFabric/Tests/contract/Cargo.toml"
+$runtime = "KeyFabric/KeyNexus/Tests/runtime/Cargo.toml"
+$platform = "KeyFabric/Tests/platform/Cargo.toml"
+
+foreach ($manifest in $contract, $runtime, $platform) {
+    cargo fmt --manifest-path $manifest --check
+    cargo clippy --manifest-path $manifest --locked --all-targets -- -D warnings
+}
+cargo test --manifest-path $contract --locked
+cargo test --manifest-path $runtime --locked
+cargo run --manifest-path $contract --locked
+cargo run --manifest-path $contract --locked --bin verify_responses
+cargo run --manifest-path $contract --locked --bin verify_pairing
+python -B KeyFabric/Tests/contract/verify_requests.py
+python -B KeyFabric/Tests/contract/verify_responses.py
+python -B KeyFabric/Tests/contract/verify_pairing.py
+dotnet run --file KeyFabric/Tests/contract/VerifyRequests.cs
+dotnet run --file KeyFabric/KeyNexus/Tests/runtime/VerifyHttpsHandoff.cs
+cargo run --manifest-path $platform --locked -- all
+
+cargo +1.85.0 test --manifest-path $contract --locked
+cargo +1.85.0 test --manifest-path $runtime --locked
+cargo +1.85.0 build --manifest-path $platform --locked
+Get-FileHash -Algorithm SHA256 -Path KeyFabric/Contracts/keyfabric/0/*.json
+python -B KeyFabric/Tools/check_doc_links.py .
+```
+
+- 在整合基线 `ca599de` 上，三个 Rust 清单格式和 Clippy 均通过。契约 stable/MSRV 各通过 36 项，宿主各通过 75 项，其中 B 侧独立配对边界夹具各通过 20 项。回环 HTTPS 通过 5 项，平台 stable/MSRV 构建通过且 Windows 探针 0 项 FAIL。Rust/Python/C# 各通过 129 条请求，Rust/Python 各通过 277 条应答和 101 条配对。六份候选摘要核对一致。Windows 10 本机的 .NET 回环夹具协商到 TLS 1.2，PR #14 的 Windows/Linux CI 提供 TLS 1.3 观测。契约与宿主在 A 侧工作树和干净检出中复跑。Linux 实机挂起仍待执行。
+- 当前候选文档链接 684/684 通过。Linux PR #13 只有 Azure 托管 runner 的未挂起记录；Windows 仍只有单台物理设备每种 S3/S4 各一次。不同交互会话、生产 SDK、双进程控制连接、生产线程及生产准入性能尚无实测结果。
+
+固定复跑候选 `d38b820` 的 [KF-08 验收夹具](../Tests/model/README.md#kf-08-验收夹具) 已在 Windows x64 用 Rust stable 与 MSRV 各通过 9 项本地状态检查和 5 项 Loom 检查。双运行期用例验证控制停止与第二份许可竞争、控制许可拒绝时归还已取宿主许可且不作部分决定，以及控制停止期间独立的本地决定仍可用。新增用例在最多两次抢占的范围内验证两个关停等待者分别观察到封闭与排空。只唤醒一个等待者和在等待锁外通知的变体均由 Loom 报告死锁。生产线程、分配及实机行为按相应门禁取证。
+
+KF-05 性能方法已合入本地候选，包含逐操作分配计数和独立分轮时延统计。Release 复跑对 660,000 次合成操作逐次零分配，并检出 100 次故意分配。五轮 100,000 样本的 `StandInSlot` 单线程成功/拒绝场景最高 p99 为 200 ns，同槽八线程整次 p99 最高 20.8 μs，最小非零计时观察为 100 ns；该最小观察值只是报告下限，不是已证明的计时粒度或可信误差界。样本预热后独立重建，环境为 Windows 10 Pro 19045 x64、Core i5-13400F、16 逻辑处理器、平衡电源，系统背景负载未量化。为避免 LTO 消除合成成功拷贝，夹具在清零缓冲前对输出字节执行 `black_box`；默认 Release 与 Fat-LTO 汇编均保留 `memcpy`。以上只验证支架和该机器上的合成标定对象，不是生产准入或发布性能基线。
+
+## 集成候选复跑
+
+2026-12-10（北京时间），以主线 `f9dd6d3` 为基线，整合运行时 `0bb4378` 和 KF-07 `1441100`。保留材料重取的当前权限复核、确认与撤权的 `rev`、首个 `BindTarget`、探针的临时目录所有权与 Windows DACL 回读。Linux 探针在路径超限时不调用 `bind`，设置或回读 `0600` 失败时不进入连接检查；生产端点归属和发布栅栏仍由 KF-12 验收。
+
+三个 schema 摘要与上表相同。下表记录集成候选 LF 向量的 SHA-256：
+
+| 文件 | 向量数 | SHA-256 |
+|---|---:|---|
+| `request-vectors.json` | 197 | `e09a2625ce20bd1ddc253383e50c9f747d2384e8854f5f39bb8817e71f4e06d7` |
+| `response-vectors.json` | 363 | `cd8080bf86e73588fae9cd2e73151390a17170eae8d8cefb75bce540f37adfb9` |
+| `pairing-vectors.json` | 129 | `bc9e4ea23ad57cf4a8dd4b7277acf7042f13a4be9d8586f91e71d1d75232d2f7` |
+
+- Windows 10 x64 build 19045，Rust stable 1.100.1 与 1.85.0 各通过 134 项 `cargo test --locked --all-targets`：36 项公共契约、81 项宿主、3 项平台、9 项本地状态与 5 项 Loom。五个清单的稳定版格式、Clippy 均通过；本地状态及 Loom 纳入双平台 CI，Linux 探针含超长路径拒绝回归。
+- Python 3.14.7、.NET SDK 10.0.405：Rust/Python/C# 请求 197/197，Rust/Python 应答 363/363、配对 129/129。回环 HTTPS 5/5，Windows 探针 0 项 `FAIL`；实际挂起场景未执行。
+- Temurin 21.0.13.1+2、TLC 2.19，双工作线程搜索 345,864 个不同状态，最大深度 29，队列归零且无反例。模型范围见 [G1 顺序模型](../Tests/model/README.md)。
+- Windows release 性能支架 22/22。默认量测中 660,000 次合成操作逐次无堆分配，故意分配对照 100/100 检出。256 字节单线程及八线程同槽整次 p99（取各轮最大）分别为 0.10 μs 和 19.7 μs，前者与空计时 p99 相同。未测量生产准入、系统 I/O、全进程分配或硬实时界。
+
+## 冻结决定与下一阶段
+
+**待冻结。** B 需在干净环境复跑最终集成候选的准确 SHA，完成 KF-01 至 KF-06 的适用记录。团队需确认 Nexus 与 Scout 双侧接口，取得适用的独立审批，并按平台范围补齐 Linux 实机挂起与可信时钟误差界。冻结决定须在最终合入源 SHA 上复跑适用门禁，确认合同版本与制品摘要后记录。生产性能基线在实现阶段取证。 [合并与验收规则](25-team-collaboration.md#从开工到合并)
+
+- **I1。** KF-07 冻结后，A 从 KF-08 的独立 Nexus 本地状态核开工，再由 KF-09 以两个本地设置、合成 Key、零模型及多模型、非流式假 HTTPS 的实际收件与关停/重开验证本地闭环。
+- **KF-06 A 线评审决定。** Linux socket 必须按含终止 NUL 的原始字节长度在 `bind` 前验证 `sun_path` 容量，超限关闭控制且不截断、不换名、不回退。接受 bind 后设置 `0600`，但必须在 `accept`、发布登记和开放控制前成功回读；失败关闭 listener 并安全清理本次创建的端点。该规则已写入 [协议](04-protocol.md#1-登记发现配对) 与 [平台安全合同](05-security.md#配对与平台约束)，生产实现按 KF-12 实测。
+- **I2。** KF-07 冻结后，B 可通过固定假对端并行开展 KF-11。KF-12 实际平台接线还依赖 KF-06 与固定的传输交界。KF-09 至 KF-11 齐备后，用同源 Windows/Linux x64 双进程证据验收定向配对、私有边界、多 grant、多个设置、受控取钥双栅栏、断线两种到达顺序以及停止期间的本地阻断。 [I1–I2 计划](29-two-person-development-plan.md#i1i2--本地与控制闭环)

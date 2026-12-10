@@ -13,13 +13,13 @@ dotnet run --file Tests/runtime/VerifyHttpsHandoff.cs
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pairing
 ```
 
-确定性夹具用合成身份、文件发布事件和可控时间检查监听就绪、残留登记、单次确认、容量拒绝、原批准重取、已用材料、代际与连接占位。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
+确定性夹具用合成身份和可控时间检查监听就绪、候选退场、单 slot 确认占位、精确截止、批准和撤权的 `rev`、原批准重取及已用材料。连接用例覆盖预绑定满额、首个完整请求不是 `BindTarget` 时回收占位，以及认证后按精确目标和 grant 转入已绑定池。已绑定操作分别核对当前方法权限。系统目录、实际握手和对端身份由 KF-06、KF-12 验收。
 
 ```text
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test pairing_boundaries
 ```
 
-`pairing_boundaries` 是 B 侧的独立对照：只按 [27 §1 的决定点](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#登记配对和绑定的决定点)、[04 §1 与 §7](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#7-初始上限与握手验收) 和 [配对候选](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md#关联与操作顺序) 的文字推导，不参考上面的夹具，每个用例注明出处。覆盖 60 秒确认窗口的边界、每 slot 一份待确认、批准的整体提交与失败无残留、已用记录在撤权和到期后仍有效及其 2048 上限、原材料重取、`pair` 开关、两个连接池、首帧须为 `BindTarget`、绑定拒绝后关闭、每 grant 一条已绑定连接、断线后期限不变，以及新 epoch 拒绝旧 grant。文字未写明错误码的情形只断言结果，例如未绑定且连接关闭；与上面夹具判定不同的两处在用例注释中标出，由 A 判定。
+`pairing_boundaries` 是 B 侧的独立对照，依据 [27 §1 的决定点](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#登记配对和绑定的决定点)、[04 §7](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#7-初始上限与握手验收) 和 [配对候选](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md#关联与操作顺序)。两套夹具分别验证确认过期回收、有效确认不被新导入替换，以及原材料仅在相同目标、身份和当前授权下重取。B 侧另检查已用记录达到 2048 上限、两个连接池、首帧须为 `BindTarget`、停控后拒绝新决定，以及旧连接在新 epoch 不可复用。文字未指定错误码时，只断言行为，不冻结夹具内部错误码。
 
 ## RT-01 · 可控时间
 
@@ -33,13 +33,15 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_cloc
 
 客户端在回环地址上建立连接，按测试信任链和 TLS 主机名验证接收方，再在同一连接交接单次合成请求。人工屏障固定撤权与交接的先后顺序。接收方记录实际收到的请求。每个用例输出一行结果和接收端观测：TLS 结果、请求数、字节数、是否带认证头、是否回应答，不输出请求内容。
 
-| 撤权时点 | 验收结果 |
-|---|---|
-| 准入前 | 当前尝试被拒绝。 |
-| 准入后、交接前的可取消点 | 当前尝试取消并清理认证缓冲，假上游接收计数为零。 |
-| 客户端完成 TLS 写入后，接收方读取前 | 放行假上游读取后，记录一次带合成认证的请求。 |
+| 场景 | 客户端判定 | 接收端观测 |
+|---|---|---|
+| 准入前撤权 | 拒绝当前尝试 | 0 条 HTTP 请求 |
+| 准入后、TLS 写入前撤权 | 取消当前尝试并清理认证缓冲 | 0 条 HTTP 请求 |
+| TLS 写入完成后、接收方读取前撤权 | 已完成交接 | 放行读取后收到 1 条字节完全匹配的合成认证请求，返回 HTTP 204 |
+| 主机名不匹配 | TLS 握手失败 | 0 条 HTTP 请求 |
+| 信任链校验失败 | TLS 握手失败 | 0 条 HTTP 请求 |
 
-三种顺序中的撤权都须阻断后续尝试取得旧值。主机名不匹配和证书链不受信任时，握手须失败，接收方得到零条 HTTP 请求。
+Windows x64 回环复跑 5 项全部通过。三种撤权顺序均阻断后续尝试取得旧值。交接前取消对应夹具明确控制的写入前屏障，部分写入和 I/O 超时后的交付结果仍可能未知。
 
 ### 接收端观测
 
@@ -56,6 +58,16 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_cloc
 三种撤权顺序下，撤权后的新尝试都取不到旧值。交接后撤权时请求已交给 TLS，假上游仍会收到并处理，这与 [27 §3](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#3-准入不是送达) 的「已交给传输」一致：撤权不能撤回已交接的副本，也不能把结果报成未发送。客户端拒绝握手时，接收端不会收到任何 HTTP 字节。两个平台的差别只在接收端的失败形式：Linux 上报告为 `AuthenticationException`，Windows 上报告为 `IOException`。夹具未记录异常的具体原因，接收方不应依赖某一种失败形式判断客户端拒绝的原因。
 
 记录取自 2026-12-09（北京时间），.NET SDK 10.0.404：Windows 一列为本机 Windows 11 x64，并与 CI `windows-latest` 一致；Linux 一列为 [PR #14 的 `ubuntu-latest` 运行](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360)。
+
+## KF-03 · 发送准入与重开
+
+```text
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test send_admission --test runtime_reopen
+```
+
+`send_admission` 用合成拨号记录检查实际对端、认证绑定、凭证版本和控制代际是否属于同一尝试。它交错撤权、最终取时、连接变化和认证缓冲交接。`runtime_reopen` 检查只重开控制期时保留本地 slot、基线、选择和 `rev`，并验证旧外部状态失效。宿主重开创建新的运行代际，旧任务只能清理原登记。真实 RSS、平台挂起误差和生产传输性能留待后续实测。
+
+`control_pairing` 是 A 侧配对工作项的宿主夹具，此处一并作为控制门控、旧 grant 退场和新控制代际显式授权的前置回归。`pairing_boundaries` 是 B 侧独立对照，需在同一源 SHA 上单独运行。
 
 ## RT-03 至 RT-05 · 代际、容量与排空
 
@@ -74,24 +86,24 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_iden
 ## 性能基线方法
 
 ```text
-cargo test --manifest-path Tests/runtime/Cargo.toml --locked --release --test perf_method
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked --release --lib --test perf_method
 cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_alloc
 cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_latency
 ```
 
-两个示例在命令末尾加 `-- --quick` 可做冒烟运行。轮数、样本数、预热次数和线程数可用 `--rounds`、`--samples`、`--ops`、`--warmup`、`--threads`、`--per-thread` 调整。输出为 Markdown 表格，只含场景名和计数，不输出 Key 或缓冲内容。
+两个示例在命令末尾加 `-- --quick` 可做冒烟运行。轮数、样本数、预热次数和线程数可用 `--rounds`、`--samples`、`--ops`、`--warmup`、`--threads`、`--per-thread` 调整。线程限定 1–64，时延单轮各线程合计最多 100 万个样本。所有线程完成预热后才计量；启动或准备失败时不进入量测，轮次失败不输出成功结论。输出为 Markdown 表格，不输出 Key 或缓冲内容。
 
 SDK 尚未实现，目前的量测对象是标定用的 `StandInSlot`。它取 slot 锁、读真实单调时钟、检查撤权、空值和到期，把 Key 拷入调用方缓冲，更新一次观测计数。它不是 KeyNexus，数字只反映支架和本机的开销，不能当作 `admit_auth_into` 的结果。KeyNexus 准入实现后替换量测对象，方法和报告格式不变。
 
 | 环节 | 做法 |
 |---|---|
 | 场景 | 成功覆盖 256 字节和最长的 4096 字节 Key，拒绝覆盖空值、已到期和已撤权；另测 8 线程竞争同一 slot。每次操作都核对结果，场景出错时直接失败，避免把错误路径当成更快的结果。 |
-| 分配计数 | `perf_alloc` 安装计数分配器，按线程分别统计 `alloc`、`alloc_zeroed` 和 `realloc`，`dealloc` 只报告。预热后每次操作单独计数，任一次不为零即不通过。报告含分配的操作数、单次最多分配次数和首次出现位置，不取平均。运行前先确认计数器已生效，再用每次分配一次的对照确认能检出。量测对象若把工作交给其他线程，那些线程的分配须另行计入。 |
+| 分配计数 | `perf_alloc` 安装计数分配器，按线程分别统计 `alloc`、`alloc_zeroed` 和 `realloc`，`dealloc` 只报告。预热后每次操作单独计数，任一次不为零即不通过。报告含分配的操作数、单次最多分配次数和首个分配的零基索引（并发按线程结果合并顺序，不是墙钟顺序），不取平均。运行前先确认计数器已生效，再用每次分配一次的对照确认能检出。量测对象若把工作交给其他线程，那些线程的分配须另行计入。 |
 | 时延 | `perf_latency` 不安装计数分配器，与分配计数分开运行。每轮重建 slot 并先预热；样本缓冲事先分配，记录过程中不扩容。单线程和同 slot 竞争各跑多轮。锁等待另设轮次，因为额外取时会拉长持锁时间，影响整次时延。 |
 | 统计 | 用最近秩法取百分位，rank = ⌈p × n⌉，不插值，因此报告值都是实际样本。每轮报告样本数、p50、p95、p99 和最大值；对照候选阈值时取各轮 p99 的最大值，不取平均。 |
 | 环境 | 报告自动记录系统、CPU、逻辑处理器数、运行时 `rustc -V` 和是否 release 构建。电源计划、频率策略、后台负载、是否固定核心和虚拟化须手工补记。调试构建的结果不能作为基线。 |
-| 计时粒度 | 报告开头给出空操作前后各取一次 `Instant::now()` 的分布和最小非零读数。Windows x64 实测粒度为 100 ns，短于此的单次操作无法分辨。相对 5 μs 和 30 μs 的候选阈值仍有足够余量。 |
+| 计时对照 | 报告给出空操作计时分布和最小非零读数。与空操作处于同一数量级的结果不可据此精确比较。最小读数是当次报告的观测下限，不能证明计时粒度或可信误差界；生产实现另行实测。 |
 
 `perf_method` 检查支架本身：三种分配逐一计数、一万次中仅一次的分配也会被报出、预热不计入、空量测不算通过、其他线程的分配不计入当前窗口，以及最近秩边界、记录时不分配、缓冲不足时拒绝运行。它也检查标定对象在各场景和竞争下逐次零分配。
 
-尚未覆盖：RSS 峰值和回落、吞吐、控制面往返（`GetSlot` p99 ≤5 ms）、撤权到提交的时延、满池和慢连接对比、1 小时长跑，以及 Linux 实机数据（CI 只在调试构建下运行 `perf_method`）。这些依赖 KeyNexus 实现或 KF-03 的预算决定。 [性能预算](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md#性能预算待实测) · [零分配与延迟门禁](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#4-资源与性能的实施预算)
+CI 在 Windows 和 Linux 上配置 release 支架测试及两个 `--quick` 冒烟；不以托管 runner 的时延作发布门槛。尚未覆盖生产路径的 RSS 峰值与回落、吞吐、控制面往返（`GetSlot` p99 ≤5 ms）、撤权到提交的时延、满池和慢连接对比、1 小时长跑，以及 Linux 实机数据。 [性能预算](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md#性能预算待实测) · [零分配与延迟门禁](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#4-资源与性能的实施预算)

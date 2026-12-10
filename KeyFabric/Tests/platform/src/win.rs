@@ -1,10 +1,14 @@
 //! Windows FFI 封装。所有 `unsafe` 集中在本模块，对外只暴露安全函数。
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, GetLastError, HANDLE,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
+    ERROR_TIMEOUT, ERROR_WRITE_FAULT, FILETIME, GENERIC_READ, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -23,13 +27,13 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_WRITE_DATA, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, RemoveDirectoryW, WriteFile,
+    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
-    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    ImpersonateNamedPipeClient, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemTimePreciseAsFileTime, GetTickCount64,
@@ -53,6 +57,13 @@ fn last_error() -> u32 {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// 拥有一个内核句柄，离开作用域时关闭。
@@ -307,6 +318,10 @@ impl SecurityDescriptor {
         Ok(Self(Local(sd)))
     }
 
+    pub fn dacl_sddl(&self) -> WinResult<String> {
+        sd_to_dacl_sddl(self.0.0)
+    }
+
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -357,8 +372,8 @@ pub fn handle_dacl_sddl(h: &Handle) -> WinResult<String> {
     sd_to_dacl_sddl(sd)
 }
 
-pub fn path_dacl_sddl(path: &str) -> WinResult<String> {
-    let w = wide(path);
+pub fn path_dacl_sddl(path: &Path) -> WinResult<String> {
+    let w = wide_path(path);
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: 路径以 0 结尾，只请求 DACL。
     let rc = unsafe {
@@ -395,7 +410,7 @@ pub fn create_pipe(name: &str, o: &PipeOptions<'_>) -> WinResult<Handle> {
     if o.first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
-    let mut pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
+    let mut pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT;
     if o.reject_remote {
         pipe_mode |= PIPE_REJECT_REMOTE_CLIENTS;
     }
@@ -435,49 +450,81 @@ pub fn open_pipe_client(name: &str) -> WinResult<Handle> {
     Handle::new(h)
 }
 
-pub fn connect_pipe(h: &Handle) -> WinResult<()> {
-    // SAFETY: 同步句柄，不使用 OVERLAPPED。
-    if unsafe { ConnectNamedPipe(h.0, null_mut()) } != 0 {
-        return Ok(());
+fn until_ready<T>(
+    deadline: Instant,
+    mut attempt: impl FnMut() -> WinResult<Option<T>>,
+) -> WinResult<T> {
+    while Instant::now() < deadline {
+        if let Some(value) = attempt()? {
+            return Ok(value);
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(5)),
+        );
     }
-    let e = last_error();
-    if e == ERROR_PIPE_CONNECTED {
-        Ok(())
-    } else {
-        Err(e)
-    }
+    Err(ERROR_TIMEOUT)
+}
+
+pub fn connect_pipe(h: &Handle, deadline: Instant) -> WinResult<()> {
+    until_ready(deadline, || {
+        // SAFETY: 同步句柄，不使用 OVERLAPPED。
+        if unsafe { ConnectNamedPipe(h.0, null_mut()) } != 0 {
+            return Ok(None);
+        }
+        match last_error() {
+            ERROR_PIPE_CONNECTED => Ok(Some(())),
+            ERROR_PIPE_LISTENING => Ok(None),
+            error => Err(error),
+        }
+    })
 }
 
 pub fn write_all(h: &Handle, data: &[u8]) -> WinResult<()> {
     let mut n = 0u32;
     // SAFETY: 缓冲区有效。
-    if unsafe { WriteFile(h.0, data.as_ptr(), data.len() as u32, &mut n, null_mut()) } == 0
-        || n as usize != data.len()
-    {
+    if unsafe { WriteFile(h.0, data.as_ptr(), data.len() as u32, &mut n, null_mut()) } == 0 {
         return Err(last_error());
     }
-    Ok(())
+    if n as usize == data.len() {
+        Ok(())
+    } else {
+        Err(ERROR_WRITE_FAULT)
+    }
 }
 
-pub fn read_exact(h: &Handle, buf: &mut [u8]) -> WinResult<()> {
-    let mut off = 0;
-    while off < buf.len() {
-        let mut n = 0u32;
-        // SAFETY: 缓冲区剩余部分有效。
-        if unsafe {
-            ReadFile(
-                h.0,
-                buf[off..].as_mut_ptr(),
-                (buf.len() - off) as u32,
-                &mut n,
-                null_mut(),
-            )
-        } == 0
-            || n == 0
-        {
-            return Err(last_error());
-        }
-        off += n as usize;
+fn read_chunk(h: &Handle, buf: &mut [u8]) -> WinResult<usize> {
+    let mut read = 0u32;
+    // SAFETY: 缓冲区剩余部分有效。
+    if unsafe {
+        ReadFile(
+            h.0,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read,
+            null_mut(),
+        )
+    } == 0
+    {
+        Err(last_error())
+    } else if read == 0 {
+        Err(ERROR_BROKEN_PIPE)
+    } else {
+        Ok(read as usize)
+    }
+}
+
+pub fn read_exact(h: &Handle, buf: &mut [u8], deadline: Option<Instant>) -> WinResult<()> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        offset += match deadline {
+            Some(deadline) => until_ready(deadline, || match read_chunk(h, &mut buf[offset..]) {
+                Err(ERROR_NO_DATA) => Ok(None),
+                other => other.map(Some),
+            })?,
+            None => read_chunk(h, &mut buf[offset..])?,
+        };
     }
     Ok(())
 }
@@ -486,6 +533,16 @@ pub struct PeerInfo {
     pub pid: u32,
     pub session_id: u32,
     pub identity: Identity,
+}
+
+struct RevertOnDrop;
+
+impl Drop for RevertOnDrop {
+    fn drop(&mut self) {
+        if unsafe { RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+    }
 }
 
 pub fn peer_info(server: &Handle) -> WinResult<PeerInfo> {
@@ -500,24 +557,22 @@ pub fn peer_info(server: &Handle) -> WinResult<PeerInfo> {
         return Err(last_error());
     }
     // SAFETY: 模拟客户端后读取线程令牌，随后无论成败都恢复自身身份。
-    unsafe {
+    let token = unsafe {
         if ImpersonateNamedPipeClient(server.0) == 0 {
             return Err(last_error());
         }
-        let mut t: HANDLE = null_mut();
-        let ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut t);
-        let err = last_error();
-        RevertToSelf();
-        if ok == 0 {
-            return Err(err);
+        let _revert = RevertOnDrop;
+        let mut token = null_mut();
+        if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0 {
+            return Err(last_error());
         }
-        let t = Handle::new(t)?;
-        Ok(PeerInfo {
-            pid,
-            session_id: sess,
-            identity: identity_of(t.0)?,
-        })
-    }
+        Handle::new(token)?
+    };
+    Ok(PeerInfo {
+        pid,
+        session_id: sess,
+        identity: identity_of(token.0)?,
+    })
 }
 
 /// 在当前线程上模拟「去掉登录 SID」的受限令牌（登录 SID 变为仅拒绝），
@@ -557,33 +612,20 @@ pub fn with_logon_sid_disabled<R>(f: impl FnOnce() -> R) -> WinResult<R> {
     }
     let imp = Handle::new(imp)?;
     // SAFETY: 为当前线程设置模拟令牌，闭包结束后 RevertToSelf。
-    unsafe {
-        if SetThreadToken(null(), imp.0) == 0 {
-            return Err(last_error());
-        }
-        let r = f();
-        RevertToSelf();
-        Ok(r)
+    if unsafe { SetThreadToken(null(), imp.0) } == 0 {
+        return Err(last_error());
     }
+    let _revert = RevertOnDrop;
+    Ok(f())
 }
 
 // ---------------- 目录 ----------------
 
-pub fn create_dir(path: &str, sd: &SecurityDescriptor) -> WinResult<()> {
-    let w = wide(path);
+pub fn create_dir(path: &Path, sd: &SecurityDescriptor) -> WinResult<()> {
+    let w = wide_path(path);
     let sa = sd.attributes();
     // SAFETY: 路径以 0 结尾；sa 有效。
     if unsafe { CreateDirectoryW(w.as_ptr(), &sa) } == 0 {
-        Err(last_error())
-    } else {
-        Ok(())
-    }
-}
-
-pub fn remove_dir(path: &str) -> WinResult<()> {
-    let w = wide(path);
-    // SAFETY: 路径以 0 结尾。
-    if unsafe { RemoveDirectoryW(w.as_ptr()) } == 0 {
         Err(last_error())
     } else {
         Ok(())

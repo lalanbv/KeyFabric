@@ -16,16 +16,18 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::linux;
+use crate::lower_hex;
 use crate::report::Report;
+use crate::scratch::ScratchDir;
 
 const PING: &[u8; 8] = b"kf06ping";
 const PONG: &[u8; 8] = b"kf06pong";
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn random_hex<const N: usize>() -> io::Result<String> {
-    let mut b = [0_u8; N];
-    File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+    let mut bytes = [0_u8; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(lower_hex(&bytes))
 }
 
 fn mode(path: &Path) -> io::Result<u32> {
@@ -77,7 +79,7 @@ fn validate_xdg(r: &mut Report) -> Option<PathBuf> {
 }
 
 /// 建立 `<base>/keyfabric`（0700）与其下的 `sock/`（0700），返回 (base, keyfabric)。
-fn make_tree(r: &mut Report, xdg: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+fn make_tree(r: &mut Report, xdg: Option<&Path>) -> Option<(ScratchDir, PathBuf)> {
     let tag = match random_hex::<8>() {
         Ok(t) => t,
         Err(e) => {
@@ -96,15 +98,22 @@ fn make_tree(r: &mut Report, xdg: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
         }
     };
     let base = parent.join(format!("kf06-probe-{tag}"));
-    let kf = base.join("keyfabric");
+    let scratch = match ScratchDir::create(base) {
+        Ok(scratch) => scratch,
+        Err(error) => {
+            r.fail("rundir.scratch", format!("临时目录创建失败：{error}"));
+            return None;
+        }
+    };
+    let kf = scratch.path().join("keyfabric");
     let mut b = DirBuilder::new();
     b.recursive(true).mode(0o700);
     if let Err(e) = b.create(kf.join("sock")) {
         r.fail("rundir.create", format!("{}: {e}", kf.display()));
-        let _ = fs::remove_dir_all(&base);
+        scratch.finish(r, "rundir.cleanup");
         return None;
     }
-    Some((base, kf))
+    Some((scratch, kf))
 }
 
 pub fn run_rundir(r: &mut Report) {
@@ -120,9 +129,10 @@ pub fn run_rundir(r: &mut Report) {
         ),
     );
     let xdg = validate_xdg(r);
-    let Some((base, kf)) = make_tree(r, xdg.as_deref()) else {
+    let Some((scratch, kf)) = make_tree(r, xdg.as_deref()) else {
         return;
     };
+    let base = scratch.path();
     for dir in [&kf, &kf.join("sock")] {
         let ok = fs::symlink_metadata(dir)
             .map(|m| m.is_dir() && m.uid() == linux::uid() && m.mode() & 0o7777 == 0o700)
@@ -132,7 +142,7 @@ pub fn run_rundir(r: &mut Report) {
             ok,
             format!(
                 "{}：权限 {:o}，属当前 UID（mode 0700 创建，umask 不能放宽）",
-                dir.strip_prefix(&base).unwrap_or(dir).display(),
+                dir.strip_prefix(base).unwrap_or(dir).display(),
                 mode(dir).unwrap_or(0)
             ),
         );
@@ -173,7 +183,7 @@ pub fn run_rundir(r: &mut Report) {
         }
         Err(e) => r.info("rundir.symlink_rejected", format!("无法创建符号链接：{e}")),
     }
-    let _ = fs::remove_dir_all(&base);
+    scratch.finish(r, "rundir.cleanup");
 }
 
 fn accept_with_timeout(listener: &UnixListener) -> io::Result<UnixStream> {
@@ -196,11 +206,24 @@ fn accept_with_timeout(listener: &UnixListener) -> io::Result<UnixStream> {
 pub fn run_sock(r: &mut Report) {
     r.section("Unix socket：端点、权限、抢占与对端身份");
     let xdg = validate_xdg(r);
-    let Some((base, kf)) = make_tree(r, xdg.as_deref()) else {
+    let Some((scratch, kf)) = make_tree(r, xdg.as_deref()) else {
         return;
     };
     sock_cases(r, &kf);
-    let _ = fs::remove_dir_all(&base);
+    scratch.finish(r, "rundir.cleanup");
+}
+
+fn bind_checked<Listener>(
+    path: &Path,
+    bind: impl FnOnce(&Path) -> io::Result<Listener>,
+) -> io::Result<Listener> {
+    if path.as_os_str().len() >= linux::sun_path_capacity() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Unix socket 路径（含终止 NUL）超过 sun_path 容量",
+        ));
+    }
+    bind(path)
 }
 
 fn sock_cases(r: &mut Report, kf: &Path) {
@@ -211,27 +234,28 @@ fn sock_cases(r: &mut Report, kf: &Path) {
     let path = kf.join("sock").join(format!("{hex}.sock"));
     let len = path.as_os_str().len();
     let cap = linux::sun_path_capacity();
-    r.check(
-        "endpoint.name",
-        hex.len() == 32 && len < cap,
-        format!("sock/<32 位小写十六进制>.sock；本次路径 {len} 字节，sun_path 容量 {cap}（含 NUL），余量 {}", cap.saturating_sub(len + 1)),
+    let endpoint = format!(
+        "sock/<32 位小写十六进制>.sock；本次路径 {len} 字节，sun_path 容量 {cap}（含 NUL），余量 {}",
+        cap.saturating_sub(len + 1)
     );
-
-    let listener = match UnixListener::bind(&path) {
+    let listener = match bind_checked(&path, |path| UnixListener::bind(path)) {
         Ok(l) => l,
-        Err(e) => return r.fail("sock.bind", format!("{e}")),
+        Err(e) => return r.fail("sock.bind", format!("{endpoint}；{e}")),
     };
+    r.pass("endpoint.name", endpoint);
     let bound_mode = mode(&path).unwrap_or(0);
     r.info(
         "sock.mode_after_bind",
         format!("{bound_mode:o}（由 umask 决定；父目录 0700 已阻止其他 UID 访问）"),
     );
-    let chmod = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    r.check(
-        "sock.mode_0600",
-        chmod.is_ok() && mode(&path).unwrap_or(0) == 0o600,
-        format!("bind 后 chmod 0600，回读 {:o}", mode(&path).unwrap_or(0)),
-    );
+    if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+        return r.fail("sock.mode_0600", format!("chmod 0600 失败：{error}"));
+    }
+    match mode(&path) {
+        Ok(0o600) => r.pass("sock.mode_0600", "bind 后 chmod 0600，回读为 0600"),
+        Ok(actual) => return r.fail("sock.mode_0600", format!("回读为 {actual:04o}，应为 0600")),
+        Err(error) => return r.fail("sock.mode_0600", format!("回读失败：{error}")),
+    }
 
     match UnixListener::bind(&path) {
         Err(e) if e.kind() == ErrorKind::AddrInUse => r.pass(
@@ -352,11 +376,21 @@ fn peer_other_uid(r: &mut Report, path: &Path) {
     let Ok(tag) = random_hex::<8>() else {
         return r.manual("peer.other_uid_denied", "无法生成临时名");
     };
-    let copy = PathBuf::from("/tmp").join(format!("kf06-client-{tag}"));
-    let prepared = fs::copy(&exe, &copy)
-        .and_then(|_| fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)));
+    let base = Path::new("/tmp").join(format!("kf06-client-{tag}"));
+    let scratch = match ScratchDir::create(base) {
+        Ok(scratch) => scratch,
+        Err(error) => {
+            return r.manual(
+                "peer.other_uid_denied",
+                format!("无法创建客户端临时目录：{error}"),
+            );
+        }
+    };
+    let copy = scratch.path().join("client");
+    let prepared = stage_peer_client(&exe, &copy)
+        .and_then(|()| fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o711)));
     if let Err(e) = prepared {
-        let _ = fs::remove_file(&copy);
+        scratch.finish(r, "peer.client_cleanup");
         return r.manual("peer.other_uid_denied", format!("无法准备客户端副本：{e}"));
     }
     let out = Command::new("sudo")
@@ -366,7 +400,7 @@ fn peer_other_uid(r: &mut Report, path: &Path) {
         .arg(path)
         .stderr(Stdio::null())
         .output();
-    let _ = fs::remove_file(&copy);
+    scratch.finish(r, "peer.client_cleanup");
     let text = out
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
@@ -383,6 +417,16 @@ fn peer_other_uid(r: &mut Report, path: &Path) {
             format!("nobody 客户端未给出可判定结果：{text:?}"),
         );
     }
+}
+
+fn stage_peer_client(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut source = File::open(source)?;
+    let mut destination = File::options()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    io::copy(&mut source, &mut destination)?;
+    destination.set_permissions(fs::Permissions::from_mode(0o755))
 }
 
 /// 子进程客户端：连接、发送合成 ping，打印结果供父进程判定。
@@ -406,5 +450,29 @@ pub fn client(path: &str) -> i32 {
             );
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn socket_path_limit_counts_raw_bytes_and_reserves_the_nul_before_bind() {
+        let capacity = linux::sun_path_capacity();
+        let mut bytes = vec![0x80; capacity - 1];
+        let path = Path::new(OsStr::from_bytes(&bytes));
+        assert_eq!(
+            bind_checked(path, |path| Ok(path.as_os_str().len())).unwrap(),
+            capacity - 1
+        );
+
+        bytes.push(b'x');
+        let path = Path::new(OsStr::from_bytes(&bytes));
+        let error = bind_checked::<()>(path, |_| panic!("must not bind an overlong socket path"))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }

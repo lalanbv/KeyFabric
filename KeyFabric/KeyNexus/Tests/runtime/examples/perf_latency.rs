@@ -5,6 +5,7 @@
 //!
 //! cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_latency
 
+use std::io;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -21,6 +22,8 @@ struct Settings {
     per_thread: usize,
 }
 
+const MAX_ROUND_SAMPLES: usize = 1_000_000;
+
 fn settings(args: &Args) -> Result<Settings, String> {
     args.check_known(
         &["--quick"],
@@ -34,13 +37,22 @@ fn settings(args: &Args) -> Result<Settings, String> {
     )?;
     let quick = args.flag("--quick");
     let pick = |full: usize, small: usize| if quick { small } else { full };
-    Ok(Settings {
+    let settings = Settings {
         samples: args.count("--samples", pick(100_000, 2_000))?,
         rounds: args.count("--rounds", pick(5, 2))?,
         warmup: args.count("--warmup", pick(10_000, 200))?,
-        threads: args.count("--threads", 8)?,
+        threads: args.threads(8)?,
         per_thread: args.count("--per-thread", pick(20_000, 500))?,
-    })
+    };
+    if settings.samples > MAX_ROUND_SAMPLES
+        || settings
+            .threads
+            .checked_mul(settings.per_thread)
+            .is_none_or(|total| total > MAX_ROUND_SAMPLES)
+    {
+        return Err(format!("每轮采样总数不得超过 {MAX_ROUND_SAMPLES}"));
+    }
+    Ok(settings)
 }
 
 fn table_header() {
@@ -57,42 +69,49 @@ fn row(name: &str, round: &str, summary: &Summary) {
 
 /// Rounds are independent: each prepares a fresh slot and its own samples.
 /// The comparison figure is the worst round's p99, not an average of rounds.
-fn report_rounds(name: &str, rounds: usize, mut round: impl FnMut() -> Summary) {
+fn report_rounds(
+    name: &str,
+    rounds: usize,
+    mut round: impl FnMut() -> io::Result<Summary>,
+) -> io::Result<()> {
     let mut worst_p99 = 0;
     let mut worst_max = 0;
     for index in 1..=rounds {
-        let summary = round();
+        let summary = round()?;
         worst_p99 = worst_p99.max(summary.p99);
         worst_max = worst_max.max(summary.max);
         row(name, &index.to_string(), &summary);
     }
     println!("| {name} | 各轮最差 | — | — | — | {worst_p99} | {worst_max} |");
+    Ok(())
 }
 
-fn single_thread(settings: &Settings, scenario: Scenario) -> Summary {
+fn single_thread(settings: &Settings, scenario: Scenario) -> io::Result<Summary> {
     let slot = scenario.prepare();
     let expected = scenario.expected();
     let mut out = vec![0_u8; KEY_CAPACITY];
-    let mut buf = Vec::with_capacity(settings.samples);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(settings.samples)
+        .map_err(io::Error::other)?;
     latency::sample(&mut buf, settings.warmup, settings.samples, || {
         let start = Instant::now();
         admit_and_clear(&slot, &mut out, expected);
         latency::elapsed_ns(start)
     })
     .expect("buffer reserved for the round");
-    latency::summarize(&mut buf).expect("round has samples")
+    latency::summarize(&mut buf).ok_or_else(|| io::Error::other("round has no samples"))
 }
 
 /// Same-slot contention; `lock_wait` selects the lock-wait measurement in
 /// place of whole-operation latency.
-fn contended(settings: &Settings, lock_wait: bool) -> Summary {
+fn contended(settings: &Settings, lock_wait: bool) -> io::Result<Summary> {
     let slot = Scenario::Admit256.prepare();
     let expected = Scenario::Admit256.expected();
     let per_thread = latency::sample_contended(
         settings.threads,
         settings.warmup,
         settings.per_thread,
-        |_| vec![0_u8; KEY_CAPACITY],
+        |_| [0_u8; KEY_CAPACITY],
         |out| {
             if lock_wait {
                 let (outcome, waited) = slot.admit_into_with_lock_wait(out);
@@ -104,19 +123,16 @@ fn contended(settings: &Settings, lock_wait: bool) -> Summary {
                 latency::elapsed_ns(start)
             }
         },
-    );
-    let mut merged: Vec<u64> = per_thread.into_iter().flatten().collect();
-    latency::summarize(&mut merged).expect("round has samples")
+    )?;
+    let mut merged = Vec::new();
+    merged
+        .try_reserve_exact(settings.threads * settings.per_thread)
+        .map_err(io::Error::other)?;
+    merged.extend(per_thread.into_iter().flatten());
+    latency::summarize(&mut merged).ok_or_else(|| io::Error::other("round has no samples"))
 }
 
-fn main() -> ExitCode {
-    let settings = match settings(&Args::from_env()) {
-        Ok(settings) => settings,
-        Err(message) => {
-            eprintln!("{message}");
-            return ExitCode::from(2);
-        }
-    };
+fn report(settings: &Settings) -> io::Result<()> {
     let environment = Environment::collect();
 
     println!("# KF-05 时延轮次（标定对象，非 KeyNexus；单位 ns）\n");
@@ -131,13 +147,14 @@ fn main() -> ExitCode {
         "- 百分位：最近秩 rank = ceil(p × n)，不插值；「各轮最差」取各轮 p99 与最大值中的最大者\n"
     );
 
-    let floor = latency::timer_floor(settings.warmup, settings.samples).expect("timer samples");
+    let floor = latency::timer_floor(settings.warmup, settings.samples)
+        .ok_or_else(|| io::Error::other("timer samples unavailable"))?;
     let granularity = floor.granularity.map_or_else(
         || "未观察到非零读数".to_owned(),
         |tick| format!("{tick} ns"),
     );
     println!(
-        "计时下限（空操作的一对 `Instant::now()`；最小非零读数 {granularity}，短于它的操作无法逐次分辨）："
+        "计时对照（空操作的一对 `Instant::now()`；最小非零读数 {granularity}，不作为时钟误差界）："
     );
     table_header();
     row("计时下限", "1", &floor.summary);
@@ -147,19 +164,19 @@ fn main() -> ExitCode {
     table_header();
     for scenario in Scenario::ALL {
         report_rounds(scenario.name(), settings.rounds, || {
-            single_thread(&settings, scenario)
-        });
+            single_thread(settings, scenario)
+        })?;
     }
     println!();
 
     println!("同 slot 竞争（{} 线程，合并全部样本）：", settings.threads);
     table_header();
     report_rounds("admit-256 整次", settings.rounds, || {
-        contended(&settings, false)
-    });
+        contended(settings, false)
+    })?;
     report_rounds("admit-256 锁等待", settings.rounds, || {
-        contended(&settings, true)
-    });
+        contended(settings, true)
+    })?;
     println!();
 
     if environment.debug_assertions {
@@ -168,5 +185,22 @@ fn main() -> ExitCode {
     println!(
         "候选阈值（Docs/07）：≤256 字节单线程 p99 ≤5 μs，8 线程同 slot p99 ≤30 μs。此处仅供对照；标定对象不是 KeyNexus，不据此判定达标。"
     );
-    ExitCode::SUCCESS
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let settings = match settings(&Args::from_env()) {
+        Ok(settings) => settings,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    match report(&settings) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("时延轮次未完成，本次结果无效：{error}");
+            ExitCode::FAILURE
+        }
+    }
 }

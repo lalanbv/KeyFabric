@@ -1,6 +1,7 @@
 //! Linux 时间源探针。合同见 KeyFabric/Docs/27-runtime-lifecycle-contract.md §2：
 //! 优先候选为含 suspend 的 CLOCK_BOOTTIME，须与不含 suspend 的 CLOCK_MONOTONIC 区分。
 
+use std::cmp::Ordering;
 use std::fs;
 use std::time::Instant;
 
@@ -57,12 +58,14 @@ pub fn resolution(r: &mut Report) {
                 errors += 1;
                 continue;
             };
-            if v < prev {
-                backwards += 1;
-            } else if v > prev {
-                changes += 1;
-                min_step = min_step.min(v - prev);
-                max_step = max_step.max(v - prev);
+            match v.cmp(&prev) {
+                Ordering::Less => backwards += 1,
+                Ordering::Greater => {
+                    changes += 1;
+                    min_step = min_step.min(v - prev);
+                    max_step = max_step.max(v - prev);
+                }
+                Ordering::Equal => {}
             }
             prev = v;
         }

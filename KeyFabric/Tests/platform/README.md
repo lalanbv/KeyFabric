@@ -7,10 +7,13 @@ KF-06 的跨组件平台用例。覆盖 Windows x64 的时间源、命名管道�
 从仓库根目录执行，需要 Rust 1.85+，以及 Windows 10/11 x64 或 Linux x64。
 
 ```text
+cargo test --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked
 cargo run --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked -- all
 ```
 
 输出每行一个判定：`PASS`、`FAIL`、`INFO`（记录观察值）、`MANUAL`（需要人工环境）。有 `FAIL` 时退出码为 1。也可以分项运行 `env`、`time resolution`、`rundir`，以及 Windows 的 `pipe` 或 Linux 的 `sock`。
+
+探针先独占创建临时根目录；名称已占用时拒绝使用，不清理已有目录。正常结束时会报告清理失败。回归测试核对同名目录及其内容不受影响，以及提前退出时清理已创建的临时树。这不替代生产运行目录的句柄与链接检查。
 
 ### 睡眠与休眠（需人工操作）
 
@@ -35,7 +38,7 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 | `pipe.create`、`dacl.readback` | 首实例、拒绝远程、受保护 DACL 仅授予登录 SID。 | 05：显式 DACL、登录 SID、`PIPE_REJECT_REMOTE_CLIENTS`。 |
 | `squat.*` | 同名二次创建、名称被他人抢先占用时，宿主创建均失败。 | 05：端点占用只对本实例。 |
 | `dacl.default` | 记录不指定安全描述符时的默认 DACL。 | 说明显式 DACL 的必要性。 |
-| `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端核对 PID、会话、用户 SID 和登录 SID；读到首帧前不能模拟客户端。 | 05：核验对端令牌，客户端不请求通用写权限。 |
+| `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端读取后核对 PID、会话、用户 SID 和登录 SID，核对失败不返回探测数据。连接、读取和等待子进程共用 5 秒截止时间，失败则终止子进程并限时确认退出。 | 05：核验对端令牌，客户端不请求通用写权限。 |
 | `dacl.other_logon_denied` | 去掉登录 SID 的同用户令牌打开被拒绝，近似另一登录会话。 | 05：登录 SID 边界。 |
 | `rundir.*` | 在 `%TEMP%` 下建立同构的 `KeyFabric\run\<logon-sid>`，受保护 DACL 仅授予当前用户，回读后删除。 | 05：Local AppData 运行目录。 |
 

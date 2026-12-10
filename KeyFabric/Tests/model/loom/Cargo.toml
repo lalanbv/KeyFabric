@@ -1,0 +1,10 @@
+[package]
+name = "keyfabric-loom-check"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "Finite Loom checks for the I0 host shutdown contract"
+
+[dev-dependencies]
+loom = "=0.7.2"

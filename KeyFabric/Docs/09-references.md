@@ -95,7 +95,8 @@
 
 | 原始资料 | 适用与限制 |
 |---|---|
-| [Rust `Instant`](https://doc.rust-lang.org/std/time/struct.Instant.html) · [Linux `clock_gettime(2)`](https://man7.org/linux/man-pages/man2/clock_gettime.2.html) | Rust 未规定系统挂起是否计入经过时间；Linux `CLOCK_BOOTTIME` 明确计入，不可用不含该时间的 `CLOCK_MONOTONIC` 作为等价替代。 |
+| [Rust `Instant`](https://doc.rust-lang.org/std/time/struct.Instant.html) · [Linux `clock_gettime(2)`](https://man7.org/linux/man-pages/man2/clock_gettime.2.html) | Rust 未规定系统挂起是否计入经过时间；Linux `CLOCK_BOOTTIME` 明确计入，不可用不含该时间的 `CLOCK_MONOTONIC` 作为等价替代。`clock_getres` 给出接口报告的时钟分辨率，不能单独证明完整设备/虚拟化误差上界。 |
+| [Linux `unix(7)`](https://man7.org/linux/man-pages/man7/unix.7.html) | 路径型地址必须以 NUL 终止，路径连同终止字节不得超过 `sun_path`；Linux 路径 socket 的目录搜索/写权限和 socket 文件写权限会影响连接，但可移植安全边界依赖受限父目录与对端验证。 |
 | [Windows Interrupt Time](https://learn.microsoft.com/en-us/windows/win32/sysinfo/interrupt-time) · [`QueryInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryinterrupttimeprecise) · [Windows Time](https://learn.microsoft.com/en-us/windows/win32/sysinfo/windows-time) | 用含睡眠偏差的高精度 interrupt time 作候选；`GetTickCount64` 含睡眠但受系统定时器粒度约束。官方说明不是所支持设备的误差上界或实现鉴证。 |
 | [Apple XNU `mach_time.h`](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/mach_time.h) | `mach_continuous_time` 注明在睡眠中推进；仍须验证最低 SDK/OS、换算与真机挂起。不由源代码推断所有虚拟化环境支持。 |
 | [Tokio Loom · 实现与限制](https://github.com/tokio-rs/loom) | Loom 不覆盖完整 C11 内存模型；用有限并发交错检查门控和计数，另用屏障、进程/实机和 CPU 争用测试验证 I/O、调度与余量。 |

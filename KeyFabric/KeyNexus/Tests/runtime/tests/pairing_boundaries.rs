@@ -63,6 +63,7 @@ struct Material {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Refusal {
     /// Local approval refusals (ApproveGrant is a trusted local interface).
+    ControlUnavailable,
     NoMatchingConfirmation,
     ConfirmationPending,
     ConfirmationExpired,
@@ -185,11 +186,15 @@ impl Host {
             .count()
     }
 
+    fn ready(&self) -> bool {
+        self.control_open && self.listener_ready
+    }
+
     // --- registration (27 §1 发布或撤下登记; 04 §1 登记) ---
 
     fn publish(&mut self) -> bool {
         let any = self.discoverable_public.iter().any(|&d| d);
-        if self.listener_ready && self.control_open && any {
+        if self.ready() && any {
             self.registration = Some(RegistrationFile { epoch: self.epoch });
             true
         } else {
@@ -201,6 +206,8 @@ impl Host {
     /// removes the registration only if it can confirm the file is its own.
     fn stop_control(&mut self) {
         self.control_open = false;
+        self.listener_ready = false;
+        self.pending.fill(None);
         if self.registration == Some(RegistrationFile { epoch: self.epoch }) {
             self.registration = None;
         }
@@ -209,15 +216,17 @@ impl Host {
     // --- confirmation and approval (27 §1 确认和批准; pairing.md 2–3) ---
 
     fn import_offer(&mut self, slot: u8, offer: Offer) -> Result<(), Refusal> {
+        if !self.ready() {
+            return Err(Refusal::ControlUnavailable);
+        }
         if offer.instance != INSTANCE || offer.epoch != self.epoch {
             return Err(Refusal::WrongEpoch);
         }
         let s = usize::from(slot);
         if let Some(p) = self.pending[s] {
-            if self.now < p.deadline {
+            if self.now < p.deadline && p.seen_rev == self.slot_rev[s] {
                 return Err(Refusal::ConfirmationPending);
             }
-            self.pending[s] = None; // expired confirmations are cleared
         }
         self.pending[s] = Some(Pending {
             offer,
@@ -228,6 +237,9 @@ impl Host {
     }
 
     fn approve(&mut self, slot: u8, offer_id: u32, ttl_ms: u64) -> Result<u32, Refusal> {
+        if !self.ready() {
+            return Err(Refusal::ControlUnavailable);
+        }
         let s = usize::from(slot);
         let p = match self.pending[s] {
             Some(p) if p.offer.id == offer_id => p,
@@ -238,11 +250,12 @@ impl Host {
             self.pending[s] = None;
             return Err(Refusal::ConfirmationExpired);
         }
+        if p.seen_rev != self.slot_rev[s] {
+            self.pending[s] = None;
+            return Err(Refusal::RevisionChanged);
+        }
         if !self.pair_enabled[s] {
             return Err(Refusal::PairDisabled);
-        }
-        if p.seen_rev != self.slot_rev[s] {
-            return Err(Refusal::RevisionChanged);
         }
         if self.used_offers.contains(&p.offer.id) || self.used_leaves.contains(&p.offer.leaf) {
             return Err(Refusal::AlreadyUsed);
@@ -279,6 +292,9 @@ impl Host {
     /// Re-fetch of the original approval after an interrupted trusted delivery
     /// (27 §1 批准结果重取). Never creates a grant or records.
     fn refetch(&self, offer: Offer, slot: u8) -> Result<Material, Refusal> {
+        if !self.ready() || offer.instance != INSTANCE || offer.epoch != self.epoch {
+            return Err(Refusal::NotRetrievable);
+        }
         let m = self
             .materials
             .iter()
@@ -326,7 +342,7 @@ impl Host {
     }
 
     fn connect(&mut self, leaf: u32) -> Option<usize> {
-        if self.pre_bind() >= PRE_BIND_CAP {
+        if !self.ready() || self.pre_bind() >= PRE_BIND_CAP {
             return None; // 04 §7: 握手满载可直接关闭
         }
         self.conns.push(Conn {
@@ -342,7 +358,13 @@ impl Host {
     }
 
     fn first_request(&mut self, c: usize, method: Method, t: Target, grant: u32) -> Reply {
-        assert_eq!(self.conns[c].state, ConnState::PreBind);
+        if self.conns[c].state != ConnState::PreBind {
+            return Reply::Closed;
+        }
+        if !self.ready() {
+            self.close(c);
+            return Reply::Closed;
+        }
         if method != Method::BindTarget {
             // pairing.md 4: 认证成功后的首帧为 BindTarget. The code for a
             // different first frame is not written; the connection must not
@@ -374,6 +396,10 @@ impl Host {
     }
 
     fn request(&mut self, c: usize, t: Target) -> Reply {
+        if !self.ready() {
+            self.close(c);
+            return Reply::Closed;
+        }
         let ConnState::Bound(grant) = self.conns[c].state else {
             return Reply::Closed;
         };
@@ -388,13 +414,19 @@ impl Host {
     /// New control epoch after a controlled stop: external grants do not
     /// survive, used records restart with the epoch.
     fn new_epoch(&mut self) {
-        for c in 0..self.conns.len() {
-            self.close(c);
-        }
+        assert!(!self.control_open);
+        assert!(
+            self.conns
+                .iter()
+                .all(|conn| conn.state == ConnState::Closed)
+        );
         self.epoch += 1;
+        self.grants.clear();
+        self.materials.clear();
         self.used_offers.clear();
         self.used_leaves.clear();
         self.pending = [None; SLOTS];
+        self.listener_ready = true;
         self.control_open = true;
     }
 }
@@ -451,6 +483,53 @@ fn stopping_closes_the_gate_first_and_leaves_foreign_files() {
     );
 }
 
+#[test]
+fn stopping_refuses_new_pairing_and_retrieval() {
+    let mut host = Host::new();
+    let original = host.offer(1);
+    pair(&mut host, 0, original.id, HOUR);
+    let pending = host.offer(2);
+    host.import_offer(0, pending).unwrap();
+    let new_offer = host.offer(3);
+
+    host.stop_control();
+
+    assert!(host.approve(0, pending.id, HOUR).is_err());
+    assert!(host.import_offer(1, new_offer).is_err());
+    assert!(host.refetch(original, 0).is_err());
+    assert!(host.pending.iter().all(Option::is_none));
+    assert_eq!(host.grants.len(), 1);
+    assert_eq!(host.used_offers, [original.id]);
+}
+
+#[test]
+fn stopping_closes_a_prebound_attempt_and_refuses_new_requests() {
+    let mut host = Host::new();
+    let original = pair(&mut host, 0, 1, HOUR);
+    let pending = pair(&mut host, 0, 2, HOUR);
+    let (bound, reply) = bind(&mut host, 0, original);
+    assert_eq!(reply, Reply::Bound);
+    let preparing = host.connect(host.grant(pending).leaf).unwrap();
+    let current_target = target(host.epoch, 0);
+
+    host.stop_control();
+
+    assert_ne!(host.request(bound, current_target), Reply::Ok);
+    assert_ne!(
+        host.first_request(preparing, Method::BindTarget, current_target, pending),
+        Reply::Bound
+    );
+    assert_eq!(host.pre_bind(), 0);
+    assert_eq!(host.bound(), 0);
+    assert_eq!(host.conns[preparing].state, ConnState::Closed);
+    assert!(host.connect(host.grant(pending).leaf).is_none());
+    host.new_epoch();
+    assert_eq!(
+        host.first_request(preparing, Method::BindTarget, current_target, pending),
+        Reply::Closed
+    );
+}
+
 // pairing.md 2: 宿主只给匹配现行实例和 epoch 的提议建立确认。
 #[test]
 fn offers_for_another_epoch_or_instance_get_no_confirmation() {
@@ -464,11 +543,6 @@ fn offers_for_another_epoch_or_instance_get_no_confirmation() {
     assert!(h.pending.iter().all(Option::is_none));
 }
 
-// 27 §1: 每 slot 同时最多一份待确认。
-// Open point for A: this derivation refuses a second offer while the first is
-// pending; control_pairing lets the newer offer replace it. Both satisfy "at
-// most one"; they differ in who can displace a confirmation the user is
-// looking at.
 #[test]
 fn one_pending_confirmation_per_slot() {
     let mut h = Host::new();
@@ -483,8 +557,6 @@ fn one_pending_confirmation_per_slot() {
 }
 
 // 27 §1 最多 60 秒 + 27 §2 精确合成时钟 now >= deadline 拒绝; 过期及失效确认清退。
-// Open point for A: this derivation clears the expired confirmation at the
-// refused approval; control_pairing keeps it after a refusal at the deadline.
 #[test]
 fn confirmation_window_ends_at_sixty_seconds() {
     let mut early = Host::new();
@@ -513,6 +585,8 @@ fn approval_rechecks_the_revision_the_user_saw() {
     h.slot_rev[0] += 1;
     assert_eq!(h.approve(0, 1, HOUR), Err(Refusal::RevisionChanged));
     assert!(h.grants.is_empty() && h.materials.is_empty() && h.used_offers.is_empty());
+    assert!(h.pending[0].is_none());
+    pair(&mut h, 0, 2, HOUR);
 }
 
 // 27 §1: 消费本地确认并同时写入 grant、原材料与已用记录。
@@ -624,6 +698,18 @@ fn refetch_returns_only_the_original_material_while_still_valid() {
     let mut other_leaf = offer;
     other_leaf.leaf ^= 0xff;
     assert_eq!(h.refetch(other_leaf, 0), Err(Refusal::NotRetrievable));
+    for wrong_context in [
+        Offer {
+            instance: offer.instance ^ 1,
+            ..offer
+        },
+        Offer {
+            epoch: offer.epoch - 1,
+            ..offer
+        },
+    ] {
+        assert_eq!(h.refetch(wrong_context, 0), Err(Refusal::NotRetrievable));
+    }
     assert_eq!(
         h.refetch(offer, 1),
         Err(Refusal::NotRetrievable),
@@ -823,6 +909,7 @@ fn a_new_epoch_refuses_old_grants_and_restarts_used_records() {
     let mut h = Host::new();
     let g = pair(&mut h, 0, 1, HOUR);
     let old_leaf = h.grant(g).leaf;
+    h.stop_control();
     h.new_epoch();
     let c = h.connect(old_leaf).unwrap();
     let old_target = target(h.epoch - 1, 0);
