@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use keynexus_core::Registration;
 use keynexus_types::{
-    AllowedOperations, BindingId, CanonicalDestination, DisplayLabel, HostRunId, ModelEntryId,
-    NexusError, OperationKind, ProfileId, ProviderBinding, ProviderModelId, SettingId, SlotId,
+    AllowedOperations, BindingId, BlockedConfirmationReason, CanonicalDestination, DisplayLabel,
+    HostRunId, ModelEntryId, NexusError, OperationKind, ProfileId, ProviderBinding,
+    ProviderModelId, SelectedSource, SettingId, ShutdownDeadline, SlotId, SourceIntentRecord,
+    SourceIntentState, SwitchId,
 };
 
 use crate::id_gen::IssuedIdRegistry;
@@ -66,7 +69,7 @@ pub struct SelectionSpec {
     pub operation: OperationKind,
 }
 
-/// Authoritative active target selected by the host user.
+/// Authoritative active KeyNexus target selected by the host user.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectedTarget {
     pub setting_id: SettingId,
@@ -125,21 +128,83 @@ pub(crate) struct ResolvedDispatch {
     pub(crate) dispatch_rev: u64,
 }
 
+/// RAII token tracking one active dispatch inside a single profile so scoped source switching
+/// can drain in-flight legacy or managed dispatches without blocking unrelated profiles.
+pub(crate) struct ProfileDispatchToken {
+    profile: Arc<ProfileDirectory>,
+}
+
+impl Drop for ProfileDispatchToken {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.profile.inner.lock() {
+            debug_assert!(inner.in_flight_dispatches >= 1);
+            inner.in_flight_dispatches = inner.in_flight_dispatches.saturating_sub(1);
+            if inner.in_flight_dispatches == 0 {
+                self.profile.dispatch_drained.notify_all();
+            }
+        }
+    }
+}
+
 pub(crate) struct ProfileInner {
     pub(crate) label: DisplayLabel,
     pub(crate) selection_rev: u64,
-    pub(crate) selected: Option<SelectedTarget>,
+    pub(crate) source_state: SourceIntentState,
+    pub(crate) previous_before_switch: Option<SourceIntentState>,
+    pub(crate) in_flight_dispatches: usize,
     pub(crate) settings: BTreeMap<SettingId, SettingEntry>,
     /// Independent host-level dispatch blocks keyed by `(bindingId, providerModelId, operation)`.
     /// Cannot be bypassed by toggling `enabled` or deleting/re-adding the same model (`15` & G17).
     pub(crate) host_model_blocks: HashSet<HostModelBlockKey>,
 }
 
-/// Per-profile authoritative directory and selection coordinator.
+impl ProfileInner {
+    pub(crate) fn selected_nexus_target(&self) -> Option<SelectedTarget> {
+        match &self.source_state {
+            SourceIntentState::Active(SelectedSource::Nexus {
+                setting_id,
+                model_entry_id,
+                operation,
+            }) => Some(SelectedTarget {
+                setting_id: *setting_id,
+                model_entry_id: *model_entry_id,
+                operation: *operation,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn validate_source(&self, source: &SelectedSource) -> Result<(), NexusError> {
+        match source {
+            SelectedSource::Existing(_) | SelectedSource::NoAuth(_) => Ok(()),
+            SelectedSource::Nexus {
+                setting_id,
+                model_entry_id,
+                operation,
+            } => {
+                let entry = self.settings.get(setting_id).ok_or(NexusError::NotFound)?;
+                if !entry.binding.allowed_operations.contains(*operation) {
+                    return Err(NexusError::OperationNotAllowed);
+                }
+                let model = entry
+                    .models
+                    .get(model_entry_id)
+                    .ok_or(NexusError::NoModelSelected)?;
+                if !model.operations.contains(*operation) {
+                    return Err(NexusError::OperationNotAllowed);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Per-profile authoritative directory, source-intent state machine, and scoped drain tracker.
 pub(crate) struct ProfileDirectory {
     pub(crate) host_run_id: HostRunId,
     pub(crate) profile_id: ProfileId,
     pub(crate) inner: Mutex<ProfileInner>,
+    pub(crate) dispatch_drained: Condvar,
 }
 
 impl ProfileDirectory {
@@ -148,11 +213,14 @@ impl ProfileDirectory {
         profile_id: ProfileId,
         label: DisplayLabel,
         settings: BTreeMap<SettingId, SettingEntry>,
+        initial_source_state: SourceIntentState,
     ) -> Self {
         let inner = Mutex::new(ProfileInner {
             label,
             selection_rev: 0,
-            selected: None,
+            source_state: initial_source_state,
+            previous_before_switch: None,
+            in_flight_dispatches: 0,
             settings,
             host_model_blocks: HashSet::new(),
         });
@@ -161,6 +229,7 @@ impl ProfileDirectory {
             host_run_id,
             profile_id,
             inner,
+            dispatch_drained: Condvar::new(),
         }
     }
 
@@ -208,8 +277,24 @@ impl ProfileDirectory {
             host_run_id: self.host_run_id,
             profile_id: self.profile_id.clone(),
             selection_rev: inner.selection_rev,
-            selected: inner.selected.clone(),
+            selected: inner.selected_nexus_target(),
         })
+    }
+
+    pub(crate) fn source_intent_record(&self) -> Result<SourceIntentRecord, NexusError> {
+        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
+            selection_rev: inner.selection_rev,
+            state: inner.source_state.clone(),
+        })
+    }
+
+    pub(crate) fn in_flight_dispatches(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|i| i.in_flight_dispatches)
+            .unwrap_or(0)
     }
 
     pub(crate) fn rename_setting(
@@ -349,7 +434,7 @@ impl ProfileDirectory {
         entry.models.remove(&model_entry_id);
         entry.setting_rev = next_rev;
         entry.dispatch_rev = next_dispatch;
-        // Intentionally keeps `inner.selected` untouched so user intent is never silently switched.
+        // Intentionally keeps `inner.source_state` untouched so user intent is never silently switched.
         Ok(next_rev)
     }
 
@@ -410,39 +495,48 @@ impl ProfileDirectory {
         if spec.profile_id != self.profile_id {
             return Err(NexusError::WrongTarget);
         }
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
-        if inner.selection_rev != expected_selection_rev {
-            return Err(NexusError::Conflict);
-        }
-        let entry = inner
-            .settings
-            .get(&spec.setting_id)
-            .ok_or(NexusError::NotFound)?;
-        if !entry.binding.allowed_operations.contains(spec.operation) {
-            return Err(NexusError::OperationNotAllowed);
-        }
         let model_entry_id = spec.model_entry_id.ok_or(NexusError::NoModelSelected)?;
-        let model = entry
-            .models
-            .get(&model_entry_id)
-            .ok_or(NexusError::NoModelSelected)?;
-        if !model.operations.contains(spec.operation) {
-            return Err(NexusError::OperationNotAllowed);
-        }
-        let next_selection_rev = bump_rev(inner.selection_rev)?;
-        let selected = SelectedTarget {
+        let source = SelectedSource::Nexus {
             setting_id: spec.setting_id,
             model_entry_id,
             operation: spec.operation,
         };
-        inner.selection_rev = next_selection_rev;
-        inner.selected = Some(selected.clone());
+        let record = self.confirm_source_selection(reg, expected_selection_rev, source)?;
         Ok(SelectionSnapshot {
             host_run_id: self.host_run_id,
             profile_id: self.profile_id.clone(),
+            selection_rev: record.selection_rev,
+            selected: Some(SelectedTarget {
+                setting_id: spec.setting_id,
+                model_entry_id,
+                operation: spec.operation,
+            }),
+        })
+    }
+
+    pub(crate) fn confirm_source_selection(
+        &self,
+        reg: &Registration,
+        expected_selection_rev: u64,
+        source: SelectedSource,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        if matches!(inner.source_state, SourceIntentState::PendingSwitch { .. }) {
+            return Err(NexusError::Busy);
+        }
+        if inner.selection_rev != expected_selection_rev {
+            return Err(NexusError::Conflict);
+        }
+        inner.validate_source(&source)?;
+        let next_selection_rev = bump_rev(inner.selection_rev)?;
+        inner.selection_rev = next_selection_rev;
+        inner.source_state = SourceIntentState::Active(source);
+        inner.previous_before_switch = None;
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
             selection_rev: next_selection_rev,
-            selected: Some(selected),
+            state: inner.source_state.clone(),
         })
     }
 
@@ -453,12 +547,16 @@ impl ProfileDirectory {
     ) -> Result<SelectionSnapshot, NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let _permit = reg.try_permit()?;
+        if matches!(inner.source_state, SourceIntentState::PendingSwitch { .. }) {
+            return Err(NexusError::Busy);
+        }
         if inner.selection_rev != expected_selection_rev {
             return Err(NexusError::Conflict);
         }
         let next_selection_rev = bump_rev(inner.selection_rev)?;
         inner.selection_rev = next_selection_rev;
-        inner.selected = None;
+        inner.source_state = SourceIntentState::Unselected;
+        inner.previous_before_switch = None;
         Ok(SelectionSnapshot {
             host_run_id: self.host_run_id,
             profile_id: self.profile_id.clone(),
@@ -467,16 +565,222 @@ impl ProfileDirectory {
         })
     }
 
-    pub(crate) fn resolve_selected_for_prepare(&self) -> Result<ResolvedDispatch, NexusError> {
-        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        resolve_current_selection(&inner)
+    /// Starts a scoped source switch on THIS profile (`14-existing-app-integration.md` §4).
+    ///
+    /// Immediately blocks new dispatches on this profile while leaving unrelated profiles open.
+    pub(crate) fn begin_source_switch(
+        &self,
+        reg: &Registration,
+        expected_selection_rev: u64,
+        switch_id: SwitchId,
+        target: SelectedSource,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        if matches!(inner.source_state, SourceIntentState::PendingSwitch { .. }) {
+            return Err(NexusError::Busy);
+        }
+        if inner.selection_rev != expected_selection_rev {
+            return Err(NexusError::Conflict);
+        }
+        inner.validate_source(&target)?;
+        let previous = inner.source_state.clone();
+        inner.previous_before_switch = Some(previous);
+        inner.source_state = SourceIntentState::PendingSwitch { switch_id, target };
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
+            selection_rev: inner.selection_rev,
+            state: inner.source_state.clone(),
+        })
+    }
+
+    /// Waits up to `deadline` for in-flight dispatches on THIS profile to drain, then commits
+    /// the pending switch atomically and advances `selection_rev`.
+    pub(crate) fn complete_source_switch(
+        &self,
+        reg: &Registration,
+        switch_id: SwitchId,
+        deadline: ShutdownDeadline,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let until = Instant::now().checked_add(deadline.as_duration());
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+
+        loop {
+            match &inner.source_state {
+                SourceIntentState::PendingSwitch {
+                    switch_id: active_id,
+                    ..
+                } if *active_id == switch_id => {}
+                _ => return Err(NexusError::Conflict),
+            }
+            if inner.in_flight_dispatches == 0 {
+                break;
+            }
+            let remaining = match until {
+                Some(end) => end.saturating_duration_since(Instant::now()),
+                None => deadline.as_duration(),
+            };
+            if remaining.is_zero() {
+                return Err(NexusError::ShutdownTimeout);
+            }
+            let (next_guard, timeout) = self
+                .dispatch_drained
+                .wait_timeout(inner, remaining)
+                .map_err(|_| NexusError::Unavailable)?;
+            inner = next_guard;
+            if timeout.timed_out() && inner.in_flight_dispatches > 0 {
+                return Err(NexusError::ShutdownTimeout);
+            }
+        }
+
+        let _permit = reg.try_permit()?;
+        let target = match &inner.source_state {
+            SourceIntentState::PendingSwitch {
+                switch_id: active_id,
+                target,
+            } if *active_id == switch_id => target.clone(),
+            _ => return Err(NexusError::Conflict),
+        };
+        inner.validate_source(&target)?;
+        let next_selection_rev = bump_rev(inner.selection_rev)?;
+        inner.selection_rev = next_selection_rev;
+        inner.source_state = SourceIntentState::Active(target);
+        inner.previous_before_switch = None;
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
+            selection_rev: next_selection_rev,
+            state: inner.source_state.clone(),
+        })
+    }
+
+    /// Aborts an uncommitted pending switch when the caller proves original authority is intact.
+    pub(crate) fn abort_source_switch_if_uncommitted(
+        &self,
+        switch_id: SwitchId,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        match &inner.source_state {
+            SourceIntentState::PendingSwitch {
+                switch_id: active_id,
+                ..
+            } if *active_id == switch_id => {}
+            _ => return Err(NexusError::Conflict),
+        }
+        let restored = inner
+            .previous_before_switch
+            .take()
+            .unwrap_or(SourceIntentState::Unselected);
+        inner.source_state = restored;
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
+            selection_rev: inner.selection_rev,
+            state: inner.source_state.clone(),
+        })
+    }
+
+    /// Marks an interrupted or uncertain switch as `BlockedPendingConfirmation` so the scope
+    /// never silently falls back to `Existing` (`14-existing-app-integration.md` §4).
+    pub(crate) fn mark_source_switch_unknown(
+        &self,
+        switch_id: SwitchId,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let target = match &inner.source_state {
+            SourceIntentState::PendingSwitch {
+                switch_id: active_id,
+                target,
+            } if *active_id == switch_id => target.clone(),
+            _ => return Err(NexusError::Conflict),
+        };
+        inner.previous_before_switch = None;
+        inner.source_state = SourceIntentState::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::SwitchOutcomeUnknown,
+            last_intended: Some(target),
+        };
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
+            selection_rev: inner.selection_rev,
+            state: inner.source_state.clone(),
+        })
+    }
+
+    /// Resolves the active source for `begin_dispatch` and increments `in_flight_dispatches`
+    /// atomically under the profile lock so concurrent source switches must drain this dispatch.
+    pub(crate) fn acquire_dispatch_source(
+        self: &Arc<Self>,
+    ) -> Result<
+        (
+            u64,
+            SelectedSource,
+            Option<ResolvedDispatch>,
+            ProfileDispatchToken,
+        ),
+        NexusError,
+    > {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let source = match &inner.source_state {
+            SourceIntentState::Active(src) => src.clone(),
+            SourceIntentState::PendingSwitch { .. } => return Err(NexusError::Busy),
+            SourceIntentState::BlockedPendingConfirmation { .. } => {
+                return Err(NexusError::Forbidden);
+            }
+            SourceIntentState::Unselected => return Err(NexusError::NoModelSelected),
+        };
+        let resolved = match &source {
+            SelectedSource::Nexus { .. } => Some(resolve_current_selection(&inner)?),
+            SelectedSource::Existing(_) | SelectedSource::NoAuth(_) => None,
+        };
+        inner.in_flight_dispatches = inner
+            .in_flight_dispatches
+            .checked_add(1)
+            .ok_or(NexusError::CapacityExhausted)?;
+        let selection_rev = inner.selection_rev;
+        Ok((
+            selection_rev,
+            source,
+            resolved,
+            ProfileDispatchToken {
+                profile: Arc::clone(self),
+            },
+        ))
+    }
+
+    pub(crate) fn acquire_nexus_dispatch_for_prepare(
+        self: &Arc<Self>,
+    ) -> Result<(ResolvedDispatch, ProfileDispatchToken), NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        match &inner.source_state {
+            SourceIntentState::Active(SelectedSource::Nexus { .. }) => {}
+            SourceIntentState::PendingSwitch { .. } => return Err(NexusError::Busy),
+            SourceIntentState::BlockedPendingConfirmation { .. } => {
+                return Err(NexusError::Forbidden);
+            }
+            SourceIntentState::Unselected
+            | SourceIntentState::Active(SelectedSource::Existing(_))
+            | SourceIntentState::Active(SelectedSource::NoAuth(_)) => {
+                return Err(NexusError::NoModelSelected);
+            }
+        }
+        let resolved = resolve_current_selection(&inner)?;
+        inner.in_flight_dispatches = inner
+            .in_flight_dispatches
+            .checked_add(1)
+            .ok_or(NexusError::CapacityExhausted)?;
+        Ok((
+            resolved,
+            ProfileDispatchToken {
+                profile: Arc::clone(self),
+            },
+        ))
     }
 }
 
 pub(crate) fn resolve_current_selection(
     inner: &ProfileInner,
 ) -> Result<ResolvedDispatch, NexusError> {
-    let selected = inner.selected.as_ref().ok_or(NexusError::NoModelSelected)?;
+    let selected = inner
+        .selected_nexus_target()
+        .ok_or(NexusError::NoModelSelected)?;
     let entry = inner
         .settings
         .get(&selected.setting_id)

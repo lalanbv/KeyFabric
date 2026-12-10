@@ -107,6 +107,14 @@ define_ascii_label!(
     allow_plus = true
 );
 
+define_ascii_label!(
+    /// Opaque restricted ASCII reference to a host application's legacy `Existing` entry (`1..=64` bytes).
+    ///
+    /// Never carries credentials or mirrored keys (`14-existing-app-integration.md` §2).
+    ExistingEntryId,
+    allow_plus = false
+);
+
 /// Non-empty UTF-8 display label for settings and models (`1..=64` bytes).
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct DisplayLabel(String);
