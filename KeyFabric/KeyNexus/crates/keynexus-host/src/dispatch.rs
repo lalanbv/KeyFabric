@@ -1,10 +1,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use keynexus_core::{PoolLease, Registration};
+use keynexus_core::{ControlAdmissionContext, PoolLease, Registration};
 use keynexus_types::{
     AdmissionRecord, AttemptId, BindingId, CanonicalDestination, HostRunId, ModelEntryId,
     NexusError, OperationKind, ProfileId, ProviderModelId, SettingId, SlotId,
 };
+
+use crate::control::PreparedControlAttempt;
 
 /// Single-attempt dispatch handle holding the host's in-flight registration
 /// and attempt pool reservation until response/cancellation cleanup finishes.
@@ -26,6 +28,7 @@ pub struct PreparedAttempt {
     pub(crate) dispatch_rev: u64,
     pub(crate) registration: Registration,
     pub(crate) _attempt_lease: PoolLease,
+    pub(crate) control: Option<PreparedControlAttempt>,
     pub(crate) cancelled: AtomicBool,
 }
 
@@ -111,6 +114,25 @@ impl PreparedAttempt {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Releases any control-epoch registration and dispatch pool slot held by this attempt
+    /// after authentication handoff/cleanup completes, while keeping the host registration
+    /// alive for the remainder of the business response or stream (`27-runtime-lifecycle-contract.md` §3).
+    pub fn release_control_resources(&mut self) {
+        self.control = None;
+    }
+
+    /// Returns true if this attempt currently holds control-epoch resources.
+    #[must_use]
+    pub fn holds_control_resources(&self) -> bool {
+        self.control.is_some()
+    }
+
+    pub(crate) fn control_admission_context(&self) -> Option<ControlAdmissionContext<'_>> {
+        self.control
+            .as_ref()
+            .map(PreparedControlAttempt::as_admission_context)
     }
 
     /// Completes cleanup for this attempt and releases its host registration and pool slot.

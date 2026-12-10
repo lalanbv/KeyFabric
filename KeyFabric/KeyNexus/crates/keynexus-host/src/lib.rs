@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
 //! Authoritative local host runtime, profile/setting/model directory, explicit
-//! selection, non-secret subscriptions, and verified dispatch admission boundary
-//! for KeyNexus (`KF-09`, I1 local-only closed loop).
+//! selection, non-secret subscriptions, verified dispatch admission boundary
+//! (`KF-09`), and optional control-epoch admission coordinator (`KF-10`).
 //!
 //! `start_local` does not open IPC listeners, control sockets, certificates, or
-//! discovery registries (`rust-sdk.md`).
+//! discovery registries (`rust-sdk.md`). Optional control admission is started
+//! explicitly via [`LocalNexusRuntime::start_control`].
 
 pub mod builder;
+pub mod control;
 pub mod directory;
 pub mod dispatch;
 pub mod id_gen;
@@ -15,6 +17,10 @@ pub mod runtime;
 pub mod subscription;
 
 pub use builder::{LocalSettingSpec, NexusBuilder, RegisteredLocalSetting, StartedLocalNexus};
+pub use control::{
+    ApprovedConfigTargetRow, BindingDisclosureSpec, ConfigTargetRowSpec, ControlRuntime,
+    ControlStartConfig, PendingPairingConfirmation,
+};
 pub use directory::{
     ModelEntrySnapshot, ModelSpec, SelectedTarget, SelectionSnapshot, SelectionSpec,
     SettingSnapshot,

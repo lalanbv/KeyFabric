@@ -262,9 +262,14 @@ impl RuntimeGate {
         f()
     }
 
+    /// Returns true if the current thread is executing inside a callback scope for this gate.
+    #[must_use]
+    pub fn is_in_callback_scope(&self) -> bool {
+        ACTIVE_CALLBACK_GATES.with(|stack| stack.borrow().contains(&self.gate_id))
+    }
+
     fn check_not_in_callback(&self) -> Result<(), NexusError> {
-        let reentrant = ACTIVE_CALLBACK_GATES.with(|stack| stack.borrow().contains(&self.gate_id));
-        if reentrant {
+        if self.is_in_callback_scope() {
             Err(NexusError::CallbackReentrancy)
         } else {
             Ok(())

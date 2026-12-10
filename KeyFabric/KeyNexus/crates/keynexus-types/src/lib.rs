@@ -4,6 +4,7 @@
 //! and non-secret snapshots for KeyNexus.
 
 pub mod binding;
+pub mod control;
 pub mod error;
 pub mod id;
 pub mod label;
@@ -14,8 +15,17 @@ pub mod snapshot;
 pub use binding::{
     AllowedOperations, AuthMode, CanonicalDestination, OperationKind, ProviderBinding,
 };
+pub use control::{
+    AcquireMode, ApprovedGrantMaterial, AuthScheme, BindingConfirmation, ControlRuntimeId,
+    ExternalSlotSnapshot, GrantCapabilities, GrantSummary, KeyReadApprovalToken, KeyReadAuditEvent,
+    LeaseProjection, OperationOutcome, OperationQueryResult, PairingApproval, PairingOffer,
+    RegistryCandidate, TargetAddress, TlsBoundary, VerifiedPeerIdentity,
+};
 pub use error::NexusError;
-pub use id::{AttemptId, BindingId, HostRunId, ModelEntryId, SettingId, SlotId};
+pub use id::{
+    AttemptId, BindingId, CertFingerprint, ConfirmationTicketId, EpochId, GrantId, HostRunId,
+    InstanceId, LeaseId, ModelEntryId, OfferId, ReadId, SettingId, SlotId,
+};
 pub use label::{
     ApplicationId, DisplayLabel, EndpointId, ProfileId, ProviderId, ProviderModelId, SlotLabel,
     VersionLabel,

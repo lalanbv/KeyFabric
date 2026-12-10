@@ -144,6 +144,119 @@ define_opaque_id!(
     AttemptId
 );
 
+define_opaque_id!(
+    /// Unique identifier for one control runtime instance (`instanceId`).
+    InstanceId
+);
+
+impl InstanceId {
+    /// Formats this 16-byte instance identifier as 32 lowercase hexadecimal characters
+    /// for registry filenames and IPC endpoints (`04-protocol.md` §1).
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        encode_lower_hex(&self.0)
+    }
+}
+
+define_opaque_id!(
+    /// Unique identifier for one control epoch (`epoch`).
+    EpochId
+);
+
+define_opaque_id!(
+    /// Unique identifier for one external authorization grant (`grantId`).
+    GrantId
+);
+
+define_opaque_id!(
+    /// Unique identifier for one external credential lease (`leaseId`).
+    LeaseId
+);
+
+define_opaque_id!(
+    /// Unique identifier for one pairing offer (`offerId`).
+    OfferId
+);
+
+define_opaque_id!(
+    /// Unique identifier for one single-use `GetKey` approval (`readId`).
+    ReadId
+);
+
+define_opaque_id!(
+    /// Host-local confirmation ticket identifier for a pending pairing confirmation.
+    ConfirmationTicketId
+);
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_lower_hex_nibble(byte: u8) -> Result<u8, NexusError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(NexusError::InvalidArgument),
+    }
+}
+
+/// SHA-256 fingerprint of a TLS leaf certificate DER (`clientLeafSha256` / `serverLeafSha256`).
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CertFingerprint([u8; 32]);
+
+impl CertFingerprint {
+    /// Wraps a raw 32-byte SHA-256 digest.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the raw 32-byte SHA-256 digest.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Parses a strict 64-character lowercase hexadecimal SHA-256 string (`Contracts/0/pairing.md`).
+    pub fn from_lower_hex(input: &str) -> Result<Self, NexusError> {
+        let raw = input.as_bytes();
+        if raw.len() != 64 {
+            return Err(NexusError::InvalidArgument);
+        }
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let hi = decode_lower_hex_nibble(raw[i * 2])?;
+            let lo = decode_lower_hex_nibble(raw[i * 2 + 1])?;
+            *slot = (hi << 4) | lo;
+        }
+        Ok(Self(out))
+    }
+
+    /// Formats the digest as 64 lowercase hexadecimal characters.
+    #[must_use]
+    pub fn to_lower_hex(&self) -> String {
+        encode_lower_hex(&self.0)
+    }
+}
+
+impl fmt::Display for CertFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_lower_hex())
+    }
+}
+
+impl fmt::Debug for CertFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CertFingerprint({})", self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

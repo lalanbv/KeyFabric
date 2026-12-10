@@ -54,6 +54,20 @@ pub enum NexusError {
     AlreadyExists,
     /// Target profile, slot, setting, or model was not found.
     NotFound,
+    /// Temporary resource limit, pending confirmation conflict, or server processing deadline exceeded.
+    Busy,
+    /// Hard protocol quota or input byte budget exceeded.
+    LimitExceeded,
+    /// Write or query sequence skipped past `highWater + 1`.
+    SeqGap,
+    /// Historical sequence retried with a different method or canonical parameters.
+    SeqReuse,
+    /// Historical sequence was previously accepted but its receipt has expired.
+    OutcomeExpired,
+    /// Monotonic-with-sleep control clock failed verification, overflowed, or faulted.
+    ClockFault,
+    /// Unrecoverable connection binding or post-consume send-fence failure requiring disconnect.
+    ConnectionClosed,
 }
 
 impl fmt::Display for NexusError {
@@ -83,6 +97,13 @@ impl fmt::Display for NexusError {
             Self::CallbackReentrancy => "callback cannot wait on its own runtime drain",
             Self::AlreadyExists => "identifier already exists",
             Self::NotFound => "target not found",
+            Self::Busy => "temporary capacity or processing deadline exceeded",
+            Self::LimitExceeded => "hard quota or input budget exceeded",
+            Self::SeqGap => "operation sequence skipped past next expected sequence",
+            Self::SeqReuse => "operation sequence reused with different canonical input",
+            Self::OutcomeExpired => "accepted operation receipt expired",
+            Self::ClockFault => "control monotonic clock faulted or overflowed",
+            Self::ConnectionClosed => "control connection closed",
         };
         f.write_str(message)
     }
