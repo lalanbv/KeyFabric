@@ -11,6 +11,7 @@ pub mod label;
 pub mod limits;
 pub mod policy;
 pub mod snapshot;
+pub mod source;
 
 pub use binding::{
     AllowedOperations, AuthMode, CanonicalDestination, OperationKind, ProviderBinding,
@@ -24,13 +25,17 @@ pub use control::{
 pub use error::NexusError;
 pub use id::{
     AttemptId, BindingId, CertFingerprint, ConfirmationTicketId, EpochId, GrantId, HostRunId,
-    InstanceId, LeaseId, ModelEntryId, OfferId, ReadId, SettingId, SlotId,
+    InstanceId, LeaseId, ModelEntryId, OfferId, ReadId, SettingId, SlotId, SwitchId,
 };
 pub use label::{
-    ApplicationId, DisplayLabel, EndpointId, ProfileId, ProviderId, ProviderModelId, SlotLabel,
-    VersionLabel,
+    ApplicationId, DisplayLabel, EndpointId, ExistingEntryId, ProfileId, ProviderId,
+    ProviderModelId, SlotLabel, VersionLabel,
 };
 pub use policy::{SlotAccessPolicy, SlotStateKind, SlotVisibility};
 pub use snapshot::{
     AdmissionRecord, RuntimeLifecycleState, ShutdownDeadline, SlotSnapshot, SlotSpec,
+};
+pub use source::{
+    BlockedConfirmationReason, ExistingTarget, NoAuthTarget, SelectedSource, SourceIntentRecord,
+    SourceIntentState,
 };

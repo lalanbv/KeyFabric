@@ -188,6 +188,11 @@ define_opaque_id!(
     ConfirmationTicketId
 );
 
+define_opaque_id!(
+    /// Host-local identifier for one scoped source-switch transaction (`14-existing-app-integration.md`).
+    SwitchId
+);
+
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

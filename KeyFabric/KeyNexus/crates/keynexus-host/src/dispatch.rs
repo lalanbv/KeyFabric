@@ -2,11 +2,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use keynexus_core::{ControlAdmissionContext, PoolLease, Registration};
 use keynexus_types::{
-    AdmissionRecord, AttemptId, BindingId, CanonicalDestination, HostRunId, ModelEntryId,
-    NexusError, OperationKind, ProfileId, ProviderModelId, SettingId, SlotId,
+    AdmissionRecord, AttemptId, BindingId, CanonicalDestination, ExistingTarget, HostRunId,
+    ModelEntryId, NexusError, NoAuthTarget, OperationKind, ProfileId, ProviderModelId, SettingId,
+    SlotId, SwitchId,
 };
 
 use crate::control::PreparedControlAttempt;
+use crate::directory::ProfileDispatchToken;
 
 /// Single-attempt dispatch handle holding the host's in-flight registration
 /// and attempt pool reservation until response/cancellation cleanup finishes.
@@ -28,6 +30,7 @@ pub struct PreparedAttempt {
     pub(crate) dispatch_rev: u64,
     pub(crate) registration: Registration,
     pub(crate) _attempt_lease: PoolLease,
+    pub(crate) _profile_dispatch: ProfileDispatchToken,
     pub(crate) control: Option<PreparedControlAttempt>,
     pub(crate) cancelled: AtomicBool,
 }
@@ -185,4 +188,120 @@ pub struct AdmittedDispatch {
     pub provider_model_id: ProviderModelId,
     pub operation: OperationKind,
     pub destination: CanonicalDestination,
+}
+
+/// Active dispatch scope for a host application's native `Existing` credential path
+/// (`14-existing-app-integration.md` §3).
+///
+/// Tracks the in-flight legacy dispatch so scoped source switching drains it before
+/// switching to a KeyNexus source, without touching any Nexus slot, key, or control runtime.
+pub struct ExistingDispatchHandle {
+    pub(crate) host_run_id: HostRunId,
+    pub(crate) profile_id: ProfileId,
+    pub(crate) selection_rev: u64,
+    pub(crate) target: ExistingTarget,
+    pub(crate) _registration: Registration,
+    pub(crate) _profile_dispatch: ProfileDispatchToken,
+}
+
+impl ExistingDispatchHandle {
+    #[must_use]
+    pub const fn host_run_id(&self) -> HostRunId {
+        self.host_run_id
+    }
+
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        &self.profile_id
+    }
+
+    #[must_use]
+    pub const fn selection_rev(&self) -> u64 {
+        self.selection_rev
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &ExistingTarget {
+        &self.target
+    }
+
+    /// Completes this legacy dispatch and releases its scoped drain token and host registration.
+    pub fn finish(self) {
+        drop(self);
+    }
+}
+
+/// Active dispatch scope for an explicitly approved credential-free (`NoAuth`) path.
+///
+/// Never accesses any KeyNexus credential slot or control runtime.
+pub struct NoAuthDispatchHandle {
+    pub(crate) host_run_id: HostRunId,
+    pub(crate) profile_id: ProfileId,
+    pub(crate) selection_rev: u64,
+    pub(crate) target: NoAuthTarget,
+    pub(crate) _registration: Registration,
+    pub(crate) _profile_dispatch: ProfileDispatchToken,
+}
+
+impl NoAuthDispatchHandle {
+    #[must_use]
+    pub const fn host_run_id(&self) -> HostRunId {
+        self.host_run_id
+    }
+
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        &self.profile_id
+    }
+
+    #[must_use]
+    pub const fn selection_rev(&self) -> u64 {
+        self.selection_rev
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &NoAuthTarget {
+        &self.target
+    }
+
+    /// Completes this no-auth dispatch and releases its scoped drain token and host registration.
+    pub fn finish(self) {
+        drop(self);
+    }
+}
+
+/// Unified dispatch branch returned by [`crate::LocalNexusRuntime::begin_dispatch`]
+/// (`14-existing-app-integration.md` §3).
+pub enum DispatchedRoute {
+    /// Route through the host application's native legacy client (`Existing`).
+    Existing(ExistingDispatchHandle),
+    /// Route through KeyNexus verified connection & per-attempt admission (`Nexus`).
+    Nexus(PreparedAttempt),
+    /// Route through an approved credential-free transport (`NoAuth`).
+    NoAuth(NoAuthDispatchHandle),
+}
+
+/// Handle representing an in-progress scoped source switch on one profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceSwitchHandle {
+    pub(crate) host_run_id: HostRunId,
+    pub(crate) profile_id: ProfileId,
+    pub(crate) switch_id: SwitchId,
+}
+
+impl SourceSwitchHandle {
+    #[must_use]
+    pub const fn host_run_id(&self) -> HostRunId {
+        self.host_run_id
+    }
+
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        &self.profile_id
+    }
+
+    #[must_use]
+    pub const fn switch_id(&self) -> SwitchId {
+        self.switch_id
+    }
 }

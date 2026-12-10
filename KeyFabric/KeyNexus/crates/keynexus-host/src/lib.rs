@@ -25,6 +25,9 @@ pub use directory::{
     ModelEntrySnapshot, ModelSpec, SelectedTarget, SelectionSnapshot, SelectionSpec,
     SettingSnapshot,
 };
-pub use dispatch::{AdmittedDispatch, PreparedAttempt, VerifiedConnection};
+pub use dispatch::{
+    AdmittedDispatch, DispatchedRoute, ExistingDispatchHandle, NoAuthDispatchHandle,
+    PreparedAttempt, SourceSwitchHandle, VerifiedConnection,
+};
 pub use runtime::{LocalNexusRuntime, LocalSlotAdmin};
 pub use subscription::Subscription;

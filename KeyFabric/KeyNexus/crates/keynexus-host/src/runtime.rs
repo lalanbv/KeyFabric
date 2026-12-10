@@ -5,22 +5,27 @@ use keynexus_core::{
     AuthBuffer, BoundedPool, ControlAdmissionContext, HostSlotMetadata, RevealBuffer, RuntimeGate,
     SecretInput, SlotCore, VerifiedDestinationRef,
 };
+use keynexus_types::limits::{MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_SLOTS_PER_HOST};
 use keynexus_types::{
     ApplicationId, AttemptId, DisplayLabel, EpochId, GrantId, GrantSummary, HostRunId, InstanceId,
     ModelEntryId, NexusError, OperationKind, ProfileId, ProviderModelId, RuntimeLifecycleState,
-    SettingId, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotSnapshot, SlotStateKind,
-    VersionLabel,
+    SelectedSource, SettingId, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec,
+    SlotStateKind, SourceIntentRecord, SwitchId, VersionLabel,
 };
 
+use crate::builder::{LocalSettingSpec, RegisteredLocalSetting};
 use crate::control::{
     ControlRuntime, ControlRuntimeInner, ControlStartConfig, PreparedControlAttempt,
 };
 use crate::directory::{
-    ModelSpec, ProfileDirectory, SelectionSnapshot, SelectionSpec, SettingSnapshot,
-    resolve_current_selection,
+    ModelEntry, ModelSpec, ProfileDirectory, SelectionSnapshot, SelectionSpec, SettingEntry,
+    SettingSnapshot, resolve_current_selection,
 };
-use crate::dispatch::{AdmittedDispatch, PreparedAttempt, VerifiedConnection};
-use crate::id_gen::IssuedIdRegistry;
+use crate::dispatch::{
+    AdmittedDispatch, DispatchedRoute, ExistingDispatchHandle, NoAuthDispatchHandle,
+    PreparedAttempt, SourceSwitchHandle, VerifiedConnection,
+};
+use crate::id_gen::{IssuedIdRegistry, next_unique_bytes};
 use crate::subscription::{Subscription, SubscriptionHub};
 
 /// Authoritative KeyNexus host runtime (`KF-09` local loop + optional `KF-10` control epoch).
@@ -241,6 +246,22 @@ impl LocalNexusRuntime {
         self.profile(profile_id)?.selection_snapshot()
     }
 
+    /// Returns the non-secret [`SourceIntentRecord`] for `profile_id` (`14-existing-app-integration.md`).
+    pub fn source_intent_record(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        self.profile(profile_id)?.source_intent_record()
+    }
+
+    /// Returns the number of currently active dispatches tracked on `profile_id`.
+    pub fn profile_in_flight_dispatches(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<usize, NexusError> {
+        Ok(self.profile(profile_id)?.in_flight_dispatches())
+    }
+
     /// Renames a local setting (`settingRev` advances; `dispatchRev` does not change).
     pub fn rename_setting(
         &self,
@@ -382,6 +403,336 @@ impl LocalNexusRuntime {
         Ok(snap)
     }
 
+    /// Explicitly confirms a unified [`SelectedSource`] (`Existing`, `Nexus`, or `NoAuth`)
+    /// for `profile_id` when no scoped switch is active (`14-existing-app-integration.md` §2).
+    pub fn confirm_source_selection(
+        &self,
+        profile_id: &ProfileId,
+        expected_selection_rev: u64,
+        source: SelectedSource,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let record = profile.confirm_source_selection(&reg, expected_selection_rev, source)?;
+        self.subscriptions.notify_change();
+        Ok(record)
+    }
+
+    /// Begins a scoped source switch on `profile_id`, immediately pausing new dispatches on
+    /// THIS profile while keeping unrelated profiles open (`14-existing-app-integration.md` §4).
+    ///
+    /// Returns both the [`SourceSwitchHandle`] and the non-secret `PendingSwitch` [`SourceIntentRecord`]
+    /// that a host may durably persist before calling [`Self::complete_source_switch`].
+    pub fn begin_source_switch(
+        &self,
+        profile_id: &ProfileId,
+        expected_selection_rev: u64,
+        target: SelectedSource,
+    ) -> Result<(SourceSwitchHandle, SourceIntentRecord), NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let switch_id = SwitchId::from_bytes(next_unique_bytes());
+        let record =
+            profile.begin_source_switch(&reg, expected_selection_rev, switch_id, target)?;
+        self.subscriptions.notify_change();
+        Ok((
+            SourceSwitchHandle {
+                host_run_id: self.host_run_id,
+                profile_id: profile_id.clone(),
+                switch_id,
+            },
+            record,
+        ))
+    }
+
+    /// Waits up to `drain_deadline` for all in-flight dispatches on the switched profile to
+    /// finish, then atomically commits the target source and opens new dispatches.
+    ///
+    /// Returns [`NexusError::ShutdownTimeout`] while keeping the profile in `PendingSwitch`
+    /// if old legacy or managed dispatches have not drained yet.
+    pub fn complete_source_switch(
+        &self,
+        handle: &SourceSwitchHandle,
+        drain_deadline: ShutdownDeadline,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        if handle.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let profile = self.profile(&handle.profile_id)?;
+        let reg = self.host_gate.register()?;
+        let record = profile.complete_source_switch(&reg, handle.switch_id, drain_deadline)?;
+        self.subscriptions.notify_change();
+        Ok(record)
+    }
+
+    /// Aborts an uncommitted pending source switch when the host proves original authority is intact.
+    pub fn abort_source_switch_if_uncommitted(
+        &self,
+        handle: SourceSwitchHandle,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        if handle.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let profile = self.profile(&handle.profile_id)?;
+        let record = profile.abort_source_switch_if_uncommitted(handle.switch_id)?;
+        self.subscriptions.notify_change();
+        Ok(record)
+    }
+
+    /// Marks an interrupted or unknown switch outcome as `BlockedPendingConfirmation` so the
+    /// profile never silently falls back to `Existing` (`14-existing-app-integration.md` §4).
+    pub fn mark_source_switch_unknown(
+        &self,
+        handle: SourceSwitchHandle,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        if handle.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let profile = self.profile(&handle.profile_id)?;
+        let record = profile.mark_source_switch_unknown(handle.switch_id)?;
+        self.subscriptions.notify_change();
+        Ok(record)
+    }
+
+    /// Optional explicit adoption of a legacy `Existing` entry into a new KeyNexus local slot
+    /// (`14-existing-app-integration.md` §2).
+    ///
+    /// Drains all in-flight dispatches on `profile_id` first; prepares the new slot with
+    /// `local_secret` before publishing; atomically publishes the new setting, slot, and active
+    /// `Nexus` selection. If any step fails before publication, the original `Existing` path
+    /// stays untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt_existing_entry(
+        &self,
+        profile_id: &ProfileId,
+        expected_selection_rev: u64,
+        drain_deadline: ShutdownDeadline,
+        spec: LocalSettingSpec,
+        local_secret: SecretInput<'_>,
+        selected_model_index: usize,
+        operation: OperationKind,
+    ) -> Result<(RegisteredLocalSetting, SourceIntentRecord), NexusError> {
+        spec.binding.validate()?;
+        spec.access_policy.validate()?;
+        for model in &spec.initial_models {
+            model.validate_against(&spec.binding)?;
+        }
+        let selected_model = spec
+            .initial_models
+            .get(selected_model_index)
+            .ok_or(NexusError::NoModelSelected)?;
+        if !spec.binding.allowed_operations.contains(operation)
+            || !selected_model.operations.contains(operation)
+        {
+            return Err(NexusError::OperationNotAllowed);
+        }
+
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+
+        // Prepare new slot and setting completely outside profile/slots locks.
+        {
+            let slots_guard = self.slots.read().map_err(|_| NexusError::Unavailable)?;
+            if slots_guard.len() >= MAX_SLOTS_PER_HOST {
+                return Err(NexusError::LimitExceeded);
+            }
+        }
+        let slot_id = SlotId::from_bytes(
+            self.issued_slot_ids
+                .issue()
+                .map_err(|_| NexusError::LimitExceeded)?,
+        );
+        let setting_id = SettingId::from_bytes(next_unique_bytes());
+        let slot_spec = SlotSpec {
+            profile_id: profile_id.clone(),
+            binding_id: spec.binding.binding_id,
+            provider_id: spec.binding.provider_id.clone(),
+            endpoint_id: spec.binding.endpoint_id.clone(),
+            slot_label: spec.slot_label,
+            auth_mode: spec.binding.auth_mode,
+            access_policy: spec.access_policy,
+        };
+        let slot = Arc::new(SlotCore::new(
+            self.host_run_id,
+            slot_id,
+            slot_spec,
+            Arc::clone(&self.host_gate),
+        )?);
+        let prepared_set = slot.prepare_local_set(0, local_secret, &self.write_pool)?;
+        let _ = slot.set_local(&reg, prepared_set)?;
+
+        let issued_models = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
+        let mut model_map = BTreeMap::new();
+        let mut model_entry_ids = Vec::with_capacity(spec.initial_models.len());
+        for model_spec in spec.initial_models {
+            let model_id = ModelEntryId::from_bytes(issued_models.issue()?);
+            model_entry_ids.push(model_id);
+            model_map.insert(
+                model_id,
+                ModelEntry {
+                    model_entry_id: model_id,
+                    provider_model_id: model_spec.provider_model_id,
+                    label: model_spec.label,
+                    operations: model_spec.operations,
+                    enabled: model_spec.enabled,
+                },
+            );
+        }
+        let selected_model_id = model_entry_ids[selected_model_index];
+
+        // Gate and drain existing dispatches on this profile before publishing!
+        let switch_id = SwitchId::from_bytes(next_unique_bytes());
+        {
+            let mut inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let _permit = reg.try_permit()?;
+            if matches!(
+                inner.source_state,
+                keynexus_types::SourceIntentState::PendingSwitch { .. }
+            ) {
+                return Err(NexusError::Busy);
+            }
+            if inner.selection_rev != expected_selection_rev {
+                return Err(NexusError::Conflict);
+            }
+            let prev = inner.source_state.clone();
+            inner.previous_before_switch = Some(prev);
+            inner.source_state = keynexus_types::SourceIntentState::PendingSwitch {
+                switch_id,
+                target: SelectedSource::Nexus {
+                    setting_id,
+                    model_entry_id: selected_model_id,
+                    operation,
+                },
+            };
+        }
+
+        // Wait for in-flight legacy dispatches on this profile to drain.
+        let until = std::time::Instant::now().checked_add(drain_deadline.as_duration());
+        let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        while profile_inner.in_flight_dispatches > 0 {
+            let remaining = match until {
+                Some(end) => end.saturating_duration_since(std::time::Instant::now()),
+                None => drain_deadline.as_duration(),
+            };
+            if remaining.is_zero() {
+                // Uncommitted drain timeout: restore previous Existing state cleanly!
+                if let Some(prev) = profile_inner.previous_before_switch.take() {
+                    profile_inner.source_state = prev;
+                }
+                return Err(NexusError::ShutdownTimeout);
+            }
+            let (next_guard, timeout) = profile
+                .dispatch_drained
+                .wait_timeout(profile_inner, remaining)
+                .map_err(|_| NexusError::Unavailable)?;
+            profile_inner = next_guard;
+            if timeout.timed_out() && profile_inner.in_flight_dispatches > 0 {
+                if let Some(prev) = profile_inner.previous_before_switch.take() {
+                    profile_inner.source_state = prev;
+                }
+                return Err(NexusError::ShutdownTimeout);
+            }
+        }
+
+        // Publish setting, slot, and Active(Nexus) selection atomically.
+        let mut slots_guard = self.slots.write().map_err(|_| NexusError::Unavailable)?;
+        if slots_guard.len() >= MAX_SLOTS_PER_HOST {
+            if let Some(prev) = profile_inner.previous_before_switch.take() {
+                profile_inner.source_state = prev;
+            }
+            return Err(NexusError::LimitExceeded);
+        }
+        let _permit = reg.try_permit()?;
+        let next_selection_rev = profile_inner
+            .selection_rev
+            .checked_add(1)
+            .filter(|&r| r < u64::MAX)
+            .ok_or(NexusError::Unavailable)?;
+        profile_inner.settings.insert(
+            setting_id,
+            SettingEntry {
+                setting_id,
+                slot_id,
+                binding: spec.binding,
+                label: spec.label,
+                setting_rev: 0,
+                dispatch_rev: 0,
+                local_disabled: false,
+                models: model_map,
+                issued_models,
+            },
+        );
+        slots_guard.insert(slot_id, slot);
+        profile_inner.selection_rev = next_selection_rev;
+        profile_inner.previous_before_switch = None;
+        profile_inner.source_state =
+            keynexus_types::SourceIntentState::Active(SelectedSource::Nexus {
+                setting_id,
+                model_entry_id: selected_model_id,
+                operation,
+            });
+        let record = SourceIntentRecord {
+            profile_id: profile_id.clone(),
+            selection_rev: next_selection_rev,
+            state: profile_inner.source_state.clone(),
+        };
+        drop(slots_guard);
+        drop(profile_inner);
+
+        self.subscriptions.notify_change();
+        Ok((
+            RegisteredLocalSetting {
+                profile_id: profile_id.clone(),
+                setting_id,
+                slot_id,
+                model_entry_ids,
+            },
+            record,
+        ))
+    }
+
+    /// Unified host dispatch entry (`14-existing-app-integration.md` §3).
+    ///
+    /// Routes strictly to the single active source (`Existing`, `Nexus`, or `NoAuth`) without
+    /// ever silently falling back across sources. Rejects when the profile is in `PendingSwitch`
+    /// (`Busy`) or `BlockedPendingConfirmation` (`Forbidden`).
+    pub fn begin_dispatch(&self, profile_id: &ProfileId) -> Result<DispatchedRoute, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let registration = self.host_gate.register()?;
+        let (selection_rev, source, resolved, profile_dispatch) =
+            profile.acquire_dispatch_source()?;
+        match source {
+            SelectedSource::Existing(target) => {
+                Ok(DispatchedRoute::Existing(ExistingDispatchHandle {
+                    host_run_id: self.host_run_id,
+                    profile_id: profile_id.clone(),
+                    selection_rev,
+                    target,
+                    _registration: registration,
+                    _profile_dispatch: profile_dispatch,
+                }))
+            }
+            SelectedSource::NoAuth(target) => Ok(DispatchedRoute::NoAuth(NoAuthDispatchHandle {
+                host_run_id: self.host_run_id,
+                profile_id: profile_id.clone(),
+                selection_rev,
+                target,
+                _registration: registration,
+                _profile_dispatch: profile_dispatch,
+            })),
+            SelectedSource::Nexus { .. } => {
+                let resolved = resolved.ok_or(NexusError::NoModelSelected)?;
+                let attempt = self.build_prepared_attempt(
+                    profile_id,
+                    registration,
+                    profile_dispatch,
+                    resolved,
+                )?;
+                Ok(DispatchedRoute::Nexus(attempt))
+            }
+        }
+    }
+
     /// Prepares a single dispatch attempt for the current selection in `profile_id`.
     ///
     /// Registers the attempt on the host gate and reserves a bounded attempt slot BEFORE any
@@ -394,8 +745,58 @@ impl LocalNexusRuntime {
     ) -> Result<PreparedAttempt, NexusError> {
         let profile = self.profile(profile_id)?;
         let registration = self.host_gate.register()?;
+        let (resolved, profile_dispatch) = profile.acquire_nexus_dispatch_for_prepare()?;
+        self.build_prepared_attempt(profile_id, registration, profile_dispatch, resolved)
+    }
+
+    /// Prepares a fresh retry or stream-reconnect attempt for the same logical request
+    /// (`14-existing-app-integration.md` §3).
+    ///
+    /// Re-verifies exact original `selection_rev`, `dispatch_rev`, `setting_id`, `model_entry_id`,
+    /// `slot_id`, `binding_id`, `destination`, `operation`, and `expected_credential_rev`.
+    /// Refuses with [`NexusError::Conflict`] / [`NexusError::Forbidden`] if ANY changed so retries
+    /// never silently replay under a rotated key, switched source, or changed binding.
+    pub fn reprepare_retry(
+        &self,
+        prior: &PreparedAttempt,
+        expected_credential_rev: u64,
+    ) -> Result<PreparedAttempt, NexusError> {
+        if prior.is_cancelled() {
+            return Err(NexusError::Forbidden);
+        }
+        if prior.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let profile = self.profile(&prior.profile_id)?;
+        let registration = self.host_gate.register()?;
+        let (resolved, profile_dispatch) = profile.acquire_nexus_dispatch_for_prepare()?;
+        if resolved.selection_rev != prior.selection_rev
+            || resolved.dispatch_rev != prior.dispatch_rev
+            || resolved.setting_id != prior.setting_id
+            || resolved.model_entry_id != prior.model_entry_id
+            || resolved.slot_id != prior.slot_id
+            || resolved.binding_id != prior.binding_id
+            || resolved.destination != prior.destination
+            || resolved.operation != prior.operation
+        {
+            return Err(NexusError::Conflict);
+        }
+        let slot = self.slot(resolved.slot_id)?;
+        let snap = slot.snapshot()?;
+        if snap.credential_rev != Some(expected_credential_rev) {
+            return Err(NexusError::Conflict);
+        }
+        self.build_prepared_attempt(&prior.profile_id, registration, profile_dispatch, resolved)
+    }
+
+    fn build_prepared_attempt(
+        &self,
+        profile_id: &ProfileId,
+        registration: keynexus_core::Registration,
+        profile_dispatch: crate::directory::ProfileDispatchToken,
+        resolved: crate::directory::ResolvedDispatch,
+    ) -> Result<PreparedAttempt, NexusError> {
         let attempt_lease = self.attempt_pool.try_reserve()?;
-        let resolved = profile.resolve_selected_for_prepare()?;
         let slot = self.slot(resolved.slot_id)?;
         let slot_state = slot.snapshot()?.state;
 
@@ -429,6 +830,7 @@ impl LocalNexusRuntime {
             dispatch_rev: resolved.dispatch_rev,
             registration,
             _attempt_lease: attempt_lease,
+            _profile_dispatch: profile_dispatch,
             control,
             cancelled: std::sync::atomic::AtomicBool::new(false),
         })
@@ -443,6 +845,18 @@ impl LocalNexusRuntime {
         &self,
         attempt: &PreparedAttempt,
         verified_conn: &VerifiedConnection,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmittedDispatch, NexusError> {
+        self.admit_prepared_auth_with_rev_into(attempt, verified_conn, None, out)
+    }
+
+    /// Authoritative admission point with an optional `expected_credential_rev` fence for
+    /// same-key retries and stream reconnects (`14-existing-app-integration.md` §3).
+    pub fn admit_prepared_auth_with_rev_into<const N: usize>(
+        &self,
+        attempt: &PreparedAttempt,
+        verified_conn: &VerifiedConnection,
+        expected_credential_rev: Option<u64>,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmittedDispatch, NexusError> {
         out.clear();
@@ -489,7 +903,7 @@ impl LocalNexusRuntime {
             &attempt.registration,
             attempt.control_admission_context(),
             verified_ref,
-            None,
+            expected_credential_rev,
             out,
         )?;
         drop(profile_inner);

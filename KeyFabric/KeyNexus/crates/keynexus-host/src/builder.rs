@@ -8,8 +8,9 @@ use keynexus_types::limits::{
     MAX_LOCAL_WRITE_PREPARATIONS, MAX_SLOTS_PER_HOST,
 };
 use keynexus_types::{
-    ApplicationId, DisplayLabel, HostRunId, ModelEntryId, NexusError, ProfileId, ProviderBinding,
-    SettingId, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec, VersionLabel,
+    ApplicationId, BlockedConfirmationReason, DisplayLabel, HostRunId, ModelEntryId, NexusError,
+    ProfileId, ProviderBinding, SettingId, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec,
+    SourceIntentRecord, SourceIntentState, VersionLabel,
 };
 
 use crate::directory::{ModelEntry, ModelSpec, ProfileDirectory, SettingEntry};
@@ -47,6 +48,7 @@ struct PendingSetting {
 struct PendingProfile {
     label: DisplayLabel,
     settings: Vec<PendingSetting>,
+    initial_source_state: SourceIntentState,
 }
 
 /// Result returned by [`NexusBuilder::start_local`].
@@ -117,9 +119,43 @@ impl NexusBuilder {
             PendingProfile {
                 label,
                 settings: Vec::new(),
+                initial_source_state: SourceIntentState::Unselected,
             },
         );
         Ok(profile_id)
+    }
+
+    /// Restores a previously persisted non-secret [`SourceIntentRecord`] for `profile_id`
+    /// across a host restart (`14-existing-app-integration.md` §4).
+    ///
+    /// - `Active(Existing | NoAuth)` resumes directly without enabling control.
+    /// - `Active(Nexus)` and `PendingSwitch` boot into `BlockedPendingConfirmation` so
+    ///   managed scopes NEVER silently fall back to `Existing`.
+    pub fn restore_source_intent(&mut self, record: SourceIntentRecord) -> Result<(), NexusError> {
+        let profile = self
+            .profiles
+            .get_mut(&record.profile_id)
+            .ok_or(NexusError::NotFound)?;
+        profile.initial_source_state = record.into_post_restart_state();
+        Ok(())
+    }
+
+    /// Marks `profile_id` as having a corrupted or incomplete persisted intent file so
+    /// it boots into `BlockedPendingConfirmation` instead of being treated as "never enabled"
+    /// (`14-existing-app-integration.md` §4).
+    pub fn restore_corrupted_source_intent(
+        &mut self,
+        profile_id: &ProfileId,
+    ) -> Result<(), NexusError> {
+        let profile = self
+            .profiles
+            .get_mut(profile_id)
+            .ok_or(NexusError::NotFound)?;
+        profile.initial_source_state = SourceIntentState::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            last_intended: None,
+        };
+        Ok(())
     }
 
     /// Registers an independent local setting backed by its own credential slot.
@@ -258,6 +294,7 @@ impl NexusBuilder {
                 profile_id.clone(),
                 pending_profile.label,
                 settings_map,
+                pending_profile.initial_source_state,
             ));
             profiles.insert(profile_id, dir);
         }
