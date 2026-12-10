@@ -1,0 +1,399 @@
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use keynexus_types::{NexusError, RuntimeLifecycleState, ShutdownDeadline};
+
+const STOP_REQUESTED: u64 = 1;
+const SEALED: u64 = 1 << 1;
+const REG_SHIFT: u32 = 2;
+const PERMIT_SHIFT: u32 = 33;
+const COUNT_MASK: u64 = (1 << 31) - 1;
+const REG_ONE: u64 = 1 << REG_SHIFT;
+const PERMIT_ONE: u64 = 1 << PERMIT_SHIFT;
+
+static NEXT_GATE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static ACTIVE_CALLBACK_GATES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn reg_count(state: u64) -> u64 {
+    (state >> REG_SHIFT) & COUNT_MASK
+}
+
+fn permit_count(state: u64) -> u64 {
+    (state >> PERMIT_SHIFT) & COUNT_MASK
+}
+
+struct CallbackScopeGuard {
+    gate_id: u64,
+}
+
+impl Drop for CallbackScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_CALLBACK_GATES.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let popped = stack.pop();
+            debug_assert_eq!(popped, Some(self.gate_id));
+        });
+    }
+}
+
+/// Atomic registration, short commit permit, and two-phase shutdown gate.
+///
+/// Mirrors the Loom-verified stop gate (`KeyFabric/Tests/model/loom/tests/stop_gate.rs`):
+/// - `STOP_REQUESTED`, `SEALED`, active registrations, and active permits share one atomic state.
+/// - `request_stop()` stops new registrations and new short permits in one atomic order.
+/// - `SEALED` is only set after `STOP_REQUESTED` AND active permits == 0.
+/// - `Stopped` (drained) is only reached after `SEALED` AND active registrations == 0.
+/// - `wait_lock` + `Condvar` pairs predicate checks with notifications so concurrent waiters
+///   never miss the final permit or final registration release.
+pub struct RuntimeGate {
+    gate_id: u64,
+    max_registrations: u64,
+    state: AtomicU64,
+    wait_lock: Mutex<()>,
+    changed: Condvar,
+}
+
+impl RuntimeGate {
+    /// Creates an open serving gate bounded to `max_registrations` concurrent registrations.
+    ///
+    /// Panics if `max_registrations` is `0` or exceeds `COUNT_MASK`.
+    #[must_use]
+    pub fn new(max_registrations: usize) -> Arc<Self> {
+        let max_u64 = u64::try_from(max_registrations).expect("max_registrations fits in u64");
+        assert!(max_u64 > 0 && max_u64 <= COUNT_MASK);
+        Arc::new(Self {
+            gate_id: NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed),
+            max_registrations: max_u64,
+            state: AtomicU64::new(0),
+            wait_lock: Mutex::new(()),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Returns the configured maximum registration capacity.
+    #[must_use]
+    pub const fn max_registrations(&self) -> usize {
+        self.max_registrations as usize
+    }
+
+    /// Returns the current lifecycle state of this gate (`Serving`, `Draining`, or `Stopped`).
+    #[must_use]
+    pub fn lifecycle_state(&self) -> RuntimeLifecycleState {
+        let state = self.state.load(Ordering::Acquire);
+        if state & STOP_REQUESTED == 0 {
+            RuntimeLifecycleState::Serving
+        } else if state & SEALED != 0 && reg_count(state) == 0 {
+            RuntimeLifecycleState::Stopped
+        } else {
+            RuntimeLifecycleState::Draining
+        }
+    }
+
+    /// Returns the current number of active registrations.
+    #[must_use]
+    pub fn active_registrations(&self) -> usize {
+        reg_count(self.state.load(Ordering::Acquire)) as usize
+    }
+
+    /// Returns the current number of active short commit permits.
+    #[must_use]
+    pub fn active_permits(&self) -> usize {
+        permit_count(self.state.load(Ordering::Acquire)) as usize
+    }
+
+    /// Returns true once stop has been requested.
+    #[must_use]
+    pub fn is_stop_requested(&self) -> bool {
+        self.state.load(Ordering::Acquire) & STOP_REQUESTED != 0
+    }
+
+    /// Returns true once the final commit fence is sealed.
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & SEALED != 0
+    }
+
+    /// Returns true once sealed and all tracked registrations have finished cleanup.
+    #[must_use]
+    pub fn is_drained(&self) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        state & SEALED != 0 && reg_count(state) == 0
+    }
+
+    /// Acquires a bounded in-flight registration before scheduling or starting work.
+    pub fn register(self: &Arc<Self>) -> Result<Registration, NexusError> {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & STOP_REQUESTED != 0 {
+                return Err(NexusError::RuntimeStopping);
+            }
+            if reg_count(state) >= self.max_registrations {
+                return Err(NexusError::CapacityExhausted);
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state + REG_ONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Registration {
+                        gate: Arc::clone(self),
+                        finished: false,
+                    });
+                }
+                Err(observed) => state = observed,
+            }
+        }
+    }
+
+    /// Atomically stops new registrations and new short commit permits.
+    ///
+    /// If no permits are active, immediately advances to the sealed state and wakes waiters.
+    pub fn request_stop(&self) {
+        self.state.fetch_or(STOP_REQUESTED, Ordering::AcqRel);
+        if self.try_seal() {
+            self.wake_waiters();
+        }
+    }
+
+    /// Attempts to seal the final commit fence if stop was requested and no permits remain.
+    pub fn try_seal(&self) -> bool {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            let stopping = state & STOP_REQUESTED != 0;
+            let no_permits = permit_count(state) == 0;
+            if !(stopping && no_permits) {
+                return false;
+            }
+            if state & SEALED != 0 {
+                return true;
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state | SEALED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => state = observed,
+            }
+        }
+    }
+
+    /// Requests stop and waits up to `deadline` for all short permits to finish (sealed).
+    ///
+    /// Does not require holding any business lock. Returns [`NexusError::CallbackReentrancy`]
+    /// if called from inside a callback registered on this gate.
+    pub fn wait_sealed(&self, deadline: ShutdownDeadline) -> Result<(), NexusError> {
+        self.check_not_in_callback()?;
+        self.request_stop();
+        let until = Instant::now().checked_add(deadline.as_duration());
+        let mut guard = self.wait_lock.lock().map_err(|_| NexusError::Unavailable)?;
+        while !self.try_seal() {
+            let remaining = match until {
+                Some(end) => end.saturating_duration_since(Instant::now()),
+                None => deadline.as_duration(),
+            };
+            if remaining.is_zero() {
+                return Err(NexusError::ShutdownTimeout);
+            }
+            let (next_guard, timeout) = self
+                .changed
+                .wait_timeout(guard, remaining)
+                .map_err(|_| NexusError::Unavailable)?;
+            guard = next_guard;
+            if timeout.timed_out() && !self.try_seal() {
+                return Err(NexusError::ShutdownTimeout);
+            }
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Requests stop, seals the commit fence, and waits up to `deadline` for all
+    /// tracked registrations to complete cleanup (`Stopped`).
+    ///
+    /// On timeout, the gate remains in `Draining` and may be awaited again.
+    pub fn wait_drained(&self, deadline: ShutdownDeadline) -> Result<(), NexusError> {
+        self.check_not_in_callback()?;
+        self.request_stop();
+        let until = Instant::now().checked_add(deadline.as_duration());
+        let mut guard = self.wait_lock.lock().map_err(|_| NexusError::Unavailable)?;
+        loop {
+            let sealed = self.try_seal();
+            if sealed && self.is_drained() {
+                self.changed.notify_all();
+                return Ok(());
+            }
+            let remaining = match until {
+                Some(end) => end.saturating_duration_since(Instant::now()),
+                None => deadline.as_duration(),
+            };
+            if remaining.is_zero() {
+                return Err(NexusError::ShutdownTimeout);
+            }
+            let (next_guard, timeout) = self
+                .changed
+                .wait_timeout(guard, remaining)
+                .map_err(|_| NexusError::Unavailable)?;
+            guard = next_guard;
+            if timeout.timed_out() && !(self.try_seal() && self.is_drained()) {
+                return Err(NexusError::ShutdownTimeout);
+            }
+        }
+    }
+
+    /// Executes `f` within a callback scope tied to this gate so re-entrant drain
+    /// calls fail fast with [`NexusError::CallbackReentrancy`] instead of deadlocking.
+    pub fn enter_callback_scope<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        ACTIVE_CALLBACK_GATES.with(|stack| stack.borrow_mut().push(self.gate_id));
+        let _guard = CallbackScopeGuard {
+            gate_id: self.gate_id,
+        };
+        f()
+    }
+
+    fn check_not_in_callback(&self) -> Result<(), NexusError> {
+        let reentrant = ACTIVE_CALLBACK_GATES.with(|stack| stack.borrow().contains(&self.gate_id));
+        if reentrant {
+            Err(NexusError::CallbackReentrancy)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wake_waiters(&self) {
+        if let Ok(_guard) = self.wait_lock.lock() {
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// Owned in-flight task registration that prevents the runtime from reaching `Stopped`
+/// until all associated cleanup finishes.
+pub struct Registration {
+    gate: Arc<RuntimeGate>,
+    finished: bool,
+}
+
+impl Registration {
+    /// Non-blockingly acquires a short commit permit inside a business lock.
+    ///
+    /// Performs zero heap allocations and never blocks.
+    pub fn try_permit(&self) -> Result<CommitPermit<'_>, NexusError> {
+        let mut state = self.gate.state.load(Ordering::Acquire);
+        loop {
+            if state & STOP_REQUESTED != 0 {
+                return Err(NexusError::RuntimeStopping);
+            }
+            if permit_count(state) >= COUNT_MASK {
+                return Err(NexusError::CapacityExhausted);
+            }
+            match self.gate.state.compare_exchange_weak(
+                state,
+                state + PERMIT_ONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(CommitPermit {
+                        gate: &self.gate,
+                        released: false,
+                    });
+                }
+                Err(observed) => state = observed,
+            }
+        }
+    }
+
+    /// Returns true if this registration belongs to `gate`.
+    #[must_use]
+    pub fn belongs_to(&self, gate: &Arc<RuntimeGate>) -> bool {
+        Arc::ptr_eq(&self.gate, gate)
+    }
+
+    /// Explicitly finishes cleanup and releases this registration.
+    pub fn finish(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let prev = self.gate.state.fetch_sub(REG_ONE, Ordering::AcqRel);
+        debug_assert!(reg_count(prev) >= 1, "registration count underflowed");
+        if prev & STOP_REQUESTED != 0 && reg_count(prev) == 1 {
+            let _ = self.gate.try_seal();
+            self.gate.wake_waiters();
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+/// Short-lived commit permit bounding a single authoritative in-memory decision.
+///
+/// Must never be held across I/O, lock waits, allocations, or user callbacks.
+pub struct CommitPermit<'a> {
+    gate: &'a RuntimeGate,
+    released: bool,
+}
+
+impl CommitPermit<'_> {
+    /// Releases this short permit before releasing the enclosing registration.
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let prev = self.gate.state.fetch_sub(PERMIT_ONE, Ordering::AcqRel);
+        debug_assert!(permit_count(prev) >= 1, "permit count underflowed");
+        if prev & STOP_REQUESTED != 0 && permit_count(prev) == 1 {
+            let _ = self.gate.try_seal();
+            self.gate.wake_waiters();
+        }
+    }
+}
+
+impl Drop for CommitPermit<'_> {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+/// Acquires short commit permits in the required `Host -> Control` order.
+///
+/// If the control permit cannot be obtained, the host permit is immediately
+/// released so no partial commit or leaked permit can occur (`27-runtime-lifecycle-contract.md`).
+pub fn acquire_dual_permits<'a>(
+    host: &'a Registration,
+    control: &'a Registration,
+) -> Result<(CommitPermit<'a>, CommitPermit<'a>), NexusError> {
+    let host_permit = host.try_permit()?;
+    match control.try_permit() {
+        Ok(control_permit) => Ok((host_permit, control_permit)),
+        Err(err) => {
+            host_permit.release();
+            Err(err)
+        }
+    }
+}

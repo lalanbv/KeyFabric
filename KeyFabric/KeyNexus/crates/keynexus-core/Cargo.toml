@@ -1,0 +1,11 @@
+[package]
+name = "keynexus-core"
+description = "Authoritative local slot state machine, secret buffers, bounded pools, and shutdown gate for KeyNexus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+keynexus-types.workspace = true
+zeroize.workspace = true
