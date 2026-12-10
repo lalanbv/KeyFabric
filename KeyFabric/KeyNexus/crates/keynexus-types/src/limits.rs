@@ -36,5 +36,83 @@ pub const MAX_LOCAL_SUBSCRIPTIONS: usize = 64;
 /// Maximum issued slot IDs tracked per host runtime (`Contracts/0/runtime-budgets.md`).
 pub const MAX_ISSUED_SLOT_IDS_PER_HOST: usize = 4096;
 
+/// Maximum issued control instance IDs tracked per host runtime (`Contracts/0/runtime-budgets.md`).
+pub const MAX_ISSUED_INSTANCE_IDS_PER_HOST: usize = 4096;
+
+/// Maximum issued control epoch IDs tracked per host runtime (`Contracts/0/runtime-budgets.md`).
+pub const MAX_ISSUED_EPOCH_IDS_PER_HOST: usize = 4096;
+
 /// Reserved slot revision that represents the irreversible `closed` state (`04-protocol.md` §3).
 pub const CLOSED_REV: u64 = u64::MAX;
+
+/// Minimum external grant TTL in milliseconds (`04-protocol.md` §2).
+pub const MIN_GRANT_TTL_MS: u64 = 1_000;
+
+/// Maximum external grant TTL in milliseconds (`04-protocol.md` §2).
+pub const MAX_GRANT_TTL_MS: u64 = 3_600_000;
+
+/// Minimum external lease TTL in milliseconds (`04-protocol.md` §2).
+pub const MIN_LEASE_TTL_MS: u64 = 1_000;
+
+/// Maximum external lease TTL in milliseconds (`04-protocol.md` §2).
+pub const MAX_LEASE_TTL_MS: u64 = 900_000;
+
+/// Maximum local pairing confirmation window in milliseconds (`Contracts/0/pairing.md`).
+pub const CONFIRMATION_WINDOW_MS: u64 = 60_000;
+
+/// Maximum operation receipt retention window in milliseconds (`04-protocol.md` §5).
+pub const OPERATION_RETENTION_MS: u64 = 60_000;
+
+/// Maximum external `GetKey` approval window in milliseconds (`Contracts/0/get-key.md`).
+pub const KEY_READ_APPROVAL_WINDOW_MS: u64 = 30_000;
+
+/// Maximum live grants per control instance (`04-protocol.md` §7).
+pub const MAX_GRANTS_PER_INSTANCE: usize = 128;
+
+/// Maximum live grants per slot (`04-protocol.md` §7).
+pub const MAX_GRANTS_PER_SLOT: usize = 8;
+
+/// Maximum retained unexpired operation receipts per writable grant (`04-protocol.md` §7).
+pub const MAX_RECEIPTS_PER_GRANT: usize = 8;
+
+/// Maximum used `offerId` and client leaf records retained per control epoch (`04-protocol.md` §7).
+pub const MAX_USED_IDENTITIES_PER_EPOCH: usize = 2_048;
+
+/// Maximum issued `grantId` values per control epoch (`Contracts/0/runtime-budgets.md`).
+pub const MAX_ISSUED_GRANT_IDS_PER_EPOCH: usize = 2_048;
+
+/// Maximum issued `leaseId` values per control epoch (`Contracts/0/runtime-budgets.md`).
+pub const MAX_ISSUED_LEASE_IDS_PER_EPOCH: usize = 16_384;
+
+/// Maximum issued `readId` values per control epoch (`Contracts/0/runtime-budgets.md`).
+pub const MAX_ISSUED_READ_IDS_PER_EPOCH: usize = 16_384;
+
+/// Maximum concurrent pre-binding control connections (`04-protocol.md` §7).
+pub const MAX_PREBIND_CONNECTIONS: usize = 4;
+
+/// Maximum concurrent bound control connections (`04-protocol.md` §7).
+pub const MAX_BOUND_CONNECTIONS: usize = 12;
+
+/// Maximum concurrent control runtime registrations per epoch (`Contracts/0/runtime-budgets.md`).
+pub const MAX_CONTROL_REGISTRATIONS: usize = 64;
+
+/// Maximum concurrent control-dependent business dispatch attempts (`Contracts/0/runtime-budgets.md`).
+pub const MAX_CONTROL_DISPATCH_ATTEMPTS: usize = 16;
+
+/// Maximum concurrent external `GetKey` reads (`Contracts/0/runtime-budgets.md`).
+pub const MAX_EXTERNAL_GET_KEY_CONCURRENT: usize = 12;
+
+/// Bounded audit event pool size for external `GetKey` (`Contracts/0/runtime-budgets.md`).
+pub const MAX_KEY_READ_AUDIT_EVENTS: usize = 128;
+
+/// Maximum onboarding rows approved in one host review batch (`04-protocol.md` §7).
+pub const MAX_ONBOARDING_BATCH_ROWS: usize = 8;
+
+/// Maximum DER byte length of a pairing CA certificate (`Contracts/0/pairing.md`).
+pub const MAX_CA_DER_BYTES: usize = 4_096;
+
+/// Maximum byte length of canonical MAC input staging buffer (`Contracts/0/runtime-budgets.md`).
+pub const MAX_CANONICAL_MAC_INPUT_BYTES: usize = 8_192;
+
+/// Maximum byte length of a `keyfabric/0` control frame body (`04-protocol.md` §2).
+pub const MAX_FRAME_BODY_BYTES: usize = 16_384;

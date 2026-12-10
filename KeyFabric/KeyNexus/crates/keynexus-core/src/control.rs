@@ -1,0 +1,382 @@
+use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_GRANTS_PER_SLOT, MAX_RECEIPTS_PER_GRANT};
+use keynexus_types::{
+    AcquireMode, ApprovedGrantMaterial, CertFingerprint, ConfirmationTicketId, ControlRuntimeId,
+    GrantCapabilities, GrantId, LeaseId, NexusError, OfferId, OperationOutcome, ReadId,
+    SlotAccessPolicy,
+};
+
+use crate::clock::ClockSample;
+use crate::crypto::WriteMethodKind;
+use crate::pool::PoolLease;
+use crate::secret::{RevealBuffer, SecretBuffer};
+
+/// Metadata returned when a local pairing confirmation window is opened on a slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingConfirmationInfo {
+    pub ticket: ConfirmationTicketId,
+    pub observed_rev: u64,
+    pub deadline_ms: u64,
+}
+
+/// Active external lease held by one grant on a slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ActiveLease {
+    pub(crate) control_runtime: ControlRuntimeId,
+    pub(crate) grant_id: GrantId,
+    pub(crate) lease_id: LeaseId,
+    pub(crate) deadline_ms: u64,
+}
+
+/// Pending local pairing confirmation (at most one per slot, 60s window).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingSlotConfirmation {
+    pub(crate) ticket: ConfirmationTicketId,
+    pub(crate) control_runtime: ControlRuntimeId,
+    pub(crate) offer_id: OfferId,
+    pub(crate) client_leaf_sha256: CertFingerprint,
+    pub(crate) rev: u64,
+    pub(crate) deadline_ms: u64,
+    pub(crate) grant_ttl_ms: u64,
+    pub(crate) capabilities: GrantCapabilities,
+    pub(crate) binding_confirmed: bool,
+}
+
+/// Single retained operation receipt inside a writable grant's 8-slot pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OperationReceipt {
+    pub(crate) seq: u64,
+    pub(crate) method: WriteMethodKind,
+    pub(crate) mac: [u8; 32],
+    pub(crate) outcome: OperationOutcome,
+    pub(crate) expires_ms: u64,
+}
+
+/// Single-use external `GetKey` approval bound to `(target, peer, grant, policyRev, credentialRev)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingKeyReadApproval {
+    pub(crate) read_id: ReadId,
+    pub(crate) client_leaf_sha256: CertFingerprint,
+    pub(crate) policy_rev: u64,
+    pub(crate) credential_rev: u64,
+    pub(crate) deadline_ms: u64,
+}
+
+/// Lock-outside prepared resources for atomically approving a grant inside a slot lock.
+pub struct PreparedGrantApproval {
+    pub(crate) grant_id: GrantId,
+    pub(crate) material: Box<ApprovedGrantMaterial>,
+    pub(crate) receipts: Option<Box<[Option<OperationReceipt>; MAX_RECEIPTS_PER_GRANT]>>,
+    pub(crate) grant_pool_lease: PoolLease,
+}
+
+impl PreparedGrantApproval {
+    /// Prepares grant storage and retains the instance-wide grant pool reservation outside any lock.
+    #[must_use]
+    pub fn new(
+        grant_id: GrantId,
+        material: ApprovedGrantMaterial,
+        grant_pool_lease: PoolLease,
+    ) -> Self {
+        let receipts = if material.approval.capabilities.allows_write_operations() {
+            Some(Box::new([None; MAX_RECEIPTS_PER_GRANT]))
+        } else {
+            None
+        };
+        Self {
+            grant_id,
+            material: Box::new(material),
+            receipts,
+            grant_pool_lease,
+        }
+    }
+}
+
+/// One live authorization grant stored inline inside a slot's fixed-capacity table.
+pub(crate) struct SlotGrantRecord {
+    pub(crate) control_runtime: ControlRuntimeId,
+    pub(crate) grant_id: GrantId,
+    pub(crate) client_leaf_sha256: CertFingerprint,
+    pub(crate) capabilities: GrantCapabilities,
+    pub(crate) deadline_ms: u64,
+    pub(crate) high_water: u64,
+    pub(crate) receipts: Option<Box<[Option<OperationReceipt>; MAX_RECEIPTS_PER_GRANT]>>,
+    pub(crate) pending_key_read: Option<PendingKeyReadApproval>,
+    pub(crate) original_material: Box<ApprovedGrantMaterial>,
+    pub(crate) host_display_name: Option<String>,
+    pub(crate) _grant_pool_lease: PoolLease,
+}
+
+impl SlotGrantRecord {
+    pub(crate) fn prune_expired_receipts(&mut self, sample: ClockSample) {
+        if let Some(pool) = self.receipts.as_deref_mut() {
+            for slot in pool.iter_mut() {
+                if slot.is_some_and(|r| !sample.is_before(r.expires_ms)) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn find_receipt(&self, seq: u64) -> Option<OperationReceipt> {
+        let pool = self.receipts.as_deref()?;
+        pool.iter().flatten().find(|r| r.seq == seq).copied()
+    }
+
+    pub(crate) fn find_free_receipt_index(&self) -> Option<usize> {
+        let pool = self.receipts.as_deref()?;
+        pool.iter().position(Option::is_none)
+    }
+
+    pub(crate) fn store_receipt(&mut self, index: usize, receipt: OperationReceipt) {
+        if let Some(pool) = self.receipts.as_deref_mut() {
+            pool[index] = Some(receipt);
+        }
+    }
+}
+
+/// Fixed-capacity per-slot control state held inside `SlotInner`.
+pub(crate) struct SlotControlState {
+    pub(crate) active_lease: Option<ActiveLease>,
+    pub(crate) pending_confirmation: Option<PendingSlotConfirmation>,
+    pub(crate) grants: [Option<SlotGrantRecord>; MAX_GRANTS_PER_SLOT],
+}
+
+/// Fixed-size array of retired grants dropped outside the slot lock and commit permit.
+pub(crate) struct RetiredGrants {
+    items: [Option<SlotGrantRecord>; MAX_GRANTS_PER_SLOT],
+    len: usize,
+}
+
+impl RetiredGrants {
+    pub(crate) fn new() -> Self {
+        Self {
+            items: [const { None }; MAX_GRANTS_PER_SLOT],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, grant: SlotGrantRecord) {
+        debug_assert!(self.len < MAX_GRANTS_PER_SLOT);
+        if self.len < MAX_GRANTS_PER_SLOT {
+            self.items[self.len] = Some(grant);
+            self.len += 1;
+        }
+    }
+}
+
+impl SlotControlState {
+    pub(crate) fn new() -> Self {
+        Self {
+            active_lease: None,
+            pending_confirmation: None,
+            grants: [const { None }; MAX_GRANTS_PER_SLOT],
+        }
+    }
+
+    pub(crate) fn clear_all_pending_key_reads(&mut self) {
+        for grant in self.grants.iter_mut().flatten() {
+            grant.pending_key_read = None;
+        }
+    }
+
+    pub(crate) fn take_all_grants(&mut self) -> RetiredGrants {
+        let mut retired = RetiredGrants::new();
+        for slot in &mut self.grants {
+            if let Some(grant) = slot.take() {
+                retired.push(grant);
+            }
+        }
+        retired
+    }
+
+    pub(crate) fn find_grant_index(
+        &self,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+    ) -> Option<usize> {
+        self.grants.iter().position(|entry| {
+            entry.as_ref().is_some_and(|grant| {
+                grant.control_runtime == control_runtime && grant.grant_id == grant_id
+            })
+        })
+    }
+
+    pub(crate) fn find_free_grant_index(&self) -> Option<usize> {
+        self.grants.iter().position(Option::is_none)
+    }
+}
+
+/// Typed, lock-outside validated external credential write command.
+pub enum ExternalWriteCommand {
+    Acquire {
+        mode: AcquireMode,
+        ttl_ms: u32,
+        lease_id: LeaseId,
+        secret: SecretBuffer,
+    },
+    Rotate {
+        lease_id: LeaseId,
+        secret: SecretBuffer,
+    },
+    Renew {
+        lease_id: LeaseId,
+        ttl_ms: u32,
+    },
+    Release {
+        lease_id: LeaseId,
+    },
+}
+
+impl ExternalWriteCommand {
+    /// Returns the canonical method tag corresponding to this command.
+    #[must_use]
+    pub const fn method(&self) -> WriteMethodKind {
+        match self {
+            Self::Acquire { .. } => WriteMethodKind::Acquire,
+            Self::Rotate { .. } => WriteMethodKind::Rotate,
+            Self::Renew { .. } => WriteMethodKind::Renew,
+            Self::Release { .. } => WriteMethodKind::Release,
+        }
+    }
+
+    /// Explicitly zeroizes any secret buffer held by this command.
+    pub fn clear_secret(&mut self) {
+        match self {
+            Self::Acquire { secret, .. } | Self::Rotate { secret, .. } => secret.clear(),
+            Self::Renew { .. } | Self::Release { .. } => {}
+        }
+    }
+}
+
+/// Dedicated in-flight external `GetKey` response held between first commit and
+/// second pre-TLS send-admission fence (`Contracts/0/get-key.md`).
+///
+/// Automatically zeroizes its secret buffer on drop and releases its bounded read/audit leases.
+pub struct PreparedExternalKeyRead {
+    pub(crate) control_runtime: ControlRuntimeId,
+    pub(crate) grant_id: GrantId,
+    pub(crate) read_id: ReadId,
+    pub(crate) connection_id: u64,
+    pub(crate) client_leaf_sha256: CertFingerprint,
+    pub(crate) policy_rev: u64,
+    pub(crate) credential_rev: u64,
+    pub(crate) original_deadline_ms: u64,
+    pub(crate) buffer: RevealBuffer<MAX_API_KEY_LEN>,
+    pub(crate) available: bool,
+    pub(crate) _read_pool_lease: PoolLease,
+    pub(crate) _audit_pool_lease: PoolLease,
+}
+
+impl PreparedExternalKeyRead {
+    /// Returns the bound connection identifier for this in-flight `GetKey`.
+    #[must_use]
+    pub const fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
+    /// Returns the grant identifier for this in-flight `GetKey`.
+    #[must_use]
+    pub const fn grant_id(&self) -> GrantId {
+        self.grant_id
+    }
+
+    /// Returns the single-use `readId` consumed by this read.
+    #[must_use]
+    pub const fn read_id(&self) -> ReadId {
+        self.read_id
+    }
+
+    /// Returns the credential revision captured at commit time.
+    #[must_use]
+    pub const fn credential_rev(&self) -> u64 {
+        self.credential_rev
+    }
+
+    /// Returns true if this prepared read has not yet crossed the handoff fence.
+    #[must_use]
+    pub const fn is_available(&self) -> bool {
+        self.available
+    }
+
+    /// Explicitly zeroizes and invalidates this prepared read without handoff.
+    pub fn cancel_and_clear(&mut self) {
+        self.available = false;
+        self.buffer.clear();
+    }
+}
+
+impl Drop for PreparedExternalKeyRead {
+    fn drop(&mut self) {
+        self.available = false;
+        self.buffer.clear();
+    }
+}
+
+/// Checks whether the current slot policy and grant capabilities permit `method`
+/// (independent of temporary `external_writes_allowed` pause).
+pub(crate) const fn method_permitted_ignoring_pause(
+    policy: SlotAccessPolicy,
+    capabilities: GrantCapabilities,
+    method: WriteMethodKind,
+) -> bool {
+    let base_write =
+        policy.inspect && policy.write_credential && capabilities.inspect && capabilities.write;
+    match method {
+        WriteMethodKind::Acquire | WriteMethodKind::Rotate | WriteMethodKind::Release => base_write,
+        WriteMethodKind::Renew => base_write && capabilities.renew,
+    }
+}
+
+/// Checks whether the grant currently has any applicable write permission for `GetOperation`
+/// (`notSeen` / `outcomeExpired` checks, independent of temporary write pause).
+pub(crate) const fn has_any_current_write_permission(
+    policy: SlotAccessPolicy,
+    capabilities: GrantCapabilities,
+) -> bool {
+    let cred_write =
+        policy.inspect && policy.write_credential && capabilities.inspect && capabilities.write;
+    let setting_write = policy.inspect
+        && policy.preview_config
+        && policy.write_config
+        && capabilities.inspect
+        && capabilities.preview_config
+        && capabilities.edit_own_settings;
+    cred_write || setting_write
+}
+
+/// Exact confirmation match parameters supplied by the host pairing coordinator.
+#[derive(Clone, Copy, Debug)]
+pub struct ConfirmationMatch {
+    pub ticket: ConfirmationTicketId,
+    pub control_runtime: ControlRuntimeId,
+    pub offer_id: OfferId,
+    pub client_leaf_sha256: CertFingerprint,
+    pub expected_rev: u64,
+    pub grant_ttl_ms: u64,
+    pub capabilities: GrantCapabilities,
+    pub binding_confirmed: bool,
+}
+
+impl ConfirmationMatch {
+    pub(crate) fn matches(&self, pending: &PendingSlotConfirmation) -> bool {
+        self.ticket == pending.ticket
+            && self.control_runtime == pending.control_runtime
+            && self.offer_id == pending.offer_id
+            && self.client_leaf_sha256 == pending.client_leaf_sha256
+            && self.expected_rev == pending.rev
+            && self.grant_ttl_ms == pending.grant_ttl_ms
+            && self.capabilities == pending.capabilities
+            && self.binding_confirmed == pending.binding_confirmed
+    }
+}
+
+/// Validates a control lease TTL range (`1000..=900_000` ms).
+pub const fn validate_lease_ttl_ms(ttl_ms: u32) -> Result<(), NexusError> {
+    let value = ttl_ms as u64;
+    if value < keynexus_types::limits::MIN_LEASE_TTL_MS
+        || value > keynexus_types::limits::MAX_LEASE_TTL_MS
+    {
+        return Err(NexusError::InvalidArgument);
+    }
+    Ok(())
+}

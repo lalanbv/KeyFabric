@@ -5,12 +5,16 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use keynexus_core::{
-    AuthBuffer, BoundedPool, RuntimeGate, SecretInput, SlotCore, VerifiedDestinationRef,
+    AuthBuffer, BoundedPool, ConfirmationMatch, ControlAdmissionContext, ControlClockGuard,
+    ExternalWriteCommand, ManualClock, PreparedGrantApproval, RuntimeGate, SecretBuffer,
+    SecretInput, SlotCore, VerifiedDestinationRef,
 };
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_LOCAL_WRITE_PREPARATIONS};
 use keynexus_types::{
-    AuthMode, BindingId, EndpointId, HostRunId, NexusError, ProfileId, ProviderId,
-    SlotAccessPolicy, SlotId, SlotSpec,
+    AcquireMode, ApprovedGrantMaterial, AuthMode, BindingId, CertFingerprint, ConfirmationTicketId,
+    ControlRuntimeId, EndpointId, EpochId, GrantCapabilities, GrantId, HostRunId, InstanceId,
+    LeaseId, NexusError, OfferId, PairingApproval, ProfileId, ProviderId, SlotAccessPolicy, SlotId,
+    SlotSpec, SlotVisibility, VerifiedPeerIdentity,
 };
 
 struct CountingAlloc;
@@ -287,4 +291,198 @@ fn admit_auth_into_is_zero_allocation_under_8_thread_same_slot_contention() {
     for handle in handles {
         handle.join().unwrap();
     }
+}
+
+#[test]
+fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
+    let host_gate = RuntimeGate::new(16);
+    let control_gate = RuntimeGate::new(16);
+    let host_reg = host_gate.register().unwrap();
+    let control_reg = control_gate.register().unwrap();
+    let grant_pool = BoundedPool::new(128);
+    let clock = ManualClock::new(1_000);
+    let clock_guard = ControlClockGuard::verify_and_new(clock.clone()).unwrap();
+
+    let control_runtime = ControlRuntimeId {
+        instance_id: InstanceId::from_bytes([0x44; 16]),
+        epoch: EpochId::from_bytes([0x55; 16]),
+    };
+    let slot = make_slot(&host_gate);
+    let verified = VerifiedDestinationRef {
+        host_run_id: slot.host_run_id(),
+        slot_id: slot.slot_id(),
+        binding_id: slot.spec().binding_id,
+    };
+
+    let policy = SlotAccessPolicy {
+        visibility: SlotVisibility::Public,
+        discover: false,
+        pair: true,
+        inspect: true,
+        preview_config: false,
+        get_key: false,
+        write_credential: true,
+        write_config: false,
+    };
+    assert_eq!(slot.set_access_policy(&host_reg, 0, policy), Ok(1));
+    assert_eq!(slot.allow_external(&host_reg, 1, true), Ok(2));
+
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        ..GrantCapabilities::empty()
+    };
+    let offer_id = OfferId::from_bytes([0x66; 16]);
+    let client_leaf = CertFingerprint::from_bytes([0x77; 32]);
+    let ticket = ConfirmationTicketId::from_bytes([0x88; 16]);
+    let grant_id = GrantId::from_bytes([0x99; 16]);
+
+    let info = slot
+        .open_pairing_confirmation(
+            &host_reg,
+            &control_reg,
+            &clock_guard,
+            control_runtime,
+            ticket,
+            offer_id,
+            client_leaf,
+            caps,
+            60_000,
+            true,
+        )
+        .unwrap();
+    assert_eq!(info.observed_rev, 2);
+
+    let material = ApprovedGrantMaterial {
+        approval: PairingApproval {
+            offer_id,
+            instance_id: control_runtime.instance_id,
+            epoch: control_runtime.epoch,
+            profile_id: slot.spec().profile_id.clone(),
+            slot_id: slot.slot_id(),
+            grant_id,
+            capabilities: caps,
+            grant_ttl_ms: 60_000,
+            server_ca_der: vec![0x30, 0x82, 0x01, 0x0a],
+            server_leaf_sha256: CertFingerprint::from_bytes([0xaa; 32]),
+        },
+        binding_confirmation: None,
+    };
+    let prepared =
+        PreparedGrantApproval::new(grant_id, material, grant_pool.try_reserve().unwrap());
+    let expected = ConfirmationMatch {
+        ticket,
+        control_runtime,
+        offer_id,
+        client_leaf_sha256: client_leaf,
+        expected_rev: 2,
+        grant_ttl_ms: 60_000,
+        capabilities: caps,
+        binding_confirmed: true,
+    };
+    assert_eq!(
+        slot.commit_approved_grant(
+            &host_reg,
+            &control_reg,
+            &clock_guard,
+            expected,
+            true,
+            true,
+            prepared
+        ),
+        Ok(3)
+    );
+
+    let peer = VerifiedPeerIdentity {
+        instance_id: control_runtime.instance_id,
+        epoch: control_runtime.epoch,
+        client_leaf_sha256: client_leaf,
+    };
+    let lease_id = LeaseId::from_bytes([0xbb; 16]);
+    let key_4096 = synthetic_key(MAX_API_KEY_LEN);
+    let _ = slot
+        .external_credential_write(
+            &host_reg,
+            &control_reg,
+            &clock_guard,
+            peer,
+            grant_id,
+            1,
+            3,
+            [0x12; 32],
+            None,
+            ExternalWriteCommand::Acquire {
+                mode: AcquireMode::Unleased,
+                ttl_ms: 30_000,
+                lease_id,
+                secret: SecretBuffer::from_input(SecretInput::from_bytes(&key_4096).unwrap()),
+            },
+        )
+        .unwrap();
+
+    let ctx = ControlAdmissionContext {
+        control_registration: &control_reg,
+        control_runtime,
+        clock: &clock_guard,
+    };
+    let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    let mut short_auth = AuthBuffer::<32>::new();
+
+    // Warm up once before measuring.
+    let _ = slot
+        .admit_auth_into_with_control(&host_reg, Some(ctx), verified, Some(4), &mut auth)
+        .unwrap();
+    auth.clear();
+
+    // 4096-byte Leased admission success: strictly 0 allocations per call.
+    for _ in 0..1_000 {
+        let (res, counts) = count_window(|| {
+            let rec = slot.admit_auth_into_with_control(
+                &host_reg,
+                Some(ctx),
+                verified,
+                Some(4),
+                &mut auth,
+            );
+            black_box(auth.as_bytes());
+            auth.clear();
+            rec
+        });
+        assert_eq!(res.unwrap().len, MAX_API_KEY_LEN);
+        assert_eq!(counts.total(), 0);
+    }
+
+    // Rejection paths (missing control ctx, wrong control runtime, short buffer, expired lease, clock fault): 0 allocations.
+    let (res, counts) = count_window(|| {
+        slot.admit_auth_into_with_control(&host_reg, None, verified, None, &mut auth)
+    });
+    assert_eq!(res, Err(NexusError::Unavailable));
+    assert_eq!(counts.total(), 0);
+
+    let wrong_ctx = ControlAdmissionContext {
+        control_runtime: ControlRuntimeId {
+            epoch: EpochId::from_bytes([0xee; 16]),
+            ..control_runtime
+        },
+        ..ctx
+    };
+    let (res, counts) = count_window(|| {
+        slot.admit_auth_into_with_control(&host_reg, Some(wrong_ctx), verified, None, &mut auth)
+    });
+    assert_eq!(res, Err(NexusError::WrongTarget));
+    assert_eq!(counts.total(), 0);
+
+    let (res, counts) = count_window(|| {
+        slot.admit_auth_into_with_control(&host_reg, Some(ctx), verified, None, &mut short_auth)
+    });
+    assert_eq!(res, Err(NexusError::BufferTooSmall));
+    assert_eq!(counts.total(), 0);
+
+    // Expiry settlement on admission path: 0 allocations.
+    clock.set_exact(31_000);
+    let (res, counts) = count_window(|| {
+        slot.admit_auth_into_with_control(&host_reg, Some(ctx), verified, None, &mut auth)
+    });
+    assert_eq!(res, Err(NexusError::NoCurrentValue));
+    assert_eq!(counts.total(), 0);
 }
