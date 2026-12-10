@@ -24,6 +24,7 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_NOLOGO: '1'
   CONTRACT: KeyFabric/Tests/contract/Cargo.toml
+  NEXUS_SDK: KeyFabric/KeyNexus/Cargo.toml
   RUNTIME: KeyFabric/KeyNexus/Tests/runtime/Cargo.toml
   PLATFORM: KeyFabric/Tests/platform/Cargo.toml
   LOCAL_MODEL: KeyFabric/Tests/model/local-slot/Cargo.toml
@@ -85,7 +86,7 @@ jobs:
 
       - name: Rust format and Clippy
         run: |
-          for m in "$CONTRACT" "$RUNTIME" "$PLATFORM" "$LOCAL_MODEL" "$LOOM_MODEL"; do
+          for m in "$CONTRACT" "$NEXUS_SDK" "$RUNTIME" "$PLATFORM" "$LOCAL_MODEL" "$LOOM_MODEL"; do
             [ -f "$m" ] || continue
             echo "::group::$m"
             cargo fmt --manifest-path "$m" --check
@@ -109,6 +110,12 @@ jobs:
 
       - name: Contract tests
         run: cargo test --manifest-path "$CONTRACT" --locked
+
+      - name: KeyNexus local SDK (KF-08/KF-09)
+        working-directory: KeyFabric/KeyNexus
+        run: |
+          cargo test --locked
+          cargo test --locked --release --test zero_alloc_admission
 
       - name: Host runtime fixtures
         working-directory: KeyFabric/KeyNexus
@@ -168,6 +175,7 @@ jobs:
       - name: Build and test with Rust 1.85
         run: |
           cargo +1.85.0 test --manifest-path "$CONTRACT" --locked
+          cargo +1.85.0 test --manifest-path "$NEXUS_SDK" --locked
           cargo +1.85.0 test --manifest-path "$RUNTIME" --locked
           cargo +1.85.0 test --manifest-path "$PLATFORM" --locked
           cargo +1.85.0 test --manifest-path "$LOCAL_MODEL" --locked
