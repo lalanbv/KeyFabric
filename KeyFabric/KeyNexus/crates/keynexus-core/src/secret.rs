@@ -21,6 +21,12 @@ impl<'a> SecretInput<'a> {
         Ok(Self { bytes })
     }
 
+    /// Re-borrows this validated secret view without copying or exposing raw bytes.
+    #[must_use]
+    pub const fn reborrow(&self) -> SecretInput<'_> {
+        SecretInput { bytes: self.bytes }
+    }
+
     pub(crate) const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
     }
@@ -84,6 +90,15 @@ impl SecretBuffer {
         let target = dst.get_mut(..self.len).ok_or(NexusError::BufferTooSmall)?;
         target.copy_from_slice(&self.bytes[..self.len]);
         Ok(self.len)
+    }
+
+    /// Borrows the active validated bytes as a [`SecretInput`] for trusted local application
+    /// without exposing raw slices (`G13` local persistence apply/recovery).
+    pub fn as_secret_input(&self) -> Result<SecretInput<'_>, NexusError> {
+        if self.len == 0 {
+            return Err(NexusError::NoCurrentValue);
+        }
+        SecretInput::from_bytes(&self.bytes[..self.len])
     }
 
     /// Zeroizes all bytes and resets active length to zero.

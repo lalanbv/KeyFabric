@@ -168,6 +168,24 @@ impl NexusBuilder {
         profile_id: &ProfileId,
         spec: LocalSettingSpec,
     ) -> Result<RegisteredLocalSetting, NexusError> {
+        let setting_id = SettingId::from_bytes(next_unique_bytes());
+        let slot_id = SlotId::from_bytes(next_unique_bytes());
+        self.register_restored_local_setting(profile_id, setting_id, slot_id, spec)
+    }
+
+    /// Registers a local setting restoring a previously persisted non-secret `(settingId, slotId)`
+    /// pair across a host restart (`17-multi-config-catalog.md` §5, `G13`).
+    ///
+    /// The slot still starts in `Blocked` state at `rev = 0` with no active key; any saved
+    /// credential must be explicitly applied or conditionally recovered via
+    /// [`crate::LocalPersistenceManager`].
+    pub fn register_restored_local_setting(
+        &mut self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+        slot_id: SlotId,
+        spec: LocalSettingSpec,
+    ) -> Result<RegisteredLocalSetting, NexusError> {
         if self.total_slots >= MAX_SLOTS_PER_HOST {
             return Err(NexusError::CapacityExhausted);
         }
@@ -181,8 +199,6 @@ impl NexusBuilder {
             .get_mut(profile_id)
             .ok_or(NexusError::NotFound)?;
 
-        let setting_id = SettingId::from_bytes(next_unique_bytes());
-        let slot_id = SlotId::from_bytes(next_unique_bytes());
         let mut models = Vec::with_capacity(spec.initial_models.len());
         let mut model_entry_ids = Vec::with_capacity(spec.initial_models.len());
         for model_spec in &spec.initial_models {

@@ -240,6 +240,21 @@ define_opaque_id!(
     MigrationProposalId
 );
 
+define_opaque_id!(
+    /// Immutable opaque pointer to one saved secret version in the host's local secure vault (`18` §持久化与恢复).
+    SecretRefId
+);
+
+define_opaque_id!(
+    /// Identifier for one serialized per-setting local storage task.
+    StorageTaskId
+);
+
+define_opaque_id!(
+    /// Identifier for one explicit opt-in local auto-recovery approval (`18` §可选的本地自动恢复).
+    AutoRecoveryApprovalId
+);
+
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

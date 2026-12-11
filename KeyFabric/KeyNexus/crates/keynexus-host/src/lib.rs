@@ -14,6 +14,7 @@ pub mod conversation;
 pub mod directory;
 pub mod dispatch;
 pub mod id_gen;
+pub mod persistence;
 pub mod runtime;
 pub mod subscription;
 
@@ -29,6 +30,10 @@ pub use directory::{
 pub use dispatch::{
     AdmittedDispatch, DispatchedRoute, ExistingDispatchHandle, NoAuthDispatchHandle,
     PreparedAttempt, SourceSwitchHandle, VerifiedConnection,
+};
+pub use persistence::{
+    FaultInjectionConfig, InMemoryPersistenceBackend, LocalPersistenceManager,
+    MetadataStoreBackend, SecretVaultBackend,
 };
 pub use runtime::{LocalNexusRuntime, LocalSlotAdmin};
 pub use subscription::Subscription;
