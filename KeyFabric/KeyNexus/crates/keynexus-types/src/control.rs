@@ -1,9 +1,9 @@
 use crate::limits::{MAX_CA_DER_BYTES, MAX_GRANT_TTL_MS, MIN_GRANT_TTL_MS};
 use crate::{
     ApplicationId, AuthMode, BindingId, CanonicalDestination, CertFingerprint, DisplayLabel,
-    EndpointId, EpochId, GrantId, InstanceId, LeaseId, NexusError, OfferId, ProfileId, ProviderId,
-    ReadId, SettingId, SlotAccessPolicy, SlotId, SlotLabel, SlotStateKind, SlotVisibility,
-    VersionLabel,
+    EndpointId, EpochId, GrantId, InstanceId, LeaseId, ModelEntryId, NexusError, OfferId,
+    ProfileId, ProviderId, ReadId, SettingId, SlotAccessPolicy, SlotId, SlotLabel, SlotStateKind,
+    SlotVisibility, VersionLabel,
 };
 
 /// Pair `(instanceId, epoch)` uniquely identifying one control runtime generation.
@@ -413,7 +413,23 @@ pub enum OperationOutcome {
     Release {
         rev: u64,
     },
-    /// Accepted write whose CAS (`ifRev`) or lease/state precondition failed (consumes `seq`).
+    /// Accepted `CreateSetting` draft creation (`setting_rev == 0`).
+    CreateSetting {
+        setting_id: SettingId,
+        setting_rev: u64,
+    },
+    /// Accepted `CopySetting` independent draft creation (`setting_rev == 0`).
+    CopySetting {
+        setting_id: SettingId,
+        setting_rev: u64,
+    },
+    /// Accepted `UpdateOwnSetting` edit (`setting_rev >= 1`; `added_model_entry_id` set iff `addModel`).
+    UpdateOwnSetting {
+        setting_id: SettingId,
+        setting_rev: u64,
+        added_model_entry_id: Option<ModelEntryId>,
+    },
+    /// Accepted write whose CAS (`ifRev`/`ifSettingRev`) or lease/state precondition failed (consumes `seq`).
     Conflict,
 }
 

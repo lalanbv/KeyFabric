@@ -4,7 +4,7 @@ use keynexus_core::{ControlAdmissionContext, PoolLease, Registration};
 use keynexus_types::{
     AdmissionRecord, AttemptId, BindingId, CanonicalDestination, ExistingTarget, HostRunId,
     ModelEntryId, NexusError, NoAuthTarget, OperationKind, ProfileId, ProviderModelId, SettingId,
-    SlotId, SwitchId,
+    SlotId, SwitchId, UseAuthId,
 };
 
 use crate::control::PreparedControlAttempt;
@@ -28,6 +28,7 @@ pub struct PreparedAttempt {
     pub(crate) operation: OperationKind,
     pub(crate) selection_rev: u64,
     pub(crate) dispatch_rev: u64,
+    pub(crate) use_auth_id: UseAuthId,
     pub(crate) registration: Registration,
     pub(crate) _attempt_lease: PoolLease,
     pub(crate) _profile_dispatch: ProfileDispatchToken,
@@ -106,6 +107,12 @@ impl PreparedAttempt {
     #[must_use]
     pub const fn dispatch_rev(&self) -> u64 {
         self.dispatch_rev
+    }
+
+    /// Returns the host-approved `use` authorization identity captured at preparation time.
+    #[must_use]
+    pub const fn use_auth_id(&self) -> UseAuthId {
+        self.use_auth_id
     }
 
     /// Marks this attempt as cancelled so any subsequent admission or handoff is blocked.
@@ -272,6 +279,7 @@ impl NoAuthDispatchHandle {
 
 /// Unified dispatch branch returned by [`crate::LocalNexusRuntime::begin_dispatch`]
 /// (`14-existing-app-integration.md` §3).
+#[allow(clippy::large_enum_variant)]
 pub enum DispatchedRoute {
     /// Route through the host application's native legacy client (`Existing`).
     Existing(ExistingDispatchHandle),

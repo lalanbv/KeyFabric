@@ -3,14 +3,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use keynexus_core::Registration;
+use keynexus_types::limits::{
+    MAX_COPY_MODELS, MAX_COPY_TYPED_BYTES, MAX_DRAFTS_PER_GRANT, MAX_ISSUED_SLOT_IDS_PER_HOST,
+};
 use keynexus_types::{
-    AllowedOperations, BindingId, BlockedConfirmationReason, CanonicalDestination, DisplayLabel,
-    HostRunId, ModelEntryId, NexusError, OperationKind, ProfileId, ProviderBinding,
-    ProviderModelId, SelectedSource, SettingId, ShutdownDeadline, SlotId, SourceIntentRecord,
-    SourceIntentState, SwitchId,
+    AllowedOperations, BindingId, BlockedConfirmationReason, CanonicalDestination, CatalogEvidence,
+    ControlRuntimeId, CredentialRelation, DisplayLabel, ExternalModelProjection,
+    ExternalSettingProjection, GrantId, HostRunId, ModelEntryId, NexusError, OperationKind,
+    OwnerId, OwnerRelation, ProfileId, ProviderBinding, ProviderModelId, SelectedSource,
+    SettingChange, SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority,
+    ShutdownDeadline, SlotId, SourceIntentRecord, SourceIntentState, SwitchId, UseAuthId,
 };
 
-use crate::id_gen::IssuedIdRegistry;
+use crate::id_gen::{IssuedIdRegistry, next_unique_bytes};
 
 /// Specification for registering or adding a model entry on a setting.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,17 +47,24 @@ pub struct ModelEntrySnapshot {
     pub label: DisplayLabel,
     pub operations: AllowedOperations,
     pub enabled: bool,
+    pub catalog_evidence: CatalogEvidence,
     pub host_blocked_for_any_op: bool,
 }
 
-/// Non-secret snapshot of one local setting object.
+/// Non-secret snapshot of one local or external setting object.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SettingSnapshot {
     pub host_run_id: HostRunId,
     pub profile_id: ProfileId,
     pub setting_id: SettingId,
-    pub slot_id: SlotId,
-    pub binding: ProviderBinding,
+    /// Target slot defining the management scope for this setting.
+    pub managed_scope_slot_id: SlotId,
+    /// Canonical credential slot referenced for dispatch (`None` for unbound drafts).
+    pub slot_id: Option<SlotId>,
+    /// Approved provider binding (`None` for unbound drafts).
+    pub binding: Option<ProviderBinding>,
+    pub owner: SettingOwner,
+    pub use_authority: Option<SettingUseAuthority>,
     pub label: DisplayLabel,
     pub setting_rev: u64,
     pub dispatch_rev: u64,
@@ -93,18 +105,95 @@ pub(crate) struct ModelEntry {
     pub(crate) label: DisplayLabel,
     pub(crate) operations: AllowedOperations,
     pub(crate) enabled: bool,
+    pub(crate) catalog_evidence: CatalogEvidence,
 }
 
 pub(crate) struct SettingEntry {
     pub(crate) setting_id: SettingId,
-    pub(crate) slot_id: SlotId,
-    pub(crate) binding: ProviderBinding,
+    pub(crate) managed_scope_slot_id: SlotId,
+    pub(crate) source_slot_id: Option<SlotId>,
+    pub(crate) binding: Option<ProviderBinding>,
+    pub(crate) owner: SettingOwner,
+    pub(crate) use_authority: Option<SettingUseAuthority>,
+    pub(crate) created_by_grant: Option<(ControlRuntimeId, GrantId)>,
     pub(crate) label: DisplayLabel,
     pub(crate) setting_rev: u64,
     pub(crate) dispatch_rev: u64,
+    pub(crate) models_visible_rev: u64,
     pub(crate) local_disabled: bool,
     pub(crate) models: BTreeMap<ModelEntryId, ModelEntry>,
     pub(crate) issued_models: IssuedIdRegistry,
+}
+
+impl SettingEntry {
+    /// Constructs a normal bound setting with independent local `use` authority.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_bound(
+        setting_id: SettingId,
+        slot_id: SlotId,
+        binding: ProviderBinding,
+        owner: SettingOwner,
+        label: DisplayLabel,
+        models: BTreeMap<ModelEntryId, ModelEntry>,
+        issued_models: IssuedIdRegistry,
+    ) -> Self {
+        Self {
+            setting_id,
+            managed_scope_slot_id: slot_id,
+            source_slot_id: Some(slot_id),
+            binding: Some(binding),
+            owner,
+            use_authority: Some(SettingUseAuthority::IndependentLocal {
+                use_auth_id: UseAuthId::from_bytes(next_unique_bytes()),
+            }),
+            created_by_grant: None,
+            label,
+            setting_rev: 0,
+            dispatch_rev: 0,
+            models_visible_rev: 0,
+            local_disabled: false,
+            models,
+            issued_models,
+        }
+    }
+
+    /// Constructs a non-secret wire projection for `ListSettings` / `PreviewConfig`
+    /// (`Contracts/0/settings.md`).
+    pub(crate) fn external_projection(
+        &self,
+        target_slot_id: SlotId,
+        owner_relation: OwnerRelation,
+    ) -> ExternalSettingProjection {
+        match &self.binding {
+            Some(binding) => {
+                let credential_relation = if self.source_slot_id == Some(target_slot_id) {
+                    CredentialRelation::Target
+                } else {
+                    CredentialRelation::None
+                };
+                ExternalSettingProjection {
+                    setting_id: self.setting_id,
+                    setting_rev: self.setting_rev,
+                    owner_relation,
+                    binding_id: Some(binding.binding_id),
+                    credential_relation,
+                    label: self.label.clone(),
+                    provider_id: Some(binding.provider_id.clone()),
+                    endpoint_id: Some(binding.endpoint_id.clone()),
+                }
+            }
+            None => ExternalSettingProjection {
+                setting_id: self.setting_id,
+                setting_rev: self.setting_rev,
+                owner_relation,
+                binding_id: None,
+                credential_relation: CredentialRelation::None,
+                label: self.label.clone(),
+                provider_id: None,
+                endpoint_id: None,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -126,6 +215,7 @@ pub(crate) struct ResolvedDispatch {
     pub(crate) operation: OperationKind,
     pub(crate) selection_rev: u64,
     pub(crate) dispatch_rev: u64,
+    pub(crate) use_authority: SettingUseAuthority,
 }
 
 /// RAII token tracking one active dispatch inside a single profile so scoped source switching
@@ -156,6 +246,14 @@ pub(crate) struct ProfileInner {
     /// Independent host-level dispatch blocks keyed by `(bindingId, providerModelId, operation)`.
     /// Cannot be bypassed by toggling `enabled` or deleting/re-adding the same model (`15` & G17).
     pub(crate) host_model_blocks: HashSet<HostModelBlockKey>,
+    /// Per-grant, per-object non-owner ACLs scoped strictly to one control epoch.
+    pub(crate) object_acls: BTreeMap<(ControlRuntimeId, GrantId, SettingId), SettingObjectAcl>,
+    /// Visible-catalog generation per `(managed_scope_slot_id, OwnerId)` for owner-visible edits.
+    pub(crate) owner_visible_revs: BTreeMap<(SlotId, OwnerId), u64>,
+    /// Visible-catalog generation per `(control_runtime, grant_id, managed_scope_slot_id)` for
+    /// shared-object visibility and ACL changes. Combined with `owner_visible_revs` so invisible
+    /// objects never advance a caller's visible projection generation (`Contracts/0/settings.md`).
+    pub(crate) shared_grant_visible_revs: BTreeMap<(ControlRuntimeId, GrantId, SlotId), u64>,
 }
 
 impl ProfileInner {
@@ -183,7 +281,11 @@ impl ProfileInner {
                 operation,
             } => {
                 let entry = self.settings.get(setting_id).ok_or(NexusError::NotFound)?;
-                if !entry.binding.allowed_operations.contains(*operation) {
+                let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+                if entry.source_slot_id.is_none() || entry.use_authority.is_none() {
+                    return Err(NexusError::Forbidden);
+                }
+                if !binding.allowed_operations.contains(*operation) {
                     return Err(NexusError::OperationNotAllowed);
                 }
                 let model = entry
@@ -196,6 +298,394 @@ impl ProfileInner {
                 Ok(())
             }
         }
+    }
+
+    /// Returns the `OwnerRelation` if `setting` is in `scope_slot_id` and visible to the caller.
+    pub(crate) fn setting_visibility_for(
+        &self,
+        scope_slot_id: SlotId,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        grant_owner_id: Option<OwnerId>,
+        setting: &SettingEntry,
+    ) -> Option<OwnerRelation> {
+        if setting.managed_scope_slot_id != scope_slot_id {
+            return None;
+        }
+        if let Some(oid) = grant_owner_id {
+            if setting.owner == SettingOwner::Controller(oid) {
+                return Some(OwnerRelation::SelfOwned);
+            }
+        }
+        if self
+            .object_acls
+            .get(&(control_runtime, grant_id, setting.setting_id))
+            .is_some_and(|acl| acl.can_view)
+        {
+            return Some(OwnerRelation::Shared);
+        }
+        None
+    }
+
+    /// Returns true if the caller may copy `setting` inside `scope_slot_id` (`view` + `copy`).
+    pub(crate) fn can_copy_setting(
+        &self,
+        scope_slot_id: SlotId,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        grant_owner_id: Option<OwnerId>,
+        setting: &SettingEntry,
+    ) -> bool {
+        if setting.managed_scope_slot_id != scope_slot_id {
+            return false;
+        }
+        if let Some(oid) = grant_owner_id {
+            if setting.owner == SettingOwner::Controller(oid) {
+                return true;
+            }
+        }
+        self.object_acls
+            .get(&(control_runtime, grant_id, setting.setting_id))
+            .is_some_and(|acl| acl.can_view && acl.can_copy)
+    }
+
+    /// Returns true if the caller owns `setting` inside `scope_slot_id` (required for `UpdateOwnSetting`).
+    pub(crate) fn can_edit_setting(
+        &self,
+        scope_slot_id: SlotId,
+        grant_owner_id: Option<OwnerId>,
+        setting: &SettingEntry,
+    ) -> bool {
+        setting.managed_scope_slot_id == scope_slot_id
+            && grant_owner_id.is_some_and(|oid| setting.owner == SettingOwner::Controller(oid))
+    }
+
+    /// Returns the combined visible-list generation for `ListSettings` on `(control_runtime, grant_id, scope_slot_id)`.
+    pub(crate) fn list_visible_rev(
+        &self,
+        scope_slot_id: SlotId,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        grant_owner_id: Option<OwnerId>,
+    ) -> u64 {
+        let owner_part = grant_owner_id
+            .and_then(|oid| self.owner_visible_revs.get(&(scope_slot_id, oid)).copied())
+            .unwrap_or(0);
+        let shared_part = self
+            .shared_grant_visible_revs
+            .get(&(control_runtime, grant_id, scope_slot_id))
+            .copied()
+            .unwrap_or(0);
+        owner_part.wrapping_add(shared_part)
+    }
+
+    /// Advances visible-list generations ONLY for grants that can currently see `setting_id`.
+    pub(crate) fn bump_visible_rev_for_setting(
+        &mut self,
+        setting_id: SettingId,
+        scope_slot_id: SlotId,
+        owner: SettingOwner,
+    ) {
+        if let SettingOwner::Controller(oid) = owner {
+            let entry = self
+                .owner_visible_revs
+                .entry((scope_slot_id, oid))
+                .or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+        let shared_grants: Vec<(ControlRuntimeId, GrantId)> = self
+            .object_acls
+            .iter()
+            .filter_map(|(&(ctrl, gid, sid), acl)| {
+                (sid == setting_id && acl.can_view).then_some((ctrl, gid))
+            })
+            .collect();
+        for (ctrl, gid) in shared_grants {
+            let entry = self
+                .shared_grant_visible_revs
+                .entry((ctrl, gid, scope_slot_id))
+                .or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+    }
+
+    /// Counts currently active unbound drafts created by `(control_runtime, grant_id)`.
+    pub(crate) fn draft_count_for_grant(
+        &self,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+    ) -> usize {
+        self.settings
+            .values()
+            .filter(|s| {
+                s.binding.is_none() && s.created_by_grant == Some((control_runtime, grant_id))
+            })
+            .count()
+    }
+
+    /// Estimates the typed byte size of copying `source` with `new_label` for `CopySetting`
+    /// (`17-multi-config-catalog.md` §5: max 128 models & 64 KiB typed input).
+    pub(crate) fn check_copy_budget(
+        source: &SettingEntry,
+        new_label: &DisplayLabel,
+    ) -> Result<(), NexusError> {
+        if source.models.len() > MAX_COPY_MODELS {
+            return Err(NexusError::LimitExceeded);
+        }
+        let mut typed_bytes: usize = 64 + new_label.as_str().len();
+        for model in source.models.values() {
+            typed_bytes = typed_bytes
+                .saturating_add(48)
+                .saturating_add(model.provider_model_id.as_str().len())
+                .saturating_add(model.label.as_str().len())
+                .saturating_add(model.operations.len() * 24);
+            if typed_bytes > MAX_COPY_TYPED_BYTES {
+                return Err(NexusError::LimitExceeded);
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a new independent draft setting owned by `owner_id` inside `scope_slot_id`
+    /// (`CreateSetting`). Enforces `MAX_DRAFTS_PER_GRANT`.
+    pub(crate) fn create_external_draft(
+        &mut self,
+        scope_slot_id: SlotId,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        owner_id: OwnerId,
+        label: DisplayLabel,
+    ) -> Result<(SettingId, u64), NexusError> {
+        if self.draft_count_for_grant(control_runtime, grant_id) >= MAX_DRAFTS_PER_GRANT {
+            return Err(NexusError::LimitExceeded);
+        }
+        let setting_id = SettingId::from_bytes(next_unique_bytes());
+        let entry = SettingEntry {
+            setting_id,
+            managed_scope_slot_id: scope_slot_id,
+            source_slot_id: None,
+            binding: None,
+            owner: SettingOwner::Controller(owner_id),
+            use_authority: None,
+            created_by_grant: Some((control_runtime, grant_id)),
+            label,
+            setting_rev: 0,
+            dispatch_rev: 0,
+            models_visible_rev: 0,
+            local_disabled: false,
+            models: BTreeMap::new(),
+            issued_models: IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST),
+        };
+        self.settings.insert(setting_id, entry);
+        self.bump_visible_rev_for_setting(
+            setting_id,
+            scope_slot_id,
+            SettingOwner::Controller(owner_id),
+        );
+        Ok((setting_id, 0))
+    }
+
+    /// Copies safe non-secret fields and model definitions from `source_setting_id` into an
+    /// independent draft owned by `owner_id` (`CopySetting`).
+    ///
+    /// Copies ZERO keys, ZERO slot/binding references, ZERO ACLs, ZERO `use` authority, and resets
+    /// all copied models' `catalog_evidence` to [`CatalogEvidence::Unverified`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_external_setting(
+        &mut self,
+        scope_slot_id: SlotId,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        owner_id: OwnerId,
+        source_setting_id: SettingId,
+        if_setting_rev: u64,
+        label: DisplayLabel,
+    ) -> Result<Option<(SettingId, u64)>, NexusError> {
+        if self.draft_count_for_grant(control_runtime, grant_id) >= MAX_DRAFTS_PER_GRANT {
+            return Err(NexusError::LimitExceeded);
+        }
+        let source = self
+            .settings
+            .get(&source_setting_id)
+            .ok_or(NexusError::Forbidden)?;
+        if !self.can_copy_setting(
+            scope_slot_id,
+            control_runtime,
+            grant_id,
+            Some(owner_id),
+            source,
+        ) {
+            return Err(NexusError::Forbidden);
+        }
+        Self::check_copy_budget(source, &label)?;
+        if source.setting_rev != if_setting_rev {
+            // Accepted write whose `ifSettingRev` CAS failed -> Conflict (consumes seq).
+            return Ok(None);
+        }
+
+        // Snapshot safe model definitions with fresh modelEntryIds and Unverified evidence.
+        let issued_models = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
+        let mut copied_models = BTreeMap::new();
+        for model in source.models.values() {
+            let new_model_id = ModelEntryId::from_bytes(
+                issued_models
+                    .issue()
+                    .map_err(|_| NexusError::LimitExceeded)?,
+            );
+            copied_models.insert(
+                new_model_id,
+                ModelEntry {
+                    model_entry_id: new_model_id,
+                    provider_model_id: model.provider_model_id.clone(),
+                    label: model.label.clone(),
+                    operations: model.operations,
+                    enabled: model.enabled,
+                    catalog_evidence: CatalogEvidence::Unverified,
+                },
+            );
+        }
+
+        let new_setting_id = SettingId::from_bytes(next_unique_bytes());
+        let entry = SettingEntry {
+            setting_id: new_setting_id,
+            managed_scope_slot_id: scope_slot_id,
+            source_slot_id: None,
+            binding: None,
+            owner: SettingOwner::Controller(owner_id),
+            use_authority: None,
+            created_by_grant: Some((control_runtime, grant_id)),
+            label,
+            setting_rev: 0,
+            dispatch_rev: 0,
+            models_visible_rev: 0,
+            local_disabled: false,
+            models: copied_models,
+            issued_models,
+        };
+        self.settings.insert(new_setting_id, entry);
+        self.bump_visible_rev_for_setting(
+            new_setting_id,
+            scope_slot_id,
+            SettingOwner::Controller(owner_id),
+        );
+        Ok(Some((new_setting_id, 0)))
+    }
+
+    /// Applies an owner-authorized `UpdateOwnSetting` change with `settingRev` CAS.
+    ///
+    /// Returns `Ok(None)` when `ifSettingRev` conflicts (consumes `seq`).
+    /// Never mutates slot `rev`, `credentialRev`, binding, or user selection.
+    pub(crate) fn update_external_own_setting(
+        &mut self,
+        scope_slot_id: SlotId,
+        owner_id: OwnerId,
+        setting_id: SettingId,
+        if_setting_rev: u64,
+        change: &SettingChange,
+    ) -> Result<Option<(u64, Option<ModelEntryId>)>, NexusError> {
+        change.validate()?;
+        let Some(entry) = self.settings.get(&setting_id) else {
+            return Err(NexusError::Forbidden);
+        };
+        if !self.can_edit_setting(scope_slot_id, Some(owner_id), entry) {
+            return Err(NexusError::Forbidden);
+        }
+        // Check model ownership / binding capability before accepting conflict or mutation.
+        match change {
+            SettingChange::AddModel { operations, .. } => {
+                if let Some(binding) = &entry.binding {
+                    if !binding.allowed_operations.contains_all(*operations) {
+                        return Err(NexusError::OperationNotAllowed);
+                    }
+                }
+            }
+            SettingChange::RenameModel { model_entry_id, .. }
+            | SettingChange::SetModelEnabled { model_entry_id, .. }
+            | SettingChange::RemoveModel { model_entry_id } => {
+                if !entry.models.contains_key(model_entry_id) {
+                    return Err(NexusError::Forbidden);
+                }
+            }
+            SettingChange::Rename { .. } => {}
+        }
+
+        if entry.setting_rev != if_setting_rev {
+            return Ok(None);
+        }
+
+        let entry = self.settings.get_mut(&setting_id).unwrap();
+        let next_rev = bump_rev(entry.setting_rev)?;
+        let owner = entry.owner;
+        let mut added_model_id = None;
+
+        match change {
+            SettingChange::Rename { label } => {
+                entry.label = label.clone();
+                entry.setting_rev = next_rev;
+            }
+            SettingChange::AddModel {
+                provider_model_id,
+                label,
+                operations,
+            } => {
+                let model_id = ModelEntryId::from_bytes(
+                    entry
+                        .issued_models
+                        .issue()
+                        .map_err(|_| NexusError::LimitExceeded)?,
+                );
+                entry.models.insert(
+                    model_id,
+                    ModelEntry {
+                        model_entry_id: model_id,
+                        provider_model_id: provider_model_id.clone(),
+                        label: label.clone(),
+                        operations: *operations,
+                        enabled: true,
+                        catalog_evidence: CatalogEvidence::Unverified,
+                    },
+                );
+                entry.setting_rev = next_rev;
+                entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+                added_model_id = Some(model_id);
+            }
+            SettingChange::RenameModel {
+                model_entry_id,
+                label,
+            } => {
+                let model = entry
+                    .models
+                    .get_mut(model_entry_id)
+                    .ok_or(NexusError::Forbidden)?;
+                model.label = label.clone();
+                entry.setting_rev = next_rev;
+                entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+            }
+            SettingChange::SetModelEnabled {
+                model_entry_id,
+                enabled,
+            } => {
+                let next_dispatch = bump_rev(entry.dispatch_rev)?;
+                let model = entry
+                    .models
+                    .get_mut(model_entry_id)
+                    .ok_or(NexusError::Forbidden)?;
+                model.enabled = *enabled;
+                entry.setting_rev = next_rev;
+                entry.dispatch_rev = next_dispatch;
+                entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+            }
+            SettingChange::RemoveModel { model_entry_id } => {
+                let next_dispatch = bump_rev(entry.dispatch_rev)?;
+                entry.models.remove(model_entry_id);
+                entry.setting_rev = next_rev;
+                entry.dispatch_rev = next_dispatch;
+                entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+            }
+        }
+
+        self.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
+        Ok(Some((next_rev, added_model_id)))
     }
 }
 
@@ -223,6 +713,9 @@ impl ProfileDirectory {
             in_flight_dispatches: 0,
             settings,
             host_model_blocks: HashSet::new(),
+            object_acls: BTreeMap::new(),
+            owner_visible_revs: BTreeMap::new(),
+            shared_grant_visible_revs: BTreeMap::new(),
         });
         drop(inner.lock());
         Self {
@@ -314,8 +807,11 @@ impl ProfileDirectory {
             return Err(NexusError::Conflict);
         }
         let next_rev = bump_rev(entry.setting_rev)?;
+        let scope_slot_id = entry.managed_scope_slot_id;
+        let owner = entry.owner;
         entry.label = new_label;
         entry.setting_rev = next_rev;
+        inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         // Renaming a setting intentionally does NOT advance `dispatch_rev` (`15` §通知与热更新).
         Ok(next_rev)
     }
@@ -336,9 +832,16 @@ impl ProfileDirectory {
         if entry.setting_rev != if_setting_rev {
             return Err(NexusError::Conflict);
         }
-        spec.validate_against(&entry.binding)?;
+        if spec.operations.is_empty() {
+            return Err(NexusError::InvalidArgument);
+        }
+        if let Some(binding) = &entry.binding {
+            spec.validate_against(binding)?;
+        }
         let model_entry_id = ModelEntryId::from_bytes(entry.issued_models.issue()?);
         let next_rev = bump_rev(entry.setting_rev)?;
+        let scope_slot_id = entry.managed_scope_slot_id;
+        let owner = entry.owner;
         entry.models.insert(
             model_entry_id,
             ModelEntry {
@@ -347,9 +850,12 @@ impl ProfileDirectory {
                 label: spec.label,
                 operations: spec.operations,
                 enabled: spec.enabled,
+                catalog_evidence: CatalogEvidence::Unverified,
             },
         );
         entry.setting_rev = next_rev;
+        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         Ok((model_entry_id, next_rev))
     }
 
@@ -371,12 +877,16 @@ impl ProfileDirectory {
             return Err(NexusError::Conflict);
         }
         let next_rev = bump_rev(entry.setting_rev)?;
+        let scope_slot_id = entry.managed_scope_slot_id;
+        let owner = entry.owner;
         let model = entry
             .models
             .get_mut(&model_entry_id)
             .ok_or(NexusError::NotFound)?;
         model.label = new_label;
         entry.setting_rev = next_rev;
+        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         // Renaming a model does NOT advance `dispatch_rev`.
         Ok(next_rev)
     }
@@ -400,6 +910,8 @@ impl ProfileDirectory {
         }
         let next_rev = bump_rev(entry.setting_rev)?;
         let next_dispatch = bump_rev(entry.dispatch_rev)?;
+        let scope_slot_id = entry.managed_scope_slot_id;
+        let owner = entry.owner;
         let model = entry
             .models
             .get_mut(&model_entry_id)
@@ -407,6 +919,8 @@ impl ProfileDirectory {
         model.enabled = enabled;
         entry.setting_rev = next_rev;
         entry.dispatch_rev = next_dispatch;
+        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         Ok(next_rev)
     }
 
@@ -431,11 +945,38 @@ impl ProfileDirectory {
         }
         let next_rev = bump_rev(entry.setting_rev)?;
         let next_dispatch = bump_rev(entry.dispatch_rev)?;
+        let scope_slot_id = entry.managed_scope_slot_id;
+        let owner = entry.owner;
         entry.models.remove(&model_entry_id);
         entry.setting_rev = next_rev;
         entry.dispatch_rev = next_dispatch;
+        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         // Intentionally keeps `inner.source_state` untouched so user intent is never silently switched.
         Ok(next_rev)
+    }
+
+    pub(crate) fn set_model_catalog_evidence(
+        &self,
+        reg: &Registration,
+        setting_id: SettingId,
+        model_entry_id: ModelEntryId,
+        evidence: CatalogEvidence,
+    ) -> Result<(), NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let entry = inner
+            .settings
+            .get_mut(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        let model = entry
+            .models
+            .get_mut(&model_entry_id)
+            .ok_or(NexusError::NotFound)?;
+        model.catalog_evidence = evidence;
+        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        // Catalog evidence never alters dispatch_rev or grants dispatch authorization.
+        Ok(())
     }
 
     pub(crate) fn set_host_model_block(
@@ -452,8 +993,12 @@ impl ProfileDirectory {
             .settings
             .get_mut(&setting_id)
             .ok_or(NexusError::NotFound)?;
+        let binding_id = entry
+            .binding
+            .as_ref()
+            .ok_or(NexusError::Forbidden)?
+            .binding_id;
         let next_dispatch = bump_rev(entry.dispatch_rev)?;
-        let binding_id = entry.binding.binding_id;
         entry.dispatch_rev = next_dispatch;
         let key = HostModelBlockKey {
             binding_id,
@@ -484,6 +1029,167 @@ impl ProfileDirectory {
         entry.local_disabled = disabled;
         entry.dispatch_rev = next_dispatch;
         Ok(next_dispatch)
+    }
+
+    /// Host-approved binding & `use` attachment for a setting or unbound draft (`15` §多 KeyScout 共享与独立编辑).
+    ///
+    /// Caller verifies that `source_slot_id` belongs to THIS profile and has `binding.binding_id`.
+    pub(crate) fn approve_setting_binding_and_use(
+        &self,
+        reg: &Registration,
+        setting_id: SettingId,
+        binding: ProviderBinding,
+        source_slot_id: SlotId,
+        use_authority: SettingUseAuthority,
+    ) -> Result<u64, NexusError> {
+        binding.validate()?;
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let entry = inner
+            .settings
+            .get_mut(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        for model in entry.models.values() {
+            if !binding.allowed_operations.contains_all(model.operations) {
+                return Err(NexusError::OperationNotAllowed);
+            }
+        }
+        let next_dispatch = bump_rev(entry.dispatch_rev)?;
+        let scope_slot_id = entry.managed_scope_slot_id;
+        let owner = entry.owner;
+        entry.binding = Some(binding);
+        entry.source_slot_id = Some(source_slot_id);
+        entry.use_authority = Some(use_authority);
+        entry.dispatch_rev = next_dispatch;
+        inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
+        Ok(next_dispatch)
+    }
+
+    /// Host-approved revocation of a setting's runtime `use` authority without touching unrelated
+    /// settings or the canonical slot (`15` §使用权在发送时单独检查).
+    pub(crate) fn revoke_setting_use(
+        &self,
+        reg: &Registration,
+        setting_id: SettingId,
+    ) -> Result<u64, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let entry = inner
+            .settings
+            .get_mut(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        let next_dispatch = bump_rev(entry.dispatch_rev)?;
+        entry.use_authority = None;
+        entry.dispatch_rev = next_dispatch;
+        Ok(next_dispatch)
+    }
+
+    /// Grants, updates, or revokes a non-owner per-grant object ACL (`view` / `copy`) on `setting_id`.
+    pub(crate) fn set_setting_object_acl(
+        &self,
+        reg: &Registration,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        setting_id: SettingId,
+        acl: SettingObjectAcl,
+    ) -> Result<(), NexusError> {
+        acl.validate()?;
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let scope_slot_id = inner
+            .settings
+            .get(&setting_id)
+            .ok_or(NexusError::NotFound)?
+            .managed_scope_slot_id;
+        let key = (control_runtime, grant_id, setting_id);
+        let prev = inner.object_acls.get(&key).copied().unwrap_or_default();
+        if acl.is_empty() {
+            inner.object_acls.remove(&key);
+        } else {
+            inner.object_acls.insert(key, acl);
+        }
+        if prev.can_view != acl.can_view || prev.can_copy != acl.can_copy {
+            let rev = inner
+                .shared_grant_visible_revs
+                .entry((control_runtime, grant_id, scope_slot_id))
+                .or_insert(0);
+            *rev = rev.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    /// Deletes a single setting row (`17-multi-config-catalog.md` §4):
+    /// blocks & removes the setting, clears its ACLs, advances visible generations of affected
+    /// grants, preserves user selection intent without switching, and never cascades to other settings.
+    pub(crate) fn delete_setting(
+        &self,
+        reg: &Registration,
+        setting_id: SettingId,
+    ) -> Result<(), NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let entry = inner
+            .settings
+            .remove(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        inner.bump_visible_rev_for_setting(setting_id, entry.managed_scope_slot_id, entry.owner);
+        inner
+            .object_acls
+            .retain(|&(_, _, sid), _| sid != setting_id);
+        Ok(())
+    }
+
+    /// Clears all per-grant ACLs and shared visible-rev entries for a stopped control epoch.
+    pub(crate) fn clear_control_epoch_acls(&self, control_runtime: ControlRuntimeId) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner
+                .object_acls
+                .retain(|&(ctrl, _, _), _| ctrl != control_runtime);
+            inner
+                .shared_grant_visible_revs
+                .retain(|&(ctrl, _, _), _| ctrl != control_runtime);
+        }
+    }
+
+    /// Clears per-grant ACLs for one removed grant.
+    pub(crate) fn clear_grant_acls(&self, control_runtime: ControlRuntimeId, grant_id: GrantId) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner
+                .object_acls
+                .retain(|&(ctrl, gid, _), _| !(ctrl == control_runtime && gid == grant_id));
+            inner
+                .shared_grant_visible_revs
+                .retain(|&(ctrl, gid, _), _| !(ctrl == control_runtime && gid == grant_id));
+        }
+    }
+
+    /// Checks or force-revokes settings referencing `slot_id` before closing the canonical slot
+    /// (`17-multi-config-catalog.md` §4).
+    pub(crate) fn prepare_close_canonical_slot(
+        &self,
+        reg: &Registration,
+        slot_id: SlotId,
+        force_revoke_dependents: bool,
+    ) -> Result<usize, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let dependent_ids: Vec<SettingId> = inner
+            .settings
+            .values()
+            .filter(|s| s.source_slot_id == Some(slot_id) && s.use_authority.is_some())
+            .map(|s| s.setting_id)
+            .collect();
+        if !dependent_ids.is_empty() && !force_revoke_dependents {
+            return Err(NexusError::Conflict);
+        }
+        for sid in &dependent_ids {
+            if let Some(entry) = inner.settings.get_mut(sid) {
+                entry.use_authority = None;
+                entry.local_disabled = true;
+                entry.dispatch_rev = bump_rev(entry.dispatch_rev)?;
+            }
+        }
+        Ok(dependent_ids.len())
     }
 
     pub(crate) fn confirm_selection(
@@ -566,8 +1272,6 @@ impl ProfileDirectory {
     }
 
     /// Starts a scoped source switch on THIS profile (`14-existing-app-integration.md` §4).
-    ///
-    /// Immediately blocks new dispatches on this profile while leaving unrelated profiles open.
     pub(crate) fn begin_source_switch(
         &self,
         reg: &Registration,
@@ -653,7 +1357,6 @@ impl ProfileDirectory {
         })
     }
 
-    /// Aborts an uncommitted pending switch when the caller proves original authority is intact.
     pub(crate) fn abort_source_switch_if_uncommitted(
         &self,
         switch_id: SwitchId,
@@ -678,8 +1381,6 @@ impl ProfileDirectory {
         })
     }
 
-    /// Marks an interrupted or uncertain switch as `BlockedPendingConfirmation` so the scope
-    /// never silently falls back to `Existing` (`14-existing-app-integration.md` §4).
     pub(crate) fn mark_source_switch_unknown(
         &self,
         switch_id: SwitchId,
@@ -704,8 +1405,6 @@ impl ProfileDirectory {
         })
     }
 
-    /// Resolves the active source for `begin_dispatch` and increments `in_flight_dispatches`
-    /// atomically under the profile lock so concurrent source switches must drain this dispatch.
     pub(crate) fn acquire_dispatch_source(
         self: &Arc<Self>,
     ) -> Result<
@@ -788,11 +1487,10 @@ pub(crate) fn resolve_current_selection(
     if entry.local_disabled {
         return Err(NexusError::Forbidden);
     }
-    if !entry
-        .binding
-        .allowed_operations
-        .contains(selected.operation)
-    {
+    let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+    let source_slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
+    let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+    if !binding.allowed_operations.contains(selected.operation) {
         return Err(NexusError::OperationNotAllowed);
     }
     let model = entry
@@ -806,7 +1504,7 @@ pub(crate) fn resolve_current_selection(
         return Err(NexusError::OperationNotAllowed);
     }
     let block_key = HostModelBlockKey {
-        binding_id: entry.binding.binding_id,
+        binding_id: binding.binding_id,
         provider_model_id: model.provider_model_id.clone(),
         operation: selected.operation,
     };
@@ -817,13 +1515,25 @@ pub(crate) fn resolve_current_selection(
         setting_id: entry.setting_id,
         model_entry_id: model.model_entry_id,
         provider_model_id: model.provider_model_id.clone(),
-        slot_id: entry.slot_id,
-        binding_id: entry.binding.binding_id,
-        destination: entry.binding.destination.clone(),
+        slot_id: source_slot_id,
+        binding_id: binding.binding_id,
+        destination: binding.destination.clone(),
         operation: selected.operation,
         selection_rev: inner.selection_rev,
         dispatch_rev: entry.dispatch_rev,
+        use_authority,
     })
+}
+
+pub(crate) fn external_model_projection(model: &ModelEntry) -> ExternalModelProjection {
+    ExternalModelProjection {
+        model_entry_id: model.model_entry_id,
+        provider_model_id: model.provider_model_id.clone(),
+        label: model.label.clone(),
+        operations: model.operations,
+        enabled: model.enabled,
+        catalog_evidence: model.catalog_evidence,
+    }
 }
 
 fn snapshot_setting(
@@ -832,13 +1542,15 @@ fn snapshot_setting(
     entry: &SettingEntry,
     host_blocks: &HashSet<HostModelBlockKey>,
 ) -> SettingSnapshot {
+    let binding_id = entry.binding.as_ref().map(|b| b.binding_id);
     let models = entry
         .models
         .values()
         .map(|model| {
-            let blocked = host_blocks.iter().any(|k| {
-                k.binding_id == entry.binding.binding_id
-                    && k.provider_model_id == model.provider_model_id
+            let blocked = binding_id.is_some_and(|bid| {
+                host_blocks
+                    .iter()
+                    .any(|k| k.binding_id == bid && k.provider_model_id == model.provider_model_id)
             });
             ModelEntrySnapshot {
                 model_entry_id: model.model_entry_id,
@@ -846,6 +1558,7 @@ fn snapshot_setting(
                 label: model.label.clone(),
                 operations: model.operations,
                 enabled: model.enabled,
+                catalog_evidence: model.catalog_evidence,
                 host_blocked_for_any_op: blocked,
             }
         })
@@ -854,8 +1567,11 @@ fn snapshot_setting(
         host_run_id,
         profile_id: profile_id.clone(),
         setting_id: entry.setting_id,
-        slot_id: entry.slot_id,
+        managed_scope_slot_id: entry.managed_scope_slot_id,
+        slot_id: entry.source_slot_id,
         binding: entry.binding.clone(),
+        owner: entry.owner,
+        use_authority: entry.use_authority,
         label: entry.label.clone(),
         setting_rev: entry.setting_rev,
         dispatch_rev: entry.dispatch_rev,

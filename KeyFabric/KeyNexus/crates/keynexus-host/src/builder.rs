@@ -8,9 +8,10 @@ use keynexus_types::limits::{
     MAX_LOCAL_WRITE_PREPARATIONS, MAX_SLOTS_PER_HOST,
 };
 use keynexus_types::{
-    ApplicationId, BlockedConfirmationReason, DisplayLabel, HostRunId, ModelEntryId, NexusError,
-    ProfileId, ProviderBinding, SettingId, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec,
-    SourceIntentRecord, SourceIntentState, VersionLabel,
+    ApplicationId, BlockedConfirmationReason, CatalogEvidence, DisplayLabel, HostRunId,
+    ModelEntryId, NexusError, ProfileId, ProviderBinding, SettingId, SettingOwner,
+    SlotAccessPolicy, SlotId, SlotLabel, SlotSpec, SourceIntentRecord, SourceIntentState,
+    VersionLabel,
 };
 
 use crate::directory::{ModelEntry, ModelSpec, ProfileDirectory, SettingEntry};
@@ -262,23 +263,22 @@ impl NexusBuilder {
                             label: model_spec.label,
                             operations: model_spec.operations,
                             enabled: model_spec.enabled,
+                            catalog_evidence: CatalogEvidence::Unverified,
                         },
                     );
                 }
 
                 settings_map.insert(
                     pending.setting_id,
-                    SettingEntry {
-                        setting_id: pending.setting_id,
-                        slot_id: pending.slot_id,
-                        binding: pending.spec.binding,
-                        label: pending.spec.label,
-                        setting_rev: 0,
-                        dispatch_rev: 0,
-                        local_disabled: false,
-                        models: model_map,
+                    SettingEntry::new_bound(
+                        pending.setting_id,
+                        pending.slot_id,
+                        pending.spec.binding,
+                        SettingOwner::LocalHost,
+                        pending.spec.label,
+                        model_map,
                         issued_models,
-                    },
+                    ),
                 );
 
                 registered_settings.push(RegisteredLocalSetting {

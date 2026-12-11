@@ -1,8 +1,8 @@
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_GRANTS_PER_SLOT, MAX_RECEIPTS_PER_GRANT};
 use keynexus_types::{
     AcquireMode, ApprovedGrantMaterial, CertFingerprint, ConfirmationTicketId, ControlRuntimeId,
-    GrantCapabilities, GrantId, LeaseId, NexusError, OfferId, OperationOutcome, ReadId,
-    SlotAccessPolicy,
+    GrantCapabilities, GrantId, LeaseId, NexusError, OfferId, OperationOutcome, OwnerId, ReadId,
+    SettingId, SlotAccessPolicy,
 };
 
 use crate::clock::ClockSample;
@@ -43,12 +43,24 @@ pub(crate) struct PendingSlotConfirmation {
 
 /// Single retained operation receipt inside a writable grant's 8-slot pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct OperationReceipt {
-    pub(crate) seq: u64,
-    pub(crate) method: WriteMethodKind,
+pub struct OperationReceipt {
+    pub seq: u64,
+    pub method: WriteMethodKind,
     pub(crate) mac: [u8; 32],
-    pub(crate) outcome: OperationOutcome,
+    pub outcome: OperationOutcome,
+    /// Original source setting ID (for `CopySetting`) or edited setting ID (for `UpdateOwnSetting`).
+    pub source_setting_id: Option<SettingId>,
+    /// Newly created draft setting ID (for successful `CreateSetting` / `CopySetting`).
+    pub created_setting_id: Option<SettingId>,
     pub(crate) expires_ms: u64,
+}
+
+/// Authorized grant context returned after verifying a setting read/preview request on a slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExternalSettingGrantContext {
+    pub owner_id: Option<OwnerId>,
+    pub grant_deadline_ms: u64,
+    pub sample: ClockSample,
 }
 
 /// Single-use external `GetKey` approval bound to `(target, peer, grant, policyRev, credentialRev)`.
@@ -64,6 +76,7 @@ pub(crate) struct PendingKeyReadApproval {
 /// Lock-outside prepared resources for atomically approving a grant inside a slot lock.
 pub struct PreparedGrantApproval {
     pub(crate) grant_id: GrantId,
+    pub(crate) owner_id: Option<OwnerId>,
     pub(crate) material: Box<ApprovedGrantMaterial>,
     pub(crate) receipts: Option<Box<[Option<OperationReceipt>; MAX_RECEIPTS_PER_GRANT]>>,
     pub(crate) grant_pool_lease: PoolLease,
@@ -77,6 +90,17 @@ impl PreparedGrantApproval {
         material: ApprovedGrantMaterial,
         grant_pool_lease: PoolLease,
     ) -> Self {
+        Self::with_owner(grant_id, None, material, grant_pool_lease)
+    }
+
+    /// Prepares grant storage associated with a trusted host [`OwnerId`] (`15` §多 KeyScout 共享与独立编辑).
+    #[must_use]
+    pub fn with_owner(
+        grant_id: GrantId,
+        owner_id: Option<OwnerId>,
+        material: ApprovedGrantMaterial,
+        grant_pool_lease: PoolLease,
+    ) -> Self {
         let receipts = if material.approval.capabilities.allows_write_operations() {
             Some(Box::new([None; MAX_RECEIPTS_PER_GRANT]))
         } else {
@@ -84,6 +108,7 @@ impl PreparedGrantApproval {
         };
         Self {
             grant_id,
+            owner_id,
             material: Box::new(material),
             receipts,
             grant_pool_lease,
@@ -95,6 +120,7 @@ impl PreparedGrantApproval {
 pub(crate) struct SlotGrantRecord {
     pub(crate) control_runtime: ControlRuntimeId,
     pub(crate) grant_id: GrantId,
+    pub(crate) owner_id: Option<OwnerId>,
     pub(crate) client_leaf_sha256: CertFingerprint,
     pub(crate) capabilities: GrantCapabilities,
     pub(crate) deadline_ms: u64,
@@ -319,11 +345,22 @@ pub(crate) const fn method_permitted_ignoring_pause(
     capabilities: GrantCapabilities,
     method: WriteMethodKind,
 ) -> bool {
-    let base_write =
+    let base_cred_write =
         policy.inspect && policy.write_credential && capabilities.inspect && capabilities.write;
+    let base_setting_write = policy.inspect
+        && policy.preview_config
+        && policy.write_config
+        && capabilities.inspect
+        && capabilities.preview_config
+        && capabilities.edit_own_settings;
     match method {
-        WriteMethodKind::Acquire | WriteMethodKind::Rotate | WriteMethodKind::Release => base_write,
-        WriteMethodKind::Renew => base_write && capabilities.renew,
+        WriteMethodKind::Acquire | WriteMethodKind::Rotate | WriteMethodKind::Release => {
+            base_cred_write
+        }
+        WriteMethodKind::Renew => base_cred_write && capabilities.renew,
+        WriteMethodKind::CreateSetting
+        | WriteMethodKind::CopySetting
+        | WriteMethodKind::UpdateOwnSetting => base_setting_write,
     }
 }
 

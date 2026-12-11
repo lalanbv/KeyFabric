@@ -7,10 +7,12 @@ use keynexus_core::{
 };
 use keynexus_types::limits::{MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_SLOTS_PER_HOST};
 use keynexus_types::{
-    ApplicationId, AttemptId, DisplayLabel, EpochId, GrantId, GrantSummary, HostRunId, InstanceId,
-    ModelEntryId, NexusError, OperationKind, ProfileId, ProviderModelId, RuntimeLifecycleState,
-    SelectedSource, SettingId, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec,
-    SlotStateKind, SourceIntentRecord, SwitchId, VersionLabel,
+    ApplicationId, AttemptId, CatalogEvidence, ControlRuntimeId, DisplayLabel, EpochId, GrantId,
+    GrantSummary, HostRunId, InstanceId, ModelEntryId, NexusError, OperationKind, OwnerId,
+    ProfileId, ProviderBinding, ProviderModelId, RuntimeLifecycleState, SelectedSource, SettingId,
+    SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy,
+    SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SwitchId, UseAuthId,
+    VersionLabel,
 };
 
 use crate::builder::{LocalSettingSpec, RegisteredLocalSetting};
@@ -213,6 +215,7 @@ impl LocalNexusRuntime {
             view_pool: Arc::clone(&self.view_pool),
             subscriptions: Arc::clone(&self.subscriptions),
             active_control: Arc::clone(&self.active_control),
+            profiles: Arc::clone(&self.profiles),
         })
     }
 
@@ -375,6 +378,132 @@ impl LocalNexusRuntime {
         let dispatch_rev = profile.set_setting_disabled(&reg, setting_id, disabled)?;
         self.subscriptions.notify_change();
         Ok(dispatch_rev)
+    }
+
+    /// Updates a model entry's descriptive [`CatalogEvidence`] (never grants dispatch authority).
+    pub fn set_model_catalog_evidence(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+        model_entry_id: ModelEntryId,
+        evidence: CatalogEvidence,
+    ) -> Result<(), NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        profile.set_model_catalog_evidence(&reg, setting_id, model_entry_id, evidence)?;
+        self.subscriptions.notify_change();
+        Ok(())
+    }
+
+    /// Trusted host approval binding a setting (or external draft) to a canonical credential slot
+    /// in the SAME profile with the SAME `bindingId`, attaching an explicit [`SettingUseAuthority`]
+    /// (`15-visibility-getkey-sharing-hotreload.md` §使用权在发送时单独检查).
+    ///
+    /// Pass `grant_dependency = None` for independent local `use`, or
+    /// `Some((control_runtime, grant_id))` to bind `use` to that exact grant on `source_slot_id`.
+    pub fn approve_setting_binding_and_use(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+        binding: ProviderBinding,
+        source_slot_id: SlotId,
+        grant_dependency: Option<(ControlRuntimeId, GrantId)>,
+    ) -> Result<(u64, SettingUseAuthority), NexusError> {
+        binding.validate()?;
+        let slot = self.slot(source_slot_id)?;
+        if &slot.spec().profile_id != profile_id || slot.spec().binding_id != binding.binding_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let use_auth_id = UseAuthId::from_bytes(next_unique_bytes());
+        let use_authority = match grant_dependency {
+            None => SettingUseAuthority::IndependentLocal { use_auth_id },
+            Some((control_runtime, grant_id)) => SettingUseAuthority::GrantDependent {
+                use_auth_id,
+                control_runtime,
+                grant_id,
+            },
+        };
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let dispatch_rev = profile.approve_setting_binding_and_use(
+            &reg,
+            setting_id,
+            binding,
+            source_slot_id,
+            use_authority,
+        )?;
+        self.subscriptions.notify_change();
+        Ok((dispatch_rev, use_authority))
+    }
+
+    /// Revokes a setting's runtime `use` authority without touching unrelated settings or the
+    /// canonical slot (`15` §撤销与移除).
+    pub fn revoke_setting_use(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<u64, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let dispatch_rev = profile.revoke_setting_use(&reg, setting_id)?;
+        self.subscriptions.notify_change();
+        Ok(dispatch_rev)
+    }
+
+    /// Grants, updates, or revokes a per-grant, per-object sharing ACL (`view` / `copy`) on
+    /// `setting_id` inside `control_runtime` (`15` §多 KeyScout 共享与独立编辑).
+    pub fn set_setting_object_acl(
+        &self,
+        profile_id: &ProfileId,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        setting_id: SettingId,
+        acl: SettingObjectAcl,
+    ) -> Result<(), NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        profile.set_setting_object_acl(&reg, control_runtime, grant_id, setting_id, acl)?;
+        self.subscriptions.notify_change();
+        Ok(())
+    }
+
+    /// Deletes a single setting row (`17-multi-config-catalog.md` §4):
+    /// blocks & removes the setting, clears its ACLs, preserves user selection intent without
+    /// silently switching, and never cascades to other settings.
+    pub fn delete_setting(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<(), NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        profile.delete_setting(&reg, setting_id)?;
+        self.subscriptions.notify_change();
+        Ok(())
+    }
+
+    /// Closes a canonical credential slot with reference protection (`17-multi-config-catalog.md` §4).
+    ///
+    /// Returns [`NexusError::Conflict`] when `force_revoke_dependents == false` and any setting
+    /// still holds an active `use` reference to `slot_id`. When `force_revoke_dependents == true`,
+    /// atomically revokes and disables all dependent settings first, then closes the slot.
+    pub fn close_canonical_slot(
+        &self,
+        profile_id: &ProfileId,
+        slot_id: SlotId,
+        force_revoke_dependents: bool,
+    ) -> Result<usize, NexusError> {
+        let slot = self.slot(slot_id)?;
+        if &slot.spec().profile_id != profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let revoked_count =
+            profile.prepare_close_canonical_slot(&reg, slot_id, force_revoke_dependents)?;
+        slot.close_slot()?;
+        self.subscriptions.notify_change();
+        Ok(revoked_count)
     }
 
     /// Explicitly confirms the user's active setting, model, and operation selection.
@@ -575,6 +704,7 @@ impl LocalNexusRuntime {
                     label: model_spec.label,
                     operations: model_spec.operations,
                     enabled: model_spec.enabled,
+                    catalog_evidence: CatalogEvidence::Unverified,
                 },
             );
         }
@@ -650,17 +780,15 @@ impl LocalNexusRuntime {
             .ok_or(NexusError::Unavailable)?;
         profile_inner.settings.insert(
             setting_id,
-            SettingEntry {
+            SettingEntry::new_bound(
                 setting_id,
                 slot_id,
-                binding: spec.binding,
-                label: spec.label,
-                setting_rev: 0,
-                dispatch_rev: 0,
-                local_disabled: false,
-                models: model_map,
+                spec.binding,
+                SettingOwner::LocalHost,
+                spec.label,
+                model_map,
                 issued_models,
-            },
+            ),
         );
         slots_guard.insert(slot_id, slot);
         profile_inner.selection_rev = next_selection_rev;
@@ -778,6 +906,7 @@ impl LocalNexusRuntime {
             || resolved.binding_id != prior.binding_id
             || resolved.destination != prior.destination
             || resolved.operation != prior.operation
+            || resolved.use_authority.use_auth_id() != prior.use_auth_id
         {
             return Err(NexusError::Conflict);
         }
@@ -800,15 +929,42 @@ impl LocalNexusRuntime {
         let slot = self.slot(resolved.slot_id)?;
         let slot_state = slot.snapshot()?.state;
 
-        let control = if slot_state == SlotStateKind::Leased {
-            let ctrl = self.active_control().ok_or(NexusError::Unavailable)?;
+        let required_use_grant = match resolved.use_authority {
+            SettingUseAuthority::IndependentLocal { .. } => None,
+            SettingUseAuthority::GrantDependent {
+                control_runtime,
+                grant_id,
+                ..
+            } => Some((control_runtime, grant_id)),
+        };
+
+        let control = if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
+            let ctrl = self
+                .active_control()
+                .ok_or(if required_use_grant.is_some() {
+                    NexusError::Forbidden
+                } else {
+                    NexusError::Unavailable
+                })?;
+            if let Some((expected_runtime, _)) = required_use_grant {
+                if ctrl.control_runtime_id() != expected_runtime {
+                    return Err(NexusError::Forbidden);
+                }
+            }
             let (control_runtime, control_registration, control_attempt_lease, clock_guard) =
-                ctrl.reserve_dispatch_control()?;
+                ctrl.reserve_dispatch_control().map_err(|err| {
+                    if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
+                        NexusError::Forbidden
+                    } else {
+                        err
+                    }
+                })?;
             Some(PreparedControlAttempt {
                 control_runtime,
                 control_registration,
                 _control_attempt_lease: control_attempt_lease,
                 clock_guard,
+                required_use_grant: required_use_grant.map(|(_, gid)| gid),
             })
         } else {
             None
@@ -828,6 +984,7 @@ impl LocalNexusRuntime {
             operation: resolved.operation,
             selection_rev: resolved.selection_rev,
             dispatch_rev: resolved.dispatch_rev,
+            use_auth_id: resolved.use_authority.use_auth_id(),
             registration,
             _attempt_lease: attempt_lease,
             _profile_dispatch: profile_dispatch,
@@ -890,6 +1047,7 @@ impl LocalNexusRuntime {
             || current.slot_id != attempt.slot_id
             || current.binding_id != attempt.binding_id
             || current.destination != attempt.destination
+            || current.use_authority.use_auth_id() != attempt.use_auth_id
         {
             return Err(NexusError::Conflict);
         }
@@ -993,6 +1151,7 @@ pub struct LocalSlotAdmin {
     view_pool: Arc<BoundedPool>,
     subscriptions: Arc<SubscriptionHub>,
     active_control: Arc<Mutex<Option<Arc<ControlRuntimeInner>>>>,
+    profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
 }
 
 impl LocalSlotAdmin {
@@ -1082,12 +1241,31 @@ impl LocalSlotAdmin {
     }
 
     /// Trusted local revocation of one grant (`RemoveGrant`), independent of control clocks.
+    ///
+    /// Also cleans up per-grant pagination cursors and object ACLs in the active control epoch.
     pub fn remove_grant(&self, expected_grant_id: GrantId) -> Result<(u64, bool), NexusError> {
         let (rev, removed) = self.slot.remove_grant(expected_grant_id)?;
         if removed {
+            if let Ok(guard) = self.active_control.lock() {
+                if let Some(ctrl) = guard.as_ref() {
+                    ctrl.clear_grant_cursors(expected_grant_id);
+                    if let Some(profile) = self.profiles.get(&self.slot.spec().profile_id) {
+                        profile.clear_grant_acls(ctrl.control_runtime_id, expected_grant_id);
+                    }
+                }
+            }
             self.subscriptions.notify_change();
         }
         Ok((rev, removed))
+    }
+
+    /// Associates or updates a trusted host [`OwnerId`] on an existing grant (`15` §多 KeyScout 共享与独立编辑).
+    pub fn set_grant_owner_id(
+        &self,
+        grant_id: GrantId,
+        owner_id: Option<OwnerId>,
+    ) -> Result<(), NexusError> {
+        self.slot.set_grant_owner_id(grant_id, owner_id)
     }
 
     /// Lists live grants on this slot for the trusted host management UI (`10-multi-control.md`).
@@ -1138,6 +1316,7 @@ impl LocalSlotAdmin {
                 control_registration: &control_reg,
                 control_runtime,
                 clock: &clock_guard,
+                required_use_grant: None,
             };
             self.slot.get_key_into_with_control(
                 &reg,

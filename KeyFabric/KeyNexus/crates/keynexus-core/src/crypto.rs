@@ -1,5 +1,8 @@
 use keynexus_types::limits::MAX_CANONICAL_MAC_INPUT_BYTES;
-use keynexus_types::{AcquireMode, GrantId, LeaseId, NexusError, TargetAddress};
+use keynexus_types::{
+    AcquireMode, DisplayLabel, GrantId, LeaseId, NexusError, SettingChange, SettingId,
+    TargetAddress,
+};
 use zeroize::Zeroize;
 
 use crate::SecretInput;
@@ -15,6 +18,9 @@ pub enum WriteMethodKind {
     Rotate = 2,
     Renew = 3,
     Release = 4,
+    CreateSetting = 5,
+    CopySetting = 6,
+    UpdateOwnSetting = 7,
 }
 
 impl WriteMethodKind {
@@ -22,6 +28,15 @@ impl WriteMethodKind {
     #[must_use]
     pub const fn tag(self) -> u8 {
         self as u8
+    }
+
+    /// Returns true if this method is one of the setting-management writes (`5..=7`).
+    #[must_use]
+    pub const fn is_setting_write(self) -> bool {
+        matches!(
+            self,
+            Self::CreateSetting | Self::CopySetting | Self::UpdateOwnSetting
+        )
     }
 }
 
@@ -114,6 +129,66 @@ impl EpochMacKey {
     ) -> Result<[u8; 32], NexusError> {
         mac_release_with_key(&self.bytes, target, grant_id, seq, if_rev, lease_id)
     }
+
+    /// Computes the canonical `CreateSetting` write MAC (`Contracts/0/settings.md`, tag 5).
+    pub fn mac_create_setting(
+        &self,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        seq: u64,
+        if_rev: u64,
+        label: &DisplayLabel,
+    ) -> Result<[u8; 32], NexusError> {
+        mac_create_setting_with_key(&self.bytes, target, grant_id, seq, if_rev, label)
+    }
+
+    /// Computes the canonical `CopySetting` write MAC (`Contracts/0/settings.md`, tag 6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mac_copy_setting(
+        &self,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        seq: u64,
+        if_rev: u64,
+        setting_id: SettingId,
+        if_setting_rev: u64,
+        label: &DisplayLabel,
+    ) -> Result<[u8; 32], NexusError> {
+        mac_copy_setting_with_key(
+            &self.bytes,
+            target,
+            grant_id,
+            seq,
+            if_rev,
+            setting_id,
+            if_setting_rev,
+            label,
+        )
+    }
+
+    /// Computes the canonical `UpdateOwnSetting` write MAC (`Contracts/0/settings.md`, tag 7).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mac_update_own_setting(
+        &self,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        seq: u64,
+        if_rev: u64,
+        setting_id: SettingId,
+        if_setting_rev: u64,
+        change: &SettingChange,
+    ) -> Result<[u8; 32], NexusError> {
+        mac_update_own_setting_with_key(
+            &self.bytes,
+            target,
+            grant_id,
+            seq,
+            if_rev,
+            setting_id,
+            if_setting_rev,
+            change,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +253,106 @@ fn mac_release_with_key(
     let mut buf = ZeroizedStaging::new();
     buf.write_header(target, grant_id, seq, WriteMethodKind::Release, if_rev)?;
     buf.push_slice(lease_id.as_bytes())?;
+    Ok(hmac_sha256(key, buf.as_slice()))
+}
+
+fn mac_create_setting_with_key(
+    key: &[u8],
+    target: &TargetAddress,
+    grant_id: GrantId,
+    seq: u64,
+    if_rev: u64,
+    label: &DisplayLabel,
+) -> Result<[u8; 32], NexusError> {
+    let mut buf = ZeroizedStaging::new();
+    buf.write_header(
+        target,
+        grant_id,
+        seq,
+        WriteMethodKind::CreateSetting,
+        if_rev,
+    )?;
+    buf.push_sized(label.as_str().as_bytes())?;
+    Ok(hmac_sha256(key, buf.as_slice()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mac_copy_setting_with_key(
+    key: &[u8],
+    target: &TargetAddress,
+    grant_id: GrantId,
+    seq: u64,
+    if_rev: u64,
+    setting_id: SettingId,
+    if_setting_rev: u64,
+    label: &DisplayLabel,
+) -> Result<[u8; 32], NexusError> {
+    let mut buf = ZeroizedStaging::new();
+    buf.write_header(target, grant_id, seq, WriteMethodKind::CopySetting, if_rev)?;
+    buf.push_slice(setting_id.as_bytes())?;
+    buf.push_slice(&if_setting_rev.to_be_bytes())?;
+    buf.push_sized(label.as_str().as_bytes())?;
+    Ok(hmac_sha256(key, buf.as_slice()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mac_update_own_setting_with_key(
+    key: &[u8],
+    target: &TargetAddress,
+    grant_id: GrantId,
+    seq: u64,
+    if_rev: u64,
+    setting_id: SettingId,
+    if_setting_rev: u64,
+    change: &SettingChange,
+) -> Result<[u8; 32], NexusError> {
+    change.validate()?;
+    let mut buf = ZeroizedStaging::new();
+    buf.write_header(
+        target,
+        grant_id,
+        seq,
+        WriteMethodKind::UpdateOwnSetting,
+        if_rev,
+    )?;
+    buf.push_slice(setting_id.as_bytes())?;
+    buf.push_slice(&if_setting_rev.to_be_bytes())?;
+    buf.push_byte(change.canonical_tag())?;
+    match change {
+        SettingChange::Rename { label } => {
+            buf.push_sized(label.as_str().as_bytes())?;
+        }
+        SettingChange::AddModel {
+            provider_model_id,
+            label,
+            operations,
+        } => {
+            buf.push_sized(provider_model_id.as_str().as_bytes())?;
+            buf.push_sized(label.as_str().as_bytes())?;
+            let canonical_ops = operations.canonical_operations();
+            buf.push_byte(canonical_ops.len() as u8)?;
+            for op in canonical_ops {
+                buf.push_byte(op.tag())?;
+            }
+        }
+        SettingChange::RenameModel {
+            model_entry_id,
+            label,
+        } => {
+            buf.push_slice(model_entry_id.as_bytes())?;
+            buf.push_sized(label.as_str().as_bytes())?;
+        }
+        SettingChange::SetModelEnabled {
+            model_entry_id,
+            enabled,
+        } => {
+            buf.push_slice(model_entry_id.as_bytes())?;
+            buf.push_byte(u8::from(*enabled))?;
+        }
+        SettingChange::RemoveModel { model_entry_id } => {
+            buf.push_slice(model_entry_id.as_bytes())?;
+        }
+    }
     Ok(hmac_sha256(key, buf.as_slice()))
 }
 
@@ -619,5 +794,247 @@ mod tests {
             .unwrap();
         let m2 = mac_release_with_key(&[0x5a; 32], &target, grant_id, 4, 9, lease_id).unwrap();
         assert!(constant_time_eq_32(&m1, &m2));
+    }
+
+    #[test]
+    fn matches_keyfabric_settings_write_golden_mac_vectors() {
+        use keynexus_types::{AllowedOperations, ModelEntryId, OperationKind, ProviderModelId};
+
+        let fixture_key = b"keyfabric-fixture-mac-key-only-v1";
+        let target = TargetAddress {
+            instance_id: InstanceId::from_base64url("YGFiY2RlZmdoaWprbG1ubw").unwrap(),
+            epoch: EpochId::from_base64url("cHFyc3R1dnd4eXp7fH1-fw").unwrap(),
+            profile_id: ProfileId::new("sample.settings").unwrap(),
+            slot_id: SlotId::from_base64url("gIGCg4SFhoeIiYqLjI2Ojw").unwrap(),
+        };
+        let grant_id = GrantId::from_base64url("kJGSk5SVlpeYmZqbnJ2enw").unwrap();
+        let setting_id = SettingId::from_base64url("oKGio6SlpqeoqaqrrK2urw").unwrap();
+        let model_id = ModelEntryId::from_base64url("sLGys7S1tre4ubq7vL2-vw").unwrap();
+
+        // settings-create-utf8-label
+        assert_eq!(
+            mac_create_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                8,
+                0,
+                &DisplayLabel::new("备用").unwrap(),
+            )
+            .unwrap(),
+            hex_32("38ae2f3c8956d4515eee6d8ea2c916738084dfc365a42368ad6c9d06af9fff74")
+        );
+
+        // settings-create-max-label-bytes-escaped (32 x U+00E9 = 64 UTF-8 bytes)
+        assert_eq!(
+            mac_create_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                8,
+                0,
+                &DisplayLabel::new("é".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+            hex_32("85b6e33fe1516e12ffe0e4a303b0001f329d01db55118f1fe8e1d6cc857c6e82")
+        );
+
+        // settings-copy-from-initial-revision
+        assert_eq!(
+            mac_copy_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                9,
+                3,
+                setting_id,
+                0,
+                &DisplayLabel::new("copy").unwrap(),
+            )
+            .unwrap(),
+            hex_32("121e6e3dd41581b485a1978cf1a3997b0ac7be44c61b6c10939a90ac02c1c5cb")
+        );
+
+        // settings-copy-max-setting-rev
+        assert_eq!(
+            mac_copy_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                9,
+                3,
+                setting_id,
+                18_446_744_073_709_551_614,
+                &DisplayLabel::new("copy").unwrap(),
+            )
+            .unwrap(),
+            hex_32("fd8dd6b4866abecf94b550f3008bd443690cefbe1cc5140542760747ca911c5a")
+        );
+
+        // settings-update-rename
+        assert_eq!(
+            mac_update_own_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                10,
+                3,
+                setting_id,
+                4,
+                &SettingChange::Rename {
+                    label: DisplayLabel::new("new-name").unwrap(),
+                },
+            )
+            .unwrap(),
+            hex_32("e54c85a1ce9259d1f31fe4cd6fc58104258681b939692664acac6469ab326ff4")
+        );
+
+        // settings-update-add-model (all 5 ops in reverse order -> canonical sorted 1..=5)
+        let all_ops = AllowedOperations::from_slice(&[
+            OperationKind::GeminiEmbedContent,
+            OperationKind::GeminiGenerateContent,
+            OperationKind::AnthropicMessages,
+            OperationKind::OpenAiChatCompletions,
+            OperationKind::OpenAiResponses,
+        ]);
+        assert_eq!(
+            mac_update_own_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                10,
+                3,
+                setting_id,
+                4,
+                &SettingChange::AddModel {
+                    provider_model_id: ProviderModelId::new("model/β").unwrap(),
+                    label: DisplayLabel::new("Probe").unwrap(),
+                    operations: all_ops,
+                },
+            )
+            .unwrap(),
+            hex_32("26730a9af126baf0b3bc63eec2a2021fb8eaed3c71e7c74ecabe111a8fb9fca8")
+        );
+
+        // settings-update-add-different-set (4 ops)
+        let four_ops = AllowedOperations::from_slice(&[
+            OperationKind::OpenAiResponses,
+            OperationKind::OpenAiChatCompletions,
+            OperationKind::AnthropicMessages,
+            OperationKind::GeminiGenerateContent,
+        ]);
+        assert_eq!(
+            mac_update_own_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                10,
+                3,
+                setting_id,
+                4,
+                &SettingChange::AddModel {
+                    provider_model_id: ProviderModelId::new("model/β").unwrap(),
+                    label: DisplayLabel::new("Probe").unwrap(),
+                    operations: four_ops,
+                },
+            )
+            .unwrap(),
+            hex_32("0376ebe72b4c663119df374975126f433911e2577512c49ab41a894b84fe16bb")
+        );
+
+        // settings-update-add-max-model-bytes (64 x U+1F7E2 = 256 UTF-8 bytes)
+        assert_eq!(
+            mac_update_own_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                10,
+                3,
+                setting_id,
+                4,
+                &SettingChange::AddModel {
+                    provider_model_id: ProviderModelId::new("🟢".repeat(64)).unwrap(),
+                    label: DisplayLabel::new("Probe").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                },
+            )
+            .unwrap(),
+            hex_32("c760a09e9e5f1f89111287d5157a4cb14b4834ff20900cfdac360309b462bc3a")
+        );
+
+        // settings-update-rename-model
+        assert_eq!(
+            mac_update_own_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                10,
+                3,
+                setting_id,
+                4,
+                &SettingChange::RenameModel {
+                    model_entry_id: model_id,
+                    label: DisplayLabel::new("display").unwrap(),
+                },
+            )
+            .unwrap(),
+            hex_32("8feadddd4bc82ce49184f2b400a900028e72651658cc5b42fb7db446889e1244")
+        );
+
+        // settings-update-model-enabled-false
+        assert_eq!(
+            mac_update_own_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                10,
+                3,
+                setting_id,
+                4,
+                &SettingChange::SetModelEnabled {
+                    model_entry_id: model_id,
+                    enabled: false,
+                },
+            )
+            .unwrap(),
+            hex_32("d4f20ede9e979823387475110f4557be5e2ef29d248773f1df9f0510961dacb7")
+        );
+
+        // settings-update-model-enabled-true
+        assert_eq!(
+            mac_update_own_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                10,
+                3,
+                setting_id,
+                4,
+                &SettingChange::SetModelEnabled {
+                    model_entry_id: model_id,
+                    enabled: true,
+                },
+            )
+            .unwrap(),
+            hex_32("cc20e5638afc5b4a707ca7718952d4984d9afd8ff5f70a5a5b30da48140ddcef")
+        );
+
+        // settings-update-remove-model
+        assert_eq!(
+            mac_update_own_setting_with_key(
+                fixture_key,
+                &target,
+                grant_id,
+                10,
+                3,
+                setting_id,
+                4,
+                &SettingChange::RemoveModel {
+                    model_entry_id: model_id,
+                },
+            )
+            .unwrap(),
+            hex_32("7c2f007ddb555f8450fde532144673e45cedc4e856c8f361b8b14e92e824f7c2")
+        );
     }
 }

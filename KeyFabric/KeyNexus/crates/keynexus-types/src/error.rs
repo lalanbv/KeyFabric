@@ -68,6 +68,8 @@ pub enum NexusError {
     ClockFault,
     /// Unrecoverable connection binding or post-consume send-fence failure requiring disconnect.
     ConnectionClosed,
+    /// Valid authorized pagination cursor expired or its visible projection generation changed.
+    CursorStale,
 }
 
 impl fmt::Display for NexusError {
@@ -104,6 +106,7 @@ impl fmt::Display for NexusError {
             Self::OutcomeExpired => "accepted operation receipt expired",
             Self::ClockFault => "control monotonic clock faulted or overflowed",
             Self::ConnectionClosed => "control connection closed",
+            Self::CursorStale => "pagination cursor expired or projection changed",
         };
         f.write_str(message)
     }

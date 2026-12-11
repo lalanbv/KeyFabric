@@ -116,3 +116,27 @@ pub const MAX_CANONICAL_MAC_INPUT_BYTES: usize = 8_192;
 
 /// Maximum byte length of a `keyfabric/0` control frame body (`04-protocol.md` §2).
 pub const MAX_FRAME_BODY_BYTES: usize = 16_384;
+
+/// Maximum page item limit for `ListSettings` and `ListSettingModels` (`Contracts/0/settings.md`).
+pub const MAX_PAGE_ITEMS: u8 = 16;
+
+/// Maximum raw UTF-8 JSON byte length of a paginated `result` object (`Contracts/0/settings.md`).
+pub const MAX_PAGE_RESULT_BYTES: usize = 12 * 1024;
+
+/// Maximum ASCII byte length of an opaque pagination cursor token (`Contracts/0/settings.md`).
+pub const MAX_CURSOR_BYTES: usize = 256;
+
+/// Maximum active pagination cursor chains per grant (`Contracts/0/settings.md`).
+pub const MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT: usize = 2;
+
+/// Maximum lifetime of a pagination cursor chain in milliseconds (`Contracts/0/settings.md`).
+pub const CURSOR_TTL_MS: u64 = 30_000;
+
+/// Maximum setting drafts/copies per grant (`17-multi-config-catalog.md` §5).
+pub const MAX_DRAFTS_PER_GRANT: usize = 8;
+
+/// Maximum model definitions copied in one `CopySetting` call (`17-multi-config-catalog.md` §5).
+pub const MAX_COPY_MODELS: usize = 128;
+
+/// Maximum typed byte budget copied in one `CopySetting` call (`17-multi-config-catalog.md` §5).
+pub const MAX_COPY_TYPED_BYTES: usize = 64 * 1024;

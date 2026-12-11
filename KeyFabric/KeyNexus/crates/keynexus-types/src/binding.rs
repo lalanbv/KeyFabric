@@ -103,6 +103,31 @@ impl AllowedOperations {
     pub const fn contains_all(self, other: Self) -> bool {
         (other.0 & !self.0) == 0
     }
+
+    /// Returns the number of operations present in this set (`0..=5`).
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Returns the operations in canonical ascending tag order (`1..=5`).
+    #[must_use]
+    pub fn canonical_operations(self) -> Vec<OperationKind> {
+        const ALL: [OperationKind; 5] = [
+            OperationKind::OpenAiResponses,
+            OperationKind::OpenAiChatCompletions,
+            OperationKind::AnthropicMessages,
+            OperationKind::GeminiGenerateContent,
+            OperationKind::GeminiEmbedContent,
+        ];
+        let mut out = Vec::with_capacity(self.len());
+        for op in ALL {
+            if self.contains(op) {
+                out.push(op);
+            }
+        }
+        out
+    }
 }
 
 /// Immutable canonical HTTPS destination approved by the host (`16-provider-catalog.md`).

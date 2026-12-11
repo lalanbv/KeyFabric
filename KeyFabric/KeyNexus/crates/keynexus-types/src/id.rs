@@ -193,6 +193,21 @@ define_opaque_id!(
     SwitchId
 );
 
+define_opaque_id!(
+    /// Trusted host-assigned setting owner identifier (`15-visibility-getkey-sharing-hotreload.md`).
+    ///
+    /// Explicitly associated by the host at pairing/grant approval; never inferred from
+    /// process names, display labels, or ephemeral `grantId` values.
+    OwnerId
+);
+
+define_opaque_id!(
+    /// Unique identifier for one host-approved `use` authorization on a setting (`15` §使用权在发送时单独检查).
+    ///
+    /// Revoking and re-approving `use` mints a fresh `UseAuthId` so stale prepared attempts cannot resume.
+    UseAuthId
+);
+
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

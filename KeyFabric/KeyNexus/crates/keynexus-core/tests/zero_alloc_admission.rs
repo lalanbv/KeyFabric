@@ -424,6 +424,7 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
         control_registration: &control_reg,
         control_runtime,
         clock: &clock_guard,
+        required_use_grant: None,
     };
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let mut short_auth = AuthBuffer::<32>::new();
@@ -451,6 +452,43 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
         assert_eq!(res.unwrap().len, MAX_API_KEY_LEN);
         assert_eq!(counts.total(), 0);
     }
+
+    // Grant-dependent `use` admission (`required_use_grant: Some(grant_id)`): strictly 0 allocations.
+    let ctx_with_use = ControlAdmissionContext {
+        required_use_grant: Some(grant_id),
+        ..ctx
+    };
+    for _ in 0..200 {
+        let (res, counts) = count_window(|| {
+            let rec = slot.admit_auth_into_with_control(
+                &host_reg,
+                Some(ctx_with_use),
+                verified,
+                Some(4),
+                &mut auth,
+            );
+            black_box(auth.as_bytes());
+            auth.clear();
+            rec
+        });
+        assert_eq!(res.unwrap().len, MAX_API_KEY_LEN);
+        assert_eq!(counts.total(), 0);
+    }
+    let ctx_missing_use = ControlAdmissionContext {
+        required_use_grant: Some(GrantId::from_bytes([0xcc; 16])),
+        ..ctx
+    };
+    let (res, counts) = count_window(|| {
+        slot.admit_auth_into_with_control(
+            &host_reg,
+            Some(ctx_missing_use),
+            verified,
+            None,
+            &mut auth,
+        )
+    });
+    assert_eq!(res, Err(NexusError::Forbidden));
+    assert_eq!(counts.total(), 0);
 
     // Rejection paths (missing control ctx, wrong control runtime, short buffer, expired lease, clock fault): 0 allocations.
     let (res, counts) = count_window(|| {

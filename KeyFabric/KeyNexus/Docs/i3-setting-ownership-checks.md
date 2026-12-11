@@ -1,0 +1,34 @@
+# I3 · KF-15 设置所有权与多配置目录复跑说明
+
+本页记录 A 线 **KF-15（设置所有权、共享与复制）** 在 `KeyFabric/KeyNexus/` 独立仓库内的复跑范围、通过条件与未覆盖边界，对应 [设置目录与写入合同](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/settings.md)、[访问策略与共享设置](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/15-visibility-getkey-sharing-hotreload.md) 与 [单应用多配置与多模型](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md)。
+
+## 已实现范围
+
+- **类型与协议契约（`keynexus-types`）**
+  - 新增 `OwnerId`、`UseAuthId`、`SettingOwner`、`OwnerRelation`、`CredentialRelation`、`CatalogEvidence`、`SettingUseAuthority`（独立本地 `IndependentLocal` 与同 slot 控制 grant 依赖 `GrantDependent`）、`SettingObjectAcl`（`view` / `copy`）、封闭投影 `ExternalSettingProjection` / `ExternalModelProjection`、分页页结构 `ExternalSettingsPage` / `ExternalSettingModelsPage`、`SettingChange`（`rename`、`addModel`、`renameModel`、`setModelEnabled`、`removeModel`）与 `NexusError::CursorStale`。
+  - 扩展 `OperationOutcome` 支持 `CreateSetting`、`CopySetting`、`UpdateOwnSetting`，固定协议预算常量（`MAX_PAGE_ITEMS = 16`、`MAX_PAGE_RESULT_BYTES = 12_288`、`MAX_CURSOR_BYTES = 256`、`MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT = 2`、`CURSOR_TTL_MS = 30_000`、`MAX_DRAFTS_PER_GRANT = 8`、`MAX_COPY_MODELS = 128`、`MAX_COPY_TYPED_BYTES = 64 KiB`）。
+- **核心规范字节、共用回执池与零分配 `use` 准入（`keynexus-core`）**
+  - 扩展 `WriteMethodKind`（tag `5/6/7`）与 `EpochMacKey` 规范 MAC 计算（`mac_create_setting`、`mac_copy_setting`、`mac_update_own_setting`），通过全部 9 条 `credential-requests-4` 设置写黄金 MAC 向量逐字节校验。
+  - 设置写与凭证写共享同一 grant 的 `highWater` 与 8 槽回执池，临时凭证写暂停（`external_writes_allowed == false`）不阻断设置写；`GetOperation` 与历史重放按原方法与原对象逐次复核权限。
+  - `ControlAdmissionContext` 支持可选 `required_use_grant`，在单 slot 锁内零分配校验同 slot 依赖 grant 有效性（无需锁第二个 slot）。
+- **宿主目录、对象 ACL、分页游标与控制方法（`keynexus-host`）**
+  - `ControlRuntime` 实现 `list_settings`、`preview_config`、`list_setting_models`、`create_setting`、`copy_setting`、`update_own_setting`，以及 `approve_grant_with_owner` / `approve_config_targets_with_owner`。
+  - 实现每 grant 最多 2 条有效游标链、30 秒链截止（不超过 grant 截止且续页不延长）、不可见对象修改不推进调用方可见代际、严格 16 字节 ID 升序与 12 KiB 紧凑 JSON 字节预算裁剪，并在返回前再次复核权限与可见代际。
+  - `CopySetting` 仅复制安全字段与模型定义，不复制密钥、slot/binding 引用、ACL 或 `use`，并将模型 `catalogEvidence` 重置为 `unverified`。
+  - `LocalNexusRuntime` 实现 `approve_setting_binding_and_use`、`revoke_setting_use`、`set_setting_object_acl`、`delete_setting`、`close_canonical_slot`、`set_model_catalog_evidence`；`LocalSlotAdmin::remove_grant` 同步清理对应 grant 的游标与对象 ACL。
+
+## 复跑命令
+
+```bash
+# 在 KeyFabric/KeyNexus 目录执行（支持独立克隆）
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked --test setting_ownership
+cargo test --locked --release --test zero_alloc_admission
+```
+
+## 边界说明
+
+- 本切片验证内存内宿主目录、控制方法受理、共享回执池、游标分页与零分配 `use` 准入；真实跨进程 IPC/mTLS 传输、KeyScout 客户端设置编排及原生路由兼容（`route_compat`）仍由 B 线及后续联调验收。
+- 所有测试使用合成密钥与合成模型名，不触碰外部网络。
