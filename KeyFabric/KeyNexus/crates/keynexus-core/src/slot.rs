@@ -9,20 +9,20 @@ use keynexus_types::{
     AcquireMode, AdmissionRecord, ApplicationId, ApprovedGrantMaterial, BindingId, CertFingerprint,
     ConfirmationTicketId, ControlRuntimeId, DisplayLabel, ExternalSlotSnapshot, GrantCapabilities,
     GrantId, GrantSummary, HostRunId, KeyReadApprovalToken, KeyReadAuditEvent, LeaseProjection,
-    NexusError, OfferId, OperationOutcome, OperationQueryResult, ReadId, SlotAccessPolicy, SlotId,
-    SlotSnapshot, SlotSpec, SlotStateKind, SlotVisibility, TargetAddress, VerifiedPeerIdentity,
-    VersionLabel,
+    NexusError, OfferId, OperationOutcome, OperationQueryResult, OwnerId, ReadId, SettingId,
+    SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SlotVisibility, TargetAddress,
+    VerifiedPeerIdentity, VersionLabel,
 };
 
 use crate::clock::{ClockSample, ControlClockGuard};
 use crate::control::{
-    ActiveLease, ConfirmationMatch, ExternalWriteCommand, OperationReceipt,
-    PendingConfirmationInfo, PendingKeyReadApproval, PendingSlotConfirmation,
+    ActiveLease, ConfirmationMatch, ExternalSettingGrantContext, ExternalWriteCommand,
+    OperationReceipt, PendingConfirmationInfo, PendingKeyReadApproval, PendingSlotConfirmation,
     PreparedExternalKeyRead, PreparedGrantApproval, RetiredGrants, SlotControlState,
     SlotGrantRecord, has_any_current_write_permission, method_permitted_ignoring_pause,
     validate_lease_ttl_ms,
 };
-use crate::crypto::constant_time_eq_32;
+use crate::crypto::{WriteMethodKind, constant_time_eq_32};
 use crate::gate::{Registration, RuntimeGate, acquire_dual_permits};
 use crate::pool::{BoundedPool, PoolLease};
 use crate::secret::{AuthBuffer, RevealBuffer, SecretBuffer, SecretInput};
@@ -37,12 +37,16 @@ pub struct VerifiedDestinationRef {
     pub binding_id: BindingId,
 }
 
-/// Control context passed into slot admission or local reveal when a slot may hold a `Leased` value.
+/// Control context passed into slot admission or local reveal when a slot may hold a `Leased`
+/// value or when a setting's `use` authority explicitly depends on a grant on this same slot.
 #[derive(Clone, Copy)]
 pub struct ControlAdmissionContext<'a> {
     pub control_registration: &'a Registration,
     pub control_runtime: ControlRuntimeId,
     pub clock: &'a ControlClockGuard,
+    /// When `Some`, admission additionally verifies that this exact grant exists on this slot
+    /// in `control_runtime` and has not expired (`15` §使用权在发送时单独检查).
+    pub required_use_grant: Option<GrantId>,
 }
 
 /// Host application metadata included in `GetSlot` wire projections (`Contracts/0/slot-snapshot.md`).
@@ -659,6 +663,25 @@ impl SlotCore {
         Ok(())
     }
 
+    /// Associates or updates a trusted host [`OwnerId`] on an existing grant (`15` §多 KeyScout 共享与独立编辑).
+    pub fn set_grant_owner_id(
+        &self,
+        grant_id: GrantId,
+        owner_id: Option<OwnerId>,
+    ) -> Result<(), NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        inner.require_open()?;
+        let grant = inner
+            .control
+            .grants
+            .iter_mut()
+            .flatten()
+            .find(|g| g.grant_id == grant_id)
+            .ok_or(NexusError::NotFound)?;
+        grant.owner_id = owner_id;
+        Ok(())
+    }
+
     /// Clears all control-epoch grants, pending confirmations, read approvals, and active leases
     /// belonging to `control_runtime` after the control commit fence is sealed (`27-runtime-lifecycle-contract.md`).
     ///
@@ -900,6 +923,7 @@ impl SlotCore {
             inner.control.grants[free_idx] = Some(SlotGrantRecord {
                 control_runtime: expected.control_runtime,
                 grant_id: prepared.grant_id,
+                owner_id: prepared.owner_id,
                 client_leaf_sha256: expected.client_leaf_sha256,
                 capabilities: expected.capabilities,
                 deadline_ms: grant_deadline,
@@ -964,6 +988,7 @@ impl SlotCore {
             inner.control.grants[free_idx] = Some(SlotGrantRecord {
                 control_runtime,
                 grant_id: prepared.grant_id,
+                owner_id: prepared.owner_id,
                 client_leaf_sha256,
                 capabilities,
                 deadline_ms: grant_deadline,
@@ -1131,6 +1156,59 @@ impl SlotCore {
         result
     }
 
+    /// Authorizes an external setting read/preview (`ListSettings`, `PreviewConfig`,
+    /// `ListSettingModels`) under `profile lock -> single slot lock -> dual permits`.
+    pub fn authorize_external_setting_read(
+        &self,
+        host_reg: &Registration,
+        control_reg: &Registration,
+        clock: &ControlClockGuard,
+        peer: VerifiedPeerIdentity,
+        grant_id: GrantId,
+    ) -> Result<ExternalSettingGrantContext, NexusError> {
+        if !host_reg.belongs_to(&self.host_gate) {
+            return Err(NexusError::WrongTarget);
+        }
+        let (result, retired) = {
+            let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+            if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+                return Err(NexusError::Forbidden);
+            }
+            if !inner.organization_allows {
+                return Err(NexusError::Forbidden);
+            }
+            let sample = clock.sample_verified()?;
+            let retired = inner.settle_expired(sample)?;
+            let Some(idx) = inner
+                .control
+                .find_grant_index(peer.control_runtime(), grant_id)
+            else {
+                return Err(NexusError::Forbidden);
+            };
+            let grant = inner.control.grants[idx].as_ref().unwrap();
+            if grant.client_leaf_sha256 != peer.client_leaf_sha256
+                || !sample.is_before(grant.deadline_ms)
+                || !inner.access_policy.inspect
+                || !inner.access_policy.preview_config
+                || !grant.capabilities.inspect
+                || !grant.capabilities.preview_config
+            {
+                return Err(NexusError::Forbidden);
+            }
+            (
+                Ok(ExternalSettingGrantContext {
+                    owner_id: grant.owner_id,
+                    grant_deadline_ms: grant.deadline_ms,
+                    sample,
+                }),
+                retired,
+            )
+        };
+        drop(retired);
+        result
+    }
+
     /// Authoritative external credential write (`Acquire`, `Rotate`, `Renew`, `Release`).
     ///
     /// Enforces exact error priority from `Contracts/0/credential-responses.md` and
@@ -1147,8 +1225,43 @@ impl SlotCore {
         if_rev: u64,
         request_mac: [u8; 32],
         processing_deadline_ms: Option<u64>,
-        mut command: ExternalWriteCommand,
+        command: ExternalWriteCommand,
     ) -> Result<OperationQueryResult, NexusError> {
+        self.external_credential_write_with(
+            host_reg,
+            control_reg,
+            clock,
+            peer,
+            grant_id,
+            seq,
+            if_rev,
+            request_mac,
+            processing_deadline_ms,
+            command,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Authoritative external credential write with a caller-supplied historical receipt
+    /// permission re-check (for mixed credential + setting write sequences on the same grant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn external_credential_write_with<F>(
+        &self,
+        host_reg: &Registration,
+        control_reg: &Registration,
+        clock: &ControlClockGuard,
+        peer: VerifiedPeerIdentity,
+        grant_id: GrantId,
+        seq: u64,
+        if_rev: u64,
+        request_mac: [u8; 32],
+        processing_deadline_ms: Option<u64>,
+        mut command: ExternalWriteCommand,
+        mut check_receipt_access: F,
+    ) -> Result<OperationQueryResult, NexusError>
+    where
+        F: FnMut(Option<OwnerId>, &OperationReceipt) -> Result<(), NexusError>,
+    {
         if seq == 0 {
             command.clear_secret();
             return Err(NexusError::InvalidArgument);
@@ -1204,10 +1317,15 @@ impl SlotCore {
 
             let method = command.method();
             let policy = inner.access_policy;
-            let (high_water, capabilities, grant_deadline) = {
+            let (high_water, capabilities, grant_deadline, owner_id) = {
                 let grant = inner.control.grants[grant_idx].as_mut().unwrap();
                 grant.prune_expired_receipts(sample);
-                (grant.high_water, grant.capabilities, grant.deadline_ms)
+                (
+                    grant.high_water,
+                    grant.capabilities,
+                    grant.deadline_ms,
+                    grant.owner_id,
+                )
             };
 
             // Step 3: Historical / retry sequence (`seq <= high_water`).
@@ -1219,6 +1337,9 @@ impl SlotCore {
                 if let Some(receipt) = existing {
                     if !method_permitted_ignoring_pause(policy, capabilities, receipt.method) {
                         return Err(NexusError::Forbidden);
+                    }
+                    if receipt.method.is_setting_write() {
+                        check_receipt_access(owner_id, &receipt)?;
                     }
                     if receipt.method == method && constant_time_eq_32(&receipt.mac, &request_mac) {
                         return Ok(OperationQueryResult::Complete {
@@ -1382,6 +1503,8 @@ impl SlotCore {
                     method,
                     mac: request_mac,
                     outcome,
+                    source_setting_id: None,
+                    created_setting_id: None,
                     expires_ms: receipt_expiry,
                 },
             );
@@ -1389,6 +1512,170 @@ impl SlotCore {
             (Ok(OperationQueryResult::Complete { seq, outcome }), retired)
         };
         command.clear_secret();
+        drop(retired);
+        result
+    }
+
+    /// Authoritative external setting write (`CreateSetting`, `CopySetting`, `UpdateOwnSetting`)
+    /// sharing the same per-grant `highWater` and 8-slot receipt pool as credential writes
+    /// (`Contracts/0/settings.md`, `Contracts/0/write-recovery.md`).
+    ///
+    /// Caller MUST hold the profile lock before invoking this method to uphold strict
+    /// `profile lock -> single slot lock -> dual permits (Host -> Control)` ordering.
+    #[allow(clippy::too_many_arguments)]
+    pub fn external_setting_write_with<C, FCheckReceipt, FCheckNew, FApply>(
+        &self,
+        host_reg: &Registration,
+        control_reg: &Registration,
+        clock: &ControlClockGuard,
+        peer: VerifiedPeerIdentity,
+        grant_id: GrantId,
+        seq: u64,
+        if_rev: u64,
+        method: WriteMethodKind,
+        request_mac: [u8; 32],
+        processing_deadline_ms: Option<u64>,
+        ctx: &mut C,
+        mut check_receipt_access: FCheckReceipt,
+        mut check_new_access: FCheckNew,
+        mut apply: FApply,
+    ) -> Result<OperationQueryResult, NexusError>
+    where
+        FCheckReceipt: FnMut(&C, Option<OwnerId>, &OperationReceipt) -> Result<(), NexusError>,
+        FCheckNew: FnMut(&C, Option<OwnerId>) -> Result<(), NexusError>,
+        FApply:
+            FnMut(
+                &mut C,
+                Option<OwnerId>,
+                bool,
+            )
+                -> Result<(OperationOutcome, Option<SettingId>, Option<SettingId>), NexusError>,
+    {
+        if seq == 0 || !method.is_setting_write() {
+            return Err(NexusError::InvalidArgument);
+        }
+        if !host_reg.belongs_to(&self.host_gate) {
+            return Err(NexusError::WrongTarget);
+        }
+
+        let (result, retired) = {
+            let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+            if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+                return Err(NexusError::Forbidden);
+            }
+            if !inner.organization_allows {
+                return Err(NexusError::Forbidden);
+            }
+            let sample = clock.sample_verified()?;
+            let retired = inner.settle_expired(sample)?;
+
+            let Some(grant_idx) = inner
+                .control
+                .find_grant_index(peer.control_runtime(), grant_id)
+            else {
+                return Err(NexusError::Forbidden);
+            };
+            {
+                let grant = inner.control.grants[grant_idx].as_ref().unwrap();
+                if grant.client_leaf_sha256 != peer.client_leaf_sha256
+                    || !sample.is_before(grant.deadline_ms)
+                {
+                    return Err(NexusError::Forbidden);
+                }
+            }
+
+            let policy = inner.access_policy;
+            let current_rev = inner.rev;
+            let (high_water, capabilities, grant_deadline, owner_id) = {
+                let grant = inner.control.grants[grant_idx].as_mut().unwrap();
+                grant.prune_expired_receipts(sample);
+                (
+                    grant.high_water,
+                    grant.capabilities,
+                    grant.deadline_ms,
+                    grant.owner_id,
+                )
+            };
+
+            // Step 4 (`settings.md`): Retained original write (`seq <= high_water`).
+            if seq <= high_water {
+                let existing = inner.control.grants[grant_idx]
+                    .as_ref()
+                    .unwrap()
+                    .find_receipt(seq);
+                if let Some(receipt) = existing {
+                    if !method_permitted_ignoring_pause(policy, capabilities, receipt.method) {
+                        return Err(NexusError::Forbidden);
+                    }
+                    if receipt.method.is_setting_write() {
+                        check_receipt_access(ctx, owner_id, &receipt)?;
+                    }
+                    if receipt.method == method && constant_time_eq_32(&receipt.mac, &request_mac) {
+                        return Ok(OperationQueryResult::Complete {
+                            seq,
+                            outcome: receipt.outcome,
+                        });
+                    }
+                    return Err(NexusError::SeqReuse);
+                }
+                if !method_permitted_ignoring_pause(policy, capabilities, method) {
+                    return Err(NexusError::Forbidden);
+                }
+                check_new_access(ctx, owner_id)?;
+                return Err(NexusError::OutcomeExpired);
+            }
+
+            // Step 5 (`settings.md`): Unaccepted new write (`seq > high_water`).
+            // Note: temporary credential write pause (`external_writes_allowed`) does NOT block
+            // setting writes (`15-visibility-getkey-sharing-hotreload.md`, `write-recovery.md`).
+            if !method_permitted_ignoring_pause(policy, capabilities, method) {
+                return Err(NexusError::Forbidden);
+            }
+            check_new_access(ctx, owner_id)?;
+
+            let Some(expected_next) = high_water.checked_add(1) else {
+                return Err(NexusError::LimitExceeded);
+            };
+            if seq != expected_next {
+                return Err(NexusError::SeqGap);
+            }
+            if processing_deadline_ms.is_some_and(|dl| !sample.is_before(dl)) {
+                return Err(NexusError::Busy);
+            }
+            let Some(free_receipt_idx) = inner.control.grants[grant_idx]
+                .as_ref()
+                .unwrap()
+                .find_free_receipt_index()
+            else {
+                return Err(NexusError::Busy);
+            };
+            let receipt_expiry = sample
+                .deadline_after(OPERATION_RETENTION_MS)?
+                .min(grant_deadline);
+
+            // Step 6 (`settings.md`): Apply business mutation (or record CAS Conflict and consume seq).
+            // Setting edits never mutate slot `rev`, `credentialRev`, or binding.
+            let (outcome, source_setting_id, created_setting_id) =
+                apply(ctx, owner_id, if_rev == current_rev)?;
+
+            let grant = inner.control.grants[grant_idx].as_mut().unwrap();
+            grant.high_water = seq;
+            grant.store_receipt(
+                free_receipt_idx,
+                OperationReceipt {
+                    seq,
+                    method,
+                    mac: request_mac,
+                    outcome,
+                    source_setting_id,
+                    created_setting_id,
+                    expires_ms: receipt_expiry,
+                },
+            );
+
+            (Ok(OperationQueryResult::Complete { seq, outcome }), retired)
+        };
         drop(retired);
         result
     }
@@ -1403,6 +1690,33 @@ impl SlotCore {
         grant_id: GrantId,
         seq: u64,
     ) -> Result<OperationQueryResult, NexusError> {
+        self.external_get_operation_with(
+            host_reg,
+            control_reg,
+            clock,
+            peer,
+            grant_id,
+            seq,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// External `GetOperation(seq)` query with per-object permission re-verification for retained
+    /// setting-write receipts (`Contracts/0/settings.md`, `Contracts/0/write-recovery.md`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn external_get_operation_with<F>(
+        &self,
+        host_reg: &Registration,
+        control_reg: &Registration,
+        clock: &ControlClockGuard,
+        peer: VerifiedPeerIdentity,
+        grant_id: GrantId,
+        seq: u64,
+        mut check_receipt_access: F,
+    ) -> Result<OperationQueryResult, NexusError>
+    where
+        F: FnMut(Option<OwnerId>, &OperationReceipt) -> Result<(), NexusError>,
+    {
         if seq == 0 {
             return Err(NexusError::InvalidArgument);
         }
@@ -1413,6 +1727,9 @@ impl SlotCore {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
             if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+                return Err(NexusError::Forbidden);
+            }
+            if !inner.organization_allows {
                 return Err(NexusError::Forbidden);
             }
             let sample = clock.sample_verified()?;
@@ -1438,6 +1755,9 @@ impl SlotCore {
                     if !method_permitted_ignoring_pause(policy, grant.capabilities, receipt.method)
                     {
                         return Err(NexusError::Forbidden);
+                    }
+                    if receipt.method.is_setting_write() {
+                        check_receipt_access(grant.owner_id, &receipt)?;
                     }
                     Ok(OperationQueryResult::Complete {
                         seq,
@@ -1876,76 +2196,177 @@ impl SlotCore {
                 return Err(NexusError::Closed);
             }
 
-            match inner.state {
-                SlotStateKind::Baseline => {
-                    let _permit = registration.try_permit()?;
-                    if !inner.organization_allows {
-                        return Err(NexusError::Forbidden);
-                    }
-                    let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
-                    if let Some(expected) = expected_credential_rev {
-                        if expected != current {
-                            return Err(NexusError::Conflict);
-                        }
-                    }
-                    let len = out.write_from_secret(&inner.secret)?;
-                    if inner.last_admitted_credential_rev != Some(current) {
-                        inner.last_admitted_credential_rev = Some(current);
-                        inner.change_seq = inner.change_seq.saturating_add(1);
-                    }
-                    (
-                        Ok(AdmissionRecord {
-                            host_run_id: self.host_run_id,
-                            slot_id: self.slot_id,
-                            credential_rev: current,
-                            len,
-                        }),
-                        RetiredGrants::new(),
-                    )
-                }
-                SlotStateKind::Leased => {
-                    let ctx = control_ctx.ok_or(NexusError::Unavailable)?;
+            // If this dispatch relies on a grant-dependent `use` authority on THIS canonical
+            // source slot, acquire `Host -> Control` dual permits and verify the exact grant
+            // before admitting either `Baseline` or `Leased` credentials (`15` §使用权在发送时单独检查).
+            if let Some(ctx) = control_ctx {
+                if let Some(req_grant_id) = ctx.required_use_grant {
                     let (_h, _c) = acquire_dual_permits(registration, ctx.control_registration)?;
                     let sample = ctx.clock.sample_verified()?;
                     let retired = inner.settle_expired(sample)?;
-                    if inner.state != SlotStateKind::Leased {
-                        return Err(NexusError::NoCurrentValue);
-                    }
-                    if !inner.organization_allows {
-                        return Err(NexusError::Forbidden);
-                    }
-                    let Some(active_lease) = inner.control.active_lease else {
-                        return Err(NexusError::NoCurrentValue);
-                    };
-                    if active_lease.control_runtime != ctx.control_runtime {
-                        return Err(NexusError::WrongTarget);
-                    }
-                    let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
-                    if let Some(expected) = expected_credential_rev {
-                        if expected != current {
-                            return Err(NexusError::Conflict);
+                    let outcome = if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV
+                    {
+                        Err(NexusError::Closed)
+                    } else {
+                        let grant_valid = inner
+                            .control
+                            .find_grant_index(ctx.control_runtime, req_grant_id)
+                            .and_then(|idx| inner.control.grants[idx].as_ref())
+                            .is_some_and(|grant| sample.is_before(grant.deadline_ms));
+                        if !grant_valid || !inner.organization_allows {
+                            Err(NexusError::Forbidden)
+                        } else {
+                            let state_ok = match inner.state {
+                                SlotStateKind::Baseline => Ok(()),
+                                SlotStateKind::Leased => match inner.control.active_lease {
+                                    Some(active)
+                                        if active.control_runtime == ctx.control_runtime =>
+                                    {
+                                        Ok(())
+                                    }
+                                    Some(_) => Err(NexusError::WrongTarget),
+                                    None => Err(NexusError::NoCurrentValue),
+                                },
+                                SlotStateKind::Blocked => Err(NexusError::NoCurrentValue),
+                                SlotStateKind::Closed => Err(NexusError::Closed),
+                            };
+                            state_ok.and_then(|()| {
+                                let current =
+                                    inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
+                                if let Some(expected) = expected_credential_rev {
+                                    if expected != current {
+                                        return Err(NexusError::Conflict);
+                                    }
+                                }
+                                let len = out.write_from_secret(&inner.secret)?;
+                                if inner.last_admitted_credential_rev != Some(current) {
+                                    inner.last_admitted_credential_rev = Some(current);
+                                    inner.change_seq = inner.change_seq.saturating_add(1);
+                                }
+                                Ok(AdmissionRecord {
+                                    host_run_id: self.host_run_id,
+                                    slot_id: self.slot_id,
+                                    credential_rev: current,
+                                    len,
+                                })
+                            })
                         }
+                    };
+                    (outcome, retired)
+                } else {
+                    match inner.state {
+                        SlotStateKind::Baseline => {
+                            let _permit = registration.try_permit()?;
+                            if !inner.organization_allows {
+                                return Err(NexusError::Forbidden);
+                            }
+                            let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
+                            if let Some(expected) = expected_credential_rev {
+                                if expected != current {
+                                    return Err(NexusError::Conflict);
+                                }
+                            }
+                            let len = out.write_from_secret(&inner.secret)?;
+                            if inner.last_admitted_credential_rev != Some(current) {
+                                inner.last_admitted_credential_rev = Some(current);
+                                inner.change_seq = inner.change_seq.saturating_add(1);
+                            }
+                            (
+                                Ok(AdmissionRecord {
+                                    host_run_id: self.host_run_id,
+                                    slot_id: self.slot_id,
+                                    credential_rev: current,
+                                    len,
+                                }),
+                                RetiredGrants::new(),
+                            )
+                        }
+                        SlotStateKind::Leased => {
+                            let (_h, _c) =
+                                acquire_dual_permits(registration, ctx.control_registration)?;
+                            let sample = ctx.clock.sample_verified()?;
+                            let retired = inner.settle_expired(sample)?;
+                            let outcome = if inner.state != SlotStateKind::Leased {
+                                Err(NexusError::NoCurrentValue)
+                            } else if !inner.organization_allows {
+                                Err(NexusError::Forbidden)
+                            } else {
+                                match inner.control.active_lease {
+                                    None => Err(NexusError::NoCurrentValue),
+                                    Some(active_lease)
+                                        if active_lease.control_runtime != ctx.control_runtime =>
+                                    {
+                                        Err(NexusError::WrongTarget)
+                                    }
+                                    Some(_) => {
+                                        let current =
+                                            inner.credential_rev.ok_or(NexusError::NoCurrentValue);
+                                        current.and_then(|current| {
+                                            if let Some(expected) = expected_credential_rev {
+                                                if expected != current {
+                                                    return Err(NexusError::Conflict);
+                                                }
+                                            }
+                                            let len = out.write_from_secret(&inner.secret)?;
+                                            if inner.last_admitted_credential_rev != Some(current) {
+                                                inner.last_admitted_credential_rev = Some(current);
+                                                inner.change_seq =
+                                                    inner.change_seq.saturating_add(1);
+                                            }
+                                            Ok(AdmissionRecord {
+                                                host_run_id: self.host_run_id,
+                                                slot_id: self.slot_id,
+                                                credential_rev: current,
+                                                len,
+                                            })
+                                        })
+                                    }
+                                }
+                            };
+                            (outcome, retired)
+                        }
+                        SlotStateKind::Blocked => {
+                            let _permit = registration.try_permit()?;
+                            (Err(NexusError::NoCurrentValue), RetiredGrants::new())
+                        }
+                        SlotStateKind::Closed => (Err(NexusError::Closed), RetiredGrants::new()),
                     }
-                    let len = out.write_from_secret(&inner.secret)?;
-                    if inner.last_admitted_credential_rev != Some(current) {
-                        inner.last_admitted_credential_rev = Some(current);
-                        inner.change_seq = inner.change_seq.saturating_add(1);
+                }
+            } else {
+                match inner.state {
+                    SlotStateKind::Baseline => {
+                        let _permit = registration.try_permit()?;
+                        if !inner.organization_allows {
+                            return Err(NexusError::Forbidden);
+                        }
+                        let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
+                        if let Some(expected) = expected_credential_rev {
+                            if expected != current {
+                                return Err(NexusError::Conflict);
+                            }
+                        }
+                        let len = out.write_from_secret(&inner.secret)?;
+                        if inner.last_admitted_credential_rev != Some(current) {
+                            inner.last_admitted_credential_rev = Some(current);
+                            inner.change_seq = inner.change_seq.saturating_add(1);
+                        }
+                        (
+                            Ok(AdmissionRecord {
+                                host_run_id: self.host_run_id,
+                                slot_id: self.slot_id,
+                                credential_rev: current,
+                                len,
+                            }),
+                            RetiredGrants::new(),
+                        )
                     }
-                    (
-                        Ok(AdmissionRecord {
-                            host_run_id: self.host_run_id,
-                            slot_id: self.slot_id,
-                            credential_rev: current,
-                            len,
-                        }),
-                        retired,
-                    )
+                    SlotStateKind::Leased => (Err(NexusError::Unavailable), RetiredGrants::new()),
+                    SlotStateKind::Blocked => {
+                        let _permit = registration.try_permit()?;
+                        (Err(NexusError::NoCurrentValue), RetiredGrants::new())
+                    }
+                    SlotStateKind::Closed => (Err(NexusError::Closed), RetiredGrants::new()),
                 }
-                SlotStateKind::Blocked => {
-                    let _permit = registration.try_permit()?;
-                    (Err(NexusError::NoCurrentValue), RetiredGrants::new())
-                }
-                SlotStateKind::Closed => (Err(NexusError::Closed), RetiredGrants::new()),
             }
         };
         drop(retired);

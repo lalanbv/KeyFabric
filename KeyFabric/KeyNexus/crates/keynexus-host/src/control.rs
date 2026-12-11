@@ -4,28 +4,35 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use keynexus_core::{
     BoundedPool, ConfirmationMatch, ControlAdmissionContext, ControlClockGuard, EpochMacKey,
-    ExternalWriteCommand, HostSlotMetadata, MonotonicClock, PendingConfirmationInfo, PoolLease,
-    PreparedExternalKeyRead, PreparedGrantApproval, Registration, RevealBuffer, RuntimeGate,
-    SecretBuffer, SecretInput, SlotCore, validate_lease_ttl_ms,
+    ExternalWriteCommand, HostSlotMetadata, MonotonicClock, OperationReceipt,
+    PendingConfirmationInfo, PoolLease, PreparedExternalKeyRead, PreparedGrantApproval,
+    Registration, RevealBuffer, RuntimeGate, SecretBuffer, SecretInput, SlotCore, WriteMethodKind,
+    validate_lease_ttl_ms,
 };
 use keynexus_types::limits::{
-    MAX_BOUND_CONNECTIONS, MAX_CA_DER_BYTES, MAX_CONTROL_DISPATCH_ATTEMPTS,
-    MAX_CONTROL_REGISTRATIONS, MAX_EXTERNAL_GET_KEY_CONCURRENT, MAX_GRANTS_PER_INSTANCE,
-    MAX_ISSUED_GRANT_IDS_PER_EPOCH, MAX_ISSUED_LEASE_IDS_PER_EPOCH, MAX_ISSUED_READ_IDS_PER_EPOCH,
-    MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_KEY_READ_AUDIT_EVENTS, MAX_ONBOARDING_BATCH_ROWS,
-    MAX_PREBIND_CONNECTIONS, MAX_SLOTS_PER_HOST, MAX_USED_IDENTITIES_PER_EPOCH,
+    CURSOR_TTL_MS, MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT, MAX_BOUND_CONNECTIONS, MAX_CA_DER_BYTES,
+    MAX_CONTROL_DISPATCH_ATTEMPTS, MAX_CONTROL_REGISTRATIONS, MAX_EXTERNAL_GET_KEY_CONCURRENT,
+    MAX_GRANTS_PER_INSTANCE, MAX_ISSUED_GRANT_IDS_PER_EPOCH, MAX_ISSUED_LEASE_IDS_PER_EPOCH,
+    MAX_ISSUED_READ_IDS_PER_EPOCH, MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_KEY_READ_AUDIT_EVENTS,
+    MAX_ONBOARDING_BATCH_ROWS, MAX_PAGE_RESULT_BYTES, MAX_PREBIND_CONNECTIONS, MAX_SLOTS_PER_HOST,
+    MAX_USED_IDENTITIES_PER_EPOCH,
 };
 use keynexus_types::{
-    AcquireMode, ApprovedGrantMaterial, AuthScheme, BindingConfirmation, CertFingerprint,
-    ConfirmationTicketId, ControlRuntimeId, DisplayLabel, EpochId, ExternalSlotSnapshot,
-    GrantCapabilities, GrantId, HostRunId, InstanceId, KeyReadApprovalToken, KeyReadAuditEvent,
-    LeaseId, ModelEntryId, NexusError, OfferId, OperationQueryResult, PairingApproval,
-    PairingOffer, ProfileId, ProviderBinding, ProviderId, ReadId, RegistryCandidate,
-    RuntimeLifecycleState, SettingId, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel,
-    SlotSpec, TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+    AcquireMode, ApprovedGrantMaterial, AuthScheme, BindingConfirmation, CatalogEvidence,
+    CertFingerprint, ConfirmationTicketId, ControlRuntimeId, DisplayLabel, EpochId,
+    ExternalModelProjection, ExternalSettingModelsPage, ExternalSettingProjection,
+    ExternalSettingsPage, ExternalSlotSnapshot, GrantCapabilities, GrantId, HostRunId, InstanceId,
+    KeyReadApprovalToken, KeyReadAuditEvent, LeaseId, ModelEntryId, NexusError, OfferId,
+    OperationOutcome, OperationQueryResult, OwnerId, PairingApproval, PairingOffer, ProfileId,
+    ProviderBinding, ProviderId, ReadId, RegistryCandidate, RuntimeLifecycleState, SettingChange,
+    SettingId, SettingOwner, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec,
+    TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel, validate_cursor_token,
+    validate_page_limit,
 };
 
-use crate::directory::{ModelEntry, ModelSpec, ProfileDirectory, SettingEntry};
+use crate::directory::{
+    ModelEntry, ModelSpec, ProfileDirectory, ProfileInner, SettingEntry, external_model_projection,
+};
 use crate::id_gen::{IssuedIdRegistry, next_unique_bytes};
 use crate::subscription::SubscriptionHub;
 
@@ -146,6 +153,128 @@ impl PairingCoordinator {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CursorQueryScope {
+    ListSettings,
+    ListSettingModels(SettingId),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CursorScope {
+    target: TargetAddress,
+    grant_id: GrantId,
+    query: CursorQueryScope,
+}
+
+#[derive(Clone, Debug)]
+struct CursorChainEntry {
+    chain_id: u64,
+    scope: CursorScope,
+    visible_rev: u64,
+    after_id: [u8; 16],
+    deadline_ms: u64,
+}
+
+struct CursorTable {
+    next_chain_id: u64,
+    by_token: BTreeMap<String, CursorChainEntry>,
+}
+
+impl CursorTable {
+    fn new() -> Self {
+        Self {
+            next_chain_id: 1,
+            by_token: BTreeMap::new(),
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.by_token.clear();
+    }
+
+    fn clear_grant(&mut self, grant_id: GrantId) {
+        self.by_token
+            .retain(|_, entry| entry.scope.grant_id != grant_id);
+    }
+
+    fn lookup(&self, token: &str) -> Option<CursorChainEntry> {
+        self.by_token.get(token).cloned()
+    }
+
+    fn remove_token(&mut self, token: &str) {
+        self.by_token.remove(token);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_next_cursor(
+        &mut self,
+        prev_token: Option<&str>,
+        prev_chain_id: Option<u64>,
+        scope: CursorScope,
+        visible_rev: u64,
+        after_id: [u8; 16],
+        deadline_ms: u64,
+        sample: keynexus_core::ClockSample,
+    ) -> String {
+        // Remove previous token for this chain if continuing.
+        if let Some(old) = prev_token {
+            self.by_token.remove(old);
+        }
+
+        // Prune expired chains for this grant first.
+        let grant_id = scope.grant_id;
+        self.by_token.retain(|_, entry| {
+            entry.scope.grant_id != grant_id || sample.is_before(entry.deadline_ms)
+        });
+
+        // Enforce at most `MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT` (2) active chains per grant.
+        loop {
+            let count = self
+                .by_token
+                .values()
+                .filter(|e| e.scope.grant_id == grant_id)
+                .count();
+            if count < MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT {
+                break;
+            }
+            let oldest_token = self
+                .by_token
+                .iter()
+                .filter(|(_, e)| e.scope.grant_id == grant_id)
+                .min_by_key(|(_, e)| e.chain_id)
+                .map(|(k, _)| k.clone());
+            if let Some(evict) = oldest_token {
+                self.by_token.remove(&evict);
+            } else {
+                break;
+            }
+        }
+
+        let chain_id = prev_chain_id.unwrap_or_else(|| {
+            let id = self.next_chain_id;
+            self.next_chain_id = self.next_chain_id.wrapping_add(1).max(1);
+            id
+        });
+        let token = loop {
+            let candidate = SettingId::from_bytes(next_unique_bytes()).to_base64url();
+            if Some(candidate.as_str()) != prev_token && !self.by_token.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        self.by_token.insert(
+            token.clone(),
+            CursorChainEntry {
+                chain_id,
+                scope,
+                visible_rev,
+                after_id,
+                deadline_ms,
+            },
+        );
+        token
+    }
+}
+
 /// Shared internal state for one control epoch (`instanceId`, `epoch`).
 pub(crate) struct ControlRuntimeInner {
     pub(crate) host_run_id: HostRunId,
@@ -173,6 +302,7 @@ pub(crate) struct ControlRuntimeInner {
     pub(crate) profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     pub(crate) subscriptions: Arc<SubscriptionHub>,
     coordinator: Mutex<PairingCoordinator>,
+    cursors: Mutex<CursorTable>,
     next_conn_id: AtomicU64,
 }
 
@@ -201,6 +331,8 @@ impl ControlRuntimeInner {
 
         let coordinator = Mutex::new(PairingCoordinator::new());
         drop(coordinator.lock());
+        let cursors = Mutex::new(CursorTable::new());
+        drop(cursors.lock());
 
         Ok(Arc::new(Self {
             host_run_id,
@@ -228,6 +360,7 @@ impl ControlRuntimeInner {
             profiles,
             subscriptions,
             coordinator,
+            cursors,
             next_conn_id: AtomicU64::new(1),
         }))
     }
@@ -274,8 +407,20 @@ impl ControlRuntimeInner {
             coord.prebind_connections.clear();
             coord.bound_connections.clear();
         }
+        if let Ok(mut cursors) = self.cursors.lock() {
+            cursors.clear_all();
+        }
+        for profile in self.profiles.values() {
+            profile.clear_control_epoch_acls(self.control_runtime_id);
+        }
         self.subscriptions.notify_change();
         Ok(())
+    }
+
+    pub(crate) fn clear_grant_cursors(&self, grant_id: GrantId) {
+        if let Ok(mut cursors) = self.cursors.lock() {
+            cursors.clear_grant(grant_id);
+        }
     }
 }
 
@@ -434,6 +579,16 @@ impl ControlRuntime {
         &self,
         confirmation: &PendingPairingConfirmation,
     ) -> Result<(u64, ApprovedGrantMaterial), NexusError> {
+        self.approve_grant_with_owner(confirmation, None)
+    }
+
+    /// Atomically approves a pending local pairing confirmation and explicitly associates the
+    /// issued grant with a trusted host [`OwnerId`] (`15-visibility-getkey-sharing-hotreload.md`).
+    pub fn approve_grant_with_owner(
+        &self,
+        confirmation: &PendingPairingConfirmation,
+        owner_id: Option<OwnerId>,
+    ) -> Result<(u64, ApprovedGrantMaterial), NexusError> {
         self.inner.require_ready()?;
         confirmation.offer.validate()?;
         confirmation.capabilities.validate()?;
@@ -472,7 +627,12 @@ impl ControlRuntime {
             binding_info.as_ref(),
             None,
         )?;
-        let prepared = PreparedGrantApproval::new(grant_id, material.clone(), grant_pool_lease);
+        let prepared = PreparedGrantApproval::with_owner(
+            grant_id,
+            owner_id,
+            material.clone(),
+            grant_pool_lease,
+        );
 
         // Lock order: pairing_coordinator -> single slot -> dual permits (Host -> Control).
         let mut coord = self
@@ -547,6 +707,16 @@ impl ControlRuntime {
         &self,
         rows: Vec<ConfigTargetRowSpec>,
     ) -> Result<Vec<Result<ApprovedConfigTargetRow, NexusError>>, NexusError> {
+        self.approve_config_targets_with_owner(rows, None)
+    }
+
+    /// Per-row host onboarding (`ApproveConfigTargets`, max 8 rows per batch) associating each
+    /// committed setting and grant with an explicit trusted host [`OwnerId`] (`KF-15`).
+    pub fn approve_config_targets_with_owner(
+        &self,
+        rows: Vec<ConfigTargetRowSpec>,
+        owner_id: Option<OwnerId>,
+    ) -> Result<Vec<Result<ApprovedConfigTargetRow, NexusError>>, NexusError> {
         self.inner.require_ready()?;
         if rows.is_empty() {
             return Err(NexusError::InvalidArgument);
@@ -557,7 +727,7 @@ impl ControlRuntime {
 
         let mut results = Vec::with_capacity(rows.len());
         for row in rows {
-            results.push(self.approve_single_onboarding_row(row));
+            results.push(self.approve_single_onboarding_row(row, owner_id));
         }
         Ok(results)
     }
@@ -565,6 +735,7 @@ impl ControlRuntime {
     fn approve_single_onboarding_row(
         &self,
         row: ConfigTargetRowSpec,
+        owner_id: Option<OwnerId>,
     ) -> Result<ApprovedConfigTargetRow, NexusError> {
         self.inner.require_ready()?;
         row.offer.validate()?;
@@ -656,7 +827,12 @@ impl ControlRuntime {
             Some(&row.binding),
             Some(setting_id),
         )?;
-        let prepared = PreparedGrantApproval::new(grant_id, material.clone(), grant_pool_lease);
+        let prepared = PreparedGrantApproval::with_owner(
+            grant_id,
+            owner_id,
+            material.clone(),
+            grant_pool_lease,
+        );
 
         let slot_spec = SlotSpec {
             profile_id: row.profile_id.clone(),
@@ -689,6 +865,7 @@ impl ControlRuntime {
                     label: model_spec.label,
                     operations: model_spec.operations,
                     enabled: model_spec.enabled,
+                    catalog_evidence: CatalogEvidence::Unverified,
                 },
             );
         }
@@ -708,6 +885,9 @@ impl ControlRuntime {
         )?;
 
         // Check slot capacity under write lock, then publish setting and slot atomically.
+        let owner = owner_id
+            .map(SettingOwner::Controller)
+            .unwrap_or(SettingOwner::LocalHost);
         {
             let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let mut slots_guard = self
@@ -720,18 +900,17 @@ impl ControlRuntime {
             }
             profile_inner.settings.insert(
                 setting_id,
-                SettingEntry {
+                SettingEntry::new_bound(
                     setting_id,
                     slot_id,
-                    binding: row.binding,
-                    label: row.setting_label,
-                    setting_rev: 0,
-                    dispatch_rev: 0,
-                    local_disabled: false,
-                    models: model_map,
+                    row.binding,
+                    owner,
+                    row.setting_label,
+                    model_map,
                     issued_models,
-                },
+                ),
             );
+            profile_inner.bump_visible_rev_for_setting(setting_id, slot_id, owner);
             slots_guard.insert(slot_id, slot);
         }
 
@@ -925,9 +1104,15 @@ impl ControlRuntime {
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
         let host_reg = self.inner.host_gate.register()?;
         let control_reg = self.inner.control_gate.register()?;
-        let res = slot.external_credential_write(
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let res = slot.external_credential_write_with(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
@@ -943,7 +1128,18 @@ impl ControlRuntime {
                 lease_id,
                 secret,
             },
+            |owner_id, receipt| {
+                verify_setting_receipt_access(
+                    &profile_inner,
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    receipt,
+                )
+            },
         )?;
+        drop(profile_inner);
         self.inner.subscriptions.notify_change();
         Ok(res)
     }
@@ -974,9 +1170,15 @@ impl ControlRuntime {
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
         let host_reg = self.inner.host_gate.register()?;
         let control_reg = self.inner.control_gate.register()?;
-        let res = slot.external_credential_write(
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let res = slot.external_credential_write_with(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
@@ -987,7 +1189,18 @@ impl ControlRuntime {
             mac,
             processing_deadline_ms,
             ExternalWriteCommand::Rotate { lease_id, secret },
+            |owner_id, receipt| {
+                verify_setting_receipt_access(
+                    &profile_inner,
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    receipt,
+                )
+            },
         )?;
+        drop(profile_inner);
         self.inner.subscriptions.notify_change();
         Ok(res)
     }
@@ -1018,9 +1231,15 @@ impl ControlRuntime {
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
         let host_reg = self.inner.host_gate.register()?;
         let control_reg = self.inner.control_gate.register()?;
-        let res = slot.external_credential_write(
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let res = slot.external_credential_write_with(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
@@ -1031,7 +1250,18 @@ impl ControlRuntime {
             mac,
             processing_deadline_ms,
             ExternalWriteCommand::Renew { lease_id, ttl_ms },
+            |owner_id, receipt| {
+                verify_setting_receipt_access(
+                    &profile_inner,
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    receipt,
+                )
+            },
         )?;
+        drop(profile_inner);
         self.inner.subscriptions.notify_change();
         Ok(res)
     }
@@ -1060,9 +1290,15 @@ impl ControlRuntime {
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
         let host_reg = self.inner.host_gate.register()?;
         let control_reg = self.inner.control_gate.register()?;
-        let res = slot.external_credential_write(
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let res = slot.external_credential_write_with(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
@@ -1073,12 +1309,23 @@ impl ControlRuntime {
             mac,
             processing_deadline_ms,
             ExternalWriteCommand::Release { lease_id },
+            |owner_id, receipt| {
+                verify_setting_receipt_access(
+                    &profile_inner,
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    receipt,
+                )
+            },
         )?;
+        drop(profile_inner);
         self.inner.subscriptions.notify_change();
         Ok(res)
     }
 
-    /// Executes `GetOperation(seq)` on a bound connection (`04-protocol.md` §5).
+    /// Executes `GetOperation(seq)` on a bound connection (`04-protocol.md` §5, `settings.md`).
     pub fn get_operation(
         &self,
         conn_id: u64,
@@ -1091,16 +1338,757 @@ impl ControlRuntime {
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
         let host_reg = self.inner.host_gate.register()?;
         let control_reg = self.inner.control_gate.register()?;
-        slot.external_get_operation(
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        slot.external_get_operation_with(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
             peer,
             grant_id,
             seq,
+            |owner_id, receipt| {
+                verify_setting_receipt_access(
+                    &profile_inner,
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    receipt,
+                )
+            },
         )
+    }
+
+    /// Executes `ListSettings` on a bound connection with bounded opaque cursors and exact
+    /// 12 KiB wire JSON result budget (`Contracts/0/settings.md`).
+    pub fn list_settings(
+        &self,
+        conn_id: u64,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<ExternalSettingsPage, NexusError> {
+        let max_items = validate_page_limit(limit)?;
+        validate_cursor_token(cursor)?;
+        self.inner.require_ready()?;
+        let peer = self.verify_bound_connection(conn_id, target, grant_id)?;
+        let slot = self
+            .slot_in_profile(&target.profile_id, target.slot_id)
+            .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
+        let host_reg = self.inner.host_gate.register()?;
+        let control_reg = self.inner.control_gate.register()?;
+
+        // Phase 1: authorize under `profile lock -> slot lock` and capture bounded snapshot.
+        let (grant_ctx, visible_rev, mut all_visible) = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let grant_ctx = slot.authorize_external_setting_read(
+                &host_reg,
+                &control_reg,
+                &self.inner.clock_guard,
+                peer,
+                grant_id,
+            )?;
+            let visible_rev = profile_inner.list_visible_rev(
+                target.slot_id,
+                self.inner.control_runtime_id,
+                grant_id,
+                grant_ctx.owner_id,
+            );
+            let visible: Vec<ExternalSettingProjection> = profile_inner
+                .settings
+                .values()
+                .filter_map(|entry| {
+                    let relation = profile_inner.setting_visibility_for(
+                        target.slot_id,
+                        self.inner.control_runtime_id,
+                        grant_id,
+                        grant_ctx.owner_id,
+                        entry,
+                    )?;
+                    Some(entry.external_projection(target.slot_id, relation))
+                })
+                .collect();
+            (grant_ctx, visible_rev, visible)
+        };
+
+        let scope = CursorScope {
+            target: target.clone(),
+            grant_id,
+            query: CursorQueryScope::ListSettings,
+        };
+
+        // Phase 2: validate incoming cursor (after scope/object auth) and resolve chain deadline.
+        let (after_id, chain_deadline_ms, prev_chain_id) = match cursor {
+            Some(token) => {
+                let entry = {
+                    let table = self
+                        .inner
+                        .cursors
+                        .lock()
+                        .map_err(|_| NexusError::Unavailable)?;
+                    table.lookup(token).ok_or(NexusError::Forbidden)?
+                };
+                if entry.scope != scope {
+                    return Err(NexusError::Forbidden);
+                }
+                if !grant_ctx.sample.is_before(entry.deadline_ms)
+                    || entry.visible_rev != visible_rev
+                {
+                    return Err(NexusError::CursorStale);
+                }
+                (
+                    Some(entry.after_id),
+                    entry.deadline_ms,
+                    Some(entry.chain_id),
+                )
+            }
+            None => {
+                let deadline = grant_ctx
+                    .sample
+                    .deadline_after(CURSOR_TTL_MS)?
+                    .min(grant_ctx.grant_deadline_ms);
+                (None, deadline, None)
+            }
+        };
+
+        // Phase 3: lock-outside pagination in strict ascending 16-byte ID order within 12 KiB budget.
+        all_visible.sort_by(|a, b| a.setting_id.as_bytes().cmp(b.setting_id.as_bytes()));
+        let remaining: Vec<ExternalSettingProjection> = all_visible
+            .into_iter()
+            .filter(|item| after_id.is_none_or(|prev| item.setting_id.as_bytes() > &prev))
+            .collect();
+
+        let (items, has_more) = fit_settings_page(remaining, max_items)?;
+
+        // Phase 4: pre-send re-verification of authorization and visible generation (`settings.md`).
+        let final_sample = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let recheck = slot.authorize_external_setting_read(
+                &host_reg,
+                &control_reg,
+                &self.inner.clock_guard,
+                peer,
+                grant_id,
+            )?;
+            let current_visible_rev = profile_inner.list_visible_rev(
+                target.slot_id,
+                self.inner.control_runtime_id,
+                grant_id,
+                recheck.owner_id,
+            );
+            if current_visible_rev != visible_rev {
+                return Err(NexusError::CursorStale);
+            }
+            recheck.sample
+        };
+
+        let next_cursor = {
+            let mut table = self
+                .inner
+                .cursors
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            if has_more {
+                let last_id = *items
+                    .last()
+                    .expect("non-final page has at least one item")
+                    .setting_id
+                    .as_bytes();
+                Some(table.commit_next_cursor(
+                    cursor,
+                    prev_chain_id,
+                    scope,
+                    visible_rev,
+                    last_id,
+                    chain_deadline_ms,
+                    final_sample,
+                ))
+            } else {
+                if let Some(old) = cursor {
+                    table.remove_token(old);
+                }
+                None
+            }
+        };
+
+        Ok(ExternalSettingsPage { items, next_cursor })
+    }
+
+    /// Executes `PreviewConfig` on a bound connection (`Contracts/0/settings.md`).
+    pub fn preview_config(
+        &self,
+        conn_id: u64,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        setting_id: SettingId,
+    ) -> Result<ExternalSettingProjection, NexusError> {
+        self.inner.require_ready()?;
+        let peer = self.verify_bound_connection(conn_id, target, grant_id)?;
+        let slot = self
+            .slot_in_profile(&target.profile_id, target.slot_id)
+            .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
+        let host_reg = self.inner.host_gate.register()?;
+        let control_reg = self.inner.control_gate.register()?;
+
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let grant_ctx = slot.authorize_external_setting_read(
+            &host_reg,
+            &control_reg,
+            &self.inner.clock_guard,
+            peer,
+            grant_id,
+        )?;
+        let entry = profile_inner
+            .settings
+            .get(&setting_id)
+            .ok_or(NexusError::Forbidden)?;
+        let relation = profile_inner
+            .setting_visibility_for(
+                target.slot_id,
+                self.inner.control_runtime_id,
+                grant_id,
+                grant_ctx.owner_id,
+                entry,
+            )
+            .ok_or(NexusError::Forbidden)?;
+        Ok(entry.external_projection(target.slot_id, relation))
+    }
+
+    /// Executes `ListSettingModels` on a bound connection with bounded opaque cursors and exact
+    /// 12 KiB wire JSON result budget (`Contracts/0/settings.md`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_setting_models(
+        &self,
+        conn_id: u64,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        setting_id: SettingId,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<ExternalSettingModelsPage, NexusError> {
+        let max_items = validate_page_limit(limit)?;
+        validate_cursor_token(cursor)?;
+        self.inner.require_ready()?;
+        let peer = self.verify_bound_connection(conn_id, target, grant_id)?;
+        let slot = self
+            .slot_in_profile(&target.profile_id, target.slot_id)
+            .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
+        let host_reg = self.inner.host_gate.register()?;
+        let control_reg = self.inner.control_gate.register()?;
+
+        // Phase 1: authorize scope & exact object visibility under `profile lock -> slot lock`.
+        let (grant_ctx, visible_rev, mut all_models) = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let grant_ctx = slot.authorize_external_setting_read(
+                &host_reg,
+                &control_reg,
+                &self.inner.clock_guard,
+                peer,
+                grant_id,
+            )?;
+            let entry = profile_inner
+                .settings
+                .get(&setting_id)
+                .ok_or(NexusError::Forbidden)?;
+            if profile_inner
+                .setting_visibility_for(
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    grant_ctx.owner_id,
+                    entry,
+                )
+                .is_none()
+            {
+                return Err(NexusError::Forbidden);
+            }
+            let models: Vec<ExternalModelProjection> = entry
+                .models
+                .values()
+                .map(external_model_projection)
+                .collect();
+            (grant_ctx, entry.models_visible_rev, models)
+        };
+
+        let scope = CursorScope {
+            target: target.clone(),
+            grant_id,
+            query: CursorQueryScope::ListSettingModels(setting_id),
+        };
+
+        // Phase 2: validate incoming cursor after object visibility check.
+        let (after_id, chain_deadline_ms, prev_chain_id) = match cursor {
+            Some(token) => {
+                let entry = {
+                    let table = self
+                        .inner
+                        .cursors
+                        .lock()
+                        .map_err(|_| NexusError::Unavailable)?;
+                    table.lookup(token).ok_or(NexusError::Forbidden)?
+                };
+                if entry.scope != scope {
+                    return Err(NexusError::Forbidden);
+                }
+                if !grant_ctx.sample.is_before(entry.deadline_ms)
+                    || entry.visible_rev != visible_rev
+                {
+                    return Err(NexusError::CursorStale);
+                }
+                (
+                    Some(entry.after_id),
+                    entry.deadline_ms,
+                    Some(entry.chain_id),
+                )
+            }
+            None => {
+                let deadline = grant_ctx
+                    .sample
+                    .deadline_after(CURSOR_TTL_MS)?
+                    .min(grant_ctx.grant_deadline_ms);
+                (None, deadline, None)
+            }
+        };
+
+        // Phase 3: lock-outside pagination in strict ascending 16-byte ID order within 12 KiB budget.
+        all_models.sort_by(|a, b| a.model_entry_id.as_bytes().cmp(b.model_entry_id.as_bytes()));
+        let remaining: Vec<ExternalModelProjection> = all_models
+            .into_iter()
+            .filter(|item| after_id.is_none_or(|prev| item.model_entry_id.as_bytes() > &prev))
+            .collect();
+
+        let (items, has_more) = fit_models_page(setting_id, remaining, max_items)?;
+
+        // Phase 4: pre-send re-verification of authorization, object visibility, and model rev.
+        let final_sample = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let recheck = slot.authorize_external_setting_read(
+                &host_reg,
+                &control_reg,
+                &self.inner.clock_guard,
+                peer,
+                grant_id,
+            )?;
+            let entry = profile_inner
+                .settings
+                .get(&setting_id)
+                .ok_or(NexusError::Forbidden)?;
+            if profile_inner
+                .setting_visibility_for(
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    recheck.owner_id,
+                    entry,
+                )
+                .is_none()
+            {
+                return Err(NexusError::Forbidden);
+            }
+            if entry.models_visible_rev != visible_rev {
+                return Err(NexusError::CursorStale);
+            }
+            recheck.sample
+        };
+
+        let next_cursor = {
+            let mut table = self
+                .inner
+                .cursors
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            if has_more {
+                let last_id = *items
+                    .last()
+                    .expect("non-final page has at least one item")
+                    .model_entry_id
+                    .as_bytes();
+                Some(table.commit_next_cursor(
+                    cursor,
+                    prev_chain_id,
+                    scope,
+                    visible_rev,
+                    last_id,
+                    chain_deadline_ms,
+                    final_sample,
+                ))
+            } else {
+                if let Some(old) = cursor {
+                    table.remove_token(old);
+                }
+                None
+            }
+        };
+
+        Ok(ExternalSettingModelsPage {
+            setting_id,
+            items,
+            next_cursor,
+        })
+    }
+
+    /// Executes `CreateSetting` on a bound connection (`Contracts/0/settings.md`, tag 5).
+    ///
+    /// Shares the grant's `highWater` and 8-slot receipt pool with credential writes and
+    /// is independent of temporary credential write pause (`external_writes_allowed`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_setting(
+        &self,
+        conn_id: u64,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        seq: u64,
+        if_rev: u64,
+        label: DisplayLabel,
+        processing_deadline_ms: Option<u64>,
+    ) -> Result<OperationQueryResult, NexusError> {
+        self.inner.require_ready()?;
+        if seq == 0 {
+            return Err(NexusError::InvalidArgument);
+        }
+        let peer = self.verify_bound_connection(conn_id, target, grant_id)?;
+        let mac = self
+            .inner
+            .mac_key
+            .mac_create_setting(target, grant_id, seq, if_rev, &label)?;
+        let slot = self
+            .slot_in_profile(&target.profile_id, target.slot_id)
+            .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
+        let host_reg = self.inner.host_gate.register()?;
+        let control_reg = self.inner.control_gate.register()?;
+
+        let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let res = slot.external_setting_write_with(
+            &host_reg,
+            &control_reg,
+            &self.inner.clock_guard,
+            peer,
+            grant_id,
+            seq,
+            if_rev,
+            WriteMethodKind::CreateSetting,
+            mac,
+            processing_deadline_ms,
+            &mut *profile_inner,
+            |pi, owner_id, receipt| {
+                verify_setting_receipt_access(
+                    pi,
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    receipt,
+                )
+            },
+            |_pi, owner_id| {
+                if owner_id.is_none() {
+                    return Err(NexusError::Forbidden);
+                }
+                Ok(())
+            },
+            |pi, owner_id, rev_matches| {
+                let owner_id = owner_id.ok_or(NexusError::Forbidden)?;
+                // Step 5 (`settings.md`): check draft hard quota BEFORE Step 6 CAS conflict!
+                if pi.draft_count_for_grant(self.inner.control_runtime_id, grant_id)
+                    >= keynexus_types::limits::MAX_DRAFTS_PER_GRANT
+                {
+                    return Err(NexusError::LimitExceeded);
+                }
+                if !rev_matches {
+                    return Ok((OperationOutcome::Conflict, None, None));
+                }
+                let (setting_id, setting_rev) = pi.create_external_draft(
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    label.clone(),
+                )?;
+                Ok((
+                    OperationOutcome::CreateSetting {
+                        setting_id,
+                        setting_rev,
+                    },
+                    None,
+                    Some(setting_id),
+                ))
+            },
+        )?;
+        drop(profile_inner);
+        self.inner.subscriptions.notify_change();
+        Ok(res)
+    }
+
+    /// Executes `CopySetting` on a bound connection (`Contracts/0/settings.md`, tag 6).
+    ///
+    /// Copies safe non-secret fields and model definitions only (zero keys, zero slot/binding
+    /// reference, zero ACLs, zero `use` authority, `catalogEvidence = unverified`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_setting(
+        &self,
+        conn_id: u64,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        seq: u64,
+        if_rev: u64,
+        source_setting_id: SettingId,
+        if_setting_rev: u64,
+        label: DisplayLabel,
+        processing_deadline_ms: Option<u64>,
+    ) -> Result<OperationQueryResult, NexusError> {
+        self.inner.require_ready()?;
+        if seq == 0 || if_setting_rev == u64::MAX {
+            return Err(NexusError::InvalidArgument);
+        }
+        let peer = self.verify_bound_connection(conn_id, target, grant_id)?;
+        let mac = self.inner.mac_key.mac_copy_setting(
+            target,
+            grant_id,
+            seq,
+            if_rev,
+            source_setting_id,
+            if_setting_rev,
+            &label,
+        )?;
+        let slot = self
+            .slot_in_profile(&target.profile_id, target.slot_id)
+            .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
+        let host_reg = self.inner.host_gate.register()?;
+        let control_reg = self.inner.control_gate.register()?;
+
+        let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let res = slot.external_setting_write_with(
+            &host_reg,
+            &control_reg,
+            &self.inner.clock_guard,
+            peer,
+            grant_id,
+            seq,
+            if_rev,
+            WriteMethodKind::CopySetting,
+            mac,
+            processing_deadline_ms,
+            &mut *profile_inner,
+            |pi, owner_id, receipt| {
+                verify_setting_receipt_access(
+                    pi,
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    receipt,
+                )
+            },
+            |pi, owner_id| {
+                let owner_id = owner_id.ok_or(NexusError::Forbidden)?;
+                let src = pi
+                    .settings
+                    .get(&source_setting_id)
+                    .ok_or(NexusError::Forbidden)?;
+                if !pi.can_copy_setting(
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    Some(owner_id),
+                    src,
+                ) {
+                    return Err(NexusError::Forbidden);
+                }
+                Ok(())
+            },
+            |pi, owner_id, rev_matches| {
+                let owner_id = owner_id.ok_or(NexusError::Forbidden)?;
+                // Step 5 (`settings.md`): check draft hard quota & copy budget BEFORE Step 6 CAS conflict!
+                if pi.draft_count_for_grant(self.inner.control_runtime_id, grant_id)
+                    >= keynexus_types::limits::MAX_DRAFTS_PER_GRANT
+                {
+                    return Err(NexusError::LimitExceeded);
+                }
+                let src = pi
+                    .settings
+                    .get(&source_setting_id)
+                    .ok_or(NexusError::Forbidden)?;
+                ProfileInner::check_copy_budget(src, &label)?;
+                if !rev_matches {
+                    return Ok((OperationOutcome::Conflict, Some(source_setting_id), None));
+                }
+                match pi.copy_external_setting(
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    source_setting_id,
+                    if_setting_rev,
+                    label.clone(),
+                )? {
+                    Some((setting_id, setting_rev)) => Ok((
+                        OperationOutcome::CopySetting {
+                            setting_id,
+                            setting_rev,
+                        },
+                        Some(source_setting_id),
+                        Some(setting_id),
+                    )),
+                    None => Ok((OperationOutcome::Conflict, Some(source_setting_id), None)),
+                }
+            },
+        )?;
+        drop(profile_inner);
+        self.inner.subscriptions.notify_change();
+        Ok(res)
+    }
+
+    /// Executes `UpdateOwnSetting` on a bound connection (`Contracts/0/settings.md`, tag 7).
+    ///
+    /// Owner-only with `ifRev` + `ifSettingRev` CAS. Never mutates slot `rev`, `credentialRev`,
+    /// binding, or user selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_own_setting(
+        &self,
+        conn_id: u64,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        seq: u64,
+        if_rev: u64,
+        setting_id: SettingId,
+        if_setting_rev: u64,
+        change: SettingChange,
+        processing_deadline_ms: Option<u64>,
+    ) -> Result<OperationQueryResult, NexusError> {
+        self.inner.require_ready()?;
+        if seq == 0 || if_setting_rev == u64::MAX {
+            return Err(NexusError::InvalidArgument);
+        }
+        change.validate()?;
+        let peer = self.verify_bound_connection(conn_id, target, grant_id)?;
+        let mac = self.inner.mac_key.mac_update_own_setting(
+            target,
+            grant_id,
+            seq,
+            if_rev,
+            setting_id,
+            if_setting_rev,
+            &change,
+        )?;
+        let slot = self
+            .slot_in_profile(&target.profile_id, target.slot_id)
+            .map_err(|_| NexusError::Forbidden)?;
+        let profile = self
+            .inner
+            .profiles
+            .get(&target.profile_id)
+            .ok_or(NexusError::Forbidden)?;
+        let host_reg = self.inner.host_gate.register()?;
+        let control_reg = self.inner.control_gate.register()?;
+
+        let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let res = slot.external_setting_write_with(
+            &host_reg,
+            &control_reg,
+            &self.inner.clock_guard,
+            peer,
+            grant_id,
+            seq,
+            if_rev,
+            WriteMethodKind::UpdateOwnSetting,
+            mac,
+            processing_deadline_ms,
+            &mut *profile_inner,
+            |pi, owner_id, receipt| {
+                verify_setting_receipt_access(
+                    pi,
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    owner_id,
+                    receipt,
+                )
+            },
+            |pi, owner_id| {
+                let entry = pi.settings.get(&setting_id).ok_or(NexusError::Forbidden)?;
+                if !pi.can_edit_setting(target.slot_id, owner_id, entry) {
+                    return Err(NexusError::Forbidden);
+                }
+                match &change {
+                    SettingChange::RenameModel { model_entry_id, .. }
+                    | SettingChange::SetModelEnabled { model_entry_id, .. }
+                    | SettingChange::RemoveModel { model_entry_id } => {
+                        if !entry.models.contains_key(model_entry_id) {
+                            return Err(NexusError::Forbidden);
+                        }
+                    }
+                    SettingChange::AddModel { operations, .. } => {
+                        if let Some(binding) = &entry.binding {
+                            if !binding.allowed_operations.contains_all(*operations) {
+                                return Err(NexusError::OperationNotAllowed);
+                            }
+                        }
+                    }
+                    SettingChange::Rename { .. } => {}
+                }
+                Ok(())
+            },
+            |pi, owner_id, rev_matches| {
+                let owner_id = owner_id.ok_or(NexusError::Forbidden)?;
+                if !rev_matches {
+                    return Ok((OperationOutcome::Conflict, Some(setting_id), None));
+                }
+                match pi.update_external_own_setting(
+                    target.slot_id,
+                    owner_id,
+                    setting_id,
+                    if_setting_rev,
+                    &change,
+                )? {
+                    Some((setting_rev, added_model_entry_id)) => Ok((
+                        OperationOutcome::UpdateOwnSetting {
+                            setting_id,
+                            setting_rev,
+                            added_model_entry_id,
+                        },
+                        Some(setting_id),
+                        None,
+                    )),
+                    None => Ok((OperationOutcome::Conflict, Some(setting_id), None)),
+                }
+            },
+        )?;
+        drop(profile_inner);
+        self.inner.subscriptions.notify_change();
+        Ok(res)
     }
 
     /// Trusted host approval for one single-use external `GetKey` delivery (`ApproveKeyRead`).
@@ -1362,17 +2350,19 @@ impl ControlRuntime {
         Ok(inner
             .settings
             .values()
-            .find(|entry| entry.slot_id == slot_id)
-            .map(|entry| entry.binding.clone()))
+            .find(|entry| entry.source_slot_id == Some(slot_id))
+            .and_then(|entry| entry.binding.clone()))
     }
 }
 
-/// Control-epoch attachment carried by a [`crate::PreparedAttempt`] when targeting a `Leased` slot.
+/// Control-epoch attachment carried by a [`crate::PreparedAttempt`] when targeting a `Leased` slot
+/// or a setting whose `use` authority explicitly depends on a control grant on the same slot.
 pub(crate) struct PreparedControlAttempt {
     pub(crate) control_runtime: ControlRuntimeId,
     pub(crate) control_registration: Registration,
     pub(crate) _control_attempt_lease: PoolLease,
     pub(crate) clock_guard: Arc<ControlClockGuard>,
+    pub(crate) required_use_grant: Option<GrantId>,
 }
 
 impl PreparedControlAttempt {
@@ -1381,8 +2371,239 @@ impl PreparedControlAttempt {
             control_registration: &self.control_registration,
             control_runtime: self.control_runtime,
             clock: &self.clock_guard,
+            required_use_grant: self.required_use_grant,
         }
     }
+}
+
+/// Re-checks current per-object permissions for retained setting-write receipts on
+/// `GetOperation` and historical `seq <= highWater` retries (`Contracts/0/settings.md`,
+/// `Contracts/0/write-recovery.md`).
+fn verify_setting_receipt_access(
+    profile_inner: &ProfileInner,
+    scope_slot_id: SlotId,
+    control_runtime: ControlRuntimeId,
+    grant_id: GrantId,
+    owner_id: Option<OwnerId>,
+    receipt: &OperationReceipt,
+) -> Result<(), NexusError> {
+    match receipt.method {
+        WriteMethodKind::CreateSetting => {
+            if let Some(created_id) = receipt.created_setting_id {
+                let created = profile_inner
+                    .settings
+                    .get(&created_id)
+                    .ok_or(NexusError::Forbidden)?;
+                if profile_inner
+                    .setting_visibility_for(
+                        scope_slot_id,
+                        control_runtime,
+                        grant_id,
+                        owner_id,
+                        created,
+                    )
+                    .is_none()
+                {
+                    return Err(NexusError::Forbidden);
+                }
+            }
+            Ok(())
+        }
+        WriteMethodKind::CopySetting => {
+            let source_id = receipt.source_setting_id.ok_or(NexusError::Forbidden)?;
+            let source = profile_inner
+                .settings
+                .get(&source_id)
+                .ok_or(NexusError::Forbidden)?;
+            if !profile_inner.can_copy_setting(
+                scope_slot_id,
+                control_runtime,
+                grant_id,
+                owner_id,
+                source,
+            ) {
+                return Err(NexusError::Forbidden);
+            }
+            if let Some(created_id) = receipt.created_setting_id {
+                let created = profile_inner
+                    .settings
+                    .get(&created_id)
+                    .ok_or(NexusError::Forbidden)?;
+                if profile_inner
+                    .setting_visibility_for(
+                        scope_slot_id,
+                        control_runtime,
+                        grant_id,
+                        owner_id,
+                        created,
+                    )
+                    .is_none()
+                {
+                    return Err(NexusError::Forbidden);
+                }
+            }
+            Ok(())
+        }
+        WriteMethodKind::UpdateOwnSetting => {
+            let target_id = receipt.source_setting_id.ok_or(NexusError::Forbidden)?;
+            let entry = profile_inner
+                .settings
+                .get(&target_id)
+                .ok_or(NexusError::Forbidden)?;
+            if !profile_inner.can_edit_setting(scope_slot_id, owner_id, entry) {
+                return Err(NexusError::Forbidden);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Computes exact compact JSON string byte length including surrounding quotes.
+fn json_string_bytes(s: &str) -> usize {
+    let mut len = 2; // opening and closing quotes
+    for ch in s.chars() {
+        len += match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+fn decimal_u64_len(mut v: u64) -> usize {
+    if v == 0 {
+        return 1;
+    }
+    let mut len = 0;
+    while v > 0 {
+        len += 1;
+        v /= 10;
+    }
+    len
+}
+
+fn setting_projection_json_bytes(item: &ExternalSettingProjection) -> usize {
+    // {"settingId":"<22>","settingRev":"<d>","ownerRelation":"...","bindingId":null|"<22>",
+    //  "credentialRelation":"...","label":"...","providerId":null|"...",
+    //  "endpointId":null|"..."}
+    let base_keys = r#"{"settingId":"","settingRev":"","ownerRelation":"","bindingId":,"credentialRelation":"","label":,"providerId":,"endpointId":}"#.len();
+    let setting_id = 22;
+    let setting_rev = decimal_u64_len(item.setting_rev);
+    let owner_rel = item.owner_relation.as_wire_str().len();
+    let binding_id = if item.binding_id.is_some() { 24 } else { 4 };
+    let cred_rel = item.credential_relation.as_wire_str().len();
+    let label = json_string_bytes(item.label.as_str());
+    let provider_id = item
+        .provider_id
+        .as_ref()
+        .map_or(4, |p| json_string_bytes(p.as_str()));
+    let endpoint_id = item
+        .endpoint_id
+        .as_ref()
+        .map_or(4, |e| json_string_bytes(e.as_str()));
+    base_keys
+        + setting_id
+        + setting_rev
+        + owner_rel
+        + binding_id
+        + cred_rel
+        + label
+        + provider_id
+        + endpoint_id
+}
+
+fn model_projection_json_bytes(item: &ExternalModelProjection) -> usize {
+    // {"modelEntryId":"<22>","providerModelId":"...","label":"...","operations":[...],
+    //  "enabled":true|false,"catalogEvidence":"..."}
+    let base_keys = r#"{"modelEntryId":"","providerModelId":,"label":,"operations":[],"enabled":,"catalogEvidence":""}"#.len();
+    let model_id = 22;
+    let provider_model_id = json_string_bytes(item.provider_model_id.as_str());
+    let label = json_string_bytes(item.label.as_str());
+    let ops = item.operations.canonical_operations();
+    let ops_bytes: usize = ops
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| (if idx > 0 { 1 } else { 0 }) + 2 + op.as_wire_str().len())
+        .sum();
+    let enabled = if item.enabled { 4 } else { 5 };
+    let evidence = item.catalog_evidence.as_wire_str().len();
+    base_keys + model_id + provider_model_id + label + ops_bytes + enabled + evidence
+}
+
+fn fit_settings_page(
+    remaining: Vec<ExternalSettingProjection>,
+    max_items: usize,
+) -> Result<(Vec<ExternalSettingProjection>, bool), NexusError> {
+    // Wrapper: {"items":[...],"nextCursor":null|"<22>"}
+    let wrapper_null = r#"{"items":[],"nextCursor":null}"#.len();
+    let wrapper_cursor = r#"{"items":[],"nextCursor":"0123456789012345678901"}"#.len();
+    let total = remaining.len();
+    let mut items = Vec::new();
+    let mut items_bytes = 0usize;
+
+    for (idx, item) in remaining.into_iter().enumerate() {
+        if items.len() >= max_items {
+            return Ok((items, true));
+        }
+        let item_bytes = setting_projection_json_bytes(&item);
+        let sep = usize::from(!items.is_empty());
+        let has_following = idx + 1 < total;
+        let wrapper = if has_following {
+            wrapper_cursor
+        } else {
+            wrapper_null
+        };
+        if wrapper + items_bytes + sep + item_bytes > MAX_PAGE_RESULT_BYTES {
+            if items.is_empty() {
+                return Err(NexusError::LimitExceeded);
+            }
+            return Ok((items, true));
+        }
+        items_bytes += sep + item_bytes;
+        items.push(item);
+    }
+    Ok((items, false))
+}
+
+fn fit_models_page(
+    _setting_id: SettingId,
+    remaining: Vec<ExternalModelProjection>,
+    max_items: usize,
+) -> Result<(Vec<ExternalModelProjection>, bool), NexusError> {
+    // Wrapper: {"settingId":"<22>","items":[...],"nextCursor":null|"<22>"}
+    let wrapper_null =
+        r#"{"settingId":"0123456789012345678901","items":[],"nextCursor":null}"#.len();
+    let wrapper_cursor =
+        r#"{"settingId":"0123456789012345678901","items":[],"nextCursor":"0123456789012345678901"}"#
+            .len();
+    let total = remaining.len();
+    let mut items = Vec::new();
+    let mut items_bytes = 0usize;
+
+    for (idx, item) in remaining.into_iter().enumerate() {
+        if items.len() >= max_items {
+            return Ok((items, true));
+        }
+        let item_bytes = model_projection_json_bytes(&item);
+        let sep = usize::from(!items.is_empty());
+        let has_following = idx + 1 < total;
+        let wrapper = if has_following {
+            wrapper_cursor
+        } else {
+            wrapper_null
+        };
+        if wrapper + items_bytes + sep + item_bytes > MAX_PAGE_RESULT_BYTES {
+            if items.is_empty() {
+                return Err(NexusError::LimitExceeded);
+            }
+            return Ok((items, true));
+        }
+        items_bytes += sep + item_bytes;
+        items.push(item);
+    }
+    Ok((items, false))
 }
 
 fn validate_binding_disclosure(disclosure: &BindingDisclosureSpec) -> Result<(), NexusError> {

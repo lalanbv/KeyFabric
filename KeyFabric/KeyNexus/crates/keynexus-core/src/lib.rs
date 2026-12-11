@@ -17,8 +17,8 @@ pub mod slot;
 
 pub use clock::{ClockSample, ControlClockGuard, ManualClock, MonotonicClock};
 pub use control::{
-    ConfirmationMatch, ExternalWriteCommand, PendingConfirmationInfo, PreparedExternalKeyRead,
-    PreparedGrantApproval, validate_lease_ttl_ms,
+    ConfirmationMatch, ExternalSettingGrantContext, ExternalWriteCommand, OperationReceipt,
+    PendingConfirmationInfo, PreparedExternalKeyRead, PreparedGrantApproval, validate_lease_ttl_ms,
 };
 pub use crypto::{
     EpochMacKey, WRITE_CANONICAL_DOMAIN, WriteMethodKind, constant_time_eq_32, hmac_sha256, sha256,
