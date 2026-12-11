@@ -27,7 +27,8 @@ pub use gate::{CommitPermit, Registration, RuntimeGate, acquire_dual_permits};
 pub use pool::{BoundedPool, PoolLease};
 pub use secret::{AuthBuffer, RevealBuffer, SecretBuffer, SecretInput};
 pub use slot::{
-    ControlAdmissionContext, HostSlotMetadata, PreparedLocalSet, SlotCore, VerifiedDestinationRef,
+    AttemptAdmission, ControlAdmissionContext, HostSlotMetadata, PreparedLocalSet, SlotCore,
+    VerifiedDestinationRef,
 };
 
 #[cfg(test)]

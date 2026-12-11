@@ -56,11 +56,13 @@ dependencies = [
 name = "keynexus-host"
 version = "0.0.0"
 dependencies = [
+ "getrandom",
  "keynexus-core",
  "keynexus-types",
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "zeroize",
 ]
 
 [[package]]

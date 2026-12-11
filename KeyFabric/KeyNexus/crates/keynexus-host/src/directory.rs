@@ -17,7 +17,7 @@ use keynexus_types::{
     SourceIntentRecord, SourceIntentState, SwitchId, UseAuthId,
 };
 
-use crate::id_gen::{IssuedIdRegistry, next_unique_bytes};
+use crate::id_gen::{IssuedIdRegistry, random_id};
 
 /// Specification for registering or adding a model entry on a setting.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -123,6 +123,7 @@ pub(crate) struct SettingEntry {
     pub(crate) dispatch_rev: u64,
     pub(crate) models_visible_rev: u64,
     pub(crate) local_disabled: bool,
+    pub(crate) storage_blocked: bool,
     pub(crate) models: BTreeMap<ModelEntryId, ModelEntry>,
     pub(crate) issued_models: IssuedIdRegistry,
 }
@@ -138,15 +139,15 @@ impl SettingEntry {
         label: DisplayLabel,
         models: BTreeMap<ModelEntryId, ModelEntry>,
         issued_models: IssuedIdRegistry,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, NexusError> {
+        Ok(Self {
             setting_id,
             managed_scope_slot_id: slot_id,
             source_slot_id: Some(slot_id),
             binding: Some(binding),
             owner,
             use_authority: Some(SettingUseAuthority::IndependentLocal {
-                use_auth_id: UseAuthId::from_bytes(next_unique_bytes()),
+                use_auth_id: UseAuthId::from_bytes(random_id()?),
             }),
             created_by_grant: None,
             label,
@@ -154,9 +155,10 @@ impl SettingEntry {
             dispatch_rev: 0,
             models_visible_rev: 0,
             local_disabled: false,
+            storage_blocked: false,
             models,
             issued_models,
-        }
+        })
     }
 
     /// Constructs a non-secret wire projection for `ListSettings` / `PreviewConfig`
@@ -491,12 +493,15 @@ impl ProfileInner {
         control_runtime: ControlRuntimeId,
         grant_id: GrantId,
         owner_id: OwnerId,
+        setting_id: SettingId,
         label: DisplayLabel,
     ) -> Result<(SettingId, u64), NexusError> {
         if self.draft_count_for_grant(control_runtime, grant_id) >= MAX_DRAFTS_PER_GRANT {
             return Err(NexusError::LimitExceeded);
         }
-        let setting_id = SettingId::from_bytes(next_unique_bytes());
+        if self.settings.contains_key(&setting_id) {
+            return Err(NexusError::AlreadyExists);
+        }
         let entry = SettingEntry {
             setting_id,
             managed_scope_slot_id: scope_slot_id,
@@ -510,6 +515,7 @@ impl ProfileInner {
             dispatch_rev: 0,
             models_visible_rev: 0,
             local_disabled: false,
+            storage_blocked: false,
             models: BTreeMap::new(),
             issued_models: IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST),
         };
@@ -534,6 +540,7 @@ impl ProfileInner {
         control_runtime: ControlRuntimeId,
         grant_id: GrantId,
         owner_id: OwnerId,
+        new_setting_id: SettingId,
         source_setting_id: SettingId,
         if_setting_rev: u64,
         label: DisplayLabel,
@@ -559,6 +566,9 @@ impl ProfileInner {
             // Accepted write whose `ifSettingRev` CAS failed -> Conflict (consumes seq).
             return Ok(None);
         }
+        if self.settings.contains_key(&new_setting_id) {
+            return Err(NexusError::AlreadyExists);
+        }
 
         // Snapshot safe model definitions with fresh modelEntryIds and Unverified evidence.
         let issued_models = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
@@ -582,7 +592,6 @@ impl ProfileInner {
             );
         }
 
-        let new_setting_id = SettingId::from_bytes(next_unique_bytes());
         let entry = SettingEntry {
             setting_id: new_setting_id,
             managed_scope_slot_id: scope_slot_id,
@@ -596,6 +605,7 @@ impl ProfileInner {
             dispatch_rev: 0,
             models_visible_rev: 0,
             local_disabled: false,
+            storage_blocked: false,
             models: copied_models,
             issued_models,
         };
@@ -1063,6 +1073,9 @@ impl ProfileDirectory {
             .settings
             .get_mut(&setting_id)
             .ok_or(NexusError::NotFound)?;
+        if !disabled && entry.storage_blocked {
+            return Err(NexusError::Forbidden);
+        }
         let next_dispatch = bump_rev(entry.dispatch_rev)?;
         entry.local_disabled = disabled;
         entry.dispatch_rev = next_dispatch;
@@ -1178,15 +1191,18 @@ impl ProfileDirectory {
     }
 
     /// Clears all per-grant ACLs and shared visible-rev entries for a stopped control epoch.
-    pub(crate) fn clear_control_epoch_acls(&self, control_runtime: ControlRuntimeId) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner
-                .object_acls
-                .retain(|&(ctrl, _, _), _| ctrl != control_runtime);
-            inner
-                .shared_grant_visible_revs
-                .retain(|&(ctrl, _, _), _| ctrl != control_runtime);
-        }
+    pub(crate) fn clear_control_epoch_acls(
+        &self,
+        control_runtime: ControlRuntimeId,
+    ) -> Result<(), NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        inner
+            .object_acls
+            .retain(|&(ctrl, _, _), _| ctrl != control_runtime);
+        inner
+            .shared_grant_visible_revs
+            .retain(|&(ctrl, _, _), _| ctrl != control_runtime);
+        Ok(())
     }
 
     /// Clears per-grant ACLs for one removed grant.
@@ -1245,12 +1261,12 @@ impl ProfileDirectory {
         for (idx, leaf) in leaves.into_iter().enumerate() {
             let _ = resolve_leaf_in_profile(&inner, leaf)?;
             members.push(RouteGroupMember {
-                member_use_id: RouteMemberUseId::from_bytes(next_unique_bytes()),
+                member_use_id: RouteMemberUseId::from_bytes(random_id()?),
                 leaf,
                 priority: idx as u32,
             });
         }
-        let group_id = RouteGroupId::from_bytes(next_unique_bytes());
+        let group_id = RouteGroupId::from_bytes(random_id()?);
         let entry = RouteGroupEntry {
             group_id,
             route_rev: 0,
@@ -1344,7 +1360,7 @@ impl ProfileDirectory {
             return Err(NexusError::LimitExceeded);
         }
         let next_rev = bump_rev(group.route_rev)?;
-        let member_use_id = RouteMemberUseId::from_bytes(next_unique_bytes());
+        let member_use_id = RouteMemberUseId::from_bytes(random_id()?);
         group.members.push(RouteGroupMember {
             member_use_id,
             leaf,

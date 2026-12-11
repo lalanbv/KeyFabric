@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use keynexus_types::limits::{
@@ -6,10 +6,11 @@ use keynexus_types::limits::{
     MAX_GRANT_TTL_MS, MAX_LEASE_TTL_MS, MIN_GRANT_TTL_MS, MIN_LEASE_TTL_MS, OPERATION_RETENTION_MS,
 };
 use keynexus_types::{
-    AcquireMode, AdmissionRecord, ApplicationId, ApprovedGrantMaterial, BindingId, CertFingerprint,
-    ConfirmationTicketId, ControlRuntimeId, DisplayLabel, ExternalSlotSnapshot, GrantCapabilities,
-    GrantId, GrantSummary, HostRunId, KeyReadApprovalToken, KeyReadAuditEvent, LeaseProjection,
-    NexusError, OfferId, OperationOutcome, OperationQueryResult, OwnerId, ReadId, SettingId,
+    AcquireMode, AdmissionRecord, ApplicationId, ApprovedGrantMaterial, AutoRecoveryApprovalId,
+    BindingId, CertFingerprint, ConfirmationTicketId, ControlRuntimeId, DisplayLabel,
+    ExternalSlotSnapshot, GrantCapabilities, GrantId, GrantSummary, HostRunId,
+    KeyReadApprovalToken, KeyReadAuditEvent, LeaseProjection, NexusError, OfferId,
+    OperationOutcome, OperationQueryResult, OwnerId, ReadId, SecretRefId, SettingId,
     SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SlotVisibility, TargetAddress,
     VerifiedPeerIdentity, VersionLabel,
 };
@@ -47,6 +48,45 @@ pub struct ControlAdmissionContext<'a> {
     /// When `Some`, admission additionally verifies that this exact grant exists on this slot
     /// in `control_runtime` and has not expired (`15` §使用权在发送时单独检查).
     pub required_use_grant: Option<GrantId>,
+}
+
+/// Single-use admission fence for one host-prepared dispatch attempt.
+#[derive(Default)]
+pub struct AttemptAdmission(AtomicU64);
+
+impl AttemptAdmission {
+    /// Cancels the attempt; an admission that already won cannot be retracted.
+    pub fn cancel(&self) {
+        self.0.store(CLOSED_REV, Ordering::Release);
+    }
+
+    /// Reports whether this attempt has been cancelled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == CLOSED_REV
+    }
+
+    /// Returns the version admitted by this attempt if it has not since been cancelled.
+    #[must_use]
+    pub fn admitted_rev(&self) -> Option<u64> {
+        match self.0.load(Ordering::Acquire) {
+            0 | CLOSED_REV => None,
+            revision => Some(revision),
+        }
+    }
+
+    fn commit(&self, revision: u64) -> Result<(), NexusError> {
+        self.0
+            .compare_exchange(0, revision, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|state| {
+                if state == CLOSED_REV {
+                    NexusError::Forbidden
+                } else {
+                    NexusError::AlreadyExists
+                }
+            })
+    }
 }
 
 /// Host application metadata included in `GetSlot` wire projections (`Contracts/0/slot-snapshot.md`).
@@ -110,6 +150,11 @@ impl PreparedLocalSet {
     }
 }
 
+struct RecoveryFence {
+    approval_id: AutoRecoveryApprovalId,
+    current: bool,
+}
+
 struct SlotInner {
     state: SlotStateKind,
     rev: u64,
@@ -119,6 +164,10 @@ struct SlotInner {
     access_policy: SlotAccessPolicy,
     organization_allows: bool,
     external_writes_allowed: bool,
+    recovery_fence: Option<RecoveryFence>,
+    local_saved_ref: Option<SecretRefId>,
+    shutdown_finalized: bool,
+    external_writes_control_runtime: Option<ControlRuntimeId>,
     change_seq: u64,
     secret: SecretBuffer,
     control: SlotControlState,
@@ -135,6 +184,10 @@ impl SlotInner {
             access_policy,
             organization_allows: true,
             external_writes_allowed: false,
+            recovery_fence: None,
+            local_saved_ref: None,
+            shutdown_finalized: false,
+            external_writes_control_runtime: None,
             change_seq: 0,
             secret: SecretBuffer::empty(),
             control: SlotControlState::new(),
@@ -151,12 +204,21 @@ impl SlotInner {
     fn clear_active_value(&mut self) {
         self.secret.clear();
         self.credential_rev = None;
+        self.local_saved_ref = None;
+    }
+
+    fn invalidate_recovery(&mut self) {
+        if let Some(fence) = &mut self.recovery_fence {
+            fence.current = false;
+        }
     }
 
     fn enter_closed(&mut self) -> RetiredGrants {
+        self.invalidate_recovery();
         self.clear_active_value();
         self.access_policy = SlotAccessPolicy::private();
         self.external_writes_allowed = false;
+        self.external_writes_control_runtime = None;
         self.control.active_lease = None;
         self.control.pending_confirmation = None;
         let retired = self.control.take_all_grants();
@@ -378,6 +440,7 @@ impl SlotCore {
         inner.require_open()?;
         inner.organization_allows = allowed;
         if !allowed {
+            inner.invalidate_recovery();
             inner.control.clear_all_pending_key_reads();
         }
         Ok(())
@@ -421,9 +484,36 @@ impl SlotCore {
     pub fn set_local(
         &self,
         registration: &Registration,
-        mut prepared: PreparedLocalSet,
+        prepared: PreparedLocalSet,
     ) -> Result<u64, NexusError> {
-        let decision = self.commit_prepared_set(registration, &prepared);
+        self.set_local_inner(registration, prepared, None, None)
+    }
+
+    /// Applies the exact immutable saved reference and optionally restores its recovery fence.
+    pub fn set_local_saved(
+        &self,
+        registration: &Registration,
+        prepared: PreparedLocalSet,
+        saved_ref: SecretRefId,
+        recovered_approval_id: Option<AutoRecoveryApprovalId>,
+    ) -> Result<u64, NexusError> {
+        self.set_local_inner(
+            registration,
+            prepared,
+            Some(saved_ref),
+            recovered_approval_id,
+        )
+    }
+
+    fn set_local_inner(
+        &self,
+        registration: &Registration,
+        mut prepared: PreparedLocalSet,
+        saved_ref: Option<SecretRefId>,
+        recovered_approval_id: Option<AutoRecoveryApprovalId>,
+    ) -> Result<u64, NexusError> {
+        let decision =
+            self.commit_prepared_set(registration, &prepared, saved_ref, recovered_approval_id);
         prepared.clear();
         decision
     }
@@ -432,6 +522,8 @@ impl SlotCore {
         &self,
         registration: &Registration,
         prepared: &PreparedLocalSet,
+        saved_ref: Option<SecretRefId>,
+        recovered_approval_id: Option<AutoRecoveryApprovalId>,
     ) -> Result<u64, NexusError> {
         if !registration.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
@@ -451,11 +543,27 @@ impl SlotCore {
         if prepared.secret.is_empty() {
             return Err(NexusError::InvalidSecretLength);
         }
+        if recovered_approval_id.is_some()
+            && (inner.recovery_fence.is_some()
+                || inner.external_writes_allowed
+                || inner.state != SlotStateKind::Blocked)
+        {
+            return Err(NexusError::Forbidden);
+        }
         let rev = inner.advance_rev_simple()?;
+        inner.invalidate_recovery();
+        if let Some(approval_id) = recovered_approval_id {
+            inner.recovery_fence = Some(RecoveryFence {
+                approval_id,
+                current: true,
+            });
+        }
         inner.secret.copy_from_secret(&prepared.secret);
         inner.state = SlotStateKind::Baseline;
         inner.credential_rev = Some(rev);
+        inner.local_saved_ref = saved_ref;
         inner.external_writes_allowed = false;
+        inner.external_writes_control_runtime = None;
         inner.control.active_lease = None;
         inner.control.pending_confirmation = None;
         inner.control.clear_all_pending_key_reads();
@@ -473,13 +581,40 @@ impl SlotCore {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let _permit = registration.try_permit()?;
         inner.require_open()?;
-        if inner.rev != if_rev || inner.state == SlotStateKind::Leased {
+        if if_rev != inner.rev || inner.state == SlotStateKind::Leased {
             return Err(NexusError::Conflict);
         }
+        Self::commit_clear_local(&mut inner)
+    }
+
+    /// Retires a matching saved value (any local value if `saved_ref` is `None`) or
+    /// fences an empty slot. Never clears an external lease.
+    pub fn clear_local_for_storage(
+        &self,
+        registration: &Registration,
+        saved_ref: Option<SecretRefId>,
+    ) -> Result<(), NexusError> {
+        if !registration.belongs_to(&self.host_gate) {
+            return Err(NexusError::WrongTarget);
+        }
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = registration.try_permit()?;
+        if inner.state == SlotStateKind::Blocked
+            || (inner.state == SlotStateKind::Baseline
+                && (saved_ref.is_none() || inner.local_saved_ref == saved_ref))
+        {
+            Self::commit_clear_local(&mut inner)?;
+        }
+        Ok(())
+    }
+
+    fn commit_clear_local(inner: &mut SlotInner) -> Result<u64, NexusError> {
         let rev = inner.advance_rev_simple()?;
+        inner.invalidate_recovery();
         inner.clear_active_value();
         inner.state = SlotStateKind::Blocked;
         inner.external_writes_allowed = false;
+        inner.external_writes_control_runtime = None;
         inner.control.pending_confirmation = None;
         inner.control.clear_all_pending_key_reads();
         Ok(rev)
@@ -491,10 +626,37 @@ impl SlotCore {
     /// Closes all external switches, revokes all grants, clears any active value/lease,
     /// enters `Blocked`, and advances `rev` even when already `Blocked` (`04-protocol.md` §3).
     pub fn block_and_disarm(&self) -> Result<u64, NexusError> {
+        self.disarm(true)
+    }
+
+    /// Performs final host cleanup after all registered work drains, preserving evidence for
+    /// a subsequent durable clean exit. Unlike an explicit emergency stop this does not
+    /// revoke a valid recovery approval by itself.
+    pub fn clear_for_host_shutdown(&self) -> Result<u64, NexusError> {
+        if !self.host_gate.is_drained() {
+            return Err(NexusError::RuntimeDraining);
+        }
+        self.disarm(false)
+    }
+
+    fn disarm(&self, invalidate_recovery: bool) -> Result<u64, NexusError> {
         let (result, retired) = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            if inner.shutdown_finalized {
+                return if invalidate_recovery {
+                    Err(NexusError::RuntimeStopped)
+                } else {
+                    Ok(inner.rev)
+                };
+            }
+            if !invalidate_recovery {
+                inner.shutdown_finalized = true;
+            }
             inner.require_open()?;
             let rev = inner.advance_rev_simple()?;
+            if invalidate_recovery {
+                inner.invalidate_recovery();
+            }
             inner.clear_active_value();
             let private = SlotAccessPolicy::private();
             if inner.access_policy != private {
@@ -502,6 +664,7 @@ impl SlotCore {
                 inner.policy_rev = rev;
             }
             inner.external_writes_allowed = false;
+            inner.external_writes_control_runtime = None;
             inner.control.active_lease = None;
             inner.control.pending_confirmation = None;
             let retired = inner.control.take_all_grants();
@@ -516,6 +679,9 @@ impl SlotCore {
     pub fn close_slot(&self) -> Result<(), NexusError> {
         let retired = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            if inner.shutdown_finalized {
+                return Err(NexusError::RuntimeStopped);
+            }
             inner.require_open()?;
             inner.enter_closed()
         };
@@ -550,6 +716,7 @@ impl SlotCore {
         inner.control.clear_all_pending_key_reads();
         if !policy.allows_external_credential_write() {
             inner.external_writes_allowed = false;
+            inner.external_writes_control_runtime = None;
         }
         Ok(rev)
     }
@@ -574,6 +741,7 @@ impl SlotCore {
         }
         let rev = inner.advance_rev_simple()?;
         inner.external_writes_allowed = false;
+        inner.external_writes_control_runtime = None;
         inner.control.pending_confirmation = None;
         Ok(rev)
     }
@@ -585,11 +753,51 @@ impl SlotCore {
         if_rev: u64,
         control_ready: bool,
     ) -> Result<u64, NexusError> {
-        if !registration.belongs_to(&self.host_gate) {
+        self.allow_external_inner(registration, None, if_rev, control_ready, None)
+    }
+
+    /// Enables external credential writes under the host and control commit fences.
+    ///
+    /// The control registration keeps a concurrent stop request from overtaking this
+    /// slot-local decision, and the association prevents late cleanup from an older epoch
+    /// from disabling a newer epoch's gate.
+    pub fn allow_external_with_control(
+        &self,
+        host_registration: &Registration,
+        control_registration: &Registration,
+        if_rev: u64,
+        control_ready: bool,
+        control_runtime: ControlRuntimeId,
+    ) -> Result<u64, NexusError> {
+        self.allow_external_inner(
+            host_registration,
+            Some(control_registration),
+            if_rev,
+            control_ready,
+            Some(control_runtime),
+        )
+    }
+
+    fn allow_external_inner(
+        &self,
+        host_registration: &Registration,
+        control_registration: Option<&Registration>,
+        if_rev: u64,
+        control_ready: bool,
+        control_runtime: Option<ControlRuntimeId>,
+    ) -> Result<u64, NexusError> {
+        if !host_registration.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
         }
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = registration.try_permit()?;
+        let (_host_permit, _control_permit) =
+            if let Some(control_registration) = control_registration {
+                let (host_permit, control_permit) =
+                    acquire_dual_permits(host_registration, control_registration)?;
+                (host_permit, Some(control_permit))
+            } else {
+                (host_registration.try_permit()?, None)
+            };
         inner.require_open()?;
         if inner.rev != if_rev {
             return Err(NexusError::Conflict);
@@ -600,13 +808,81 @@ impl SlotCore {
         if !inner.organization_allows || !inner.access_policy.allows_external_credential_write() {
             return Err(NexusError::Forbidden);
         }
+        if inner.recovery_fence.is_some() {
+            return Err(NexusError::Forbidden);
+        }
         if inner.external_writes_allowed {
             return Ok(inner.rev);
         }
         let rev = inner.advance_rev_simple()?;
         inner.external_writes_allowed = true;
+        inner.external_writes_control_runtime = control_runtime;
         inner.control.pending_confirmation = None;
         Ok(rev)
+    }
+
+    /// Fences external writes for an exact applied local version before the host records approval.
+    pub fn fence_auto_recovery(
+        &self,
+        registration: &Registration,
+        approval_id: AutoRecoveryApprovalId,
+        saved_ref: SecretRefId,
+    ) -> Result<(), NexusError> {
+        if !registration.belongs_to(&self.host_gate) {
+            return Err(NexusError::WrongTarget);
+        }
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = registration.try_permit()?;
+        inner.require_open()?;
+        if inner.state != SlotStateKind::Baseline
+            || inner.external_writes_allowed
+            || !inner.organization_allows
+        {
+            return Err(NexusError::Forbidden);
+        }
+        if inner.local_saved_ref != Some(saved_ref) {
+            return Err(NexusError::Conflict);
+        }
+        if let Some(fence) = &inner.recovery_fence {
+            return if fence.approval_id == approval_id && fence.current {
+                Ok(())
+            } else {
+                Err(NexusError::Conflict)
+            };
+        }
+        inner.recovery_fence = Some(RecoveryFence {
+            approval_id,
+            current: true,
+        });
+        Ok(())
+    }
+
+    /// Checks whether the matching approval has survived all local invalidations.
+    pub fn auto_recovery_is_current(
+        &self,
+        approval_id: AutoRecoveryApprovalId,
+    ) -> Result<bool, NexusError> {
+        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        Ok(inner
+            .recovery_fence
+            .as_ref()
+            .is_some_and(|fence| fence.approval_id == approval_id && fence.current))
+    }
+
+    /// Releases only the matching recovery fence after the durable result is confirmed.
+    pub fn release_auto_recovery_fence(
+        &self,
+        approval_id: AutoRecoveryApprovalId,
+    ) -> Result<(), NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        if inner
+            .recovery_fence
+            .as_ref()
+            .is_some_and(|fence| fence.approval_id == approval_id)
+        {
+            inner.recovery_fence = None;
+        }
+        Ok(())
     }
 
     /// Trusted local revocation of one grant (`RemoveGrant`) without requiring a valid clock (`04-protocol.md` §3).
@@ -695,8 +971,13 @@ impl SlotCore {
             let mut retired = RetiredGrants::new();
             let mut changed = false;
 
-            if inner.external_writes_allowed {
+            if inner.external_writes_allowed
+                && inner
+                    .external_writes_control_runtime
+                    .is_none_or(|owner| owner == control_runtime)
+            {
                 inner.external_writes_allowed = false;
+                inner.external_writes_control_runtime = None;
                 changed = true;
             }
             if inner
@@ -1904,8 +2185,8 @@ impl SlotCore {
     #[allow(clippy::too_many_arguments)]
     pub fn commit_external_key_read(
         &self,
-        host_reg: &Registration,
-        control_reg: &Registration,
+        host_reg: Registration,
+        control_reg: Registration,
         clock: &ControlClockGuard,
         connection_id: u64,
         peer: VerifiedPeerIdentity,
@@ -1914,16 +2195,17 @@ impl SlotCore {
         expected_credential_rev: u64,
         read_pool_lease: Option<PoolLease>,
         audit_pool_lease: Option<PoolLease>,
-    ) -> Result<(PreparedExternalKeyRead, KeyReadAuditEvent), NexusError> {
+    ) -> Result<(PreparedExternalKeyRead, KeyReadAuditEvent, PoolLease), NexusError> {
         if expected_credential_rev == 0 || expected_credential_rev == CLOSED_REV {
             return Err(NexusError::InvalidArgument);
         }
         if !host_reg.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
         }
-        let (result, retired) = {
+        let profile_id = self.spec.profile_id.clone();
+        let (approval, buffer, read_lease, audit_lease, retired) = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+            let (_h, _c) = acquire_dual_permits(&host_reg, &control_reg)?;
             if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
                 return Err(NexusError::Forbidden);
             }
@@ -1972,37 +2254,38 @@ impl SlotCore {
                 .unwrap()
                 .pending_key_read = None;
 
-            let prepared = PreparedExternalKeyRead {
-                control_runtime: peer.control_runtime(),
-                grant_id,
-                read_id,
-                connection_id,
-                client_leaf_sha256: peer.client_leaf_sha256,
-                policy_rev: approval.policy_rev,
-                credential_rev: approval.credential_rev,
-                original_deadline_ms: approval.deadline_ms,
-                buffer,
-                available: true,
-                _read_pool_lease: read_lease,
-                _audit_pool_lease: audit_lease,
-            };
-            let audit = KeyReadAuditEvent {
-                target: TargetAddress {
-                    instance_id: peer.instance_id,
-                    epoch: peer.epoch,
-                    profile_id: self.spec.profile_id.clone(),
-                    slot_id: self.slot_id,
-                },
-                grant_id,
-                read_id,
-                client_leaf_sha256: peer.client_leaf_sha256,
-                policy_rev: approval.policy_rev,
-                credential_rev: approval.credential_rev,
-            };
-            (Ok((prepared, audit)), retired)
+            (approval, buffer, read_lease, audit_lease, retired)
         };
         drop(retired);
-        result
+        let prepared = PreparedExternalKeyRead {
+            control_runtime: peer.control_runtime(),
+            slot_id: self.slot_id,
+            grant_id,
+            read_id,
+            connection_id,
+            client_leaf_sha256: peer.client_leaf_sha256,
+            policy_rev: approval.policy_rev,
+            credential_rev: approval.credential_rev,
+            original_deadline_ms: approval.deadline_ms,
+            buffer,
+            available: true,
+            read_pool_lease: Some(read_lease),
+            registrations: Some((host_reg, control_reg)),
+        };
+        let audit = KeyReadAuditEvent {
+            target: TargetAddress {
+                instance_id: peer.instance_id,
+                epoch: peer.epoch,
+                profile_id,
+                slot_id: self.slot_id,
+            },
+            grant_id,
+            read_id,
+            client_leaf_sha256: peer.client_leaf_sha256,
+            policy_rev: approval.policy_rev,
+            credential_rev: approval.credential_rev,
+        };
+        Ok((prepared, audit, audit_lease))
     }
 
     /// Second `GetKey` send-admission fence executed right before TLS handoff (`Contracts/0/get-key.md` §4).
@@ -2013,8 +2296,6 @@ impl SlotCore {
     /// [`NexusError::ConnectionClosed`] without restoring the consumed approval.
     pub fn handoff_external_key_read<const N: usize>(
         &self,
-        host_reg: &Registration,
-        control_reg: &Registration,
         clock: &ControlClockGuard,
         prepared: &mut PreparedExternalKeyRead,
         connection_still_bound: bool,
@@ -2027,7 +2308,14 @@ impl SlotCore {
         }
         prepared.available = false;
 
-        if !host_reg.belongs_to(&self.host_gate) || !connection_still_bound {
+        let Some((host_reg, control_reg)) = prepared.registrations.as_ref() else {
+            prepared.buffer.clear();
+            return Err(NexusError::ConnectionClosed);
+        };
+        if !host_reg.belongs_to(&self.host_gate)
+            || prepared.slot_id != self.slot_id
+            || !connection_still_bound
+        {
             prepared.buffer.clear();
             return Err(NexusError::ConnectionClosed);
         }
@@ -2127,10 +2415,10 @@ impl SlotCore {
                     if inner.state != SlotStateKind::Leased {
                         return Err(NexusError::NoCurrentValue);
                     }
-                    if !inner
+                    if inner
                         .control
                         .active_lease
-                        .is_some_and(|l| l.control_runtime == ctx.control_runtime)
+                        .is_none_or(|lease| lease.control_runtime != ctx.control_runtime)
                     {
                         return Err(NexusError::WrongTarget);
                     }
@@ -2307,6 +2595,46 @@ impl SlotCore {
         expected_credential_rev: Option<u64>,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmissionRecord, NexusError> {
+        self.admit_auth_inner(
+            registration,
+            control_ctx,
+            verified,
+            expected_credential_rev,
+            None,
+            out,
+        )
+    }
+
+    /// Admits exactly one successful copy for this attempt and orders cancellation at the slot fence.
+    /// A missing prepared credential version cannot match a later installed credential.
+    pub fn admit_attempt_auth_into<const N: usize>(
+        &self,
+        registration: &Registration,
+        control_ctx: Option<ControlAdmissionContext<'_>>,
+        verified: VerifiedDestinationRef,
+        expected_credential_rev: Option<u64>,
+        attempt: &AttemptAdmission,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
+        self.admit_auth_inner(
+            registration,
+            control_ctx,
+            verified,
+            Some(expected_credential_rev.unwrap_or(0)),
+            Some(attempt),
+            out,
+        )
+    }
+
+    fn admit_auth_inner<const N: usize>(
+        &self,
+        registration: &Registration,
+        control_ctx: Option<ControlAdmissionContext<'_>>,
+        verified: VerifiedDestinationRef,
+        expected_credential_rev: Option<u64>,
+        attempt: Option<&AttemptAdmission>,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
         out.clear();
         if !registration.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
@@ -2359,24 +2687,12 @@ impl SlotCore {
                                 SlotStateKind::Closed => Err(NexusError::Closed),
                             };
                             state_ok.and_then(|()| {
-                                let current =
-                                    inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
-                                if let Some(expected) = expected_credential_rev {
-                                    if expected != current {
-                                        return Err(NexusError::Conflict);
-                                    }
-                                }
-                                let len = out.write_from_secret(&inner.secret)?;
-                                if inner.last_admitted_credential_rev != Some(current) {
-                                    inner.last_admitted_credential_rev = Some(current);
-                                    inner.change_seq = inner.change_seq.saturating_add(1);
-                                }
-                                Ok(AdmissionRecord {
-                                    host_run_id: self.host_run_id,
-                                    slot_id: self.slot_id,
-                                    credential_rev: current,
-                                    len,
-                                })
+                                self.commit_auth_copy(
+                                    &mut inner,
+                                    expected_credential_rev,
+                                    attempt,
+                                    out,
+                                )
                             })
                         }
                     };
@@ -2388,24 +2704,13 @@ impl SlotCore {
                             if !inner.organization_allows {
                                 return Err(NexusError::Forbidden);
                             }
-                            let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
-                            if let Some(expected) = expected_credential_rev {
-                                if expected != current {
-                                    return Err(NexusError::Conflict);
-                                }
-                            }
-                            let len = out.write_from_secret(&inner.secret)?;
-                            if inner.last_admitted_credential_rev != Some(current) {
-                                inner.last_admitted_credential_rev = Some(current);
-                                inner.change_seq = inner.change_seq.saturating_add(1);
-                            }
                             (
-                                Ok(AdmissionRecord {
-                                    host_run_id: self.host_run_id,
-                                    slot_id: self.slot_id,
-                                    credential_rev: current,
-                                    len,
-                                }),
+                                self.commit_auth_copy(
+                                    &mut inner,
+                                    expected_credential_rev,
+                                    attempt,
+                                    out,
+                                ),
                                 RetiredGrants::new(),
                             )
                         }
@@ -2426,29 +2731,12 @@ impl SlotCore {
                                     {
                                         Err(NexusError::WrongTarget)
                                     }
-                                    Some(_) => {
-                                        let current =
-                                            inner.credential_rev.ok_or(NexusError::NoCurrentValue);
-                                        current.and_then(|current| {
-                                            if let Some(expected) = expected_credential_rev {
-                                                if expected != current {
-                                                    return Err(NexusError::Conflict);
-                                                }
-                                            }
-                                            let len = out.write_from_secret(&inner.secret)?;
-                                            if inner.last_admitted_credential_rev != Some(current) {
-                                                inner.last_admitted_credential_rev = Some(current);
-                                                inner.change_seq =
-                                                    inner.change_seq.saturating_add(1);
-                                            }
-                                            Ok(AdmissionRecord {
-                                                host_run_id: self.host_run_id,
-                                                slot_id: self.slot_id,
-                                                credential_rev: current,
-                                                len,
-                                            })
-                                        })
-                                    }
+                                    Some(_) => self.commit_auth_copy(
+                                        &mut inner,
+                                        expected_credential_rev,
+                                        attempt,
+                                        out,
+                                    ),
                                 }
                             };
                             (outcome, retired)
@@ -2467,24 +2755,13 @@ impl SlotCore {
                         if !inner.organization_allows {
                             return Err(NexusError::Forbidden);
                         }
-                        let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
-                        if let Some(expected) = expected_credential_rev {
-                            if expected != current {
-                                return Err(NexusError::Conflict);
-                            }
-                        }
-                        let len = out.write_from_secret(&inner.secret)?;
-                        if inner.last_admitted_credential_rev != Some(current) {
-                            inner.last_admitted_credential_rev = Some(current);
-                            inner.change_seq = inner.change_seq.saturating_add(1);
-                        }
                         (
-                            Ok(AdmissionRecord {
-                                host_run_id: self.host_run_id,
-                                slot_id: self.slot_id,
-                                credential_rev: current,
-                                len,
-                            }),
+                            self.commit_auth_copy(
+                                &mut inner,
+                                expected_credential_rev,
+                                attempt,
+                                out,
+                            ),
                             RetiredGrants::new(),
                         )
                     }
@@ -2499,6 +2776,39 @@ impl SlotCore {
         };
         drop(retired);
         result
+    }
+
+    fn commit_auth_copy<const N: usize>(
+        &self,
+        inner: &mut SlotInner,
+        expected_credential_rev: Option<u64>,
+        attempt: Option<&AttemptAdmission>,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
+        let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
+        if expected_credential_rev.is_some_and(|expected| expected != current) {
+            return Err(NexusError::Conflict);
+        }
+        if let Some(attempt) = attempt {
+            if inner.secret.is_empty() {
+                return Err(NexusError::NoCurrentValue);
+            }
+            if inner.secret.len() > N {
+                return Err(NexusError::BufferTooSmall);
+            }
+            attempt.commit(current)?;
+        }
+        let len = out.write_from_secret(&inner.secret)?;
+        if inner.last_admitted_credential_rev != Some(current) {
+            inner.last_admitted_credential_rev = Some(current);
+            inner.change_seq = inner.change_seq.saturating_add(1);
+        }
+        Ok(AdmissionRecord {
+            host_run_id: self.host_run_id,
+            slot_id: self.slot_id,
+            credential_rev: current,
+            len,
+        })
     }
 
     /// Returns a non-secret public snapshot of this slot's current authoritative state.

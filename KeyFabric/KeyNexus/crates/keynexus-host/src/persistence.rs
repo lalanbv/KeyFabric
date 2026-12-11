@@ -1,16 +1,16 @@
-use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
-use keynexus_core::{SecretBuffer, SecretInput};
+use keynexus_core::{SecretBuffer, SecretInput, SlotCore};
 use keynexus_types::{
     AutoRecoveryApproval, AutoRecoveryApprovalId, EntryRecoveryOutcome, HostRunId, NexusError,
     PERSISTENCE_SCHEMA_VERSION, PendingStorageIntent, PendingStorageOpKind, PersistedEntryState,
     PersistedMetadataRecord, PersistenceStageOutcome, ProfileId, RecoveryHoldReason,
-    RunExitMarkerState, SecretRefId, SettingId, ShutdownDeadline, SlotId, SlotStateKind,
-    StartupRecoveryReport, StorageError, StorageTaskId, VaultRecordMetadata,
+    RunExitMarkerState, SecretRefId, SettingId, ShutdownDeadline, SlotId, StartupRecoveryReport,
+    StorageError, StorageTaskId, VaultRecordMetadata,
 };
 
-use crate::id_gen::next_unique_bytes;
+use crate::id_gen::random_id;
 use crate::runtime::LocalNexusRuntime;
 
 /// Pluggable host secure vault interface (`18-implementation-review.md` §持久化与恢复).
@@ -18,6 +18,7 @@ use crate::runtime::LocalNexusRuntime;
 /// Only the host writes to this vault; secret bytes are NEVER stored in [`MetadataStoreBackend`].
 pub trait SecretVaultBackend: Send + Sync {
     /// Stores an immutable secret version bound to `meta`.
+    /// Must not overwrite an existing reference.
     fn put_secret(
         &self,
         secret_ref: SecretRefId,
@@ -34,6 +35,8 @@ pub trait SecretVaultBackend: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Physically deletes `secret_ref` from the secure vault (idempotent if already absent).
+    /// An earlier put with an unknown outcome must be settled or fenced before deletion
+    /// can succeed, so no late put can recreate the deleted version.
     fn delete_secret(&self, secret_ref: SecretRefId) -> Result<(), StorageError>;
 }
 
@@ -64,6 +67,9 @@ impl<T: SecretVaultBackend + ?Sized> SecretVaultBackend for Arc<T> {
 /// Pluggable transactional non-secret metadata store (`18-implementation-review.md` §持久化与恢复).
 ///
 /// Never stores secret bytes or authorization headers.
+/// An error other than `WriteOutcomeUnknown` confirms that the write did not commit.
+/// A write with an unknown result must be settled or fenced before subsequent reads or
+/// writes against the affected scope can succeed. A successful write must be durable.
 pub trait MetadataStoreBackend: Send + Sync {
     /// Returns the persisted metadata schema version.
     fn schema_version(&self) -> Result<u32, StorageError>;
@@ -253,10 +259,13 @@ impl SecretVaultBackend for InMemoryPersistenceBackend {
         if let Some(err) = inner.faults.next_vault_put_err.take() {
             return Err(err);
         }
-        if let Some(max) = inner.faults.vault_max_entries {
-            if !inner.vault.contains_key(&secret_ref) && inner.vault.len() >= max {
-                return Err(StorageError::QuotaExceeded);
-            }
+        if inner.vault.contains_key(&secret_ref)
+            || inner
+                .faults
+                .vault_max_entries
+                .is_some_and(|max| inner.vault.len() >= max)
+        {
+            return Err(StorageError::QuotaExceeded);
         }
         inner.vault.insert(
             secret_ref,
@@ -356,16 +365,24 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
         if let Some(err) = inner.faults.next_startup_transition_err.take() {
             return Err(err);
         }
+        if revoke_all_auto_recovery
+            && inner.metadata.values().any(|record| {
+                record.auto_recovery.is_some()
+                    && record.pending_intent.is_none()
+                    && record.storage_rev == u64::MAX
+            })
+        {
+            return Err(StorageError::Unavailable);
+        }
         inner.exit_marker = Some(keynexus_types::CleanExitMarker {
             last_host_run_id: new_host_run_id,
             state: RunExitMarkerState::Running,
             restored_from_backup: false,
         });
         if revoke_all_auto_recovery {
-            for rec in inner.metadata.values_mut() {
-                if rec.auto_recovery.is_some() {
-                    rec.auto_recovery = None;
-                    rec.storage_rev = rec.storage_rev.saturating_add(1);
+            for record in inner.metadata.values_mut() {
+                if record.auto_recovery.take().is_some() && record.pending_intent.is_none() {
+                    record.storage_rev += 1;
                 }
             }
         }
@@ -378,18 +395,42 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
 /// Serializes storage mutations per `settingId`, keeps all vault/metadata I/O strictly outside
 /// `ProfileDirectory` and `SlotCore` locks, separates save from explicit apply, enforces
 /// runtime-first disable/delete, and gates conditional auto-recovery on clean exit + mutual
-/// exclusion with external credential writes.
+/// exclusion with external credential writes. Use one coordinator as the exclusive writer of a
+/// store scope. Restore that scope before serving its restored settings, and use
+/// [`Self::allow_external_checked`] to enable external writes for persisted slots.
 pub struct LocalPersistenceManager<V, M> {
     vault: V,
     metadata: M,
+    scope: RwLock<()>,
+    run_marker: Mutex<()>,
     /// Per-setting busy guard enforcing at most one in-flight storage task per setting.
     in_flight_settings: Mutex<HashSet<SettingId>>,
     /// Slots currently fenced against external credential writes because an entry on that slot
     /// holds an active auto-recovery approval or an unconfirmed revocation (`18` §可选的本地自动恢复 #2).
-    recovery_fenced_slots: Mutex<HashSet<SlotId>>,
+    recovery: Mutex<RecoveryState>,
+    unconfirmed_blocks: Mutex<HashMap<SettingId, (SavedEntryBlock, SlotId)>>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SavedEntryBlock {
+    Disable,
+    Delete,
+}
+
+#[derive(Default)]
+struct RecoveryState {
+    fences: BTreeMap<SettingId, RecoveryBinding>,
+    unconfirmed: HashSet<SettingId>,
+}
+
+struct RecoveryBinding {
+    slot: Weak<SlotCore>,
+    approval_id: AutoRecoveryApprovalId,
+    dispatch_rev: u64,
 }
 
 struct SettingStorageGuard<'a> {
+    _scope: RwLockReadGuard<'a, ()>,
     set: &'a Mutex<HashSet<SettingId>>,
     setting_id: SettingId,
 }
@@ -413,8 +454,11 @@ where
         Self {
             vault,
             metadata,
+            scope: RwLock::new(()),
+            run_marker: Mutex::new(()),
             in_flight_settings: Mutex::new(HashSet::new()),
-            recovery_fenced_slots: Mutex::new(HashSet::new()),
+            recovery: Mutex::new(RecoveryState::default()),
+            unconfirmed_blocks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -434,6 +478,7 @@ where
         &self,
         setting_id: SettingId,
     ) -> Result<SettingStorageGuard<'_>, NexusError> {
+        let scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         let mut set = self
             .in_flight_settings
             .lock()
@@ -442,6 +487,7 @@ where
             return Err(NexusError::Busy);
         }
         Ok(SettingStorageGuard {
+            _scope: scope,
             set: &self.in_flight_settings,
             setting_id,
         })
@@ -455,28 +501,121 @@ where
         Ok(())
     }
 
-    fn refresh_slot_recovery_fence(&self, slot_id: SlotId) {
-        if let Ok(entries) = self.metadata.list_entries() {
-            let needs_fence = entries.iter().any(|e| {
-                e.slot_id == slot_id
-                    && (e.auto_recovery.is_some()
-                        || e.pending_intent.is_some_and(|p| {
-                            matches!(p.kind, PendingStorageOpKind::RevokeAutoRecovery)
-                        }))
-            });
-            if let Ok(mut fenced) = self.recovery_fenced_slots.lock() {
-                if needs_fence {
-                    fenced.insert(slot_id);
-                } else {
-                    fenced.remove(&slot_id);
-                }
+    fn ensure_running_marker(&self, host_run_id: HostRunId) -> Result<(), StorageError> {
+        let _marker = self
+            .run_marker
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?;
+        match self.metadata.read_exit_marker()? {
+            Some(marker)
+                if marker.last_host_run_id == host_run_id
+                    && marker.state == RunExitMarkerState::Running
+                    && !marker.restored_from_backup =>
+            {
+                Ok(())
             }
+            Some(_) => Err(StorageError::LockConflict),
+            None => self
+                .metadata
+                .write_exit_marker(keynexus_types::CleanExitMarker {
+                    last_host_run_id: host_run_id,
+                    state: RunExitMarkerState::Running,
+                    restored_from_backup: false,
+                }),
+        }
+    }
+
+    fn flag_unconfirmed_recovery(&self, setting_id: SettingId) -> Result<(), StorageError> {
+        self.recovery
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?
+            .unconfirmed
+            .insert(setting_id);
+        Ok(())
+    }
+
+    fn has_unconfirmed_recovery(&self, setting_id: SettingId) -> Result<bool, StorageError> {
+        Ok(self
+            .recovery
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?
+            .unconfirmed
+            .contains(&setting_id))
+    }
+
+    fn track_recovery_fence(
+        &self,
+        slot: &Arc<SlotCore>,
+        approval: AutoRecoveryApproval,
+        dispatch_rev: u64,
+    ) -> Result<(), NexusError> {
+        let mut recovery = self.recovery.lock().map_err(|_| NexusError::Unavailable)?;
+        recovery.fences.insert(
+            approval.setting_id,
+            RecoveryBinding {
+                slot: Arc::downgrade(slot),
+                approval_id: approval.approval_id,
+                dispatch_rev,
+            },
+        );
+        Ok(())
+    }
+
+    fn release_recovery_fence(&self, setting_id: SettingId) -> Result<(), StorageError> {
+        let mut recovery = self
+            .recovery
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?;
+        if let Some(binding) = recovery.fences.get(&setting_id) {
+            if let Some(slot) = binding.slot.upgrade() {
+                slot.release_auto_recovery_fence(binding.approval_id)
+                    .map_err(|_| StorageError::Unavailable)?;
+            }
+            recovery.fences.remove(&setting_id);
+        }
+        recovery.unconfirmed.remove(&setting_id);
+        Ok(())
+    }
+
+    fn recovery_is_current(
+        &self,
+        runtime: &LocalNexusRuntime,
+        record: &PersistedMetadataRecord,
+        approval: AutoRecoveryApproval,
+    ) -> Result<bool, NexusError> {
+        if !approval_matches_record(approval, record) || record.pending_intent.is_some() {
+            return Ok(false);
+        }
+        let (slot, dispatch_rev) = {
+            let recovery = self.recovery.lock().map_err(|_| NexusError::Unavailable)?;
+            let Some(binding) = recovery.fences.get(&record.setting_id) else {
+                return Ok(false);
+            };
+            let Some(slot) = binding.slot.upgrade() else {
+                return Ok(false);
+            };
+            if binding.approval_id != approval.approval_id
+                || slot.host_run_id() != runtime.host_run_id()
+            {
+                return Ok(false);
+            }
+            (slot, binding.dispatch_rev)
+        };
+        match runtime.with_saved_setting(record, Some(dispatch_rev), |_| {
+            slot.auto_recovery_is_current(approval.approval_id)
+        }) {
+            Err(
+                NexusError::Conflict
+                | NexusError::NotFound
+                | NexusError::Forbidden
+                | NexusError::DestinationMismatch,
+            ) => Ok(false),
+            result => result,
         }
     }
 
     /// Saves a local host-supplied credential to the secure vault + metadata store WITHOUT
     /// applying it to the runtime slot (`SavedUnapplied`, `18` §持久化与恢复 #1).
-    ///
     /// Never persists external `Leased` values and never inherits old `AutoRecoveryApproval`.
     pub fn save_local_credential(
         &self,
@@ -485,22 +624,63 @@ where
         setting_id: SettingId,
         secret: SecretInput<'_>,
     ) -> Result<PersistedMetadataRecord, StorageError> {
+        let _registration = runtime
+            .register_storage_task()
+            .map_err(|_| StorageError::Unavailable)?;
         self.check_schema()?;
-        let _guard = self
+        let guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
+        self.ensure_running_marker(runtime.host_run_id())?;
+        self.save_local_credential_inner(runtime, profile_id, setting_id, secret, &guard)
+            .map(|(record, _)| record)
+    }
 
+    fn save_local_credential_inner(
+        &self,
+        runtime: &LocalNexusRuntime,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+        secret: SecretInput<'_>,
+        _guard: &SettingStorageGuard<'_>,
+    ) -> Result<(PersistedMetadataRecord, u64), StorageError> {
         let snap = runtime
             .setting_snapshot(profile_id, setting_id)
             .map_err(|_| StorageError::NotFound)?;
+        if snap.local_disabled || snap.use_authority.is_none() {
+            return Err(StorageError::ScopeMismatch);
+        }
         let slot_id = snap.slot_id.ok_or(StorageError::ScopeMismatch)?;
-        let binding = snap.binding.ok_or(StorageError::ScopeMismatch)?;
+        let binding = snap.binding.as_ref().ok_or(StorageError::ScopeMismatch)?;
 
         let prev = self.metadata.get_entry(setting_id)?;
-        let next_storage_rev = prev.as_ref().map_or(1, |r| r.storage_rev.saturating_add(1));
+        if prev
+            .as_ref()
+            .is_some_and(|record| !record_matches_setting(record, &snap))
+        {
+            return Err(StorageError::ScopeMismatch);
+        }
+        if prev.as_ref().is_some_and(|record| {
+            record.pending_intent.is_some()
+                || !record.pending_cleanup_refs.is_empty()
+                || !matches!(
+                    record.state,
+                    PersistedEntryState::SavedUnapplied | PersistedEntryState::SavedAndApplied
+                )
+        }) || self.has_unconfirmed_recovery(setting_id)?
+        {
+            return Err(StorageError::LockConflict);
+        }
+        let next_storage_rev = prev.as_ref().map_or(Ok(1), |record| {
+            record
+                .storage_rev
+                .checked_add(1)
+                .ok_or(StorageError::Unavailable)
+        })?;
         let replacing_ref = prev.as_ref().and_then(|r| r.active_secret_ref);
-        let new_ref = SecretRefId::from_bytes(next_unique_bytes());
-        let task_id = StorageTaskId::from_bytes(next_unique_bytes());
+        let new_ref = SecretRefId::from_bytes(random_id().map_err(|_| StorageError::Unavailable)?);
+        let task_id =
+            StorageTaskId::from_bytes(random_id().map_err(|_| StorageError::Unavailable)?);
 
         // Step 1: Write bounded pending intent in metadata store BEFORE vault write.
         let mut pending_rec = prev.clone().unwrap_or_else(|| PersistedMetadataRecord {
@@ -560,7 +740,7 @@ where
             setting_id,
             slot_id,
             binding_id: binding.binding_id,
-            destination: binding.destination,
+            destination: binding.destination.clone(),
             storage_rev: next_storage_rev,
             active_secret_ref: Some(new_ref),
             active_secret_storage_rev: Some(next_storage_rev),
@@ -569,14 +749,8 @@ where
             pending_cleanup_refs: cleanup_refs,
             pending_intent: None,
         };
-        if let Err(err) = self.metadata.put_entry(committed.clone()) {
-            // Metadata commit failed after vault write -> keep old record + track orphaned ref if possible.
-            if err != StorageError::WriteOutcomeUnknown {
-                let _ = self.vault.delete_secret(new_ref);
-            }
-            return Err(err);
-        }
-        self.refresh_slot_recovery_fence(slot_id);
+        self.metadata.put_entry(committed.clone())?;
+        self.release_recovery_fence(setting_id)?;
 
         // Step 4: Best-effort cleanup of replaced old secret version (if cleanup fails, keep in pending_cleanup_refs).
         if let Some(old_ref) = replacing_ref {
@@ -585,7 +759,7 @@ where
                 let _ = self.metadata.put_entry(committed.clone());
             }
         }
-        Ok(committed)
+        Ok((committed, snap.dispatch_rev))
     }
 
     /// Saves a local credential durably first, then applies it to the runtime slot with `if_rev` CAS.
@@ -600,26 +774,37 @@ where
         if_rev: u64,
         secret: SecretInput<'_>,
     ) -> Result<PersistenceStageOutcome, StorageError> {
-        let saved =
-            self.save_local_credential(runtime, profile_id, setting_id, secret.reborrow())?;
+        let registration = runtime
+            .register_storage_task()
+            .map_err(|_| StorageError::Unavailable)?;
+        self.check_schema()?;
+        let guard = self
+            .acquire_setting_guard(setting_id)
+            .map_err(|_| StorageError::LockConflict)?;
+        self.ensure_running_marker(runtime.host_run_id())?;
+        let (saved, dispatch_rev) = self.save_local_credential_inner(
+            runtime,
+            profile_id,
+            setting_id,
+            secret.reborrow(),
+            &guard,
+        )?;
         let secret_ref_id = saved.active_secret_ref.ok_or(StorageError::NotFound)?;
-        let admin = match runtime.local_admin(saved.slot_id) {
-            Ok(a) => a,
-            Err(err) => {
-                return Ok(PersistenceStageOutcome::SavedNotApplied {
-                    storage_rev: saved.storage_rev,
-                    secret_ref_id,
-                    runtime_error: err,
-                });
-            }
-        };
-        match admin.set_local(if_rev, secret) {
+        match runtime.apply_local_saved(
+            &saved,
+            Some(dispatch_rev),
+            if_rev,
+            secret,
+            None,
+            &registration,
+        ) {
             Ok(slot_rev) => {
                 let mut applied = saved;
                 applied.state = PersistedEntryState::SavedAndApplied;
-                let _ = self.metadata.put_entry(applied.clone());
+                let storage_rev = applied.storage_rev;
+                let _ = self.metadata.put_entry(applied);
                 Ok(PersistenceStageOutcome::SavedAndApplied {
-                    storage_rev: applied.storage_rev,
+                    storage_rev,
                     slot_rev,
                     secret_ref_id,
                 })
@@ -645,8 +830,11 @@ where
         expected_storage_rev: u64,
         if_rev: u64,
     ) -> Result<u64, NexusError> {
+        let registration = runtime.register_storage_task()?;
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let _guard = self.acquire_setting_guard(setting_id)?;
+        self.ensure_running_marker(runtime.host_run_id())
+            .map_err(|_| NexusError::Unavailable)?;
 
         let mut record = self
             .metadata
@@ -662,7 +850,12 @@ where
             | PersistedEntryState::DeletedCleaned => return Err(NexusError::Forbidden),
             PersistedEntryState::SavedUnapplied | PersistedEntryState::SavedAndApplied => {}
         }
-        if record.storage_rev != expected_storage_rev {
+        if record.storage_rev != expected_storage_rev
+            || record.pending_intent.is_some()
+            || self
+                .has_unconfirmed_recovery(setting_id)
+                .map_err(|_| NexusError::Unavailable)?
+        {
             return Err(NexusError::Conflict);
         }
         let secret_ref = record.active_secret_ref.ok_or(NexusError::NotFound)?;
@@ -671,17 +864,7 @@ where
             .ok_or(NexusError::NotFound)?;
 
         // Verify current runtime setting binding still matches the saved scope.
-        let snap = runtime.setting_snapshot(profile_id, setting_id)?;
-        if snap.local_disabled {
-            return Err(NexusError::Forbidden);
-        }
-        let binding = snap.binding.ok_or(NexusError::Forbidden)?;
-        if snap.slot_id != Some(record.slot_id)
-            || binding.binding_id != record.binding_id
-            || binding.destination != record.destination
-        {
-            return Err(NexusError::DestinationMismatch);
-        }
+        let dispatch_rev = runtime.with_saved_setting(&record, None, Ok)?;
 
         // Load exact saved version outside all runtime locks into a zeroized SecretBuffer.
         let expected_meta = VaultRecordMetadata {
@@ -706,8 +889,14 @@ where
 
         let apply_res = {
             let input = buf.as_secret_input()?;
-            let admin = runtime.local_admin(record.slot_id)?;
-            admin.set_local(if_rev, input)
+            runtime.apply_local_saved(
+                &record,
+                Some(dispatch_rev),
+                if_rev,
+                input,
+                None,
+                &registration,
+            )
         };
         buf.clear();
 
@@ -719,58 +908,14 @@ where
 
     /// Durably disables a saved entry while preserving its saved secret reference (`18` §持久化与恢复 #3).
     ///
-    /// Always blocks runtime dispatch and clears active local value FIRST (advancing `rev` & `dispatchRev`
-    /// to fence any late apply tasks) before committing durable metadata!
+    /// Blocks dispatch first and retires a local value only when no other setting uses the slot.
     pub fn disable_saved_entry(
         &self,
         runtime: &LocalNexusRuntime,
         profile_id: &ProfileId,
         setting_id: SettingId,
     ) -> Result<PersistenceStageOutcome, NexusError> {
-        let _guard = self.acquire_setting_guard(setting_id)?;
-
-        // Step 1: Block runtime FIRST so late apply tasks and new dispatches are immediately fenced.
-        let snap = runtime.setting_snapshot(profile_id, setting_id)?;
-        let _ = runtime.set_setting_disabled(profile_id, setting_id, true)?;
-        if let Some(slot_id) = snap.slot_id {
-            // Clear active local value only if no other active setting shares this canonical slot.
-            let shared_count = runtime
-                .list_settings(profile_id)?
-                .into_iter()
-                .filter(|s| {
-                    s.slot_id == Some(slot_id) && s.setting_id != setting_id && !s.local_disabled
-                })
-                .count();
-            if shared_count == 0 {
-                let admin = runtime.local_admin(slot_id)?;
-                let cur_rev = admin.snapshot()?.rev;
-                let _ = admin.clear_local(cur_rev);
-            }
-        }
-
-        // Step 2: Commit durable Disabled state and revoke any auto-recovery approval.
-        let mut record = match self.metadata.get_entry(setting_id) {
-            Ok(Some(r)) => r,
-            Ok(None) => return Err(NexusError::NotFound),
-            Err(storage_error) => {
-                return Ok(
-                    PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
-                );
-            }
-        };
-        record.storage_rev = record.storage_rev.saturating_add(1);
-        record.state = PersistedEntryState::Disabled;
-        record.auto_recovery = None;
-        record.pending_intent = None;
-        if let Err(storage_error) = self.metadata.put_entry(record.clone()) {
-            return Ok(
-                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
-            );
-        }
-        self.refresh_slot_recovery_fence(record.slot_id);
-        Ok(PersistenceStageOutcome::DurablyDisabled {
-            storage_rev: record.storage_rev,
-        })
+        self.block_saved_entry(runtime, profile_id, setting_id, None)
     }
 
     /// Explicitly re-enables a durably disabled entry as `SavedUnapplied` (never auto-activates key!).
@@ -780,22 +925,54 @@ where
         profile_id: &ProfileId,
         setting_id: SettingId,
     ) -> Result<u64, NexusError> {
+        let registration = runtime.register_storage_task()?;
         let _guard = self.acquire_setting_guard(setting_id)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
+        self.ensure_running_marker(runtime.host_run_id())
+            .map_err(|_| NexusError::Unavailable)?;
+        if self
+            .unconfirmed_blocks
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?
+            .contains_key(&setting_id)
+        {
+            return Err(NexusError::Conflict);
+        }
         let mut record = self
             .metadata
             .get_entry(setting_id)
             .map_err(|_| NexusError::Unavailable)?
             .ok_or(NexusError::NotFound)?;
-        if record.state != PersistedEntryState::Disabled {
+        if record.profile_id != *profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let (mut dispatch_rev, blocked) = runtime.saved_setting_state(&record)?;
+        if record.pending_intent.is_some() || record.auto_recovery.is_some() {
             return Err(NexusError::Conflict);
         }
-        record.storage_rev = record.storage_rev.saturating_add(1);
-        record.state = PersistedEntryState::SavedUnapplied;
-        record.auto_recovery = None;
-        self.metadata
-            .put_entry(record.clone())
-            .map_err(|_| NexusError::Unavailable)?;
-        let _ = runtime.set_setting_disabled(profile_id, setting_id, false)?;
+        match record.state {
+            PersistedEntryState::Disabled => {
+                if !blocked {
+                    dispatch_rev = runtime.set_saved_runtime_block(
+                        &registration,
+                        &record,
+                        true,
+                        Some(dispatch_rev),
+                    )?;
+                }
+                record.storage_rev = record
+                    .storage_rev
+                    .checked_add(1)
+                    .ok_or(NexusError::Unavailable)?;
+                record.state = PersistedEntryState::SavedUnapplied;
+                self.metadata
+                    .put_entry(record.clone())
+                    .map_err(|_| NexusError::Unavailable)?;
+            }
+            PersistedEntryState::SavedUnapplied if blocked => {}
+            _ => return Err(NexusError::Conflict),
+        }
+        runtime.set_saved_runtime_block(&registration, &record, false, Some(dispatch_rev))?;
         Ok(record.storage_rev)
     }
 
@@ -811,72 +988,273 @@ where
         setting_id: SettingId,
         confirm_shared_slot_destroy: bool,
     ) -> Result<PersistenceStageOutcome, NexusError> {
+        self.block_saved_entry(
+            runtime,
+            profile_id,
+            setting_id,
+            Some(confirm_shared_slot_destroy),
+        )
+    }
+
+    fn block_saved_entry(
+        &self,
+        runtime: &LocalNexusRuntime,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+        confirm_shared_destroy: Option<bool>,
+    ) -> Result<PersistenceStageOutcome, NexusError> {
+        let registration = runtime.register_storage_task()?;
         let _guard = self.acquire_setting_guard(setting_id)?;
-        let snap = runtime.setting_snapshot(profile_id, setting_id)?;
-        if let Some(slot_id) = snap.slot_id {
-            let shared_dependents = runtime
-                .list_settings(profile_id)?
-                .into_iter()
-                .filter(|s| {
-                    s.slot_id == Some(slot_id)
-                        && s.setting_id != setting_id
-                        && s.use_authority.is_some()
-                })
-                .count();
-            if shared_dependents > 0 && !confirm_shared_slot_destroy {
+        let snapshot = runtime.setting_snapshot(profile_id, setting_id)?;
+        let slot_id = snapshot.slot_id.ok_or(NexusError::Forbidden)?;
+        let operation = if confirm_shared_destroy.is_some() {
+            SavedEntryBlock::Delete
+        } else {
+            SavedEntryBlock::Disable
+        };
+        {
+            let pending = self
+                .unconfirmed_blocks
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            if pending
+                .get(&setting_id)
+                .is_some_and(|existing| *existing != (operation, slot_id))
+            {
                 return Err(NexusError::Conflict);
             }
         }
 
-        // Step 1: Block runtime first (`rev` / `dispatchRev` bumped to fence late apply).
-        let _ = runtime.set_setting_disabled(profile_id, setting_id, true)?;
-        if let Some(slot_id) = snap.slot_id {
-            let admin = runtime.local_admin(slot_id)?;
-            let cur_rev = admin.snapshot()?.rev;
-            let _ = admin.clear_local(cur_rev);
-        }
-
-        // Step 2: Durably commit `DeletedPendingCleanup` (refusing all future loads immediately).
-        let mut record = match self.metadata.get_entry(setting_id) {
-            Ok(Some(r)) => r,
+        let mut record = match self
+            .check_schema()
+            .and_then(|()| self.ensure_running_marker(runtime.host_run_id()))
+            .and_then(|()| self.metadata.get_entry(setting_id))
+        {
+            Ok(Some(record)) => record,
             Ok(None) => return Err(NexusError::NotFound),
             Err(storage_error) => {
+                self.unconfirmed_blocks
+                    .lock()
+                    .map_err(|_| NexusError::Unavailable)?
+                    .insert(setting_id, (operation, slot_id));
+                if let Err(runtime_error) = runtime.block_saved_setting_snapshot(
+                    &registration,
+                    &snapshot,
+                    confirm_shared_destroy,
+                ) {
+                    self.confirm_saved_block(setting_id)?;
+                    return Err(runtime_error);
+                }
                 return Ok(
                     PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
                 );
             }
         };
-        let ref_to_clean = record.active_secret_ref.take();
-        record.active_secret_storage_rev = None;
-        if let Some(r) = ref_to_clean {
-            if !record.pending_cleanup_refs.contains(&r) {
-                record.pending_cleanup_refs.push(r);
+        if !record_matches_setting(&record, &snapshot) {
+            self.unconfirmed_blocks
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?
+                .insert(setting_id, (operation, slot_id));
+            if let Err(runtime_error) = runtime.block_saved_setting_snapshot(
+                &registration,
+                &snapshot,
+                confirm_shared_destroy,
+            ) {
+                self.confirm_saved_block(setting_id)?;
+                return Err(runtime_error);
             }
+            return Ok(
+                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                    storage_error: StorageError::ScopeMismatch,
+                },
+            );
         }
-        record.storage_rev = record.storage_rev.saturating_add(1);
-        record.state = PersistedEntryState::DeletedPendingCleanup;
-        record.auto_recovery = None;
-        record.pending_intent = Some(PendingStorageIntent {
-            task_id: StorageTaskId::from_bytes(next_unique_bytes()),
-            setting_id,
-            expected_storage_rev: record.storage_rev,
-            kind: PendingStorageOpKind::Delete {
-                ref_to_cleanup: ref_to_clean,
-            },
-            outcome_unknown: false,
-        });
-        if let Err(storage_error) = self.metadata.put_entry(record.clone()) {
+
+        if operation == SavedEntryBlock::Disable
+            && matches!(
+                record.state,
+                PersistedEntryState::DeletedPendingCleanup | PersistedEntryState::DeletedCleaned
+            )
+        {
+            return Err(NexusError::Forbidden);
+        }
+        if record.pending_intent.is_some() && !pending_block_intent_matches(&record, operation) {
+            return Err(NexusError::Conflict);
+        }
+        runtime.validate_saved_block(&record, &snapshot, confirm_shared_destroy)?;
+
+        if let Err(storage_error) = self.prepare_saved_block_intent(&mut record, operation) {
+            self.unconfirmed_blocks
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?
+                .insert(setting_id, (operation, slot_id));
+            let dispatch_rev = runtime.block_saved_setting(
+                &registration,
+                &record,
+                confirm_shared_destroy,
+                Some(snapshot.dispatch_rev),
+            )?;
+            runtime.retire_saved_value(
+                &registration,
+                &record,
+                dispatch_rev,
+                confirm_shared_destroy,
+            )?;
             return Ok(
                 PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
             );
         }
-        self.refresh_slot_recovery_fence(record.slot_id);
 
-        // Step 3: Physically delete pending secret ref(s) from vault.
+        let dispatch_rev = runtime.block_saved_setting(
+            &registration,
+            &record,
+            confirm_shared_destroy,
+            Some(snapshot.dispatch_rev),
+        )?;
+        runtime.retire_saved_value(&registration, &record, dispatch_rev, confirm_shared_destroy)?;
+        if let Err(storage_error) = self.commit_saved_block(&mut record, operation) {
+            self.unconfirmed_blocks
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?
+                .insert(setting_id, (operation, slot_id));
+            return Ok(
+                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
+            );
+        }
+        self.release_recovery_fence(setting_id)
+            .map_err(|_| NexusError::Unavailable)?;
+        self.confirm_saved_block(setting_id)?;
+        if operation == SavedEntryBlock::Disable {
+            return Ok(PersistenceStageOutcome::DurablyDisabled {
+                storage_rev: record.storage_rev,
+            });
+        }
+        Ok(self.clean_deleted_record(record))
+    }
+
+    fn confirm_saved_block(&self, setting_id: SettingId) -> Result<(), NexusError> {
+        self.unconfirmed_blocks
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?
+            .remove(&setting_id);
+        Ok(())
+    }
+
+    fn prepare_saved_block_intent(
+        &self,
+        record: &mut PersistedMetadataRecord,
+        operation: SavedEntryBlock,
+    ) -> Result<(), StorageError> {
+        if let Some(intent) = record.pending_intent {
+            if pending_block_intent_matches(record, operation) {
+                return Ok(());
+            }
+            if intent.setting_id == record.setting_id {
+                return Err(StorageError::LockConflict);
+            }
+            return Err(StorageError::CorruptedOrUnknownSchema);
+        }
+        if (operation == SavedEntryBlock::Disable
+            && record.state == PersistedEntryState::Disabled
+            && record.auto_recovery.is_none())
+            || (operation == SavedEntryBlock::Delete
+                && matches!(
+                    record.state,
+                    PersistedEntryState::DeletedPendingCleanup
+                        | PersistedEntryState::DeletedCleaned
+                ))
+        {
+            return Ok(());
+        }
+        let expected_storage_rev = record
+            .storage_rev
+            .checked_add(1)
+            .ok_or(StorageError::Unavailable)?;
+        let kind = match operation {
+            SavedEntryBlock::Disable => PendingStorageOpKind::Disable,
+            SavedEntryBlock::Delete => PendingStorageOpKind::Delete {
+                ref_to_cleanup: record.active_secret_ref,
+            },
+        };
+        record.auto_recovery = None;
+        record.pending_intent = Some(PendingStorageIntent {
+            task_id: StorageTaskId::from_bytes(random_id().map_err(|_| StorageError::Unavailable)?),
+            setting_id: record.setting_id,
+            expected_storage_rev,
+            kind,
+            outcome_unknown: false,
+        });
+        self.metadata.put_entry(record.clone())?;
+        Ok(())
+    }
+
+    fn commit_saved_block(
+        &self,
+        record: &mut PersistedMetadataRecord,
+        operation: SavedEntryBlock,
+    ) -> Result<(), StorageError> {
+        let deleted = matches!(
+            record.state,
+            PersistedEntryState::DeletedPendingCleanup | PersistedEntryState::DeletedCleaned
+        );
+        if operation == SavedEntryBlock::Delete && deleted {
+            return if is_tombstone_shape(record) {
+                Ok(())
+            } else {
+                Err(StorageError::CorruptedOrUnknownSchema)
+            };
+        }
+        if operation == SavedEntryBlock::Disable
+            && record.state == PersistedEntryState::Disabled
+            && record.pending_intent.is_none()
+            && record.auto_recovery.is_none()
+        {
+            return Ok(());
+        }
+        let prior = record.clone();
+        let intent = record.pending_intent.ok_or(StorageError::LockConflict)?;
+        if !pending_block_intent_matches(record, operation) {
+            return Err(StorageError::CorruptedOrUnknownSchema);
+        }
+        match operation {
+            SavedEntryBlock::Disable => {
+                record.storage_rev = intent.expected_storage_rev;
+                record.auto_recovery = None;
+                record.state = PersistedEntryState::Disabled;
+                record.pending_intent = None;
+            }
+            SavedEntryBlock::Delete => {
+                let ref_to_cleanup = match intent.kind {
+                    PendingStorageOpKind::Delete { ref_to_cleanup } => ref_to_cleanup,
+                    _ => return Err(StorageError::CorruptedOrUnknownSchema),
+                };
+                record.storage_rev = intent.expected_storage_rev;
+                record.active_secret_ref = None;
+                record.active_secret_storage_rev = None;
+                if let Some(reference) = ref_to_cleanup {
+                    if !record.pending_cleanup_refs.contains(&reference) {
+                        record.pending_cleanup_refs.push(reference);
+                    }
+                }
+                record.state = PersistedEntryState::DeletedPendingCleanup;
+                record.auto_recovery = None;
+                record.pending_intent = Some(intent);
+            }
+        }
+        if let Err(err) = self.metadata.put_entry(record.clone()) {
+            *record = prior;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn clean_deleted_record(&self, mut record: PersistedMetadataRecord) -> PersistenceStageOutcome {
         let mut remaining = Vec::new();
         let mut last_cleanup_err = None;
+        let mut cleanup_outcome_unknown = false;
         for &r in &record.pending_cleanup_refs {
             if let Err(err) = self.vault.delete_secret(r) {
+                cleanup_outcome_unknown |= err == StorageError::WriteOutcomeUnknown;
                 remaining.push(r);
                 last_cleanup_err = Some((r, err));
             }
@@ -884,53 +1262,105 @@ where
         record.pending_cleanup_refs = remaining;
         if let Some((pending_ref, cleanup_error)) = last_cleanup_err {
             if let Some(intent) = record.pending_intent.as_mut() {
-                intent.outcome_unknown = cleanup_error == StorageError::WriteOutcomeUnknown;
+                intent.outcome_unknown = cleanup_outcome_unknown;
             }
-            let _ = self.metadata.put_entry(record.clone());
-            return Ok(PersistenceStageOutcome::DurablyDeletedPendingCleanup {
-                storage_rev: record.storage_rev,
+            let storage_rev = record.storage_rev;
+            if let Err(storage_error) = self.metadata.put_entry(record.clone()) {
+                if let Ok(mut pending) = self.unconfirmed_blocks.lock() {
+                    pending.insert(record.setting_id, (SavedEntryBlock::Delete, record.slot_id));
+                }
+                return PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                    storage_error,
+                };
+            }
+            return PersistenceStageOutcome::DurablyDeletedPendingCleanup {
+                storage_rev,
                 pending_ref,
                 cleanup_error,
-            });
+            };
         }
 
+        let storage_rev = record.storage_rev;
         record.state = PersistedEntryState::DeletedCleaned;
         record.pending_intent = None;
-        let _ = self.metadata.put_entry(record.clone());
-        Ok(PersistenceStageOutcome::DurablyDeletedCleaned {
-            storage_rev: record.storage_rev,
-        })
+        if let Err(storage_error) = self.metadata.put_entry(record.clone()) {
+            if let Ok(mut pending) = self.unconfirmed_blocks.lock() {
+                pending.insert(record.setting_id, (SavedEntryBlock::Delete, record.slot_id));
+            }
+            return PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error };
+        }
+        PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev }
     }
 
     /// Retries physical vault deletion ONLY for references explicitly recorded in `pending_cleanup_refs`
     /// (`18` §持久化与恢复 #3: never touches active saved refs or reactivates deleted entries).
     pub fn reconcile_pending_cleanups(&self) -> Result<usize, StorageError> {
+        self.check_schema()?;
         let entries = self.metadata.list_entries()?;
         let mut cleaned_count = 0usize;
-        for mut record in entries {
-            if record.pending_cleanup_refs.is_empty() {
+        for record in entries {
+            let _guard = self
+                .acquire_setting_guard(record.setting_id)
+                .map_err(|_| StorageError::LockConflict)?;
+            let Some(mut record) = self.metadata.get_entry(record.setting_id)? else {
+                continue;
+            };
+            let pending_save = record.pending_intent.and_then(|intent| match intent.kind {
+                PendingStorageOpKind::SaveNewVersion {
+                    new_secret_ref,
+                    replacing_ref,
+                } => Some((intent, new_secret_ref, replacing_ref)),
+                _ => None,
+            });
+            if let Some((intent, new_ref, replacing_ref)) = pending_save {
+                if intent.setting_id != record.setting_id
+                    || record.storage_rev.checked_add(1) != Some(intent.expected_storage_rev)
+                    || replacing_ref != record.active_secret_ref
+                    || Some(new_ref) == record.active_secret_ref
+                {
+                    return Err(StorageError::CorruptedOrUnknownSchema);
+                }
+                self.vault.delete_secret(new_ref)?;
+                record.pending_intent = None;
+                self.metadata.put_entry(record.clone())?;
+                cleaned_count += 1;
+            }
+            if record.pending_cleanup_refs.is_empty()
+                && record.state != PersistedEntryState::DeletedPendingCleanup
+            {
                 continue;
             }
             let active = record.active_secret_ref;
             let mut still_pending = Vec::new();
+            let mut cleanup_outcome_unknown = false;
             for &r in &record.pending_cleanup_refs {
                 if Some(r) == active {
                     continue;
                 }
-                if self.vault.delete_secret(r).is_ok() {
-                    cleaned_count += 1;
-                } else {
-                    still_pending.push(r);
+                match self.vault.delete_secret(r) {
+                    Ok(()) => cleaned_count += 1,
+                    Err(err) => {
+                        cleanup_outcome_unknown |= err == StorageError::WriteOutcomeUnknown;
+                        still_pending.push(r);
+                    }
                 }
             }
             record.pending_cleanup_refs = still_pending;
+            if cleanup_outcome_unknown {
+                if let Some(intent) = record.pending_intent.as_mut() {
+                    intent.outcome_unknown = true;
+                }
+            }
             if record.pending_cleanup_refs.is_empty()
                 && record.state == PersistedEntryState::DeletedPendingCleanup
+                && record
+                    .pending_intent
+                    .is_none_or(|intent| matches!(intent.kind, PendingStorageOpKind::Delete { .. }))
             {
                 record.state = PersistedEntryState::DeletedCleaned;
                 record.pending_intent = None;
             }
-            let _ = self.metadata.put_entry(record);
+            self.metadata.put_entry(record)?;
         }
         Ok(cleaned_count)
     }
@@ -947,6 +1377,7 @@ where
         setting_id: SettingId,
         expected_storage_rev: u64,
     ) -> Result<AutoRecoveryApproval, NexusError> {
+        let registration = runtime.register_storage_task()?;
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let _guard = self.acquire_setting_guard(setting_id)?;
 
@@ -961,34 +1392,60 @@ where
         if record.state != PersistedEntryState::SavedAndApplied
             || record.storage_rev != expected_storage_rev
             || record.pending_intent.is_some()
+            || self
+                .has_unconfirmed_recovery(setting_id)
+                .map_err(|_| NexusError::Unavailable)?
         {
             return Err(NexusError::Conflict);
         }
+        if let Some(approval) = record.auto_recovery {
+            return if self.recovery_is_current(runtime, &record, approval)? {
+                Ok(approval)
+            } else {
+                Err(NexusError::Conflict)
+            };
+        }
         let secret_ref_id = record.active_secret_ref.ok_or(NexusError::NotFound)?;
-
-        // Mutual exclusion with external credential writes & active external leases (`G13`)!
-        let slot_snap = runtime.local_admin(record.slot_id)?.snapshot()?;
-        if slot_snap.state != SlotStateKind::Baseline || slot_snap.external_writes_allowed {
-            return Err(NexusError::Forbidden);
+        if record.active_secret_storage_rev.is_none() {
+            return Err(NexusError::Conflict);
         }
-
-        // Fence slot against enabling external writes while auto-recovery is approved or transitioning.
-        if let Ok(mut fenced) = self.recovery_fenced_slots.lock() {
-            fenced.insert(record.slot_id);
-        }
-
+        let slot = runtime.slot(record.slot_id)?;
         let approval = AutoRecoveryApproval {
-            approval_id: AutoRecoveryApprovalId::from_bytes(next_unique_bytes()),
+            approval_id: AutoRecoveryApprovalId::from_bytes(random_id()?),
             setting_id,
             slot_id: record.slot_id,
             binding_id: record.binding_id,
             secret_ref_id,
             storage_rev: record.storage_rev,
         };
-        record.auto_recovery = Some(approval);
-        if let Err(_err) = self.metadata.put_entry(record.clone()) {
-            self.refresh_slot_recovery_fence(record.slot_id);
+        let dispatch_rev = runtime.with_saved_setting(&record, None, |dispatch_rev| {
+            slot.fence_auto_recovery(&registration, approval.approval_id, secret_ref_id)?;
+            Ok(dispatch_rev)
+        })?;
+        self.track_recovery_fence(&slot, approval, dispatch_rev)?;
+        if self.ensure_running_marker(runtime.host_run_id()).is_err() {
+            self.release_recovery_fence(setting_id)
+                .map_err(|_| NexusError::Unavailable)?;
             return Err(NexusError::Unavailable);
+        }
+        record.auto_recovery = Some(approval);
+        match self.metadata.put_entry(record.clone()) {
+            Ok(()) => {}
+            Err(StorageError::WriteOutcomeUnknown) => {
+                self.flag_unconfirmed_recovery(setting_id)
+                    .map_err(|_| NexusError::Unavailable)?;
+                return Err(NexusError::Unavailable);
+            }
+            Err(_) => {
+                self.release_recovery_fence(setting_id)
+                    .map_err(|_| NexusError::Unavailable)?;
+                return Err(NexusError::Unavailable);
+            }
+        }
+        if !self.recovery_is_current(runtime, &record, approval)? {
+            self.revoke_recovery_record(record)
+                .map_err(|_| NexusError::Unavailable)?;
+            return Err(NexusError::Conflict);
         }
         Ok(approval)
     }
@@ -1001,34 +1458,61 @@ where
         let _guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
-        let mut record = self
+        let record = self
             .metadata
             .get_entry(setting_id)?
             .ok_or(StorageError::NotFound)?;
-        let slot_id = record.slot_id;
+        self.revoke_recovery_record(record)
+    }
+
+    fn revoke_recovery_record(
+        &self,
+        mut record: PersistedMetadataRecord,
+    ) -> Result<(), StorageError> {
+        let setting_id = record.setting_id;
+        let intent = match record.pending_intent {
+            Some(intent)
+                if matches!(intent.kind, PendingStorageOpKind::RevokeAutoRecovery)
+                    && intent.setting_id == setting_id
+                    && (Some(intent.expected_storage_rev) == record.storage_rev.checked_add(1)
+                        || (intent.expected_storage_rev == record.storage_rev
+                            && record.auto_recovery.is_none())) =>
+            {
+                intent
+            }
+            Some(_) => return Err(StorageError::LockConflict),
+            None => {
+                if record.auto_recovery.is_none() {
+                    return self.release_recovery_fence(setting_id);
+                }
+                let intent = PendingStorageIntent {
+                    task_id: StorageTaskId::from_bytes(
+                        random_id().map_err(|_| StorageError::Unavailable)?,
+                    ),
+                    setting_id,
+                    expected_storage_rev: record
+                        .storage_rev
+                        .checked_add(1)
+                        .ok_or(StorageError::Unavailable)?,
+                    kind: PendingStorageOpKind::RevokeAutoRecovery,
+                    outcome_unknown: true,
+                };
+                self.flag_unconfirmed_recovery(setting_id)?;
+                record.pending_intent = Some(intent);
+                self.metadata.put_entry(record.clone())?;
+                intent
+            }
+        };
+        self.flag_unconfirmed_recovery(setting_id)?;
         record.auto_recovery = None;
-        record.storage_rev = record.storage_rev.saturating_add(1);
+        record.storage_rev = intent.expected_storage_rev;
         record.pending_intent = None;
         match self.metadata.put_entry(record.clone()) {
             Ok(()) => {
-                self.refresh_slot_recovery_fence(slot_id);
+                self.release_recovery_fence(setting_id)?;
                 Ok(())
             }
-            Err(err) => {
-                // Keep slot fenced against external writes and clean exit until revocation is confirmed!
-                if let Ok(mut fenced) = self.recovery_fenced_slots.lock() {
-                    fenced.insert(slot_id);
-                }
-                record.pending_intent = Some(PendingStorageIntent {
-                    task_id: StorageTaskId::from_bytes(next_unique_bytes()),
-                    setting_id,
-                    expected_storage_rev: record.storage_rev,
-                    kind: PendingStorageOpKind::RevokeAutoRecovery,
-                    outcome_unknown: true,
-                });
-                let _ = self.metadata.put_entry(record);
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
@@ -1042,14 +1526,11 @@ where
         slot_id: SlotId,
         if_rev: u64,
     ) -> Result<u64, NexusError> {
-        if self
-            .recovery_fenced_slots
-            .lock()
-            .map_err(|_| NexusError::Unavailable)?
-            .contains(&slot_id)
-        {
-            return Err(NexusError::Forbidden);
-        }
+        let _registration = runtime.register_storage_task()?;
+        let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
+        self.ensure_running_marker(runtime.host_run_id())
+            .map_err(|_| NexusError::Unavailable)?;
         let entries = self
             .metadata
             .list_entries()
@@ -1058,10 +1539,32 @@ where
             e.slot_id == slot_id
                 && (e.auto_recovery.is_some()
                     || e.pending_intent.is_some_and(|p| {
-                        matches!(p.kind, PendingStorageOpKind::RevokeAutoRecovery)
+                        matches!(
+                            p.kind,
+                            PendingStorageOpKind::Disable
+                                | PendingStorageOpKind::Delete { .. }
+                                | PendingStorageOpKind::RevokeAutoRecovery
+                        )
                     }))
         });
-        if has_recovery_conflict {
+        let has_unconfirmed_recovery = self
+            .recovery
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?
+            .unconfirmed
+            .iter()
+            .any(|setting_id| {
+                entries
+                    .iter()
+                    .any(|entry| entry.setting_id == *setting_id && entry.slot_id == slot_id)
+            });
+        let has_unconfirmed_block = self
+            .unconfirmed_blocks
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?
+            .values()
+            .any(|&(_, blocked_slot)| blocked_slot == slot_id);
+        if has_recovery_conflict || has_unconfirmed_recovery || has_unconfirmed_block {
             return Err(NexusError::Forbidden);
         }
         runtime.local_admin(slot_id)?.allow_external(if_rev)
@@ -1079,10 +1582,10 @@ where
         let snap = runtime.setting_snapshot(profile_id, setting_id)?;
         let slot_id = snap.slot_id.ok_or(NexusError::Forbidden)?;
         let rev = runtime.local_admin(slot_id)?.clear_local(if_rev)?;
-        let revoke_res = match self.metadata.get_entry(setting_id) {
-            Ok(Some(rec)) if rec.auto_recovery.is_some() => self.revoke_auto_recovery(setting_id),
-            Ok(_) => Ok(()),
+        let revoke_res = match self.revoke_auto_recovery(setting_id) {
+            Err(StorageError::NotFound) => Ok(()),
             Err(err) => Err(err),
+            Ok(()) => Ok(()),
         };
         Ok((rev, revoke_res))
     }
@@ -1098,10 +1601,10 @@ where
         let snap = runtime.setting_snapshot(profile_id, setting_id)?;
         let slot_id = snap.slot_id.ok_or(NexusError::Forbidden)?;
         let rev = runtime.local_admin(slot_id)?.block_and_disarm()?;
-        let revoke_res = match self.metadata.get_entry(setting_id) {
-            Ok(Some(rec)) if rec.auto_recovery.is_some() => self.revoke_auto_recovery(setting_id),
-            Ok(_) => Ok(()),
+        let revoke_res = match self.revoke_auto_recovery(setting_id) {
+            Err(StorageError::NotFound) => Ok(()),
             Err(err) => Err(err),
+            Ok(()) => Ok(()),
         };
         Ok((rev, revoke_res))
     }
@@ -1119,6 +1622,13 @@ where
         &self,
         runtime: &LocalNexusRuntime,
     ) -> Result<StartupRecoveryReport, StorageError> {
+        let registration = runtime
+            .register_storage_task()
+            .map_err(|_| StorageError::Unavailable)?;
+        let _scope = self
+            .scope
+            .try_write()
+            .map_err(|_| StorageError::LockConflict)?;
         if let Err(err) = self.check_schema() {
             let entries = self
                 .metadata
@@ -1142,13 +1652,16 @@ where
         }
 
         let prev_marker = self.metadata.read_exit_marker()?;
+        if prev_marker.is_some_and(|marker| marker.last_host_run_id == runtime.host_run_id()) {
+            return Err(StorageError::LockConflict);
+        }
         let (clean_previous_exit, hold_reason) = match prev_marker {
             Some(m) if m.restored_from_backup => (false, RecoveryHoldReason::RestoredFromBackup),
             Some(m) if m.state == RunExitMarkerState::CleanExit => {
                 (true, RecoveryHoldReason::ManualApplyDefault)
             }
             Some(_) => (false, RecoveryHoldReason::UncleanPreviousExit),
-            None => (true, RecoveryHoldReason::ManualApplyDefault),
+            None => (false, RecoveryHoldReason::UncleanPreviousExit),
         };
 
         let revoke_all = !clean_previous_exit;
@@ -1177,8 +1690,89 @@ where
         };
 
         let mut outcomes = Vec::with_capacity(records.len());
+        self.unconfirmed_blocks
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?
+            .clear();
         for record in records {
-            self.refresh_slot_recovery_fence(record.slot_id);
+            if revoke_all {
+                self.release_recovery_fence(record.setting_id)?;
+            }
+            let pending_block = record.pending_intent.is_some_and(|intent| {
+                matches!(
+                    intent.kind,
+                    PendingStorageOpKind::Disable | PendingStorageOpKind::Delete { .. }
+                )
+            });
+            if pending_block {
+                let operation = match record.pending_intent.map(|intent| intent.kind) {
+                    Some(PendingStorageOpKind::Disable) => SavedEntryBlock::Disable,
+                    Some(PendingStorageOpKind::Delete { .. }) => SavedEntryBlock::Delete,
+                    _ => unreachable!(),
+                };
+                if !pending_block_intent_matches(&record, operation) {
+                    outcomes.push(EntryRecoveryOutcome::BlockedError {
+                        setting_id: record.setting_id,
+                        storage_error: Some(StorageError::CorruptedOrUnknownSchema),
+                        runtime_error: None,
+                    });
+                    continue;
+                }
+                if let Err(runtime_error) =
+                    runtime.set_saved_runtime_block(&registration, &record, true, None)
+                {
+                    outcomes.push(EntryRecoveryOutcome::BlockedError {
+                        setting_id: record.setting_id,
+                        storage_error: None,
+                        runtime_error: Some(runtime_error),
+                    });
+                    continue;
+                }
+                let setting_id = record.setting_id;
+                let expected_storage_rev = record
+                    .pending_intent
+                    .map_or(record.storage_rev, |intent| intent.expected_storage_rev);
+                let mut recovered = record;
+                if let Err(storage_error) = self.commit_saved_block(&mut recovered, operation) {
+                    outcomes.push(EntryRecoveryOutcome::BlockedError {
+                        setting_id,
+                        storage_error: Some(storage_error),
+                        runtime_error: None,
+                    });
+                    continue;
+                }
+                self.release_recovery_fence(recovered.setting_id)?;
+                if operation == SavedEntryBlock::Delete {
+                    outcomes.push(EntryRecoveryOutcome::DeletedIgnored {
+                        setting_id,
+                        storage_rev: expected_storage_rev,
+                    });
+                } else {
+                    outcomes.push(EntryRecoveryOutcome::DisabledWaitingEnable {
+                        setting_id: recovered.setting_id,
+                        storage_rev: recovered.storage_rev,
+                    });
+                }
+                continue;
+            }
+            if matches!(
+                record.state,
+                PersistedEntryState::Disabled
+                    | PersistedEntryState::DeletedPendingCleanup
+                    | PersistedEntryState::DeletedCleaned
+            ) {
+                match runtime.set_saved_runtime_block(&registration, &record, true, None) {
+                    Ok(_) | Err(NexusError::NotFound) => {}
+                    Err(runtime_error) => {
+                        outcomes.push(EntryRecoveryOutcome::BlockedError {
+                            setting_id: record.setting_id,
+                            storage_error: None,
+                            runtime_error: Some(runtime_error),
+                        });
+                        continue;
+                    }
+                }
+            }
             match record.state {
                 PersistedEntryState::Disabled => {
                     outcomes.push(EntryRecoveryOutcome::DisabledWaitingEnable {
@@ -1225,11 +1819,7 @@ where
                         });
                         continue;
                     };
-                    let matches_exact_version = approval.setting_id == record.setting_id
-                        && approval.slot_id == record.slot_id
-                        && approval.binding_id == record.binding_id
-                        && approval.secret_ref_id == active_ref
-                        && approval.storage_rev == record.storage_rev
+                    let matches_exact_version = approval_matches_record(approval, &record)
                         && record.pending_intent.is_none();
                     if !matches_exact_version {
                         outcomes.push(EntryRecoveryOutcome::WaitingExplicitUserApply {
@@ -1241,9 +1831,16 @@ where
                     }
 
                     // Verify setting exists in the new runtime with identical binding and slot.
-                    let snap = match runtime.setting_snapshot(&record.profile_id, record.setting_id)
-                    {
-                        Ok(s) => s,
+                    let dispatch_rev = match runtime.with_saved_setting(&record, None, Ok) {
+                        Ok(rev) => rev,
+                        Err(NexusError::DestinationMismatch) => {
+                            outcomes.push(EntryRecoveryOutcome::BlockedError {
+                                setting_id: record.setting_id,
+                                storage_error: Some(StorageError::ScopeMismatch),
+                                runtime_error: None,
+                            });
+                            continue;
+                        }
                         Err(err) => {
                             outcomes.push(EntryRecoveryOutcome::BlockedError {
                                 setting_id: record.setting_id,
@@ -1253,23 +1850,16 @@ where
                             continue;
                         }
                     };
-                    let binding_ok = snap.slot_id == Some(record.slot_id)
-                        && snap.binding.as_ref().is_some_and(|b| {
-                            b.binding_id == record.binding_id && b.destination == record.destination
-                        });
-                    if !binding_ok {
+                    let Some(secret_storage_rev) = record.active_secret_storage_rev else {
                         outcomes.push(EntryRecoveryOutcome::BlockedError {
                             setting_id: record.setting_id,
-                            storage_error: Some(StorageError::ScopeMismatch),
+                            storage_error: Some(StorageError::CorruptedOrUnknownSchema),
                             runtime_error: None,
                         });
                         continue;
-                    }
+                    };
 
                     // Load exact secret version from vault and apply into fresh slot (`if_rev = 0`).
-                    let secret_storage_rev = record
-                        .active_secret_storage_rev
-                        .unwrap_or(record.storage_rev);
                     let expected_meta = VaultRecordMetadata {
                         profile_id: record.profile_id.clone(),
                         setting_id: record.setting_id,
@@ -1290,9 +1880,19 @@ where
                         });
                         continue;
                     }
-                    let apply_res = buf
-                        .as_secret_input()
-                        .and_then(|input| runtime.local_admin(record.slot_id)?.set_local(0, input));
+                    let apply_res = buf.as_secret_input().and_then(|input| {
+                        let slot = runtime.slot(record.slot_id)?;
+                        let rev = runtime.apply_local_saved(
+                            &record,
+                            Some(dispatch_rev),
+                            0,
+                            input,
+                            Some(approval.approval_id),
+                            &registration,
+                        )?;
+                        self.track_recovery_fence(&slot, approval, dispatch_rev)?;
+                        Ok(rev)
+                    });
                     buf.clear();
                     match apply_res {
                         Ok(slot_rev) => outcomes.push(EntryRecoveryOutcome::AutoRecovered {
@@ -1327,28 +1927,56 @@ where
         runtime: &LocalNexusRuntime,
         deadline: ShutdownDeadline,
     ) -> Result<(), NexusError> {
-        let has_in_flight = !self
-            .in_flight_settings
-            .lock()
-            .map_err(|_| NexusError::Unavailable)?
-            .is_empty();
-        if has_in_flight {
-            return Err(NexusError::Busy);
-        }
+        let _scope = self.scope.try_write().map_err(|_| NexusError::Busy)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let entries = self
             .metadata
             .list_entries()
             .map_err(|_| NexusError::Unavailable)?;
-        let has_unconfirmed_revocation = entries.iter().any(|e| {
-            e.pending_intent
-                .is_some_and(|p| matches!(p.kind, PendingStorageOpKind::RevokeAutoRecovery))
-        });
-        if has_unconfirmed_revocation {
+        let has_unconfirmed_write = entries
+            .iter()
+            .any(|entry| entry.pending_intent.is_some() && !is_confirmed_tombstone(entry));
+        if has_unconfirmed_write
+            || !self
+                .recovery
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?
+                .unconfirmed
+                .is_empty()
+            || !self
+                .unconfirmed_blocks
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?
+                .is_empty()
+        {
+            return Err(NexusError::Conflict);
+        }
+
+        if let Some(marker) = self
+            .metadata
+            .read_exit_marker()
+            .map_err(|_| NexusError::Unavailable)?
+        {
+            if marker.last_host_run_id != runtime.host_run_id()
+                || marker.restored_from_backup
+                || marker.state == RunExitMarkerState::CorruptedOrUnknown
+            {
+                return Err(NexusError::Conflict);
+            }
+        } else if !entries.is_empty() {
             return Err(NexusError::Conflict);
         }
 
         runtime.stop(deadline)?;
 
+        for record in entries {
+            if let Some(approval) = record.auto_recovery {
+                if !self.recovery_is_current(runtime, &record, approval)? {
+                    self.revoke_recovery_record(record)
+                        .map_err(|_| NexusError::Unavailable)?;
+                }
+            }
+        }
         self.metadata
             .write_exit_marker(keynexus_types::CleanExitMarker {
                 last_host_run_id: runtime.host_run_id(),
@@ -1358,4 +1986,81 @@ where
             .map_err(|_| NexusError::Unavailable)?;
         Ok(())
     }
+}
+
+fn record_matches_setting(
+    record: &PersistedMetadataRecord,
+    setting: &crate::SettingSnapshot,
+) -> bool {
+    record.profile_id == setting.profile_id
+        && record.setting_id == setting.setting_id
+        && setting.slot_id == Some(record.slot_id)
+        && setting.binding.as_ref().is_some_and(|binding| {
+            binding.binding_id == record.binding_id && binding.destination == record.destination
+        })
+}
+
+fn is_confirmed_tombstone(record: &PersistedMetadataRecord) -> bool {
+    is_tombstone_shape(record)
+}
+
+fn is_tombstone_shape(record: &PersistedMetadataRecord) -> bool {
+    record.active_secret_ref.is_none()
+        && record.active_secret_storage_rev.is_none()
+        && record.auto_recovery.is_none()
+        && match record.state {
+            PersistedEntryState::DeletedCleaned => {
+                record.pending_intent.is_none() && record.pending_cleanup_refs.is_empty()
+            }
+            PersistedEntryState::DeletedPendingCleanup => {
+                record.pending_intent.is_some_and(|intent| {
+                    intent.setting_id == record.setting_id
+                        && intent.expected_storage_rev == record.storage_rev
+                        && matches!(intent.kind, PendingStorageOpKind::Delete { .. })
+                })
+            }
+            _ => false,
+        }
+}
+
+fn pending_block_intent_matches(
+    record: &PersistedMetadataRecord,
+    operation: SavedEntryBlock,
+) -> bool {
+    let Some(intent) = record.pending_intent else {
+        return false;
+    };
+    if intent.setting_id != record.setting_id {
+        return false;
+    }
+    match (operation, intent.kind) {
+        (SavedEntryBlock::Disable, PendingStorageOpKind::Disable) => {
+            Some(intent.expected_storage_rev) == record.storage_rev.checked_add(1)
+                || (record.state == PersistedEntryState::Disabled
+                    && intent.expected_storage_rev == record.storage_rev)
+        }
+        (SavedEntryBlock::Delete, PendingStorageOpKind::Delete { ref_to_cleanup }) => {
+            let precommit = Some(intent.expected_storage_rev) == record.storage_rev.checked_add(1)
+                && ref_to_cleanup == record.active_secret_ref;
+            let postcommit = is_tombstone_shape(record)
+                && intent.expected_storage_rev == record.storage_rev
+                && ref_to_cleanup
+                    .is_none_or(|reference| record.pending_cleanup_refs.contains(&reference));
+            precommit || postcommit
+        }
+        _ => false,
+    }
+}
+
+fn approval_matches_record(
+    approval: AutoRecoveryApproval,
+    record: &PersistedMetadataRecord,
+) -> bool {
+    record.state == PersistedEntryState::SavedAndApplied
+        && record.active_secret_storage_rev.is_some()
+        && approval.setting_id == record.setting_id
+        && approval.slot_id == record.slot_id
+        && approval.binding_id == record.binding_id
+        && Some(approval.secret_ref_id) == record.active_secret_ref
+        && approval.storage_rev == record.storage_rev
 }

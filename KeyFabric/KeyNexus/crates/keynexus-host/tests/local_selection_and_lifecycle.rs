@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use keynexus_core::{AuthBuffer, RevealBuffer, SecretInput};
 use keynexus_host::{LocalSettingSpec, ModelSpec, NexusBuilder, SelectionSpec, VerifiedConnection};
-use keynexus_types::limits::MAX_API_KEY_LEN;
+use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_LOCAL_ATTEMPTS};
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
     EndpointId, NexusError, OperationKind, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
@@ -448,5 +448,101 @@ fn cancelled_attempt_selection_change_and_host_snapshots_protect_secret_sentinel
     );
     assert!(!all_debug.contains(sentinel));
 
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+#[test]
+fn retry_keeps_its_original_revision_at_admission() {
+    let (started, profile) =
+        build_two_config_host("https://localhost:18443/v1", "https://localhost:18443/v1");
+    let runtime = started.runtime;
+    let setting = &started.registered_settings[1];
+    let admin = runtime.local_admin(setting.slot_id).unwrap();
+    let first_rev = admin
+        .set_local(0, SecretInput::from_bytes(b"synthetic-first").unwrap())
+        .unwrap();
+    runtime
+        .confirm_selection(
+            0,
+            SelectionSpec {
+                profile_id: profile.clone(),
+                setting_id: setting.setting_id,
+                model_entry_id: Some(setting.model_entry_ids[0]),
+                operation: OperationKind::OpenAiResponses,
+            },
+        )
+        .unwrap();
+
+    let initial = runtime.prepare_selected_dispatch(&profile).unwrap();
+    let conn =
+        VerifiedConnection::verify(&initial, initial.destination().clone(), "localhost", true)
+            .unwrap();
+    let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    runtime
+        .admit_prepared_auth_into(&initial, &conn, &mut auth)
+        .unwrap();
+    let retry = runtime.reprepare_retry(&initial, first_rev).unwrap();
+    let conn =
+        VerifiedConnection::verify(&retry, retry.destination().clone(), "localhost", true).unwrap();
+    let new_rev = admin
+        .set_local(
+            first_rev,
+            SecretInput::from_bytes(b"synthetic-next").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.admit_prepared_auth_into(&retry, &conn, &mut auth),
+        Err(NexusError::Conflict)
+    );
+    assert!(auth.is_empty());
+    assert_eq!(
+        runtime.admit_prepared_auth_with_rev_into(&retry, &conn, Some(new_rev), &mut auth),
+        Err(NexusError::Conflict)
+    );
+    assert!(auth.is_empty());
+    assert!(matches!(
+        runtime.reprepare_retry(&initial, new_rev),
+        Err(NexusError::Conflict)
+    ));
+    assert_eq!(
+        admin.snapshot().unwrap().last_admitted_credential_rev,
+        Some(first_rev)
+    );
+}
+
+#[test]
+fn dispatch_capacity_counts_concurrent_attempts_not_lifetime_requests() {
+    let (started, profile) =
+        build_two_config_host("https://localhost:18443/v1", "https://localhost:18443/v1");
+    let runtime = started.runtime;
+    let setting = &started.registered_settings[1];
+    runtime
+        .confirm_selection(
+            0,
+            SelectionSpec {
+                profile_id: profile.clone(),
+                setting_id: setting.setting_id,
+                model_entry_id: Some(setting.model_entry_ids[0]),
+                operation: OperationKind::OpenAiResponses,
+            },
+        )
+        .unwrap();
+
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..5000 {
+        let attempt = runtime.prepare_selected_dispatch(&profile).unwrap();
+        assert!(ids.insert(attempt.attempt_id()));
+        attempt.finish();
+    }
+    let in_flight: Vec<_> = (0..MAX_LOCAL_ATTEMPTS)
+        .map(|_| runtime.prepare_selected_dispatch(&profile).unwrap())
+        .collect();
+    assert!(matches!(
+        runtime.prepare_selected_dispatch(&profile),
+        Err(NexusError::CapacityExhausted)
+    ));
+    drop(in_flight);
+    let attempt = runtime.prepare_selected_dispatch(&profile).unwrap();
+    attempt.finish();
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }

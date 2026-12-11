@@ -1,6 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use keynexus_core::{ControlAdmissionContext, PoolLease, Registration};
+use keynexus_core::{AttemptAdmission, ControlAdmissionContext, PoolLease, Registration};
 use keynexus_types::{
     AdmissionRecord, AttemptId, BindingId, CanonicalDestination, ExistingTarget, HostRunId,
     ModelEntryId, NexusError, NoAuthTarget, OperationKind, ProfileId, ProviderModelId, SettingId,
@@ -30,12 +28,13 @@ pub struct PreparedAttempt {
     pub(crate) selection_rev: u64,
     pub(crate) dispatch_rev: u64,
     pub(crate) use_auth_id: UseAuthId,
-    pub(crate) registration: Registration,
+    pub(crate) credential_rev: Option<u64>,
     pub(crate) _attempt_lease: PoolLease,
     pub(crate) _profile_dispatch: ProfileDispatchToken,
     pub(crate) control: Option<PreparedControlAttempt>,
     pub(crate) turn_pin: Option<TurnStepPin>,
-    pub(crate) cancelled: AtomicBool,
+    pub(crate) admission: AttemptAdmission,
+    pub(crate) registration: Registration,
 }
 
 impl PreparedAttempt {
@@ -117,21 +116,31 @@ impl PreparedAttempt {
         self.use_auth_id
     }
 
+    /// Returns the credential revision captured when this attempt was prepared.
+    #[must_use]
+    pub const fn credential_rev(&self) -> Option<u64> {
+        self.credential_rev
+    }
+
     /// Marks this attempt as cancelled so any subsequent admission or handoff is blocked.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.admission.cancel();
     }
 
     /// Returns true if [`Self::cancel`] has been called on this attempt.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.admission.is_cancelled()
     }
 
     /// Releases any control-epoch registration and dispatch pool slot held by this attempt
     /// after authentication handoff/cleanup completes, while keeping the host registration
     /// alive for the remainder of the business response or stream (`27-runtime-lifecycle-contract.md` §3).
+    /// Releasing a required control registration before admission cancels the attempt.
     pub fn release_control_resources(&mut self) {
+        if self.control.is_some() && self.admission.admitted_rev().is_none() {
+            self.cancel();
+        }
         self.control = None;
     }
 

@@ -7,6 +7,7 @@ use keynexus_types::{
 
 use crate::clock::ClockSample;
 use crate::crypto::WriteMethodKind;
+use crate::gate::Registration;
 use crate::pool::PoolLease;
 use crate::secret::{RevealBuffer, SecretBuffer};
 
@@ -277,9 +278,12 @@ impl ExternalWriteCommand {
 /// Dedicated in-flight external `GetKey` response held between first commit and
 /// second pre-TLS send-admission fence (`Contracts/0/get-key.md`).
 ///
-/// Automatically zeroizes its secret buffer on drop and releases its bounded read/audit leases.
+/// Zeroizes the internal buffer on drop and then releases the read capacity and registrations.
+/// After successful admission, retain this handle until the caller-owned output has been handed
+/// off and cleared. `cancel_and_clear` releases the registrations after discarding a read.
 pub struct PreparedExternalKeyRead {
     pub(crate) control_runtime: ControlRuntimeId,
+    pub(crate) slot_id: keynexus_types::SlotId,
     pub(crate) grant_id: GrantId,
     pub(crate) read_id: ReadId,
     pub(crate) connection_id: u64,
@@ -289,11 +293,17 @@ pub struct PreparedExternalKeyRead {
     pub(crate) original_deadline_ms: u64,
     pub(crate) buffer: RevealBuffer<MAX_API_KEY_LEN>,
     pub(crate) available: bool,
-    pub(crate) _read_pool_lease: PoolLease,
-    pub(crate) _audit_pool_lease: PoolLease,
+    pub(crate) read_pool_lease: Option<PoolLease>,
+    pub(crate) registrations: Option<(Registration, Registration)>,
 }
 
 impl PreparedExternalKeyRead {
+    /// Returns the original control epoch serving this read.
+    #[must_use]
+    pub const fn control_runtime_id(&self) -> ControlRuntimeId {
+        self.control_runtime
+    }
+
     /// Returns the bound connection identifier for this in-flight `GetKey`.
     #[must_use]
     pub const fn connection_id(&self) -> u64 {
@@ -328,13 +338,14 @@ impl PreparedExternalKeyRead {
     pub fn cancel_and_clear(&mut self) {
         self.available = false;
         self.buffer.clear();
+        self.read_pool_lease = None;
+        self.registrations = None;
     }
 }
 
 impl Drop for PreparedExternalKeyRead {
     fn drop(&mut self) {
-        self.available = false;
-        self.buffer.clear();
+        self.cancel_and_clear();
     }
 }
 

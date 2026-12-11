@@ -11,7 +11,7 @@ use keynexus_types::{
     TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
 };
 
-use crate::id_gen::next_unique_bytes;
+use crate::id_gen::random_id;
 
 /// Identity of the last target/credential that committed a completed turn in a conversation.
 ///
@@ -171,7 +171,7 @@ impl ConversationManager {
         if inner.conversations.len() >= MAX_CONVERSATIONS_PER_HOST {
             return Err(NexusError::CapacityExhausted);
         }
-        let conversation_id = ConversationId::from_bytes(next_unique_bytes());
+        let conversation_id = ConversationId::from_bytes(random_id()?);
         inner.conversations.insert(
             conversation_id,
             ConversationRecord {
@@ -242,7 +242,7 @@ impl ConversationManager {
         if active.tool_actions.len() >= MAX_TOOL_ACTIONS_PER_TURN {
             return Err(NexusError::LimitExceeded);
         }
-        let action_id = ToolActionId::from_bytes(next_unique_bytes());
+        let action_id = ToolActionId::from_bytes(random_id()?);
         active
             .tool_actions
             .insert(action_id, ToolActionOutcome::InFlight);
@@ -450,7 +450,7 @@ impl ConversationManager {
             .get_mut(&conversation_id)
             .ok_or(NexusError::NotFound)?;
         let proposal = MigrationProposal {
-            proposal_id: MigrationProposalId::from_bytes(next_unique_bytes()),
+            proposal_id: MigrationProposalId::from_bytes(random_id()?),
             conversation_id,
             expected_selection_rev: conv.selection_rev,
             settled_history_rev: conv.settled_history_rev,

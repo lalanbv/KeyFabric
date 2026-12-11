@@ -16,6 +16,7 @@ pub mod dispatch;
 pub mod id_gen;
 pub mod persistence;
 pub mod runtime;
+mod shutdown;
 pub mod subscription;
 
 pub use builder::{LocalSettingSpec, NexusBuilder, RegisteredLocalSetting, StartedLocalNexus};

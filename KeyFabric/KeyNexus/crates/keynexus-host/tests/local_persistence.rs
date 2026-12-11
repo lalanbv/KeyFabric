@@ -12,10 +12,11 @@ use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
     CanonicalDestination, CertFingerprint, DisplayLabel, EndpointId, EntryRecoveryOutcome,
-    GrantCapabilities, NexusError, OfferId, OperationKind, PairingOffer, PersistedEntryState,
-    PersistenceStageOutcome, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
-    RecoveryHoldReason, SettingId, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotStateKind,
-    SlotVisibility, StorageError, TargetAddress, TlsBoundary, VerifiedPeerIdentity,
+    GrantCapabilities, NexusError, OfferId, OperationKind, PairingOffer, PendingStorageIntent,
+    PendingStorageOpKind, PersistedEntryState, PersistenceStageOutcome, ProfileId, ProviderBinding,
+    ProviderId, ProviderModelId, RecoveryHoldReason, SettingId, ShutdownDeadline, SlotAccessPolicy,
+    SlotId, SlotStateKind, SlotVisibility, StorageError, StorageTaskId, TargetAddress, TlsBoundary,
+    VerifiedPeerIdentity,
 };
 
 fn test_binding() -> ProviderBinding {
@@ -688,4 +689,257 @@ fn auto_recovery_is_mutually_exclusive_with_external_writes_leases_and_unconfirm
     manager
         .mark_clean_exit(&runtime, ShutdownDeadline::from_millis(500))
         .unwrap();
+}
+
+#[test]
+fn unknown_disable_durability_blocks_enable_and_clean_exit_until_retry() {
+    let setting_id = SettingId::from_bytes([0x81; 16]);
+    let slot_id = SlotId::from_bytes([0x82; 16]);
+    let (runtime, profile_id, _model_id) =
+        start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let (backend, manager) = make_manager();
+
+    let _ = manager
+        .save_and_apply_local_credential(
+            &runtime,
+            &profile_id,
+            setting_id,
+            0,
+            SecretInput::from_bytes(b"synthetic-disable-unknown").unwrap(),
+        )
+        .unwrap();
+
+    backend.configure_faults(|faults| {
+        faults.next_metadata_put_err = Some(StorageError::WriteOutcomeUnknown);
+    });
+    assert_eq!(
+        manager.disable_saved_entry(&runtime, &profile_id, setting_id),
+        Ok(
+            PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                storage_error: StorageError::WriteOutcomeUnknown,
+            }
+        )
+    );
+    assert!(
+        runtime
+            .setting_snapshot(&profile_id, setting_id)
+            .unwrap()
+            .local_disabled
+    );
+    assert_eq!(
+        runtime
+            .local_admin(slot_id)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .state,
+        SlotStateKind::Blocked
+    );
+    assert_eq!(
+        manager.enable_saved_entry(&runtime, &profile_id, setting_id),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        manager.mark_clean_exit(&runtime, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+
+    backend.configure_faults(|faults| faults.next_metadata_put_err = None);
+    assert_eq!(
+        manager.disable_saved_entry(&runtime, &profile_id, setting_id),
+        Ok(PersistenceStageOutcome::DurablyDisabled { storage_rev: 2 })
+    );
+    assert_eq!(
+        manager.enable_saved_entry(&runtime, &profile_id, setting_id),
+        Ok(3)
+    );
+    assert!(
+        !runtime
+            .setting_snapshot(&profile_id, setting_id)
+            .unwrap()
+            .local_disabled
+    );
+    assert_eq!(
+        runtime
+            .local_admin(slot_id)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .state,
+        SlotStateKind::Blocked
+    );
+    manager
+        .mark_clean_exit(&runtime, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+#[test]
+fn unknown_delete_durability_never_reopens_saved_value() {
+    let setting_id = SettingId::from_bytes([0x91; 16]);
+    let slot_id = SlotId::from_bytes([0x92; 16]);
+    let (runtime, profile_id, _model_id) =
+        start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let (backend, manager) = make_manager();
+
+    let _ = manager
+        .save_and_apply_local_credential(
+            &runtime,
+            &profile_id,
+            setting_id,
+            0,
+            SecretInput::from_bytes(b"synthetic-delete-unknown").unwrap(),
+        )
+        .unwrap();
+    backend.configure_faults(|faults| {
+        faults.next_metadata_put_err = Some(StorageError::WriteOutcomeUnknown);
+    });
+    assert_eq!(
+        manager.delete_saved_entry(&runtime, &profile_id, setting_id, false),
+        Ok(
+            PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                storage_error: StorageError::WriteOutcomeUnknown,
+            }
+        )
+    );
+    assert_eq!(backend.vault_entry_count(), 1);
+    assert_eq!(
+        manager.apply_saved_credential(&runtime, &profile_id, setting_id, 1, 2),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        manager.mark_clean_exit(&runtime, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+
+    backend.configure_faults(|faults| faults.next_metadata_put_err = None);
+    assert_eq!(
+        manager.delete_saved_entry(&runtime, &profile_id, setting_id, false),
+        Ok(PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev: 2 })
+    );
+    assert_eq!(backend.vault_entry_count(), 0);
+    manager
+        .mark_clean_exit(&runtime, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+#[test]
+fn durable_disable_intent_survives_crash_and_recovery() {
+    let setting_id = SettingId::from_bytes([0xa1; 16]);
+    let slot_id = SlotId::from_bytes([0xa2; 16]);
+    let (runtime, profile_id, _model_id) =
+        start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let (backend, manager) = make_manager();
+
+    manager
+        .save_and_apply_local_credential(
+            &runtime,
+            &profile_id,
+            setting_id,
+            0,
+            SecretInput::from_bytes(b"synthetic-disable-crash").unwrap(),
+        )
+        .unwrap();
+    let mut record = backend.get_entry(setting_id).unwrap().unwrap();
+    record.pending_intent = Some(PendingStorageIntent {
+        task_id: StorageTaskId::from_bytes([0xa3; 16]),
+        setting_id,
+        expected_storage_rev: 2,
+        kind: PendingStorageOpKind::Disable,
+        outcome_unknown: true,
+    });
+    backend.put_entry(record).unwrap();
+    let crashed_run_id = runtime.host_run_id();
+    backend.simulate_crash(crashed_run_id);
+    drop(runtime);
+
+    let (runtime2, _profile2, _model2) =
+        start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let report = manager.recover_on_startup(&runtime2).unwrap();
+    assert_eq!(
+        report.entries,
+        vec![EntryRecoveryOutcome::DisabledWaitingEnable {
+            setting_id,
+            storage_rev: 2,
+        }]
+    );
+    assert_eq!(
+        backend.get_entry(setting_id).unwrap().unwrap().state,
+        PersistedEntryState::Disabled
+    );
+    assert_eq!(
+        runtime2
+            .local_admin(slot_id)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .state,
+        SlotStateKind::Blocked
+    );
+}
+
+#[test]
+fn durable_delete_intent_survives_crash_before_cleanup() {
+    let setting_id = SettingId::from_bytes([0xb1; 16]);
+    let slot_id = SlotId::from_bytes([0xb2; 16]);
+    let (runtime, profile_id, _model_id) =
+        start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let (backend, manager) = make_manager();
+
+    manager
+        .save_and_apply_local_credential(
+            &runtime,
+            &profile_id,
+            setting_id,
+            0,
+            SecretInput::from_bytes(b"synthetic-delete-crash").unwrap(),
+        )
+        .unwrap();
+    let saved_ref = backend
+        .get_entry(setting_id)
+        .unwrap()
+        .unwrap()
+        .active_secret_ref;
+    let mut record = backend.get_entry(setting_id).unwrap().unwrap();
+    record.pending_intent = Some(PendingStorageIntent {
+        task_id: StorageTaskId::from_bytes([0xb3; 16]),
+        setting_id,
+        expected_storage_rev: 2,
+        kind: PendingStorageOpKind::Delete {
+            ref_to_cleanup: saved_ref,
+        },
+        outcome_unknown: true,
+    });
+    backend.put_entry(record).unwrap();
+    backend.simulate_crash(runtime.host_run_id());
+    drop(runtime);
+
+    let (runtime2, _profile2, _model2) =
+        start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let report = manager.recover_on_startup(&runtime2).unwrap();
+    assert_eq!(
+        report.entries,
+        vec![EntryRecoveryOutcome::DeletedIgnored {
+            setting_id,
+            storage_rev: 2,
+        }]
+    );
+    let recovered = backend.get_entry(setting_id).unwrap().unwrap();
+    assert_eq!(recovered.state, PersistedEntryState::DeletedPendingCleanup);
+    assert!(recovered.active_secret_ref.is_none());
+    assert_eq!(backend.vault_entry_count(), 1);
+    assert_eq!(manager.reconcile_pending_cleanups(), Ok(1));
+    assert_eq!(backend.vault_entry_count(), 0);
+    assert_eq!(
+        backend.get_entry(setting_id).unwrap().unwrap().state,
+        PersistedEntryState::DeletedCleaned
+    );
+    assert_eq!(
+        runtime2
+            .local_admin(slot_id)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .state,
+        SlotStateKind::Blocked
+    );
 }

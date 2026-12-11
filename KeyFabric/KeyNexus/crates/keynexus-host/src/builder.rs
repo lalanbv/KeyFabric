@@ -15,7 +15,7 @@ use keynexus_types::{
 };
 
 use crate::directory::{ModelEntry, ModelSpec, ProfileDirectory, SettingEntry};
-use crate::id_gen::{IssuedIdRegistry, next_unique_bytes};
+use crate::id_gen::{IssuedIdRegistry, random_id};
 use crate::runtime::LocalNexusRuntime;
 use crate::subscription::SubscriptionHub;
 
@@ -168,8 +168,8 @@ impl NexusBuilder {
         profile_id: &ProfileId,
         spec: LocalSettingSpec,
     ) -> Result<RegisteredLocalSetting, NexusError> {
-        let setting_id = SettingId::from_bytes(next_unique_bytes());
-        let slot_id = SlotId::from_bytes(next_unique_bytes());
+        let setting_id = SettingId::from_bytes(random_id()?);
+        let slot_id = SlotId::from_bytes(random_id()?);
         self.register_restored_local_setting(profile_id, setting_id, slot_id, spec)
     }
 
@@ -194,6 +194,14 @@ impl NexusBuilder {
         for model in &spec.initial_models {
             model.validate_against(&spec.binding)?;
         }
+        if self.profiles.values().any(|profile| {
+            profile
+                .settings
+                .iter()
+                .any(|entry| entry.setting_id == setting_id || entry.slot_id == slot_id)
+        }) {
+            return Err(NexusError::AlreadyExists);
+        }
         let profile = self
             .profiles
             .get_mut(profile_id)
@@ -201,8 +209,9 @@ impl NexusBuilder {
 
         let mut models = Vec::with_capacity(spec.initial_models.len());
         let mut model_entry_ids = Vec::with_capacity(spec.initial_models.len());
+        let issued_models = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
         for model_spec in &spec.initial_models {
-            let model_id = ModelEntryId::from_bytes(next_unique_bytes());
+            let model_id = ModelEntryId::from_bytes(issued_models.issue()?);
             model_entry_ids.push(model_id);
             models.push((model_id, model_spec.clone()));
         }
@@ -229,7 +238,7 @@ impl NexusBuilder {
     /// Re-calling `start_local` on a newly built configuration produces a distinct
     /// `HostRunId` and fresh runtime slots with no implicit key resurrection.
     pub fn start_local(self) -> Result<StartedLocalNexus, NexusError> {
-        let host_run_id = HostRunId::from_bytes(next_unique_bytes());
+        let host_run_id = HostRunId::from_bytes(random_id()?);
         let host_gate = RuntimeGate::new(MAX_HOST_LOCAL_REGISTRATIONS);
         let write_pool = BoundedPool::new(MAX_LOCAL_WRITE_PREPARATIONS);
         let view_pool = BoundedPool::new(MAX_LOCAL_VIEWS);
@@ -238,7 +247,6 @@ impl NexusBuilder {
         let issued_slot_ids = Arc::new(IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST));
         let issued_instance_ids = IssuedIdRegistry::new(MAX_ISSUED_INSTANCE_IDS_PER_HOST);
         let issued_epoch_ids = IssuedIdRegistry::new(MAX_ISSUED_EPOCH_IDS_PER_HOST);
-        let issued_attempt_ids = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
 
         let mut slots = BTreeMap::new();
         let mut profiles = BTreeMap::new();
@@ -294,7 +302,7 @@ impl NexusBuilder {
                         pending.spec.label,
                         model_map,
                         issued_models,
-                    ),
+                    )?,
                 );
 
                 registered_settings.push(RegisteredLocalSetting {
@@ -333,7 +341,6 @@ impl NexusBuilder {
             issued_slot_ids,
             issued_instance_ids,
             issued_epoch_ids,
-            issued_attempt_ids,
             Arc::new(RwLock::new(slots)),
             Arc::new(profiles),
         );

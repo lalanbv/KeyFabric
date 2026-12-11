@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 use keynexus_core::{
-    AuthBuffer, BoundedPool, ControlAdmissionContext, HostSlotMetadata, RevealBuffer, RuntimeGate,
-    SecretInput, SlotCore, VerifiedDestinationRef,
+    AuthBuffer, BoundedPool, ControlAdmissionContext, HostSlotMetadata, Registration, RevealBuffer,
+    RuntimeGate, SecretInput, SlotCore, VerifiedDestinationRef,
 };
 use keynexus_types::limits::{MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_SLOTS_PER_HOST};
 use keynexus_types::{
@@ -33,7 +33,8 @@ use crate::dispatch::{
     AdmittedDispatch, DispatchedRoute, ExistingDispatchHandle, NoAuthDispatchHandle,
     PreparedAttempt, SourceSwitchHandle, VerifiedConnection,
 };
-use crate::id_gen::{IssuedIdRegistry, next_unique_bytes};
+use crate::id_gen::{IssuedIdRegistry, next_attempt_bytes, random_id};
+use crate::shutdown::ShutdownCompletion;
 use crate::subscription::{Subscription, SubscriptionHub};
 
 /// Authoritative KeyNexus host runtime (`KF-09` local loop + optional `KF-10` control epoch).
@@ -52,10 +53,11 @@ pub struct LocalNexusRuntime {
     issued_slot_ids: Arc<IssuedIdRegistry>,
     issued_instance_ids: IssuedIdRegistry,
     issued_epoch_ids: IssuedIdRegistry,
-    issued_attempt_ids: IssuedIdRegistry,
     slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
     profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     active_control: Arc<Mutex<Option<Arc<ControlRuntimeInner>>>>,
+    control_start: Mutex<()>,
+    shutdown: ShutdownCompletion,
     conversations: Arc<ConversationManager>,
 }
 
@@ -72,7 +74,6 @@ impl LocalNexusRuntime {
         issued_slot_ids: Arc<IssuedIdRegistry>,
         issued_instance_ids: IssuedIdRegistry,
         issued_epoch_ids: IssuedIdRegistry,
-        issued_attempt_ids: IssuedIdRegistry,
         slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
         profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     ) -> Self {
@@ -89,10 +90,11 @@ impl LocalNexusRuntime {
             issued_slot_ids,
             issued_instance_ids,
             issued_epoch_ids,
-            issued_attempt_ids,
             slots,
             profiles,
             active_control,
+            control_start: Mutex::new(()),
+            shutdown: ShutdownCompletion::default(),
             conversations: ConversationManager::new(),
         }
     }
@@ -118,7 +120,7 @@ impl LocalNexusRuntime {
     /// Returns the current lifecycle state (`Serving`, `Draining`, or `Stopped`).
     #[must_use]
     pub fn lifecycle_state(&self) -> RuntimeLifecycleState {
-        self.host_gate.lifecycle_state()
+        self.shutdown.state(self.host_gate.is_stop_requested())
     }
 
     /// Returns the number of currently active in-flight host registrations.
@@ -133,18 +135,19 @@ impl LocalNexusRuntime {
     /// `Draining`, or when the supplied monotonic clock fails initial verification.
     /// Does not modify any existing `Baseline` value, selection, or slot `rev`.
     pub fn start_control(&self, config: ControlStartConfig) -> Result<ControlRuntime, NexusError> {
-        if self.host_gate.is_stop_requested() {
-            return Err(NexusError::RuntimeStopping);
-        }
-        let mut active = self
+        let registration = self.host_gate.register()?;
+        let _start = self.control_start.try_lock().map_err(|err| match err {
+            TryLockError::WouldBlock => NexusError::Busy,
+            TryLockError::Poisoned(_) => NexusError::Unavailable,
+        })?;
+        if self
             .active_control
             .lock()
-            .map_err(|_| NexusError::Unavailable)?;
-        if let Some(existing) = active.as_ref() {
-            if !existing.control_gate.is_drained() {
-                return Err(NexusError::Busy);
-            }
-            *active = None;
+            .map_err(|_| NexusError::Unavailable)?
+            .as_ref()
+            .is_some_and(|existing| !existing.shutdown.is_complete())
+        {
+            return Err(NexusError::Busy);
         }
 
         let instance_id = InstanceId::from_bytes(
@@ -170,7 +173,15 @@ impl LocalNexusRuntime {
             Arc::clone(&self.profiles),
             Arc::clone(&self.subscriptions),
         )?;
-        *active = Some(Arc::clone(&inner));
+        let previous = {
+            let mut active = self
+                .active_control
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            let _permit = registration.try_permit()?;
+            active.replace(Arc::clone(&inner))
+        };
+        drop(previous);
         Ok(ControlRuntime { inner })
     }
 
@@ -422,7 +433,7 @@ impl LocalNexusRuntime {
         if &slot.spec().profile_id != profile_id || slot.spec().binding_id != binding.binding_id {
             return Err(NexusError::WrongTarget);
         }
-        let use_auth_id = UseAuthId::from_bytes(next_unique_bytes());
+        let use_auth_id = UseAuthId::from_bytes(random_id()?);
         let use_authority = match grant_dependency {
             None => SettingUseAuthority::IndependentLocal { use_auth_id },
             Some((control_runtime, grant_id)) => SettingUseAuthority::GrantDependent {
@@ -568,7 +579,7 @@ impl LocalNexusRuntime {
     ) -> Result<(SourceSwitchHandle, SourceIntentRecord), NexusError> {
         let profile = self.profile(profile_id)?;
         let reg = self.host_gate.register()?;
-        let switch_id = SwitchId::from_bytes(next_unique_bytes());
+        let switch_id = SwitchId::from_bytes(random_id()?);
         let record =
             profile.begin_source_switch(&reg, expected_selection_rev, switch_id, target)?;
         self.subscriptions.notify_change();
@@ -679,7 +690,7 @@ impl LocalNexusRuntime {
                 .issue()
                 .map_err(|_| NexusError::LimitExceeded)?,
         );
-        let setting_id = SettingId::from_bytes(next_unique_bytes());
+        let setting_id = SettingId::from_bytes(random_id()?);
         let slot_spec = SlotSpec {
             profile_id: profile_id.clone(),
             binding_id: spec.binding.binding_id,
@@ -719,7 +730,7 @@ impl LocalNexusRuntime {
         let selected_model_id = model_entry_ids[selected_model_index];
 
         // Gate and drain existing dispatches on this profile before publishing!
-        let switch_id = SwitchId::from_bytes(next_unique_bytes());
+        let switch_id = SwitchId::from_bytes(random_id()?);
         {
             let mut inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let _permit = reg.try_permit()?;
@@ -796,7 +807,7 @@ impl LocalNexusRuntime {
                 spec.label,
                 model_map,
                 issued_models,
-            ),
+            )?,
         );
         slots_guard.insert(slot_id, slot);
         profile_inner.selection_rev = next_selection_rev;
@@ -863,6 +874,7 @@ impl LocalNexusRuntime {
                     registration,
                     profile_dispatch,
                     resolved,
+                    None,
                     None,
                 )?;
                 Ok(DispatchedRoute::Nexus(attempt))
@@ -1110,7 +1122,7 @@ impl LocalNexusRuntime {
         }
 
         // Step 5: Commit turn binding.
-        let turn_id = TurnId::from_bytes(next_unique_bytes());
+        let turn_id = TurnId::from_bytes(random_id()?);
         let binding = TurnBindingSnapshot {
             host_run_id: self.host_run_id,
             conversation_id,
@@ -1299,6 +1311,7 @@ impl LocalNexusRuntime {
             profile_dispatch,
             resolved,
             Some(pin),
+            Some(binding.credential_rev),
         )
     }
 
@@ -1718,7 +1731,14 @@ impl LocalNexusRuntime {
         let profile = self.profile(profile_id)?;
         let registration = self.host_gate.register()?;
         let (resolved, profile_dispatch) = profile.acquire_nexus_dispatch_for_prepare()?;
-        self.build_prepared_attempt(profile_id, registration, profile_dispatch, resolved, None)
+        self.build_prepared_attempt(
+            profile_id,
+            registration,
+            profile_dispatch,
+            resolved,
+            None,
+            None,
+        )
     }
 
     /// Prepares a fresh retry or stream-reconnect attempt for the same logical request
@@ -1739,6 +1759,12 @@ impl LocalNexusRuntime {
         if prior.host_run_id != self.host_run_id {
             return Err(NexusError::WrongTarget);
         }
+        if prior.credential_rev != Some(expected_credential_rev) {
+            return Err(NexusError::Conflict);
+        }
+        if let Some(pin) = &prior.turn_pin {
+            return self.prepare_turn_step(pin.conversation_id, pin.turn_id);
+        }
         let profile = self.profile(&prior.profile_id)?;
         let registration = self.host_gate.register()?;
         let (resolved, profile_dispatch) = profile.acquire_nexus_dispatch_for_prepare()?;
@@ -1754,17 +1780,13 @@ impl LocalNexusRuntime {
         {
             return Err(NexusError::Conflict);
         }
-        let slot = self.slot(resolved.slot_id)?;
-        let snap = slot.snapshot()?;
-        if snap.credential_rev != Some(expected_credential_rev) {
-            return Err(NexusError::Conflict);
-        }
         self.build_prepared_attempt(
             &prior.profile_id,
             registration,
             profile_dispatch,
             resolved,
             None,
+            Some(expected_credential_rev),
         )
     }
 
@@ -1775,10 +1797,16 @@ impl LocalNexusRuntime {
         profile_dispatch: crate::directory::ProfileDispatchToken,
         resolved: crate::directory::ResolvedDispatch,
         turn_pin: Option<TurnStepPin>,
+        expected_credential_rev: Option<u64>,
     ) -> Result<PreparedAttempt, NexusError> {
         let attempt_lease = self.attempt_pool.try_reserve()?;
         let slot = self.slot(resolved.slot_id)?;
-        let slot_state = slot.snapshot()?.state;
+        let slot_snapshot = slot.snapshot()?;
+        let slot_state = slot_snapshot.state;
+        let credential_rev = slot_snapshot.credential_rev;
+        if expected_credential_rev.is_some_and(|expected| credential_rev != Some(expected)) {
+            return Err(NexusError::Conflict);
+        }
 
         let required_use_grant = match resolved.use_authority {
             SettingUseAuthority::IndependentLocal { .. } => None,
@@ -1821,7 +1849,7 @@ impl LocalNexusRuntime {
             None
         };
 
-        let attempt_id = AttemptId::from_bytes(self.issued_attempt_ids.issue()?);
+        let attempt_id = AttemptId::from_bytes(next_attempt_bytes(self.host_run_id)?);
         Ok(PreparedAttempt {
             host_run_id: self.host_run_id,
             attempt_id,
@@ -1836,12 +1864,13 @@ impl LocalNexusRuntime {
             selection_rev: resolved.selection_rev,
             dispatch_rev: resolved.dispatch_rev,
             use_auth_id: resolved.use_authority.use_auth_id(),
+            credential_rev,
             registration,
             _attempt_lease: attempt_lease,
             _profile_dispatch: profile_dispatch,
             control,
             turn_pin,
-            cancelled: std::sync::atomic::AtomicBool::new(false),
+            admission: keynexus_core::AttemptAdmission::default(),
         })
     }
 
@@ -1884,16 +1913,19 @@ impl LocalNexusRuntime {
         if !attempt.registration.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
         }
+        if expected_credential_rev
+            .is_some_and(|caller_rev| attempt.credential_rev != Some(caller_rev))
+        {
+            return Err(NexusError::Conflict);
+        }
+        if attempt.admission.admitted_rev().is_some() {
+            return Err(NexusError::AlreadyExists);
+        }
 
         let profile = self.profile(&attempt.profile_id)?;
         let slot = self.slot(attempt.slot_id)?;
 
         if let Some(pin) = &attempt.turn_pin {
-            if let Some(caller_rev) = expected_credential_rev {
-                if caller_rev != pin.pinned_credential_rev {
-                    return Err(NexusError::Conflict);
-                }
-            }
             // Strict lock order (`21` §3.3): ConversationManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s).
             let mut conv_inner = self
                 .conversations
@@ -1959,11 +1991,12 @@ impl LocalNexusRuntime {
                 slot_id: attempt.slot_id,
                 binding_id: attempt.binding_id,
             };
-            let admission_res = slot.admit_auth_into_with_control(
+            let admission_res = slot.admit_attempt_auth_into(
                 &attempt.registration,
                 attempt.control_admission_context(),
                 verified_ref,
                 Some(pin.pinned_credential_rev),
+                &attempt.admission,
                 out,
             );
             drop(profile_inner);
@@ -1980,6 +2013,11 @@ impl LocalNexusRuntime {
                     });
                 }
                 Err(err) => {
+                    if attempt.is_cancelled()
+                        || matches!(err, NexusError::AlreadyExists | NexusError::BufferTooSmall)
+                    {
+                        return Err(err);
+                    }
                     let reason = match err {
                         NexusError::Conflict => TurnBlockedReason::KeyRotated,
                         _ => TurnBlockedReason::AuthorityRevoked,
@@ -2013,11 +2051,12 @@ impl LocalNexusRuntime {
             slot_id: attempt.slot_id,
             binding_id: attempt.binding_id,
         };
-        let admission = slot.admit_auth_into_with_control(
+        let admission = slot.admit_attempt_auth_into(
             &attempt.registration,
             attempt.control_admission_context(),
             verified_ref,
-            expected_credential_rev,
+            attempt.credential_rev,
+            &attempt.admission,
             out,
         )?;
         drop(profile_inner);
@@ -2064,38 +2103,312 @@ impl LocalNexusRuntime {
         if self.host_gate.is_in_callback_scope() {
             return Err(NexusError::CallbackReentrancy);
         }
+        if self.shutdown.is_complete() {
+            return Ok(());
+        }
         let start = std::time::Instant::now();
         self.request_stop();
         let remaining_for_ctrl = deadline.as_duration().saturating_sub(start.elapsed());
         self.stop_control(ShutdownDeadline::from_duration(remaining_for_ctrl))?;
 
-        let remaining_for_seal = deadline.as_duration().saturating_sub(start.elapsed());
-        self.host_gate
-            .wait_sealed(ShutdownDeadline::from_duration(remaining_for_seal))?;
-        self.subscriptions.close_all();
         let remaining = deadline.as_duration().saturating_sub(start.elapsed());
         self.host_gate
             .wait_drained(ShutdownDeadline::from_duration(remaining))?;
 
-        // After final seal & drain, zeroize all slot secrets and grants in memory.
-        let slot_list: Vec<Arc<SlotCore>> = {
-            let guard = self.slots.read().map_err(|_| NexusError::Unavailable)?;
-            guard.values().cloned().collect()
-        };
-        for slot in slot_list {
-            let _ = slot.block_and_disarm();
-        }
-        Ok(())
+        self.shutdown.finish(
+            ShutdownDeadline::from_duration(deadline.as_duration().saturating_sub(start.elapsed())),
+            || {
+                // After final seal & drain, zeroize all slot secrets and grants in memory.
+                let slot_list: Vec<Arc<SlotCore>> = {
+                    let guard = self.slots.read().map_err(|_| NexusError::Unavailable)?;
+                    guard.values().cloned().collect()
+                };
+                for slot in slot_list {
+                    match slot.clear_for_host_shutdown() {
+                        Ok(_) | Err(NexusError::Closed) => {}
+                        Err(err) => {
+                            if slot.snapshot()?.state != SlotStateKind::Closed {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     fn profile(&self, profile_id: &ProfileId) -> Result<&Arc<ProfileDirectory>, NexusError> {
         self.profiles.get(profile_id).ok_or(NexusError::NotFound)
     }
 
-    fn slot(&self, slot_id: SlotId) -> Result<Arc<SlotCore>, NexusError> {
+    pub(crate) fn slot(&self, slot_id: SlotId) -> Result<Arc<SlotCore>, NexusError> {
         let guard = self.slots.read().map_err(|_| NexusError::Unavailable)?;
         guard.get(&slot_id).cloned().ok_or(NexusError::NotFound)
     }
+
+    pub(crate) fn register_storage_task(&self) -> Result<Registration, NexusError> {
+        self.host_gate.register()
+    }
+
+    pub(crate) fn block_saved_setting(
+        &self,
+        registration: &Registration,
+        record: &keynexus_types::PersistedMetadataRecord,
+        confirm_shared_destroy: Option<bool>,
+        expected_dispatch_rev: Option<u64>,
+    ) -> Result<u64, NexusError> {
+        let slot_id = record.slot_id;
+        let profile = self.profile(&record.profile_id)?;
+        let mut inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        if confirm_shared_destroy == Some(false)
+            && has_other_slot_users(inner.settings.values(), record.setting_id, slot_id)
+        {
+            return Err(NexusError::Conflict);
+        }
+        let setting = inner
+            .settings
+            .get_mut(&record.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        verify_saved_binding(setting, record)?;
+        if setting.storage_blocked {
+            return Ok(setting.dispatch_rev);
+        }
+        if expected_dispatch_rev.is_some_and(|rev| setting.dispatch_rev != rev) {
+            return Err(NexusError::Conflict);
+        }
+        let next_rev = setting
+            .dispatch_rev
+            .checked_add(1)
+            .filter(|&rev| rev != u64::MAX)
+            .ok_or(NexusError::Unavailable)?;
+        {
+            let _permit = registration.try_permit()?;
+            setting.local_disabled = true;
+            setting.storage_blocked = true;
+            setting.dispatch_rev = next_rev;
+        }
+        drop(inner);
+        self.subscriptions.notify_change();
+        Ok(next_rev)
+    }
+
+    pub(crate) fn validate_saved_block(
+        &self,
+        record: &keynexus_types::PersistedMetadataRecord,
+        snapshot: &SettingSnapshot,
+        confirm_shared_destroy: Option<bool>,
+    ) -> Result<(), NexusError> {
+        let profile = self.profile(&record.profile_id)?;
+        let inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let setting = inner
+            .settings
+            .get(&record.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        verify_saved_binding(setting, record)?;
+        if confirm_shared_destroy == Some(false)
+            && has_other_slot_users(inner.settings.values(), record.setting_id, record.slot_id)
+        {
+            return Err(NexusError::Conflict);
+        }
+        if !setting.storage_blocked && setting.dispatch_rev != snapshot.dispatch_rev {
+            return Err(NexusError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn block_saved_setting_snapshot(
+        &self,
+        registration: &Registration,
+        snapshot: &SettingSnapshot,
+        confirm_shared_destroy: Option<bool>,
+    ) -> Result<u64, NexusError> {
+        let slot_id = snapshot.slot_id.ok_or(NexusError::Forbidden)?;
+        let profile = self.profile(&snapshot.profile_id)?;
+        let mut inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        if confirm_shared_destroy == Some(false)
+            && has_other_slot_users(inner.settings.values(), snapshot.setting_id, slot_id)
+        {
+            return Err(NexusError::Conflict);
+        }
+        let setting = inner
+            .settings
+            .get_mut(&snapshot.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        if setting.storage_blocked {
+            return Ok(setting.dispatch_rev);
+        }
+        if setting.dispatch_rev != snapshot.dispatch_rev {
+            return Err(NexusError::Conflict);
+        }
+        let next_rev = setting
+            .dispatch_rev
+            .checked_add(1)
+            .filter(|&rev| rev != u64::MAX)
+            .ok_or(NexusError::Unavailable)?;
+        {
+            let _permit = registration.try_permit()?;
+            setting.local_disabled = true;
+            setting.storage_blocked = true;
+            setting.dispatch_rev = next_rev;
+        }
+        drop(inner);
+        self.subscriptions.notify_change();
+        Ok(next_rev)
+    }
+
+    pub(crate) fn retire_saved_value(
+        &self,
+        registration: &Registration,
+        record: &keynexus_types::PersistedMetadataRecord,
+        dispatch_rev: u64,
+        confirm_shared_destroy: Option<bool>,
+    ) -> Result<(), NexusError> {
+        let slot = self.slot(record.slot_id)?;
+        let profile = self.profile(&record.profile_id)?;
+        let inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let setting = inner
+            .settings
+            .get(&record.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        verify_saved_binding(setting, record)?;
+        if !setting.storage_blocked || setting.dispatch_rev != dispatch_rev {
+            return Err(NexusError::Conflict);
+        }
+        let shared =
+            has_other_slot_users(inner.settings.values(), record.setting_id, record.slot_id);
+        if shared && confirm_shared_destroy == Some(false) {
+            return Err(NexusError::Conflict);
+        }
+        if !shared {
+            slot.clear_local_for_storage(registration, None)?;
+            drop(inner);
+            self.subscriptions.notify_change();
+        } else if let (Some(true), Some(saved_ref)) =
+            (confirm_shared_destroy, record.active_secret_ref)
+        {
+            slot.clear_local_for_storage(registration, Some(saved_ref))?;
+            drop(inner);
+            self.subscriptions.notify_change();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_saved_runtime_block(
+        &self,
+        registration: &Registration,
+        record: &keynexus_types::PersistedMetadataRecord,
+        blocked: bool,
+        expected_dispatch_rev: Option<u64>,
+    ) -> Result<u64, NexusError> {
+        let profile = self.profile(&record.profile_id)?;
+        let mut inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let setting = inner
+            .settings
+            .get_mut(&record.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        verify_saved_binding(setting, record)?;
+        if expected_dispatch_rev.is_some_and(|rev| setting.dispatch_rev != rev) {
+            return Err(NexusError::Conflict);
+        }
+        if !blocked && setting.use_authority.is_none() {
+            return Err(NexusError::Forbidden);
+        }
+        let next_rev = setting
+            .dispatch_rev
+            .checked_add(1)
+            .filter(|&rev| rev != u64::MAX)
+            .ok_or(NexusError::Unavailable)?;
+        let _permit = registration.try_permit()?;
+        setting.local_disabled = blocked;
+        setting.storage_blocked = blocked;
+        setting.dispatch_rev = next_rev;
+        drop(_permit);
+        drop(inner);
+        self.subscriptions.notify_change();
+        Ok(next_rev)
+    }
+
+    pub(crate) fn saved_setting_state(
+        &self,
+        record: &keynexus_types::PersistedMetadataRecord,
+    ) -> Result<(u64, bool), NexusError> {
+        let profile = self.profile(&record.profile_id)?;
+        let inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let setting = inner
+            .settings
+            .get(&record.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        verify_saved_binding(setting, record)?;
+        Ok((setting.dispatch_rev, setting.storage_blocked))
+    }
+
+    pub(crate) fn with_saved_setting<T>(
+        &self,
+        record: &keynexus_types::PersistedMetadataRecord,
+        expected_dispatch_rev: Option<u64>,
+        commit: impl FnOnce(u64) -> Result<T, NexusError>,
+    ) -> Result<T, NexusError> {
+        let profile = self.profile(&record.profile_id)?;
+        let inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let setting = inner
+            .settings
+            .get(&record.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        if setting.local_disabled || setting.use_authority.is_none() {
+            return Err(NexusError::Forbidden);
+        }
+        verify_saved_binding(setting, record)?;
+        if expected_dispatch_rev.is_some_and(|rev| rev != setting.dispatch_rev) {
+            return Err(NexusError::Conflict);
+        }
+        commit(setting.dispatch_rev)
+    }
+
+    pub(crate) fn apply_local_saved(
+        &self,
+        record: &keynexus_types::PersistedMetadataRecord,
+        expected_dispatch_rev: Option<u64>,
+        if_rev: u64,
+        secret: SecretInput<'_>,
+        recovered_approval: Option<keynexus_types::AutoRecoveryApprovalId>,
+        registration: &Registration,
+    ) -> Result<u64, NexusError> {
+        let saved_ref = record.active_secret_ref.ok_or(NexusError::NotFound)?;
+        let slot = self.slot(record.slot_id)?;
+        let prepared = slot.prepare_local_set(if_rev, secret, &self.write_pool)?;
+        let rev = self.with_saved_setting(record, expected_dispatch_rev, |_| {
+            slot.set_local_saved(registration, prepared, saved_ref, recovered_approval)
+        })?;
+        self.subscriptions.notify_change();
+        Ok(rev)
+    }
+}
+
+fn verify_saved_binding(
+    setting: &SettingEntry,
+    record: &keynexus_types::PersistedMetadataRecord,
+) -> Result<(), NexusError> {
+    if setting.source_slot_id != Some(record.slot_id)
+        || !setting.binding.as_ref().is_some_and(|binding| {
+            binding.binding_id == record.binding_id && binding.destination == record.destination
+        })
+    {
+        return Err(NexusError::DestinationMismatch);
+    }
+    Ok(())
+}
+
+fn has_other_slot_users<'a>(
+    mut settings: impl Iterator<Item = &'a SettingEntry>,
+    setting_id: SettingId,
+    slot_id: SlotId,
+) -> bool {
+    settings.any(|setting| {
+        setting.setting_id != setting_id
+            && setting.source_slot_id == Some(slot_id)
+            && setting.use_authority.is_some()
+    })
 }
 
 /// Trusted local administration handle scoped to one slot within a [`LocalNexusRuntime`].
@@ -2184,14 +2497,22 @@ impl LocalSlotAdmin {
 
     /// Enables temporary external credential writes when control is ready and policy allows (`AllowExternal`).
     pub fn allow_external(&self, if_rev: u64) -> Result<u64, NexusError> {
-        let reg = self.host_gate.register()?;
-        let control_ready = self
+        let host_reg = self.host_gate.register()?;
+        let ctrl_inner = self
             .active_control
             .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .is_some_and(|ctrl| ctrl.is_ready());
-        let rev = self.slot.allow_external(&reg, if_rev, control_ready)?;
+            .map_err(|_| NexusError::Unavailable)?
+            .clone()
+            .ok_or(NexusError::Unavailable)?;
+        let ctrl = ControlRuntime { inner: ctrl_inner };
+        let (control_runtime, control_reg, _clock_guard) = ctrl.register_control_op()?;
+        let rev = self.slot.allow_external_with_control(
+            &host_reg,
+            &control_reg,
+            if_rev,
+            true,
+            control_runtime,
+        )?;
         self.subscriptions.notify_change();
         Ok(rev)
     }

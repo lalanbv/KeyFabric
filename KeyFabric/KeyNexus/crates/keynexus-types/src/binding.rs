@@ -219,7 +219,7 @@ impl CanonicalDestination {
             return Err(NexusError::InvalidDestination);
         }
         for segment in relative_path.split('/') {
-            if segment.is_empty() || segment == "." || segment == ".." {
+            if segment.is_empty() || is_dot_segment(segment.as_bytes()) {
                 return Err(NexusError::InvalidDestination);
             }
         }
@@ -354,11 +354,24 @@ fn canonicalize_path_prefix(raw_path: &str) -> Result<String, NexusError> {
         return Ok("/".to_string());
     }
     for segment in trimmed[1..].split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
+        if segment.is_empty() || is_dot_segment(segment.as_bytes()) {
             return Err(NexusError::InvalidDestination);
         }
     }
     Ok(trimmed.to_string())
+}
+
+fn is_dot_segment(mut segment: &[u8]) -> bool {
+    for _ in 0..2 {
+        segment = match segment {
+            [b'.', rest @ ..] | [b'%', b'2', b'e' | b'E', rest @ ..] => rest,
+            _ => return false,
+        };
+        if segment.is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Host-approved immutable provider binding (`16-provider-catalog.md`).
@@ -428,5 +441,26 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn encoded_dot_segments_are_rejected_without_rejecting_dotted_names() {
+        let dest = CanonicalDestination::parse_https("https://api.example.test/v1").unwrap();
+        for dot_segment in [".", "..", "%2E", ".%2e", "%2E.", "%2e%2E"] {
+            assert!(matches!(
+                CanonicalDestination::parse_https(&format!(
+                    "https://api.example.test/v1/{dot_segment}/models"
+                )),
+                Err(NexusError::InvalidDestination)
+            ));
+            assert_eq!(
+                dest.join_operation_path(&format!("{dot_segment}/models")),
+                Err(NexusError::InvalidDestination)
+            );
+        }
+        assert_eq!(
+            dest.join_operation_path("models/model%2Ev2").unwrap(),
+            "/v1/models/model%2Ev2"
+        );
     }
 }
