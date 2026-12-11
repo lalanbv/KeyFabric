@@ -5,6 +5,7 @@
 
 pub mod binding;
 pub mod control;
+pub mod conversation;
 pub mod error;
 pub mod id;
 pub mod label;
@@ -23,11 +24,16 @@ pub use control::{
     LeaseProjection, OperationOutcome, OperationQueryResult, PairingApproval, PairingOffer,
     RegistryCandidate, TargetAddress, TlsBoundary, VerifiedPeerIdentity,
 };
+pub use conversation::{
+    ConversationLeaf, ConversationTargetMode, ConversationUiState, MigrationContextPolicy,
+    MigrationProposal, RouteGroupMember, RouteGroupSnapshot, ToolActionOutcome,
+    TurnBindingSnapshot, TurnBlockedReason, TurnState,
+};
 pub use error::NexusError;
 pub use id::{
-    AttemptId, BindingId, CertFingerprint, ConfirmationTicketId, EpochId, GrantId, HostRunId,
-    InstanceId, LeaseId, ModelEntryId, OfferId, OwnerId, ReadId, SettingId, SlotId, SwitchId,
-    UseAuthId,
+    AttemptId, BindingId, CertFingerprint, ConfirmationTicketId, ConversationId, EpochId, GrantId,
+    HostRunId, InstanceId, LeaseId, MigrationProposalId, ModelEntryId, OfferId, OwnerId, ReadId,
+    RouteGroupId, RouteMemberUseId, SettingId, SlotId, SwitchId, ToolActionId, TurnId, UseAuthId,
 };
 pub use label::{
     ApplicationId, DisplayLabel, EndpointId, ExistingEntryId, ProfileId, ProviderId,

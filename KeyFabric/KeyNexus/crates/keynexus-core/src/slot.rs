@@ -2148,6 +2148,134 @@ impl SlotCore {
         result
     }
 
+    /// Verifies live credential availability and optional grant-dependent `use` authority at
+    /// conversation turn open or tool registration without copying secret bytes or advancing
+    /// `last_admitted_credential_rev` (`21-conversation-continuity.md` §3.3).
+    pub fn verify_turn_credential_state(
+        &self,
+        registration: &Registration,
+        control_ctx: Option<ControlAdmissionContext<'_>>,
+        verified: VerifiedDestinationRef,
+    ) -> Result<u64, NexusError> {
+        if !registration.belongs_to(&self.host_gate) {
+            return Err(NexusError::WrongTarget);
+        }
+        if verified.host_run_id != self.host_run_id || verified.slot_id != self.slot_id {
+            return Err(NexusError::WrongTarget);
+        }
+        if verified.binding_id != self.spec.binding_id {
+            return Err(NexusError::DestinationMismatch);
+        }
+
+        let (result, retired) = {
+            let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+                return Err(NexusError::Closed);
+            }
+            if let Some(ctx) = control_ctx {
+                if let Some(req_grant_id) = ctx.required_use_grant {
+                    let (_h, _c) = acquire_dual_permits(registration, ctx.control_registration)?;
+                    let sample = ctx.clock.sample_verified()?;
+                    let retired = inner.settle_expired(sample)?;
+                    let outcome = if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV
+                    {
+                        Err(NexusError::Closed)
+                    } else {
+                        let grant_valid = inner
+                            .control
+                            .find_grant_index(ctx.control_runtime, req_grant_id)
+                            .and_then(|idx| inner.control.grants[idx].as_ref())
+                            .is_some_and(|grant| sample.is_before(grant.deadline_ms));
+                        if !grant_valid || !inner.organization_allows {
+                            Err(NexusError::Forbidden)
+                        } else {
+                            match inner.state {
+                                SlotStateKind::Baseline => {
+                                    inner.credential_rev.ok_or(NexusError::NoCurrentValue)
+                                }
+                                SlotStateKind::Leased => match inner.control.active_lease {
+                                    Some(active)
+                                        if active.control_runtime == ctx.control_runtime =>
+                                    {
+                                        inner.credential_rev.ok_or(NexusError::NoCurrentValue)
+                                    }
+                                    Some(_) => Err(NexusError::WrongTarget),
+                                    None => Err(NexusError::NoCurrentValue),
+                                },
+                                SlotStateKind::Blocked => Err(NexusError::NoCurrentValue),
+                                SlotStateKind::Closed => Err(NexusError::Closed),
+                            }
+                        }
+                    };
+                    (outcome, retired)
+                } else {
+                    match inner.state {
+                        SlotStateKind::Baseline => {
+                            let _permit = registration.try_permit()?;
+                            if !inner.organization_allows {
+                                (Err(NexusError::Forbidden), RetiredGrants::new())
+                            } else {
+                                (
+                                    inner.credential_rev.ok_or(NexusError::NoCurrentValue),
+                                    RetiredGrants::new(),
+                                )
+                            }
+                        }
+                        SlotStateKind::Leased => {
+                            let (_h, _c) =
+                                acquire_dual_permits(registration, ctx.control_registration)?;
+                            let sample = ctx.clock.sample_verified()?;
+                            let retired = inner.settle_expired(sample)?;
+                            let outcome = if inner.state != SlotStateKind::Leased {
+                                Err(NexusError::NoCurrentValue)
+                            } else if !inner.organization_allows {
+                                Err(NexusError::Forbidden)
+                            } else {
+                                match inner.control.active_lease {
+                                    Some(active)
+                                        if active.control_runtime == ctx.control_runtime =>
+                                    {
+                                        inner.credential_rev.ok_or(NexusError::NoCurrentValue)
+                                    }
+                                    Some(_) => Err(NexusError::WrongTarget),
+                                    None => Err(NexusError::NoCurrentValue),
+                                }
+                            };
+                            (outcome, retired)
+                        }
+                        SlotStateKind::Blocked => {
+                            let _permit = registration.try_permit()?;
+                            (Err(NexusError::NoCurrentValue), RetiredGrants::new())
+                        }
+                        SlotStateKind::Closed => (Err(NexusError::Closed), RetiredGrants::new()),
+                    }
+                }
+            } else {
+                match inner.state {
+                    SlotStateKind::Baseline => {
+                        let _permit = registration.try_permit()?;
+                        if !inner.organization_allows {
+                            (Err(NexusError::Forbidden), RetiredGrants::new())
+                        } else {
+                            (
+                                inner.credential_rev.ok_or(NexusError::NoCurrentValue),
+                                RetiredGrants::new(),
+                            )
+                        }
+                    }
+                    SlotStateKind::Leased => (Err(NexusError::Unavailable), RetiredGrants::new()),
+                    SlotStateKind::Blocked => {
+                        let _permit = registration.try_permit()?;
+                        (Err(NexusError::NoCurrentValue), RetiredGrants::new())
+                    }
+                    SlotStateKind::Closed => (Err(NexusError::Closed), RetiredGrants::new()),
+                }
+            }
+        };
+        drop(retired);
+        result
+    }
+
     /// Hot-path credential admission into a caller-owned [`AuthBuffer`] for local `Baseline` slots.
     ///
     /// Performs zero heap allocations on both success and failure in initialized builds.

@@ -10,6 +10,7 @@
 
 pub mod builder;
 pub mod control;
+pub mod conversation;
 pub mod directory;
 pub mod dispatch;
 pub mod id_gen;

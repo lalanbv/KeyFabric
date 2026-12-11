@@ -8,6 +8,7 @@ use keynexus_types::{
 };
 
 use crate::control::PreparedControlAttempt;
+use crate::conversation::TurnStepPin;
 use crate::directory::ProfileDispatchToken;
 
 /// Single-attempt dispatch handle holding the host's in-flight registration
@@ -33,6 +34,7 @@ pub struct PreparedAttempt {
     pub(crate) _attempt_lease: PoolLease,
     pub(crate) _profile_dispatch: ProfileDispatchToken,
     pub(crate) control: Option<PreparedControlAttempt>,
+    pub(crate) turn_pin: Option<TurnStepPin>,
     pub(crate) cancelled: AtomicBool,
 }
 

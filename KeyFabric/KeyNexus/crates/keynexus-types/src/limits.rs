@@ -140,3 +140,15 @@ pub const MAX_COPY_MODELS: usize = 128;
 
 /// Maximum typed byte budget copied in one `CopySetting` call (`17-multi-config-catalog.md` §5).
 pub const MAX_COPY_TYPED_BYTES: usize = 64 * 1024;
+
+/// Maximum concurrent conversations tracked per host runtime (`21-conversation-continuity.md` §4).
+pub const MAX_CONVERSATIONS_PER_HOST: usize = 64;
+
+/// Maximum concurrent active conversation turns per host runtime.
+pub const MAX_ACTIVE_TURNS_PER_HOST: usize = 32;
+
+/// Maximum registered tool actions per conversation turn.
+pub const MAX_TOOL_ACTIONS_PER_TURN: usize = 32;
+
+/// Maximum members in one host route group (`07-validation.md` §性能预算).
+pub const MAX_MEMBERS_PER_ROUTE_GROUP: usize = 64;

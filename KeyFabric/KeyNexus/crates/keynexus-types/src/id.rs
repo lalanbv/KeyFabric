@@ -208,6 +208,38 @@ define_opaque_id!(
     UseAuthId
 );
 
+define_opaque_id!(
+    /// Host-minted identifier for one conversation scope (`21-conversation-continuity.md`).
+    ConversationId
+);
+
+define_opaque_id!(
+    /// Non-reusable host-minted identifier for one user/agent turn inside a conversation.
+    TurnId
+);
+
+define_opaque_id!(
+    /// Host-minted identifier for one registered tool action inside an active turn.
+    ToolActionId
+);
+
+define_opaque_id!(
+    /// Host-minted identifier for an approved route group (`21-conversation-continuity.md`).
+    RouteGroupId
+);
+
+define_opaque_id!(
+    /// Non-reusable identifier binding a route group entry to a specific leaf (`21` §3.2).
+    ///
+    /// Pure preference/order changes preserve this ID; removing or revoking a member invalidates it.
+    RouteMemberUseId
+);
+
+define_opaque_id!(
+    /// Host-minted identifier for a pending conversation switch/migration proposal (`21` §4).
+    MigrationProposalId
+);
+
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

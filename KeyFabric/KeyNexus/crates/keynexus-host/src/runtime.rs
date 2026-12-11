@@ -7,21 +7,27 @@ use keynexus_core::{
 };
 use keynexus_types::limits::{MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_SLOTS_PER_HOST};
 use keynexus_types::{
-    ApplicationId, AttemptId, CatalogEvidence, ControlRuntimeId, DisplayLabel, EpochId, GrantId,
-    GrantSummary, HostRunId, InstanceId, ModelEntryId, NexusError, OperationKind, OwnerId,
-    ProfileId, ProviderBinding, ProviderModelId, RuntimeLifecycleState, SelectedSource, SettingId,
-    SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy,
-    SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SwitchId, UseAuthId,
-    VersionLabel,
+    ApplicationId, AttemptId, CatalogEvidence, ControlRuntimeId, ConversationId, ConversationLeaf,
+    ConversationTargetMode, ConversationUiState, DisplayLabel, EpochId, GrantId, GrantSummary,
+    HostRunId, InstanceId, MigrationContextPolicy, MigrationProposal, MigrationProposalId,
+    ModelEntryId, NexusError, OperationKind, OwnerId, ProfileId, ProviderBinding, ProviderModelId,
+    RouteGroupId, RouteGroupSnapshot, RouteMemberUseId, RuntimeLifecycleState, SelectedSource,
+    SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline,
+    SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SwitchId,
+    ToolActionId, ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
+    UseAuthId, VersionLabel,
 };
 
 use crate::builder::{LocalSettingSpec, RegisteredLocalSetting};
 use crate::control::{
     ControlRuntime, ControlRuntimeInner, ControlStartConfig, PreparedControlAttempt,
 };
+use crate::conversation::{
+    ActiveTurnState, CommittedTargetIdentity, ConversationManager, TurnStepPin, TurnStepToken,
+};
 use crate::directory::{
     ModelEntry, ModelSpec, ProfileDirectory, SelectionSnapshot, SelectionSpec, SettingEntry,
-    SettingSnapshot, resolve_current_selection,
+    SettingSnapshot, resolve_current_selection, resolve_leaf_in_profile,
 };
 use crate::dispatch::{
     AdmittedDispatch, DispatchedRoute, ExistingDispatchHandle, NoAuthDispatchHandle,
@@ -50,6 +56,7 @@ pub struct LocalNexusRuntime {
     slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
     profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     active_control: Arc<Mutex<Option<Arc<ControlRuntimeInner>>>>,
+    conversations: Arc<ConversationManager>,
 }
 
 impl LocalNexusRuntime {
@@ -86,6 +93,7 @@ impl LocalNexusRuntime {
             slots,
             profiles,
             active_control,
+            conversations: ConversationManager::new(),
         }
     }
 
@@ -855,9 +863,845 @@ impl LocalNexusRuntime {
                     registration,
                     profile_dispatch,
                     resolved,
+                    None,
                 )?;
                 Ok(DispatchedRoute::Nexus(attempt))
             }
+        }
+    }
+
+    /// Registers a host-approved route group on `profile_id` for explicit `FollowRouteGroup`
+    /// conversations (`21-conversation-continuity.md` §3.2).
+    pub fn register_route_group(
+        &self,
+        profile_id: &ProfileId,
+        leaves: Vec<ConversationLeaf>,
+    ) -> Result<RouteGroupSnapshot, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let snap = profile.register_route_group(&reg, leaves)?;
+        self.subscriptions.notify_change();
+        Ok(snap)
+    }
+
+    /// Publishes a pure preference/order update on a route group: advances `route_rev` while
+    /// preserving every existing `RouteMemberUseId` so active turns finish on their pinned leaf
+    /// while new user turns pick the new top preference (`21` §3.2, §3.4).
+    pub fn reorder_route_group_preferences(
+        &self,
+        profile_id: &ProfileId,
+        group_id: RouteGroupId,
+        ordered_member_use_ids: &[RouteMemberUseId],
+    ) -> Result<RouteGroupSnapshot, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let snap =
+            profile.reorder_route_group_preferences(&reg, group_id, ordered_member_use_ids)?;
+        self.subscriptions.notify_change();
+        Ok(snap)
+    }
+
+    /// Removes a member from a route group, permanently invalidating its `RouteMemberUseId`
+    /// so active turns bound to that member are immediately blocked (`21` §3.2).
+    pub fn remove_route_group_member(
+        &self,
+        profile_id: &ProfileId,
+        group_id: RouteGroupId,
+        member_use_id: RouteMemberUseId,
+    ) -> Result<RouteGroupSnapshot, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let snap = profile.remove_route_group_member(&reg, group_id, member_use_id)?;
+        self.subscriptions.notify_change();
+        Ok(snap)
+    }
+
+    /// Adds a member leaf to a route group with a brand-new `RouteMemberUseId` (never revives
+    /// previously removed member IDs).
+    pub fn add_route_group_member(
+        &self,
+        profile_id: &ProfileId,
+        group_id: RouteGroupId,
+        leaf: ConversationLeaf,
+        priority: u32,
+    ) -> Result<(RouteMemberUseId, RouteGroupSnapshot), NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let res = profile.add_route_group_member(&reg, group_id, leaf, priority)?;
+        self.subscriptions.notify_change();
+        Ok(res)
+    }
+
+    /// Returns a non-secret snapshot of a route group.
+    pub fn route_group_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        group_id: RouteGroupId,
+    ) -> Result<RouteGroupSnapshot, NexusError> {
+        self.profile(profile_id)?.route_group_snapshot(group_id)
+    }
+
+    /// Creates a new conversation with its own independent selection scope (`FixedLeaf` or
+    /// `FollowRouteGroup`), decoupled from the shared workspace default (`21` §3.1).
+    pub fn create_conversation(
+        &self,
+        profile_id: &ProfileId,
+        target_mode: ConversationTargetMode,
+    ) -> Result<ConversationId, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let _reg = self.host_gate.register()?;
+        {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            match target_mode {
+                ConversationTargetMode::FixedLeaf(leaf) => {
+                    let _ = resolve_leaf_in_profile(&profile_inner, leaf)?;
+                }
+                ConversationTargetMode::FollowRouteGroup { group_id } => {
+                    let group = profile_inner
+                        .route_groups
+                        .get(&group_id)
+                        .ok_or(NexusError::NotFound)?;
+                    let top = group.top_member().ok_or(NexusError::NoModelSelected)?;
+                    let _ = resolve_leaf_in_profile(&profile_inner, top.leaf)?;
+                }
+            }
+        }
+        self.conversations
+            .create_conversation(profile_id.clone(), target_mode)
+    }
+
+    /// Closes a settled conversation and frees its bounded table entry.
+    pub fn close_conversation(&self, conversation_id: ConversationId) -> Result<(), NexusError> {
+        self.conversations.close_conversation(conversation_id)
+    }
+
+    /// Returns the non-secret UI/observability state for `conversation_id`.
+    pub fn conversation_state(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<ConversationUiState, NexusError> {
+        self.conversations.conversation_state(conversation_id)
+    }
+
+    /// Opens a new user turn on an idle conversation, binding the exact target leaf, `dispatchRev`,
+    /// `useAuthId`, live `credentialRev`, and (when following a group) `routeRev` + `routeMemberUseId`
+    /// under strict `ConversationManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s)`
+    /// ordering without copying secret bytes (`21-conversation-continuity.md` §3.3).
+    pub fn open_conversation_turn(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<TurnBindingSnapshot, NexusError> {
+        let host_reg = self.host_gate.register()?;
+
+        // Step 1: Peek profile & target under ConversationManager lock (released before slot
+        // lookup? No — strict lock order is ConversationManager -> ProfileDirectory -> SlotCore!).
+        let mut conv_inner = self
+            .conversations
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let (
+            profile_id,
+            target_mode,
+            conv_selection_rev,
+            settled_history_rev,
+            last_committed,
+            approved_next,
+        ) = {
+            let conv = ConversationManager::check_can_open_turn(&conv_inner, conversation_id)?;
+            (
+                conv.profile_id.clone(),
+                conv.target_mode,
+                conv.selection_rev,
+                conv.settled_history_rev,
+                conv.last_committed_target,
+                conv.approved_next_recipient,
+            )
+        };
+        let profile = self.profile(&profile_id)?;
+
+        // Step 2: Resolve candidate leaf under profile lock.
+        let (resolved, route_group_id, route_rev, route_member_use_id) = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            match target_mode {
+                ConversationTargetMode::FixedLeaf(leaf) => (
+                    resolve_leaf_in_profile(&profile_inner, leaf)?,
+                    None,
+                    None,
+                    None,
+                ),
+                ConversationTargetMode::FollowRouteGroup { group_id } => {
+                    let group = profile_inner
+                        .route_groups
+                        .get(&group_id)
+                        .ok_or(NexusError::NotFound)?;
+                    let top = group.top_member().ok_or(NexusError::NoModelSelected)?;
+                    let resolved = resolve_leaf_in_profile(&profile_inner, top.leaf)?;
+                    (
+                        resolved,
+                        Some(group_id),
+                        Some(group.route_rev),
+                        Some(top.member_use_id),
+                    )
+                }
+            }
+        };
+
+        // Step 3: Verify live credential & optional control/use-grant state on single slot without
+        // copying secret bytes (`21` §3.3).
+        let slot = self.slot(resolved.slot_id)?;
+        let control_op = self.prepare_turn_slot_control_op(&slot, resolved.use_authority)?;
+        let verified_ref = VerifiedDestinationRef {
+            host_run_id: self.host_run_id,
+            slot_id: resolved.slot_id,
+            binding_id: resolved.binding_id,
+        };
+        let credential_rev = {
+            let _profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let ctx = control_op
+                .as_ref()
+                .map(|(rt, reg, cg, req_grant)| ControlAdmissionContext {
+                    control_registration: reg,
+                    control_runtime: *rt,
+                    clock: cg,
+                    required_use_grant: *req_grant,
+                });
+            slot.verify_turn_credential_state(&host_reg, ctx, verified_ref)?
+        };
+
+        // Step 4: Enforce key-rotation & cross-recipient migration boundaries (`21` §3.5, §4).
+        let candidate_id = CommittedTargetIdentity {
+            setting_id: resolved.setting_id,
+            model_entry_id: resolved.model_entry_id,
+            slot_id: resolved.slot_id,
+            binding_id: resolved.binding_id,
+            operation: resolved.operation,
+            credential_rev,
+        };
+        if let Some(prev) = last_committed {
+            if prev.same_recipient(&candidate_id) {
+                // Same setting/model/binding/slot, but credential rotated!
+                if prev.credential_rev != candidate_id.credential_rev {
+                    if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
+                        conv.turn_state = TurnState::Blocked {
+                            reason: TurnBlockedReason::KeyRotated,
+                        };
+                    }
+                    return Err(NexusError::Conflict);
+                }
+            } else if settled_history_rev > 0 {
+                // Different target/recipient with prior settled history: requires explicit data consent!
+                let consented = approved_next
+                    == Some((
+                        resolved.setting_id,
+                        resolved.model_entry_id,
+                        resolved.binding_id,
+                        resolved.operation,
+                    ));
+                if !consented {
+                    if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
+                        conv.turn_state = TurnState::Blocked {
+                            reason: TurnBlockedReason::MigrationPendingConfirmation,
+                        };
+                    }
+                    return Err(NexusError::Forbidden);
+                }
+            }
+        }
+
+        // Step 5: Commit turn binding.
+        let turn_id = TurnId::from_bytes(next_unique_bytes());
+        let binding = TurnBindingSnapshot {
+            host_run_id: self.host_run_id,
+            conversation_id,
+            turn_id,
+            profile_id,
+            conversation_selection_rev: conv_selection_rev,
+            setting_id: resolved.setting_id,
+            model_entry_id: resolved.model_entry_id,
+            provider_model_id: resolved.provider_model_id,
+            slot_id: resolved.slot_id,
+            binding_id: resolved.binding_id,
+            destination: resolved.destination,
+            operation: resolved.operation,
+            dispatch_rev: resolved.dispatch_rev,
+            use_auth_id: resolved.use_authority.use_auth_id(),
+            credential_rev,
+            route_group_id,
+            route_rev,
+            route_member_use_id,
+        };
+        let conv = conv_inner
+            .conversations
+            .get_mut(&conversation_id)
+            .ok_or(NexusError::NotFound)?;
+        conv.turn_state = TurnState::Active { turn_id };
+        conv.active_turn = Some(ActiveTurnState {
+            binding: binding.clone(),
+            in_flight_steps: 0,
+            tool_actions: BTreeMap::new(),
+            sealed_reason: None,
+        });
+        Ok(binding)
+    }
+
+    /// Prepares one verified model dispatch step inside an active conversation turn (`21` §3.3-3.5).
+    ///
+    /// Keeps the turn pinned to its exact opened leaf, `dispatchRev`, `useAuthId`, `routeMemberUseId`,
+    /// and `credentialRev`. Pure preference reorders on the route group do NOT block follow-up steps
+    /// on the pinned leaf; key rotation, revocation, model disable, or member removal IMMEDIATELY
+    /// seals the turn and refuses the step.
+    pub fn prepare_turn_step(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+    ) -> Result<PreparedAttempt, NexusError> {
+        let registration = self.host_gate.register()?;
+        let mut conv_inner = self
+            .conversations
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+
+        let binding = {
+            let conv = conv_inner
+                .conversations
+                .get(&conversation_id)
+                .ok_or(NexusError::NotFound)?;
+            if conv.turn_state != (TurnState::Active { turn_id }) {
+                return Err(NexusError::Forbidden);
+            }
+            let active = conv.active_turn.as_ref().ok_or(NexusError::Forbidden)?;
+            if active.binding.turn_id != turn_id || active.sealed_reason.is_some() {
+                return Err(NexusError::Forbidden);
+            }
+            active.binding.clone()
+        };
+
+        let profile = self.profile(&binding.profile_id)?;
+        let leaf = ConversationLeaf {
+            setting_id: binding.setting_id,
+            model_entry_id: binding.model_entry_id,
+            operation: binding.operation,
+        };
+
+        // Re-verify pinned leaf + route member ID under profile lock.
+        let (resolved, profile_dispatch) = {
+            let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let check = (|| -> Result<crate::directory::ResolvedDispatch, NexusError> {
+                if let (Some(gid), Some(mid)) =
+                    (binding.route_group_id, binding.route_member_use_id)
+                {
+                    let group = profile_inner
+                        .route_groups
+                        .get(&gid)
+                        .ok_or(NexusError::Forbidden)?;
+                    let member = group.find_member(mid).ok_or(NexusError::Forbidden)?;
+                    if member.leaf != leaf {
+                        return Err(NexusError::Forbidden);
+                    }
+                }
+                let resolved = resolve_leaf_in_profile(&profile_inner, leaf)?;
+                if resolved.dispatch_rev != binding.dispatch_rev
+                    || resolved.use_authority.use_auth_id() != binding.use_auth_id
+                    || resolved.slot_id != binding.slot_id
+                    || resolved.binding_id != binding.binding_id
+                    || resolved.destination != binding.destination
+                {
+                    return Err(NexusError::Conflict);
+                }
+                Ok(resolved)
+            })();
+            match check {
+                Ok(resolved) => {
+                    profile_inner.in_flight_dispatches = profile_inner
+                        .in_flight_dispatches
+                        .checked_add(1)
+                        .ok_or(NexusError::CapacityExhausted)?;
+                    let token = crate::directory::ProfileDispatchToken::new(Arc::clone(profile));
+                    (resolved, token)
+                }
+                Err(err) => {
+                    if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
+                        conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+        // Verify slot credential has NOT rotated or been revoked before handing out PreparedAttempt.
+        let slot = self.slot(resolved.slot_id)?;
+        let control_op = self.prepare_turn_slot_control_op(&slot, resolved.use_authority);
+        let cred_check = match control_op {
+            Ok(ctrl_op) => {
+                let verified_ref = VerifiedDestinationRef {
+                    host_run_id: self.host_run_id,
+                    slot_id: resolved.slot_id,
+                    binding_id: resolved.binding_id,
+                };
+                let ctx =
+                    ctrl_op
+                        .as_ref()
+                        .map(|(rt, reg, cg, req_grant)| ControlAdmissionContext {
+                            control_registration: reg,
+                            control_runtime: *rt,
+                            clock: cg,
+                            required_use_grant: *req_grant,
+                        });
+                slot.verify_turn_credential_state(&registration, ctx, verified_ref)
+            }
+            Err(err) => Err(err),
+        };
+        match cred_check {
+            Ok(current_cred_rev) if current_cred_rev == binding.credential_rev => {}
+            Ok(_) => {
+                if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
+                    conv.seal_active_turn(TurnBlockedReason::KeyRotated);
+                }
+                return Err(NexusError::Conflict);
+            }
+            Err(err) => {
+                if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
+                    conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
+                }
+                return Err(err);
+            }
+        }
+
+        // Increment active_turn.in_flight_steps and construct RAII TurnStepPin.
+        let conv = conv_inner
+            .conversations
+            .get_mut(&conversation_id)
+            .ok_or(NexusError::NotFound)?;
+        let active = conv.active_turn.as_mut().ok_or(NexusError::Forbidden)?;
+        active.in_flight_steps = active
+            .in_flight_steps
+            .checked_add(1)
+            .ok_or(NexusError::CapacityExhausted)?;
+        let pin = TurnStepPin {
+            conversation_id,
+            turn_id,
+            pinned_credential_rev: binding.credential_rev,
+            route_group_id: binding.route_group_id,
+            route_member_use_id: binding.route_member_use_id,
+            _step_token: TurnStepToken::new(
+                Arc::clone(&self.conversations),
+                conversation_id,
+                turn_id,
+            ),
+        };
+        drop(conv_inner);
+
+        self.build_prepared_attempt(
+            &binding.profile_id,
+            registration,
+            profile_dispatch,
+            resolved,
+            Some(pin),
+        )
+    }
+
+    /// Registers a tool call action inside an active turn after re-verifying the turn's pinned
+    /// credential and authority (`21` §3.3, §3.5).
+    ///
+    /// Refuses to start new tool actions if the turn is cancelled, draining, blocked, or if the
+    /// slot key rotated or lost authority since turn open!
+    pub fn register_turn_tool_action(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+    ) -> Result<ToolActionId, NexusError> {
+        let host_reg = self.host_gate.register()?;
+        let mut conv_inner = self
+            .conversations
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+
+        let binding = {
+            let conv = conv_inner
+                .conversations
+                .get(&conversation_id)
+                .ok_or(NexusError::NotFound)?;
+            if conv.turn_state != (TurnState::Active { turn_id }) {
+                return Err(NexusError::Forbidden);
+            }
+            let active = conv.active_turn.as_ref().ok_or(NexusError::Forbidden)?;
+            if active.binding.turn_id != turn_id || active.sealed_reason.is_some() {
+                return Err(NexusError::Forbidden);
+            }
+            active.binding.clone()
+        };
+
+        let profile = self.profile(&binding.profile_id)?;
+        let leaf = ConversationLeaf {
+            setting_id: binding.setting_id,
+            model_entry_id: binding.model_entry_id,
+            operation: binding.operation,
+        };
+        let resolved = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let res = (|| -> Result<crate::directory::ResolvedDispatch, NexusError> {
+                if let (Some(gid), Some(mid)) =
+                    (binding.route_group_id, binding.route_member_use_id)
+                {
+                    let group = profile_inner
+                        .route_groups
+                        .get(&gid)
+                        .ok_or(NexusError::Forbidden)?;
+                    let member = group.find_member(mid).ok_or(NexusError::Forbidden)?;
+                    if member.leaf != leaf {
+                        return Err(NexusError::Forbidden);
+                    }
+                }
+                let resolved = resolve_leaf_in_profile(&profile_inner, leaf)?;
+                if resolved.dispatch_rev != binding.dispatch_rev
+                    || resolved.use_authority.use_auth_id() != binding.use_auth_id
+                {
+                    return Err(NexusError::Conflict);
+                }
+                Ok(resolved)
+            })();
+            match res {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
+                        conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+        let slot = self.slot(resolved.slot_id)?;
+        let control_op = self.prepare_turn_slot_control_op(&slot, resolved.use_authority);
+        let cred_check = match control_op {
+            Ok(ctrl_op) => {
+                let verified_ref = VerifiedDestinationRef {
+                    host_run_id: self.host_run_id,
+                    slot_id: resolved.slot_id,
+                    binding_id: resolved.binding_id,
+                };
+                let ctx =
+                    ctrl_op
+                        .as_ref()
+                        .map(|(rt, reg, cg, req_grant)| ControlAdmissionContext {
+                            control_registration: reg,
+                            control_runtime: *rt,
+                            clock: cg,
+                            required_use_grant: *req_grant,
+                        });
+                slot.verify_turn_credential_state(&host_reg, ctx, verified_ref)
+            }
+            Err(err) => Err(err),
+        };
+        match cred_check {
+            Ok(current_cred_rev) if current_cred_rev == binding.credential_rev => {}
+            Ok(_) => {
+                if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
+                    conv.seal_active_turn(TurnBlockedReason::KeyRotated);
+                }
+                return Err(NexusError::Conflict);
+            }
+            Err(err) => {
+                if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
+                    conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
+                }
+                return Err(err);
+            }
+        }
+
+        ConversationManager::register_tool_in_locked(&mut conv_inner, conversation_id, turn_id)
+    }
+
+    /// Settles a registered tool action inside its exact original turn (allowed in `Active` or
+    /// `Draining`; rejects duplicate settlement or cross-turn callbacks).
+    pub fn settle_turn_tool_action(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+        action_id: ToolActionId,
+        outcome: ToolActionOutcome,
+    ) -> Result<TurnState, NexusError> {
+        self.conversations
+            .settle_tool_action(conversation_id, turn_id, action_id, outcome)
+    }
+
+    /// Cancels an active turn: immediately seals entry and transitions to `Draining` (or directly
+    /// to `Blocked(Cancelled)` once all steps and tools settle). Never marks the turn complete.
+    pub fn cancel_conversation_turn(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+    ) -> Result<TurnState, NexusError> {
+        self.conversations.cancel_turn(conversation_id, turn_id)
+    }
+
+    /// Marks an active turn's downstream delivery as unknown, blocking auto-replay and unsafe migration.
+    pub fn mark_turn_delivery_unknown(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+    ) -> Result<TurnState, NexusError> {
+        self.conversations
+            .mark_delivery_unknown(conversation_id, turn_id)
+    }
+
+    /// Completes an active turn once all steps and tool actions have settled without unknown outcomes.
+    pub fn complete_conversation_turn(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+    ) -> Result<u64, NexusError> {
+        self.conversations.complete_turn(conversation_id, turn_id)
+    }
+
+    /// Explicitly confirms a blocked conversation checkpoint (e.g. after key rotation, cancel,
+    /// revocation, or unknown delivery) to return the conversation to `Idle`.
+    pub fn acknowledge_blocked_turn_checkpoint(
+        &self,
+        conversation_id: ConversationId,
+        target_mode_override: Option<ConversationTargetMode>,
+        start_fresh_upstream_context: bool,
+    ) -> Result<u64, NexusError> {
+        if let Some(mode) = target_mode_override {
+            let state = self.conversations.conversation_state(conversation_id)?;
+            let profile = self.profile(&state.profile_id)?;
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            match mode {
+                ConversationTargetMode::FixedLeaf(leaf) => {
+                    let _ = resolve_leaf_in_profile(&profile_inner, leaf)?;
+                }
+                ConversationTargetMode::FollowRouteGroup { group_id } => {
+                    let group = profile_inner
+                        .route_groups
+                        .get(&group_id)
+                        .ok_or(NexusError::NotFound)?;
+                    let top = group.top_member().ok_or(NexusError::NoModelSelected)?;
+                    let _ = resolve_leaf_in_profile(&profile_inner, top.leaf)?;
+                }
+            }
+        }
+        self.conversations.acknowledge_blocked_checkpoint(
+            conversation_id,
+            target_mode_override,
+            start_fresh_upstream_context,
+        )
+    }
+
+    /// Explicitly grants one-turn data-migration consent for sending prior conversation history
+    /// to a new recipient (such as a newly top-ranked `FollowRouteGroup` member).
+    pub fn approve_next_turn_recipient_consent(
+        &self,
+        conversation_id: ConversationId,
+        setting_id: SettingId,
+        model_entry_id: ModelEntryId,
+        binding_id: keynexus_types::BindingId,
+        operation: OperationKind,
+    ) -> Result<(), NexusError> {
+        self.conversations.approve_next_turn_recipient_consent(
+            conversation_id,
+            setting_id,
+            model_entry_id,
+            binding_id,
+            operation,
+        )
+    }
+
+    /// Creates a pending switch/migration proposal for `conversation_id` (replaces any earlier
+    /// unapplied proposal on this conversation).
+    pub fn propose_conversation_switch(
+        &self,
+        conversation_id: ConversationId,
+        target_mode: ConversationTargetMode,
+        context_policy: MigrationContextPolicy,
+        explicit_data_consent: bool,
+    ) -> Result<MigrationProposal, NexusError> {
+        let state = self.conversations.conversation_state(conversation_id)?;
+        let profile = self.profile(&state.profile_id)?;
+        let target_route_rev = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            match target_mode {
+                ConversationTargetMode::FixedLeaf(leaf) => {
+                    let _ = resolve_leaf_in_profile(&profile_inner, leaf)?;
+                    None
+                }
+                ConversationTargetMode::FollowRouteGroup { group_id } => {
+                    let group = profile_inner
+                        .route_groups
+                        .get(&group_id)
+                        .ok_or(NexusError::NotFound)?;
+                    let top = group.top_member().ok_or(NexusError::NoModelSelected)?;
+                    let _ = resolve_leaf_in_profile(&profile_inner, top.leaf)?;
+                    Some(group.route_rev)
+                }
+            }
+        };
+        self.conversations.propose_switch(
+            conversation_id,
+            target_mode,
+            target_route_rev,
+            context_policy,
+            explicit_data_consent,
+        )
+    }
+
+    /// Cancels a pending conversation switch proposal without disturbing the active target.
+    pub fn cancel_conversation_switch(
+        &self,
+        conversation_id: ConversationId,
+        proposal_id: MigrationProposalId,
+    ) -> Result<bool, NexusError> {
+        self.conversations
+            .cancel_switch(conversation_id, proposal_id)
+    }
+
+    /// Applies a pending conversation switch proposal only at a safe settled boundary
+    /// (`TurnState::Idle`, zero in-flight steps/tools, matching `selection_rev` and
+    /// `settled_history_rev`, verified target, and explicit data consent when transferring history).
+    pub fn apply_conversation_switch(
+        &self,
+        conversation_id: ConversationId,
+        proposal_id: MigrationProposalId,
+    ) -> Result<u64, NexusError> {
+        let _reg = self.host_gate.register()?;
+        let mut conv_inner = self
+            .conversations
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let conv = conv_inner
+            .conversations
+            .get_mut(&conversation_id)
+            .ok_or(NexusError::NotFound)?;
+        let proposal = conv
+            .pending_proposal
+            .clone()
+            .filter(|p| p.proposal_id == proposal_id)
+            .ok_or(NexusError::Forbidden)?;
+
+        // Must be at a safe settled boundary: no active or draining turn, no unsettled tools!
+        if conv.active_turn.is_some()
+            || matches!(
+                conv.turn_state,
+                TurnState::Active { .. } | TurnState::Draining { .. }
+            )
+        {
+            return Err(NexusError::Busy);
+        }
+        if matches!(conv.turn_state, TurnState::Blocked { .. }) {
+            return Err(NexusError::Forbidden);
+        }
+        if conv.selection_rev != proposal.expected_selection_rev
+            || conv.settled_history_rev != proposal.settled_history_rev
+        {
+            conv.pending_proposal = None;
+            return Err(NexusError::Conflict);
+        }
+
+        // Verify target leaf/group is still valid under profile lock.
+        let profile = self.profile(&conv.profile_id)?;
+        let resolved_target = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            match proposal.target_mode {
+                ConversationTargetMode::FixedLeaf(leaf) => {
+                    resolve_leaf_in_profile(&profile_inner, leaf)?
+                }
+                ConversationTargetMode::FollowRouteGroup { group_id } => {
+                    let group = profile_inner
+                        .route_groups
+                        .get(&group_id)
+                        .ok_or(NexusError::Forbidden)?;
+                    if proposal.target_route_rev != Some(group.route_rev) {
+                        return Err(NexusError::Conflict);
+                    }
+                    let top = group.top_member().ok_or(NexusError::NoModelSelected)?;
+                    resolve_leaf_in_profile(&profile_inner, top.leaf)?
+                }
+            }
+        };
+
+        // Explicit data consent required when transferring prior history to a different target!
+        let transferring_history = matches!(
+            proposal.context_policy,
+            MigrationContextPolicy::ApprovedLocalSummary { .. }
+        ) && conv.settled_history_rev > 0;
+        if transferring_history && !proposal.explicit_data_consent {
+            return Err(NexusError::Forbidden);
+        }
+
+        let next_sel_rev = conv
+            .selection_rev
+            .checked_add(1)
+            .filter(|&r| r < u64::MAX)
+            .ok_or(NexusError::Unavailable)?;
+        conv.target_mode = proposal.target_mode;
+        conv.selection_rev = next_sel_rev;
+        conv.pending_proposal = None;
+        if matches!(
+            proposal.context_policy,
+            MigrationContextPolicy::EmptyContext
+        ) {
+            conv.last_committed_target = None;
+            conv.approved_next_recipient = None;
+        } else if proposal.explicit_data_consent {
+            conv.approved_next_recipient = Some((
+                resolved_target.setting_id,
+                resolved_target.model_entry_id,
+                resolved_target.binding_id,
+                resolved_target.operation,
+            ));
+        }
+        Ok(next_sel_rev)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_turn_slot_control_op(
+        &self,
+        slot: &Arc<SlotCore>,
+        use_authority: SettingUseAuthority,
+    ) -> Result<
+        Option<(
+            ControlRuntimeId,
+            keynexus_core::Registration,
+            Arc<keynexus_core::ControlClockGuard>,
+            Option<GrantId>,
+        )>,
+        NexusError,
+    > {
+        let slot_state = slot.snapshot()?.state;
+        let required_use_grant = match use_authority {
+            SettingUseAuthority::IndependentLocal { .. } => None,
+            SettingUseAuthority::GrantDependent {
+                control_runtime,
+                grant_id,
+                ..
+            } => Some((control_runtime, grant_id)),
+        };
+        if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
+            let ctrl = self
+                .active_control()
+                .ok_or(if required_use_grant.is_some() {
+                    NexusError::Forbidden
+                } else {
+                    NexusError::Unavailable
+                })?;
+            if let Some((expected_runtime, _)) = required_use_grant {
+                if ctrl.control_runtime_id() != expected_runtime {
+                    return Err(NexusError::Forbidden);
+                }
+            }
+            let (rt, reg, cg) = ctrl.register_control_op().map_err(|err| {
+                if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
+                    NexusError::Forbidden
+                } else {
+                    err
+                }
+            })?;
+            Ok(Some((rt, reg, cg, required_use_grant.map(|(_, g)| g))))
+        } else {
+            Ok(None)
         }
     }
 
@@ -874,7 +1718,7 @@ impl LocalNexusRuntime {
         let profile = self.profile(profile_id)?;
         let registration = self.host_gate.register()?;
         let (resolved, profile_dispatch) = profile.acquire_nexus_dispatch_for_prepare()?;
-        self.build_prepared_attempt(profile_id, registration, profile_dispatch, resolved)
+        self.build_prepared_attempt(profile_id, registration, profile_dispatch, resolved, None)
     }
 
     /// Prepares a fresh retry or stream-reconnect attempt for the same logical request
@@ -915,7 +1759,13 @@ impl LocalNexusRuntime {
         if snap.credential_rev != Some(expected_credential_rev) {
             return Err(NexusError::Conflict);
         }
-        self.build_prepared_attempt(&prior.profile_id, registration, profile_dispatch, resolved)
+        self.build_prepared_attempt(
+            &prior.profile_id,
+            registration,
+            profile_dispatch,
+            resolved,
+            None,
+        )
     }
 
     fn build_prepared_attempt(
@@ -924,6 +1774,7 @@ impl LocalNexusRuntime {
         registration: keynexus_core::Registration,
         profile_dispatch: crate::directory::ProfileDispatchToken,
         resolved: crate::directory::ResolvedDispatch,
+        turn_pin: Option<TurnStepPin>,
     ) -> Result<PreparedAttempt, NexusError> {
         let attempt_lease = self.attempt_pool.try_reserve()?;
         let slot = self.slot(resolved.slot_id)?;
@@ -989,6 +1840,7 @@ impl LocalNexusRuntime {
             _attempt_lease: attempt_lease,
             _profile_dispatch: profile_dispatch,
             control,
+            turn_pin,
             cancelled: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -1035,6 +1887,110 @@ impl LocalNexusRuntime {
 
         let profile = self.profile(&attempt.profile_id)?;
         let slot = self.slot(attempt.slot_id)?;
+
+        if let Some(pin) = &attempt.turn_pin {
+            if let Some(caller_rev) = expected_credential_rev {
+                if caller_rev != pin.pinned_credential_rev {
+                    return Err(NexusError::Conflict);
+                }
+            }
+            // Strict lock order (`21` §3.3): ConversationManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s).
+            let mut conv_inner = self
+                .conversations
+                .inner
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            {
+                let conv = conv_inner
+                    .conversations
+                    .get(&pin.conversation_id)
+                    .ok_or(NexusError::Forbidden)?;
+                if conv.turn_state
+                    != (TurnState::Active {
+                        turn_id: pin.turn_id,
+                    })
+                {
+                    return Err(NexusError::Forbidden);
+                }
+                let active = conv.active_turn.as_ref().ok_or(NexusError::Forbidden)?;
+                if active.binding.turn_id != pin.turn_id || active.sealed_reason.is_some() {
+                    return Err(NexusError::Forbidden);
+                }
+            }
+
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let leaf = ConversationLeaf {
+                setting_id: attempt.setting_id,
+                model_entry_id: attempt.model_entry_id,
+                operation: attempt.operation,
+            };
+            let leaf_ok = (|| -> Result<(), NexusError> {
+                if let (Some(gid), Some(mid)) = (pin.route_group_id, pin.route_member_use_id) {
+                    let group = profile_inner
+                        .route_groups
+                        .get(&gid)
+                        .ok_or(NexusError::Forbidden)?;
+                    let member = group.find_member(mid).ok_or(NexusError::Forbidden)?;
+                    if member.leaf != leaf {
+                        return Err(NexusError::Forbidden);
+                    }
+                }
+                let current = resolve_leaf_in_profile(&profile_inner, leaf)?;
+                if current.dispatch_rev != attempt.dispatch_rev
+                    || current.slot_id != attempt.slot_id
+                    || current.binding_id != attempt.binding_id
+                    || current.destination != attempt.destination
+                    || current.use_authority.use_auth_id() != attempt.use_auth_id
+                {
+                    return Err(NexusError::Conflict);
+                }
+                Ok(())
+            })();
+            if let Err(err) = leaf_ok {
+                drop(profile_inner);
+                if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
+                    conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
+                }
+                return Err(err);
+            }
+
+            let verified_ref = VerifiedDestinationRef {
+                host_run_id: self.host_run_id,
+                slot_id: attempt.slot_id,
+                binding_id: attempt.binding_id,
+            };
+            let admission_res = slot.admit_auth_into_with_control(
+                &attempt.registration,
+                attempt.control_admission_context(),
+                verified_ref,
+                Some(pin.pinned_credential_rev),
+                out,
+            );
+            drop(profile_inner);
+            match admission_res {
+                Ok(admission) => {
+                    drop(conv_inner);
+                    return Ok(AdmittedDispatch {
+                        admission,
+                        setting_id: attempt.setting_id,
+                        model_entry_id: attempt.model_entry_id,
+                        provider_model_id: attempt.provider_model_id.clone(),
+                        operation: attempt.operation,
+                        destination: attempt.destination.clone(),
+                    });
+                }
+                Err(err) => {
+                    let reason = match err {
+                        NexusError::Conflict => TurnBlockedReason::KeyRotated,
+                        _ => TurnBlockedReason::AuthorityRevoked,
+                    };
+                    if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
+                        conv.seal_active_turn(reason);
+                    }
+                    return Err(err);
+                }
+            }
+        }
 
         // Strict lock order (`12-rust-sdk.md` §6): profile lock -> single slot lock -> short permit(s).
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
