@@ -10,6 +10,7 @@ pub mod error;
 pub mod id;
 pub mod label;
 pub mod limits;
+pub mod persistence;
 pub mod policy;
 pub mod settings;
 pub mod snapshot;
@@ -31,13 +32,20 @@ pub use conversation::{
 };
 pub use error::NexusError;
 pub use id::{
-    AttemptId, BindingId, CertFingerprint, ConfirmationTicketId, ConversationId, EpochId, GrantId,
-    HostRunId, InstanceId, LeaseId, MigrationProposalId, ModelEntryId, OfferId, OwnerId, ReadId,
-    RouteGroupId, RouteMemberUseId, SettingId, SlotId, SwitchId, ToolActionId, TurnId, UseAuthId,
+    AttemptId, AutoRecoveryApprovalId, BindingId, CertFingerprint, ConfirmationTicketId,
+    ConversationId, EpochId, GrantId, HostRunId, InstanceId, LeaseId, MigrationProposalId,
+    ModelEntryId, OfferId, OwnerId, ReadId, RouteGroupId, RouteMemberUseId, SecretRefId, SettingId,
+    SlotId, StorageTaskId, SwitchId, ToolActionId, TurnId, UseAuthId,
 };
 pub use label::{
     ApplicationId, DisplayLabel, EndpointId, ExistingEntryId, ProfileId, ProviderId,
     ProviderModelId, SlotLabel, VersionLabel,
+};
+pub use persistence::{
+    AutoRecoveryApproval, CleanExitMarker, EntryRecoveryOutcome, PERSISTENCE_SCHEMA_VERSION,
+    PendingStorageIntent, PendingStorageOpKind, PersistedEntryState, PersistedMetadataRecord,
+    PersistenceStageOutcome, RecoveryHoldReason, RunExitMarkerState, StartupRecoveryReport,
+    StorageError, VaultRecordMetadata,
 };
 pub use policy::{SlotAccessPolicy, SlotStateKind, SlotVisibility};
 pub use settings::{
