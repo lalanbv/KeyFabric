@@ -5,14 +5,16 @@ use std::time::Instant;
 use keynexus_core::Registration;
 use keynexus_types::limits::{
     MAX_COPY_MODELS, MAX_COPY_TYPED_BYTES, MAX_DRAFTS_PER_GRANT, MAX_ISSUED_SLOT_IDS_PER_HOST,
+    MAX_MEMBERS_PER_ROUTE_GROUP,
 };
 use keynexus_types::{
     AllowedOperations, BindingId, BlockedConfirmationReason, CanonicalDestination, CatalogEvidence,
-    ControlRuntimeId, CredentialRelation, DisplayLabel, ExternalModelProjection,
+    ControlRuntimeId, ConversationLeaf, CredentialRelation, DisplayLabel, ExternalModelProjection,
     ExternalSettingProjection, GrantId, HostRunId, ModelEntryId, NexusError, OperationKind,
-    OwnerId, OwnerRelation, ProfileId, ProviderBinding, ProviderModelId, SelectedSource,
-    SettingChange, SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority,
-    ShutdownDeadline, SlotId, SourceIntentRecord, SourceIntentState, SwitchId, UseAuthId,
+    OwnerId, OwnerRelation, ProfileId, ProviderBinding, ProviderModelId, RouteGroupId,
+    RouteGroupMember, RouteGroupSnapshot, RouteMemberUseId, SelectedSource, SettingChange,
+    SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotId,
+    SourceIntentRecord, SourceIntentState, SwitchId, UseAuthId,
 };
 
 use crate::id_gen::{IssuedIdRegistry, next_unique_bytes};
@@ -224,6 +226,12 @@ pub(crate) struct ProfileDispatchToken {
     profile: Arc<ProfileDirectory>,
 }
 
+impl ProfileDispatchToken {
+    pub(crate) fn new(profile: Arc<ProfileDirectory>) -> Self {
+        Self { profile }
+    }
+}
+
 impl Drop for ProfileDispatchToken {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.profile.inner.lock() {
@@ -233,6 +241,33 @@ impl Drop for ProfileDispatchToken {
                 self.profile.dispatch_drained.notify_all();
             }
         }
+    }
+}
+
+pub(crate) struct RouteGroupEntry {
+    pub(crate) group_id: RouteGroupId,
+    pub(crate) route_rev: u64,
+    pub(crate) members: Vec<RouteGroupMember>,
+}
+
+impl RouteGroupEntry {
+    pub(crate) fn snapshot(&self) -> RouteGroupSnapshot {
+        RouteGroupSnapshot {
+            group_id: self.group_id,
+            route_rev: self.route_rev,
+            members: self.members.clone(),
+        }
+    }
+
+    pub(crate) fn top_member(&self) -> Option<RouteGroupMember> {
+        self.members.iter().min_by_key(|m| m.priority).copied()
+    }
+
+    pub(crate) fn find_member(&self, member_use_id: RouteMemberUseId) -> Option<RouteGroupMember> {
+        self.members
+            .iter()
+            .find(|m| m.member_use_id == member_use_id)
+            .copied()
     }
 }
 
@@ -254,6 +289,8 @@ pub(crate) struct ProfileInner {
     /// shared-object visibility and ACL changes. Combined with `owner_visible_revs` so invisible
     /// objects never advance a caller's visible projection generation (`Contracts/0/settings.md`).
     pub(crate) shared_grant_visible_revs: BTreeMap<(ControlRuntimeId, GrantId, SlotId), u64>,
+    /// Host-approved route groups for controlled `FollowRouteGroup` conversations (`21` §3.2).
+    pub(crate) route_groups: BTreeMap<RouteGroupId, RouteGroupEntry>,
 }
 
 impl ProfileInner {
@@ -716,6 +753,7 @@ impl ProfileDirectory {
             object_acls: BTreeMap::new(),
             owner_visible_revs: BTreeMap::new(),
             shared_grant_visible_revs: BTreeMap::new(),
+            route_groups: BTreeMap::new(),
         });
         drop(inner.lock());
         Self {
@@ -1192,6 +1230,143 @@ impl ProfileDirectory {
         Ok(dependent_ids.len())
     }
 
+    /// Registers a host-approved route group with initial leaves in priority order (`21` §3.2).
+    pub(crate) fn register_route_group(
+        &self,
+        reg: &Registration,
+        leaves: Vec<ConversationLeaf>,
+    ) -> Result<RouteGroupSnapshot, NexusError> {
+        if leaves.is_empty() || leaves.len() > MAX_MEMBERS_PER_ROUTE_GROUP {
+            return Err(NexusError::InvalidArgument);
+        }
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let mut members = Vec::with_capacity(leaves.len());
+        for (idx, leaf) in leaves.into_iter().enumerate() {
+            let _ = resolve_leaf_in_profile(&inner, leaf)?;
+            members.push(RouteGroupMember {
+                member_use_id: RouteMemberUseId::from_bytes(next_unique_bytes()),
+                leaf,
+                priority: idx as u32,
+            });
+        }
+        let group_id = RouteGroupId::from_bytes(next_unique_bytes());
+        let entry = RouteGroupEntry {
+            group_id,
+            route_rev: 0,
+            members,
+        };
+        let snap = entry.snapshot();
+        inner.route_groups.insert(group_id, entry);
+        Ok(snap)
+    }
+
+    /// Publishes a pure preference/priority reorder on a route group: advances `route_rev` while
+    /// preserving every existing `RouteMemberUseId` so active turns pinned to a member can finish
+    /// their tool round-trips while new user turns pick the new top member (`21` §3.2, §3.4).
+    pub(crate) fn reorder_route_group_preferences(
+        &self,
+        reg: &Registration,
+        group_id: RouteGroupId,
+        ordered_member_use_ids: &[RouteMemberUseId],
+    ) -> Result<RouteGroupSnapshot, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let group = inner
+            .route_groups
+            .get_mut(&group_id)
+            .ok_or(NexusError::NotFound)?;
+        if ordered_member_use_ids.len() != group.members.len() {
+            return Err(NexusError::InvalidArgument);
+        }
+        let mut reordered = Vec::with_capacity(group.members.len());
+        let mut seen = HashSet::with_capacity(group.members.len());
+        for (idx, &id) in ordered_member_use_ids.iter().enumerate() {
+            if !seen.insert(id) {
+                return Err(NexusError::InvalidArgument);
+            }
+            let mut m = group
+                .members
+                .iter()
+                .find(|m| m.member_use_id == id)
+                .copied()
+                .ok_or(NexusError::NotFound)?;
+            m.priority = idx as u32;
+            reordered.push(m);
+        }
+        let next_rev = bump_rev(group.route_rev)?;
+        group.members = reordered;
+        group.route_rev = next_rev;
+        Ok(group.snapshot())
+    }
+
+    /// Removes a member from a route group, permanently invalidating its `RouteMemberUseId`
+    /// so active turns bound to that member are immediately blocked (`21` §3.2).
+    pub(crate) fn remove_route_group_member(
+        &self,
+        reg: &Registration,
+        group_id: RouteGroupId,
+        member_use_id: RouteMemberUseId,
+    ) -> Result<RouteGroupSnapshot, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let group = inner
+            .route_groups
+            .get_mut(&group_id)
+            .ok_or(NexusError::NotFound)?;
+        let before = group.members.len();
+        group.members.retain(|m| m.member_use_id != member_use_id);
+        if group.members.len() == before {
+            return Err(NexusError::NotFound);
+        }
+        let next_rev = bump_rev(group.route_rev)?;
+        group.route_rev = next_rev;
+        Ok(group.snapshot())
+    }
+
+    /// Adds a member leaf to an existing route group, always minting a fresh `RouteMemberUseId`
+    /// so re-adding a previously removed leaf NEVER revives an old turn's invalidated ID (`21` §3.2).
+    pub(crate) fn add_route_group_member(
+        &self,
+        reg: &Registration,
+        group_id: RouteGroupId,
+        leaf: ConversationLeaf,
+        priority: u32,
+    ) -> Result<(RouteMemberUseId, RouteGroupSnapshot), NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let _ = resolve_leaf_in_profile(&inner, leaf)?;
+        let group = inner
+            .route_groups
+            .get_mut(&group_id)
+            .ok_or(NexusError::NotFound)?;
+        if group.members.len() >= MAX_MEMBERS_PER_ROUTE_GROUP {
+            return Err(NexusError::LimitExceeded);
+        }
+        let next_rev = bump_rev(group.route_rev)?;
+        let member_use_id = RouteMemberUseId::from_bytes(next_unique_bytes());
+        group.members.push(RouteGroupMember {
+            member_use_id,
+            leaf,
+            priority,
+        });
+        group.members.sort_by_key(|m| m.priority);
+        group.route_rev = next_rev;
+        Ok((member_use_id, group.snapshot()))
+    }
+
+    pub(crate) fn route_group_snapshot(
+        &self,
+        group_id: RouteGroupId,
+    ) -> Result<RouteGroupSnapshot, NexusError> {
+        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        inner
+            .route_groups
+            .get(&group_id)
+            .map(RouteGroupEntry::snapshot)
+            .ok_or(NexusError::NotFound)
+    }
+
     pub(crate) fn confirm_selection(
         &self,
         reg: &Registration,
@@ -1474,15 +1649,13 @@ impl ProfileDirectory {
     }
 }
 
-pub(crate) fn resolve_current_selection(
+pub(crate) fn resolve_leaf_in_profile(
     inner: &ProfileInner,
+    leaf: ConversationLeaf,
 ) -> Result<ResolvedDispatch, NexusError> {
-    let selected = inner
-        .selected_nexus_target()
-        .ok_or(NexusError::NoModelSelected)?;
     let entry = inner
         .settings
-        .get(&selected.setting_id)
+        .get(&leaf.setting_id)
         .ok_or(NexusError::NotFound)?;
     if entry.local_disabled {
         return Err(NexusError::Forbidden);
@@ -1490,23 +1663,23 @@ pub(crate) fn resolve_current_selection(
     let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
     let source_slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
     let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
-    if !binding.allowed_operations.contains(selected.operation) {
+    if !binding.allowed_operations.contains(leaf.operation) {
         return Err(NexusError::OperationNotAllowed);
     }
     let model = entry
         .models
-        .get(&selected.model_entry_id)
+        .get(&leaf.model_entry_id)
         .ok_or(NexusError::NoModelSelected)?;
     if !model.enabled {
         return Err(NexusError::ModelDisabled);
     }
-    if !model.operations.contains(selected.operation) {
+    if !model.operations.contains(leaf.operation) {
         return Err(NexusError::OperationNotAllowed);
     }
     let block_key = HostModelBlockKey {
         binding_id: binding.binding_id,
         provider_model_id: model.provider_model_id.clone(),
-        operation: selected.operation,
+        operation: leaf.operation,
     };
     if inner.host_model_blocks.contains(&block_key) {
         return Err(NexusError::ModelDisabled);
@@ -1518,11 +1691,27 @@ pub(crate) fn resolve_current_selection(
         slot_id: source_slot_id,
         binding_id: binding.binding_id,
         destination: binding.destination.clone(),
-        operation: selected.operation,
+        operation: leaf.operation,
         selection_rev: inner.selection_rev,
         dispatch_rev: entry.dispatch_rev,
         use_authority,
     })
+}
+
+pub(crate) fn resolve_current_selection(
+    inner: &ProfileInner,
+) -> Result<ResolvedDispatch, NexusError> {
+    let selected = inner
+        .selected_nexus_target()
+        .ok_or(NexusError::NoModelSelected)?;
+    resolve_leaf_in_profile(
+        inner,
+        ConversationLeaf {
+            setting_id: selected.setting_id,
+            model_entry_id: selected.model_entry_id,
+            operation: selected.operation,
+        },
+    )
 }
 
 pub(crate) fn external_model_projection(model: &ModelEntry) -> ExternalModelProjection {
