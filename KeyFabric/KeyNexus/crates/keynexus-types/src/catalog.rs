@@ -165,18 +165,31 @@ impl CatalogModelItem {
         display_label: Option<DisplayLabel>,
         candidate_operations: AllowedOperations,
     ) -> Self {
-        let label_bytes = display_label.as_ref().map_or(0, |l| l.as_str().len());
-        let estimated_bytes = provider_model_id
-            .as_str()
-            .len()
-            .saturating_add(label_bytes)
-            .saturating_add(32);
-        Self {
+        let mut item = Self {
             provider_model_id,
             display_label,
             candidate_operations,
-            estimated_bytes,
-        }
+            estimated_bytes: 0,
+        };
+        item.estimated_bytes = item.minimum_bytes();
+        item
+    }
+
+    /// Computes the minimum conservative memory footprint for this item.
+    #[must_use]
+    pub fn minimum_bytes(&self) -> usize {
+        let label_bytes = self.display_label.as_ref().map_or(0, |l| l.as_str().len());
+        self.provider_model_id
+            .as_str()
+            .len()
+            .saturating_add(label_bytes)
+            .saturating_add(32)
+    }
+
+    /// Returns the effective cache accounting size (never smaller than [`Self::minimum_bytes`]).
+    #[must_use]
+    pub fn effective_bytes(&self) -> usize {
+        self.estimated_bytes.max(self.minimum_bytes())
     }
 }
 
@@ -199,6 +212,13 @@ impl CatalogPageDraft {
         }
         if self.decoded_bytes > MAX_CATALOG_PAGE_BYTES {
             return Err(NexusError::LimitExceeded);
+        }
+        let mut accounted_bytes: usize = 0;
+        for item in &self.items {
+            accounted_bytes = accounted_bytes.saturating_add(item.effective_bytes());
+            if accounted_bytes > MAX_CATALOG_PAGE_BYTES {
+                return Err(NexusError::LimitExceeded);
+            }
         }
         Ok(())
     }
@@ -331,5 +351,14 @@ mod tests {
         assert!(draft.validate().is_ok());
         draft.decoded_bytes = MAX_CATALOG_PAGE_BYTES + 1;
         assert_eq!(draft.validate(), Err(NexusError::LimitExceeded));
+
+        let mut spoofed_item = CatalogModelItem::new(
+            ProviderModelId::new("model-spoof").unwrap(),
+            Some(DisplayLabel::new("Spoof").unwrap()),
+            AllowedOperations::single(OperationKind::OpenAiResponses),
+        );
+        let expected_min = spoofed_item.minimum_bytes();
+        spoofed_item.estimated_bytes = 0;
+        assert_eq!(spoofed_item.effective_bytes(), expected_min);
     }
 }

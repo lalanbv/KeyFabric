@@ -118,22 +118,39 @@ fn push_leaf(out: &mut Vec<u8>, leaf: &RouteLeafTarget) {
     out.push(u8::from(leaf.opaque_downstream_accepted));
 }
 
+/// Computes a deterministic conservative lower bound on the memory footprint of `draft`
+/// so a caller-supplied `estimated_projection_bytes` cannot under-report budget usage.
+fn minimum_projection_bytes(draft: &RouteDraft) -> usize {
+    let mut bytes: usize = 128usize
+        .saturating_add(draft.profile_id.as_str().len())
+        .saturating_add(draft.source_version.as_str().len());
+    for alias in &draft.aliases {
+        bytes = bytes
+            .saturating_add(64)
+            .saturating_add(alias.wire_model_id.as_str().len());
+    }
+    for group in &draft.groups {
+        bytes = bytes
+            .saturating_add(64)
+            .saturating_add(group.public_alias.as_ref().map_or(0, |a| a.as_str().len()))
+            .saturating_add(group.members.len().saturating_mul(64));
+    }
+    bytes
+}
+
 /// Off-lock helper compiling an approved [`RouteDraft`] into an immutable
 /// [`PreparedRouteProjection`] carrying its canonical non-secret [`ProjectionDigest`].
 pub fn compile_route_projection(draft: &RouteDraft) -> Result<PreparedRouteProjection, NexusError> {
-    if !draft.uninterpreted_semantics.is_empty() {
-        return Err(NexusError::InvalidArgument);
-    }
-    if draft.estimated_projection_bytes > MAX_ROUTE_PROJECTION_BYTES {
-        return Err(NexusError::LimitExceeded);
-    }
-    let digest = compute_route_projection_digest(draft);
+    let plan = validate_and_compile_draft(draft)?;
+    let estimated_bytes = draft
+        .estimated_projection_bytes
+        .max(minimum_projection_bytes(draft));
     Ok(PreparedRouteProjection {
         route_id: draft.route_id,
         adapter_id: draft.adapter_id,
         source_version: draft.source_version.clone(),
-        digest,
-        estimated_bytes: draft.estimated_projection_bytes,
+        digest: plan.projection.digest,
+        estimated_bytes,
     })
 }
 
@@ -183,6 +200,10 @@ pub(crate) struct ActiveRouteProjection {
 pub(crate) struct PendingRouteIntent {
     pub(crate) ticket: RouteProjectionTicket,
     pub(crate) candidate_projection: ActiveRouteProjection,
+    pub(crate) candidate_adapter_id: RouteAdapterId,
+    pub(crate) candidate_source_version: VersionLabel,
+    pub(crate) candidate_mode: RouteMode,
+    pub(crate) candidate_verification_level: IntegrationLevel,
     pub(crate) leaf_dependencies: Vec<ApprovedLeafDependency>,
 }
 
@@ -250,7 +271,11 @@ pub(crate) fn validate_and_compile_draft(
     if draft.allowed_operations.is_empty() {
         return Err(NexusError::InvalidArgument);
     }
-    if draft.estimated_projection_bytes > MAX_ROUTE_PROJECTION_BYTES {
+    if draft
+        .estimated_projection_bytes
+        .max(minimum_projection_bytes(draft))
+        > MAX_ROUTE_PROJECTION_BYTES
+    {
         return Err(NexusError::LimitExceeded);
     }
     if matches!(
@@ -293,12 +318,13 @@ pub(crate) fn validate_and_compile_draft(
         }
     }
 
-    // 2. DFS cycle detection, nesting depth <= 8, and expanded distinct leaf cap <= 256 per group.
-    let mut expanded_groups: BTreeMap<RouteGroupId, BTreeSet<RouteLeafTarget>> = BTreeMap::new();
+    // 2. DFS cycle detection, nesting depth <= 8 (accounting for memoized subtree height),
+    //    expanded distinct leaf cap <= 256 per group, and disabled nested group isolation.
+    let mut expanded_groups: BTreeMap<RouteGroupId, ExpandedGroup> = BTreeMap::new();
     for &gid in group_map.keys() {
         let mut visiting = BTreeSet::new();
-        let leaves = expand_group_dfs(gid, 1, &group_map, &mut visiting, &mut expanded_groups)?;
-        if group_map[&gid].enabled && leaves.is_empty() {
+        let expanded = expand_group_dfs(gid, 1, &group_map, &mut visiting, &mut expanded_groups)?;
+        if group_map[&gid].enabled && expanded.active_leaves.is_empty() {
             return Err(NexusError::InvalidArgument);
         }
     }
@@ -330,7 +356,7 @@ pub(crate) fn validate_and_compile_draft(
                 }
                 expanded_groups
                     .get(&gid)
-                    .cloned()
+                    .map(|e| e.active_leaves.clone())
                     .ok_or(NexusError::NotFound)?
             }
         };
@@ -373,11 +399,14 @@ pub(crate) fn validate_and_compile_draft(
     let mut scope_groups: BTreeMap<RouteGroupId, (bool, BTreeSet<RouteLeafTarget>)> =
         BTreeMap::new();
     for (&gid, group) in &group_map {
-        let leaves = expanded_groups.get(&gid).cloned().unwrap_or_default();
+        let expanded = expanded_groups.get(&gid);
+        let active = expanded
+            .map(|e| e.active_leaves.clone())
+            .unwrap_or_default();
         if group.enabled {
-            all_leaves.extend(leaves.iter().copied());
+            all_leaves.extend(active.iter().copied());
         }
-        scope_groups.insert(gid, (group.enabled, leaves));
+        scope_groups.insert(gid, (group.enabled, active));
     }
 
     if all_leaves.is_empty() {
@@ -421,13 +450,20 @@ fn validate_leaf_static(
     Ok(())
 }
 
+#[derive(Clone)]
+struct ExpandedGroup {
+    height: usize,
+    structural_leaves: BTreeSet<RouteLeafTarget>,
+    active_leaves: BTreeSet<RouteLeafTarget>,
+}
+
 fn expand_group_dfs(
     group_id: RouteGroupId,
     depth: usize,
     group_map: &BTreeMap<RouteGroupId, &keynexus_types::RouteGroupDef>,
     visiting: &mut BTreeSet<RouteGroupId>,
-    memo: &mut BTreeMap<RouteGroupId, BTreeSet<RouteLeafTarget>>,
-) -> Result<BTreeSet<RouteLeafTarget>, NexusError> {
+    memo: &mut BTreeMap<RouteGroupId, ExpandedGroup>,
+) -> Result<ExpandedGroup, NexusError> {
     if depth > MAX_ROUTE_GROUP_DEPTH {
         return Err(NexusError::LimitExceeded);
     }
@@ -437,35 +473,54 @@ fn expand_group_dfs(
     }
     if let Some(cached) = memo.get(&group_id) {
         visiting.remove(&group_id);
+        // Re-check combined depth even when hitting memoized subtrees so descending
+        // RouteGroupId sort order can never bypass MAX_ROUTE_GROUP_DEPTH.
+        if depth.saturating_add(cached.height).saturating_sub(1) > MAX_ROUTE_GROUP_DEPTH {
+            return Err(NexusError::LimitExceeded);
+        }
         return Ok(cached.clone());
     }
 
     let group = group_map.get(&group_id).ok_or(NexusError::NotFound)?;
-    let mut leaves = BTreeSet::new();
+    let mut max_child_height: usize = 0;
+    let mut structural_leaves = BTreeSet::new();
+    let mut active_leaves = BTreeSet::new();
     for member in &group.members {
         match member {
             RouteGroupMemberRef::Leaf(leaf) => {
-                leaves.insert(*leaf);
+                structural_leaves.insert(*leaf);
+                if group.enabled {
+                    active_leaves.insert(*leaf);
+                }
             }
             RouteGroupMemberRef::NestedGroup(nested_id) => {
-                if !group_map.contains_key(nested_id) {
+                let Some(nested_group) = group_map.get(nested_id) else {
                     visiting.remove(&group_id);
                     return Err(NexusError::NotFound);
+                };
+                let nested = expand_group_dfs(*nested_id, depth + 1, group_map, visiting, memo)?;
+                max_child_height = max_child_height.max(nested.height);
+                structural_leaves.extend(nested.structural_leaves);
+                // Disabled nested groups never leak active leaves into an enabled parent.
+                if group.enabled && nested_group.enabled {
+                    active_leaves.extend(nested.active_leaves);
                 }
-                let nested_leaves =
-                    expand_group_dfs(*nested_id, depth + 1, group_map, visiting, memo)?;
-                leaves.extend(nested_leaves);
             }
         }
-        if leaves.len() > MAX_ROUTE_GROUP_EXPANDED_LEAVES {
+        if structural_leaves.len() > MAX_ROUTE_GROUP_EXPANDED_LEAVES {
             visiting.remove(&group_id);
             return Err(NexusError::LimitExceeded);
         }
     }
 
     visiting.remove(&group_id);
-    memo.insert(group_id, leaves.clone());
-    Ok(leaves)
+    let expanded = ExpandedGroup {
+        height: 1usize.saturating_add(max_child_height),
+        structural_leaves,
+        active_leaves,
+    };
+    memo.insert(group_id, expanded.clone());
+    Ok(expanded)
 }
 
 pub(crate) struct RouteManagerInner {

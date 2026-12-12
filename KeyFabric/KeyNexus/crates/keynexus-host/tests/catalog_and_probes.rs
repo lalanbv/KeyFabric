@@ -1052,3 +1052,213 @@ fn probe_keyless_base_url_billable_confirmation_401_non_revocation_budgets_and_c
     std::thread::sleep(Duration::from_millis(5));
     runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
 }
+
+#[test]
+fn catalog_cache_truncates_oversized_entry_preserves_lru_reads_and_does_not_poison_token_on_busy() {
+    let mut builder = NexusBuilder::new(ApplicationId::new("catalog-reg-app").unwrap());
+    let p1 = ProfileId::new("default").unwrap();
+    builder
+        .register_profile(p1.clone(), DisplayLabel::new("Default").unwrap())
+        .unwrap();
+
+    let mut regs = Vec::new();
+    for i in 1..=3u8 {
+        let r = builder
+            .register_local_setting(
+                &p1,
+                LocalSettingSpec {
+                    label: DisplayLabel::new(format!("Set {i}")).unwrap(),
+                    slot_label: None,
+                    binding: test_binding(80 + i, &format!("https://cat{i}.example.com/v1")),
+                    access_policy: SlotAccessPolicy::private(),
+                    initial_models: vec![ModelSpec {
+                        provider_model_id: ProviderModelId::new(format!("m-{i}")).unwrap(),
+                        label: DisplayLabel::new(format!("M {i}")).unwrap(),
+                        operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                        enabled: true,
+                    }],
+                },
+            )
+            .unwrap();
+        regs.push(r);
+    }
+
+    let runtime = builder.start_local().unwrap().runtime;
+    runtime
+        .local_admin(regs[0].slot_id)
+        .unwrap()
+        .set_local(0, SecretInput::from_bytes(b"kf_synth_cat_reg_key").unwrap())
+        .unwrap();
+    runtime
+        .confirm_selection(
+            0,
+            SelectionSpec {
+                profile_id: p1.clone(),
+                setting_id: regs[0].setting_id,
+                model_entry_id: Some(regs[0].model_entry_ids[0]),
+                operation: OperationKind::OpenAiResponses,
+            },
+        )
+        .unwrap();
+
+    // 1. Single entry exceeding max_cache_bytes is truncated in-place, marked PartialTruncated,
+    //    and stays consistent with catalog_snapshot & catalog_cached_bytes (even with spoofed 0 bytes).
+    runtime.set_catalog_cache_limit_for_test(90).unwrap();
+    let mut t_cap = runtime
+        .begin_catalog_refresh(
+            &p1,
+            regs[0].setting_id,
+            CatalogQueryScope::public_reference(None),
+        )
+        .unwrap();
+    let mut item1 = catalog_item("fit-model-001");
+    item1.estimated_bytes = 0; // spoofed 0 must still account for minimum_bytes!
+    let mut item2 = catalog_item("overflow-model-002");
+    item2.estimated_bytes = 0;
+    let snap_cap = runtime
+        .commit_catalog_refresh_page(
+            &mut t_cap,
+            CatalogPageDraft {
+                page_index: 0,
+                items: vec![item1, item2],
+                decoded_bytes: 128,
+                next_page_token: None,
+                truncated: false,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(snap_cap.completeness, CatalogCompleteness::PartialTruncated);
+    assert_eq!(snap_cap.items.len(), 1);
+    assert!(snap_cap.cached_bytes > 0 && snap_cap.cached_bytes <= 90);
+    assert_eq!(
+        runtime.catalog_cached_bytes().unwrap(),
+        snap_cap.cached_bytes
+    );
+    let stored = runtime
+        .catalog_snapshot(&p1, regs[0].setting_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.completeness, CatalogCompleteness::PartialTruncated);
+    assert_eq!(stored.items.len(), 1);
+
+    // 2. True LRU: reading s1 refreshes its LRU recency so publishing s3 evicts untouched s2!
+    runtime.set_catalog_cache_limit_for_test(140).unwrap();
+    for reg in &regs[0..2] {
+        let mut t = runtime
+            .begin_catalog_refresh(
+                &p1,
+                reg.setting_id,
+                CatalogQueryScope::public_reference(None),
+            )
+            .unwrap();
+        runtime
+            .commit_catalog_refresh_page(
+                &mut t,
+                CatalogPageDraft {
+                    page_index: 0,
+                    items: vec![catalog_item("lru-item-01")],
+                    decoded_bytes: 64,
+                    next_page_token: None,
+                    truncated: false,
+                },
+                true,
+            )
+            .unwrap();
+    }
+    // Touch regs[0] via catalog_snapshot so regs[1] becomes the least-recently-used entry.
+    assert!(
+        runtime
+            .catalog_snapshot(&p1, regs[0].setting_id)
+            .unwrap()
+            .is_some()
+    );
+    let mut t3 = runtime
+        .begin_catalog_refresh(
+            &p1,
+            regs[2].setting_id,
+            CatalogQueryScope::public_reference(None),
+        )
+        .unwrap();
+    runtime
+        .commit_catalog_refresh_page(
+            &mut t3,
+            CatalogPageDraft {
+                page_index: 0,
+                items: vec![catalog_item("lru-item-03")],
+                decoded_bytes: 64,
+                next_page_token: None,
+                truncated: false,
+            },
+            true,
+        )
+        .unwrap();
+    assert!(runtime.catalog_cached_bytes().unwrap() <= 140);
+    assert!(
+        runtime
+            .catalog_snapshot(&p1, regs[0].setting_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        runtime
+            .catalog_snapshot(&p1, regs[1].setting_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        runtime
+            .catalog_snapshot(&p1, regs[2].setting_id)
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Transiently busy attempt pool MUST NOT poison seen_tokens for next_page_token.
+    runtime
+        .set_catalog_cache_limit_for_test(1024 * 1024)
+        .unwrap();
+    let mut t_auth = runtime
+        .begin_catalog_refresh(
+            &p1,
+            regs[0].setting_id,
+            CatalogQueryScope::authenticated(None),
+        )
+        .unwrap();
+    let p0 = runtime.prepare_catalog_page_attempt(&t_auth, None).unwrap();
+    p0.finish();
+    let tok1 = UpstreamPageToken::new("cursor_after_busy").unwrap();
+    runtime
+        .commit_catalog_refresh_page(
+            &mut t_auth,
+            CatalogPageDraft {
+                page_index: 0,
+                items: vec![catalog_item("page-0-model")],
+                decoded_bytes: 64,
+                next_page_token: Some(tok1.clone()),
+                truncated: false,
+            },
+            false,
+        )
+        .unwrap();
+
+    // Exhaust the 32-slot local attempt pool so prepare_catalog_page_attempt fails with Busy.
+    let mut held_attempts = Vec::new();
+    for _ in 0..32 {
+        held_attempts.push(runtime.prepare_selected_dispatch(&p1).unwrap());
+    }
+    assert_eq!(
+        runtime
+            .prepare_catalog_page_attempt(&t_auth, Some(&tok1))
+            .err(),
+        Some(NexusError::CapacityExhausted)
+    );
+    // Release attempts and retry with the exact same tok1: MUST succeed, not return Conflict!
+    drop(held_attempts);
+    let p1_attempt = runtime
+        .prepare_catalog_page_attempt(&t_auth, Some(&tok1))
+        .unwrap();
+    p1_attempt.finish();
+    t_auth.cancel();
+
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}

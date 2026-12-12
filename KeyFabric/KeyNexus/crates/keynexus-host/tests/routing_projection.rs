@@ -777,3 +777,285 @@ fn graph_validation_cycles_depth_limits_uninterpreted_semantics_and_dependency_r
 
     runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
 }
+
+#[test]
+fn descending_group_ids_cannot_bypass_depth_limit_disabled_nested_groups_isolated_and_cancelled_metadata_preserved()
+ {
+    let mut builder = NexusBuilder::new(ApplicationId::new("route-regression-app").unwrap());
+    let p1 = ProfileId::new("default").unwrap();
+    builder
+        .register_profile(p1.clone(), DisplayLabel::new("Default").unwrap())
+        .unwrap();
+
+    let b_a = test_binding(41, "https://reg-a.example.com/v1");
+    let b_b = test_binding(42, "https://reg-b.example.com/v1");
+    let reg_a = builder
+        .register_local_setting(
+            &p1,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Reg A").unwrap(),
+                slot_label: None,
+                binding: b_a.clone(),
+                access_policy: SlotAccessPolicy::private(),
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("m-a").unwrap(),
+                    label: DisplayLabel::new("MA").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+    let reg_b = builder
+        .register_local_setting(
+            &p1,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Reg B").unwrap(),
+                slot_label: None,
+                binding: b_b.clone(),
+                access_policy: SlotAccessPolicy::private(),
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("m-b").unwrap(),
+                    label: DisplayLabel::new("MB").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+
+    let runtime = builder.start_local().unwrap().runtime;
+    runtime
+        .local_admin(reg_a.slot_id)
+        .unwrap()
+        .set_local(0, SecretInput::from_bytes(b"kf_synth_reg_a").unwrap())
+        .unwrap();
+    runtime
+        .local_admin(reg_b.slot_id)
+        .unwrap()
+        .set_local(0, SecretInput::from_bytes(b"kf_synth_reg_b").unwrap())
+        .unwrap();
+
+    let leaf_a = direct_leaf(reg_a.setting_id, reg_a.model_entry_ids[0], b_a.binding_id);
+    let leaf_b = direct_leaf(reg_b.setting_id, reg_b.model_entry_ids[0], b_b.binding_id);
+    let route_id = RouteId::from_bytes([0x60; 16]);
+    let adapter_a = RouteAdapterId::from_bytes([0x61; 16]);
+    let adapter_b = RouteAdapterId::from_bytes([0x62; 16]);
+
+    // 1. Descending RouteGroupId chain of 9 groups MUST STILL fail MAX_ROUTE_GROUP_DEPTH (8)
+    //    even though BTreeMap visits lower IDs (deeper descendants) first and memoizes them.
+    let mut desc_groups = Vec::new();
+    for i in 0..9u8 {
+        let gid = RouteGroupId::from_bytes([209 - i; 16]);
+        let member = if i < 8 {
+            RouteGroupMemberRef::NestedGroup(RouteGroupId::from_bytes([209 - (i + 1); 16]))
+        } else {
+            RouteGroupMemberRef::Leaf(leaf_a)
+        };
+        desc_groups.push(RouteGroupDef {
+            group_id: gid,
+            public_alias: None,
+            enabled: true,
+            policy_kind: RoutePolicyKind::Order,
+            members: vec![member],
+        });
+    }
+    let too_deep_desc = RouteDraft {
+        route_id,
+        profile_id: p1.clone(),
+        adapter_id: adapter_a,
+        source_version: VersionLabel::new("1.0.0").unwrap(),
+        mode: RouteMode::Group,
+        verification_level: IntegrationLevel::RouteEgress,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+        aliases: Vec::new(),
+        groups: desc_groups,
+        uninterpreted_semantics: Vec::new(),
+        pure_preference_only: false,
+        estimated_projection_bytes: 1024,
+    };
+    assert_eq!(
+        compile_route_projection(&too_deep_desc),
+        Err(NexusError::LimitExceeded)
+    );
+    assert_eq!(
+        runtime.approve_route_draft(too_deep_desc, 0, 0, 1_000, 5_000),
+        Err(NexusError::LimitExceeded)
+    );
+
+    // 2. Under-reported estimated_projection_bytes = 0 cannot bypass MAX_ROUTE_PROJECTION_BYTES.
+    let huge_aliases: Vec<RouteAliasDef> = (0..4_200usize)
+        .map(|i| RouteAliasDef {
+            wire_model_id: ProviderModelId::new(format!("alias-{i:05}")).unwrap(),
+            target: RouteAliasTarget::Leaf(leaf_a),
+            is_explicit_default: false,
+            enabled: true,
+        })
+        .collect();
+    let spoofed_bytes_draft = RouteDraft {
+        route_id,
+        profile_id: p1.clone(),
+        adapter_id: adapter_a,
+        source_version: VersionLabel::new("1.0.0").unwrap(),
+        mode: RouteMode::Aggregation,
+        verification_level: IntegrationLevel::RouteEgress,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+        aliases: huge_aliases,
+        groups: Vec::new(),
+        uninterpreted_semantics: Vec::new(),
+        pure_preference_only: false,
+        estimated_projection_bytes: 0,
+    };
+    assert_eq!(
+        compile_route_projection(&spoofed_bytes_draft),
+        Err(NexusError::LimitExceeded)
+    );
+    assert_eq!(
+        runtime.approve_route_draft(spoofed_bytes_draft, 0, 0, 1_000, 5_000),
+        Err(NexusError::LimitExceeded)
+    );
+
+    // 3. Disabled nested group MUST NOT leak its leaves into an enabled parent group, and an
+    //    enabled group referencing only disabled nested groups is rejected as empty.
+    let g_parent = RouteGroupId::from_bytes([0x71; 16]);
+    let g_disabled = RouteGroupId::from_bytes([0x72; 16]);
+    let only_disabled_child = RouteDraft {
+        route_id,
+        profile_id: p1.clone(),
+        adapter_id: adapter_a,
+        source_version: VersionLabel::new("1.0.0").unwrap(),
+        mode: RouteMode::Group,
+        verification_level: IntegrationLevel::RouteEgress,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+        aliases: Vec::new(),
+        groups: vec![
+            RouteGroupDef {
+                group_id: g_parent,
+                public_alias: None,
+                enabled: true,
+                policy_kind: RoutePolicyKind::Order,
+                members: vec![RouteGroupMemberRef::NestedGroup(g_disabled)],
+            },
+            RouteGroupDef {
+                group_id: g_disabled,
+                public_alias: None,
+                enabled: false,
+                policy_kind: RoutePolicyKind::Order,
+                members: vec![RouteGroupMemberRef::Leaf(leaf_b)],
+            },
+        ],
+        uninterpreted_semantics: Vec::new(),
+        pure_preference_only: false,
+        estimated_projection_bytes: 512,
+    };
+    assert_eq!(
+        runtime.approve_route_draft(only_disabled_child, 0, 0, 1_000, 5_000),
+        Err(NexusError::InvalidArgument)
+    );
+
+    let mixed_parent = RouteDraft {
+        route_id,
+        profile_id: p1.clone(),
+        adapter_id: adapter_a,
+        source_version: VersionLabel::new("1.0.0").unwrap(),
+        mode: RouteMode::Group,
+        verification_level: IntegrationLevel::RouteEgress,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+        aliases: vec![RouteAliasDef {
+            wire_model_id: ProviderModelId::new("grp-main").unwrap(),
+            target: RouteAliasTarget::Group(g_parent),
+            is_explicit_default: false,
+            enabled: true,
+        }],
+        groups: vec![
+            RouteGroupDef {
+                group_id: g_parent,
+                public_alias: Some(ProviderModelId::new("grp-main").unwrap()),
+                enabled: true,
+                policy_kind: RoutePolicyKind::Order,
+                members: vec![
+                    RouteGroupMemberRef::Leaf(leaf_a),
+                    RouteGroupMemberRef::NestedGroup(g_disabled),
+                ],
+            },
+            RouteGroupDef {
+                group_id: g_disabled,
+                public_alias: None,
+                enabled: false,
+                policy_kind: RoutePolicyKind::Order,
+                members: vec![RouteGroupMemberRef::Leaf(leaf_b)],
+            },
+        ],
+        uninterpreted_semantics: Vec::new(),
+        pure_preference_only: false,
+        estimated_projection_bytes: 512,
+    };
+    let t1 = runtime
+        .approve_route_draft(mixed_parent.clone(), 0, 0, 1_000, 5_000)
+        .unwrap();
+    let p_prep = compile_route_projection(&mixed_parent).unwrap();
+    runtime.publish_route_projection(t1, p_prep, 1_100).unwrap();
+
+    let grp_alias = ProviderModelId::new("grp-main").unwrap();
+    let att_a = runtime
+        .prepare_route_attempt(&p1, route_id, Some(&grp_alias), leaf_a)
+        .unwrap();
+    att_a.finish();
+    // leaf_b belongs only to g_disabled and MUST NOT be authorized!
+    assert!(matches!(
+        runtime.prepare_route_attempt(&p1, route_id, Some(&grp_alias), leaf_b),
+        Err(NexusError::Forbidden)
+    ));
+    assert!(matches!(
+        runtime.prepare_route_attempt(&p1, route_id, None, leaf_b),
+        Err(NexusError::Forbidden)
+    ));
+
+    // 4. Pure-preference pending draft does NOT overwrite active adapter_id/source_version
+    //    before publish, and cancelling a structural PendingApply clears state to Disabled.
+    let pref_v2 = RouteDraft {
+        adapter_id: adapter_b,
+        source_version: VersionLabel::new("2.0.0").unwrap(),
+        pure_preference_only: true,
+        ..mixed_parent.clone()
+    };
+    let _t_pref = runtime
+        .approve_route_draft(pref_v2, 1, 1, 2_000, 5_000)
+        .unwrap();
+    let snap_during_pref = runtime.route_projection_snapshot(&p1, route_id).unwrap();
+    assert_eq!(snap_during_pref.adapter_id, adapter_a);
+    assert_eq!(snap_during_pref.source_version.as_str(), "1.0.0");
+    assert_eq!(snap_during_pref.state, RouteEntryState::Applied);
+
+    let gen_after_cancel_pref = runtime.cancel_route_intent(&p1, route_id, 2).unwrap();
+    assert_eq!(gen_after_cancel_pref, 3);
+    let snap_after_cancel_pref = runtime.route_projection_snapshot(&p1, route_id).unwrap();
+    assert_eq!(snap_after_cancel_pref.adapter_id, adapter_a);
+    assert_eq!(snap_after_cancel_pref.source_version.as_str(), "1.0.0");
+    assert_eq!(snap_after_cancel_pref.state, RouteEntryState::Applied);
+
+    let structural_v3 = RouteDraft {
+        adapter_id: adapter_b,
+        source_version: VersionLabel::new("3.0.0").unwrap(),
+        pure_preference_only: false,
+        ..mixed_parent
+    };
+    let _t_struct = runtime
+        .approve_route_draft(structural_v3, 1, 3, 3_000, 5_000)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .route_projection_snapshot(&p1, route_id)
+            .unwrap()
+            .state,
+        RouteEntryState::PendingApply
+    );
+    runtime.cancel_route_intent(&p1, route_id, 4).unwrap();
+    let snap_after_struct_cancel = runtime.route_projection_snapshot(&p1, route_id).unwrap();
+    assert_eq!(snap_after_struct_cancel.state, RouteEntryState::Disabled);
+    assert_eq!(snap_after_struct_cancel.pending_target_rev, None);
+    assert_eq!(snap_after_struct_cancel.adapter_id, adapter_a);
+    assert_eq!(snap_after_struct_cancel.source_version.as_str(), "1.0.0");
+
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}

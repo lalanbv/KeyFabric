@@ -174,6 +174,30 @@ pub struct VerifiedConnection {
 }
 
 impl VerifiedConnection {
+    fn verify_parts(
+        host_run_id: HostRunId,
+        attempt_id: AttemptId,
+        expected_destination: &CanonicalDestination,
+        dialed_destination: CanonicalDestination,
+        verified_tls_server_name: &str,
+        tls_chain_verified: bool,
+    ) -> Result<Self, NexusError> {
+        if !tls_chain_verified {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if dialed_destination != *expected_destination {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if !verified_tls_server_name.eq_ignore_ascii_case(expected_destination.tls_server_name()) {
+            return Err(NexusError::DestinationMismatch);
+        }
+        Ok(Self {
+            host_run_id,
+            attempt_id,
+            destination: dialed_destination,
+        })
+    }
+
     /// Constructs a verified connection token only after actual TLS chain and server-name
     /// verification has succeeded for `destination`.
     pub fn verify(
@@ -182,20 +206,14 @@ impl VerifiedConnection {
         verified_tls_server_name: &str,
         tls_chain_verified: bool,
     ) -> Result<Self, NexusError> {
-        if !tls_chain_verified {
-            return Err(NexusError::DestinationMismatch);
-        }
-        if dialed_destination != attempt.destination {
-            return Err(NexusError::DestinationMismatch);
-        }
-        if !verified_tls_server_name.eq_ignore_ascii_case(attempt.destination.tls_server_name()) {
-            return Err(NexusError::DestinationMismatch);
-        }
-        Ok(Self {
-            host_run_id: attempt.host_run_id,
-            attempt_id: attempt.attempt_id,
-            destination: dialed_destination,
-        })
+        Self::verify_parts(
+            attempt.host_run_id,
+            attempt.attempt_id,
+            &attempt.destination,
+            dialed_destination,
+            verified_tls_server_name,
+            tls_chain_verified,
+        )
     }
 
     /// Constructs a verified connection token for one [`CatalogPageAttempt`].
@@ -205,20 +223,14 @@ impl VerifiedConnection {
         verified_tls_server_name: &str,
         tls_chain_verified: bool,
     ) -> Result<Self, NexusError> {
-        if !tls_chain_verified {
-            return Err(NexusError::DestinationMismatch);
-        }
-        if dialed_destination != attempt.destination {
-            return Err(NexusError::DestinationMismatch);
-        }
-        if !verified_tls_server_name.eq_ignore_ascii_case(attempt.destination.tls_server_name()) {
-            return Err(NexusError::DestinationMismatch);
-        }
-        Ok(Self {
-            host_run_id: attempt.host_run_id,
-            attempt_id: attempt.attempt_id,
-            destination: dialed_destination,
-        })
+        Self::verify_parts(
+            attempt.host_run_id,
+            attempt.attempt_id,
+            &attempt.destination,
+            dialed_destination,
+            verified_tls_server_name,
+            tls_chain_verified,
+        )
     }
 
     /// Constructs a verified connection token for one [`ProbeAttempt`].
@@ -228,20 +240,14 @@ impl VerifiedConnection {
         verified_tls_server_name: &str,
         tls_chain_verified: bool,
     ) -> Result<Self, NexusError> {
-        if !tls_chain_verified {
-            return Err(NexusError::DestinationMismatch);
-        }
-        if dialed_destination != attempt.destination {
-            return Err(NexusError::DestinationMismatch);
-        }
-        if !verified_tls_server_name.eq_ignore_ascii_case(attempt.destination.tls_server_name()) {
-            return Err(NexusError::DestinationMismatch);
-        }
-        Ok(Self {
-            host_run_id: attempt.host_run_id,
-            attempt_id: attempt.attempt_id,
-            destination: dialed_destination,
-        })
+        Self::verify_parts(
+            attempt.host_run_id,
+            attempt.attempt_id,
+            &attempt.destination,
+            dialed_destination,
+            verified_tls_server_name,
+            tls_chain_verified,
+        )
     }
 
     /// Constructs a verified connection token for one [`PreparedRouteAttempt`].
@@ -251,20 +257,14 @@ impl VerifiedConnection {
         verified_tls_server_name: &str,
         tls_chain_verified: bool,
     ) -> Result<Self, NexusError> {
-        if !tls_chain_verified {
-            return Err(NexusError::DestinationMismatch);
-        }
-        if dialed_destination != attempt.destination {
-            return Err(NexusError::DestinationMismatch);
-        }
-        if !verified_tls_server_name.eq_ignore_ascii_case(attempt.destination.tls_server_name()) {
-            return Err(NexusError::DestinationMismatch);
-        }
-        Ok(Self {
-            host_run_id: attempt.host_run_id,
-            attempt_id: attempt.attempt_id,
-            destination: dialed_destination,
-        })
+        Self::verify_parts(
+            attempt.host_run_id,
+            attempt.attempt_id,
+            &attempt.destination,
+            dialed_destination,
+            verified_tls_server_name,
+            tls_chain_verified,
+        )
     }
 }
 

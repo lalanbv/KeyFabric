@@ -2452,14 +2452,7 @@ impl LocalNexusRuntime {
             }
 
             let slot = self.slot(slot_id)?;
-            let required_use_grant = match use_authority {
-                SettingUseAuthority::IndependentLocal { .. } => None,
-                SettingUseAuthority::GrantDependent {
-                    control_runtime,
-                    grant_id,
-                    ..
-                } => Some((control_runtime, grant_id)),
-            };
+            let required_use_grant = required_use_grant_of(use_authority);
 
             let (auth_generation, source_kind) = if query_scope.public_reference_only {
                 if let Some((expected_runtime, grant_id)) = required_use_grant {
@@ -2544,13 +2537,16 @@ impl LocalNexusRuntime {
         ticket: &CatalogRefreshTicket,
         next_page_token: Option<&UpstreamPageToken>,
     ) -> Result<CatalogPageAttempt, NexusError> {
+        if ticket.released {
+            return Err(NexusError::Conflict);
+        }
         if ticket.isolation_key.host_run_id != self.host_run_id {
             return Err(NexusError::WrongTarget);
         }
         let registration = self.host_gate.register()?;
         let (page_index, isolation_key, source_kind) = self
             .catalogs
-            .record_page_token_and_advance(ticket.task_id, next_page_token)?;
+            .inspect_refresh_for_page(ticket.task_id, next_page_token)?;
         let requires_auth = matches!(source_kind, CatalogSourceKind::AuthenticatedList);
 
         let profile = self.profile(&isolation_key.profile_id)?;
@@ -2575,14 +2571,7 @@ impl LocalNexusRuntime {
             {
                 return Err(NexusError::Conflict);
             }
-            let required_use_grant = match use_authority {
-                SettingUseAuthority::IndependentLocal { .. } => None,
-                SettingUseAuthority::GrantDependent {
-                    control_runtime,
-                    grant_id,
-                    ..
-                } => Some((control_runtime, grant_id)),
-            };
+            let required_use_grant = required_use_grant_of(use_authority);
 
             let expected_rev = if requires_auth {
                 let expected = match isolation_key.auth_generation {
@@ -2633,6 +2622,10 @@ impl LocalNexusRuntime {
         };
 
         let attempt_id = AttemptId::from_bytes(next_attempt_bytes(self.host_run_id)?);
+        // Commit the page token only after all fallible reservations succeed so transient
+        // failures (such as a busy attempt/control pool) never poison seen_tokens.
+        self.catalogs
+            .commit_page_token(ticket.task_id, page_index, next_page_token)?;
         Ok(CatalogPageAttempt {
             host_run_id: self.host_run_id,
             attempt_id,
@@ -2750,8 +2743,20 @@ impl LocalNexusRuntime {
         let slot_id = ticket.slot_id.ok_or(NexusError::Forbidden)?;
         let slot = self.slot(slot_id)?;
 
-        // Phase 2 authoritative verification under ProfileDirectory -> single SlotCore -> CommitPermit(s).
-        {
+        // Phase 2 authoritative verification and publication in a single lock window:
+        // CatalogManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s).
+        let snapshot = {
+            let mut catalogs_inner = self
+                .catalogs
+                .inner
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            CatalogManager::validate_page_commit_locked(
+                &catalogs_inner,
+                ticket.task_id,
+                &page_draft,
+            )?;
+
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let entry = profile_inner
                 .settings
@@ -2769,14 +2774,7 @@ impl LocalNexusRuntime {
             {
                 return Err(NexusError::Conflict);
             }
-            let required_use_grant = match use_authority {
-                SettingUseAuthority::IndependentLocal { .. } => None,
-                SettingUseAuthority::GrantDependent {
-                    control_runtime,
-                    grant_id,
-                    ..
-                } => Some((control_runtime, grant_id)),
-            };
+            let required_use_grant = required_use_grant_of(use_authority);
 
             match ticket.isolation_key.auth_generation {
                 AuthGeneration::NexusCredentialRev(expected_rev) => {
@@ -2798,19 +2796,19 @@ impl LocalNexusRuntime {
                             expected_runtime,
                             grant_id,
                         )?;
-                    } else {
-                        let _permit = ticket_registration.try_permit()?;
                     }
                 }
-                _ => {
-                    let _permit = ticket_registration.try_permit()?;
-                }
+                _ => {}
             }
-        }
 
-        let snapshot =
-            self.catalogs
-                .stage_and_publish_page(ticket.task_id, page_draft, is_final)?;
+            let _permit = ticket_registration.try_permit()?;
+            CatalogManager::stage_and_publish_page_locked(
+                &mut catalogs_inner,
+                ticket.task_id,
+                page_draft,
+                is_final,
+            )?
+        };
         if snapshot.completeness != CatalogCompleteness::Loading {
             ticket.released = true;
             ticket.registration = None;
@@ -2834,25 +2832,33 @@ impl LocalNexusRuntime {
     ) -> Result<Option<CatalogSnapshot>, NexusError> {
         let profile = self.profile(profile_id)?;
         let entry_opt = {
-            let inner = self
+            let mut inner = self
                 .catalogs
                 .inner
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?;
-            inner
+            let matches_profile = inner
                 .published_catalogs
                 .get(&setting_id)
-                .map(|e| (e.snapshot.clone(), e.required_use_grant))
+                .is_some_and(|e| e.snapshot.isolation_key.profile_id == *profile_id);
+            if !matches_profile {
+                None
+            } else {
+                inner.lru_clock = inner.lru_clock.saturating_add(1);
+                let tick = inner.lru_clock;
+                inner.published_catalogs.get_mut(&setting_id).map(|e| {
+                    e.lru_tick = tick;
+                    (e.snapshot.clone(), e.required_use_grant)
+                })
+            }
         };
         let Some((mut snapshot, required_use_grant)) = entry_opt else {
             return Ok(None);
         };
-        if snapshot.isolation_key.profile_id != *profile_id {
-            return Ok(None);
-        }
         let is_current = self.check_isolation_current(
             profile,
             setting_id,
+            &snapshot.isolation_key.source_id,
             snapshot.isolation_key.binding_id,
             snapshot.isolation_key.dispatch_rev,
             snapshot.isolation_key.use_auth_id,
@@ -2931,12 +2937,11 @@ impl LocalNexusRuntime {
                     if !model.operations.contains(op) {
                         return Err(NexusError::OperationNotAllowed);
                     }
-                    let block_key = crate::directory::HostModelBlockKey {
-                        binding_id: binding.binding_id,
-                        provider_model_id: model.provider_model_id.clone(),
-                        operation: op,
-                    };
-                    if profile_inner.host_model_blocks.contains(&block_key) {
+                    if profile_inner.is_model_host_blocked(
+                        binding.binding_id,
+                        &model.provider_model_id,
+                        op,
+                    ) {
                         return Err(NexusError::ModelDisabled);
                     }
                 }
@@ -2946,14 +2951,7 @@ impl LocalNexusRuntime {
             };
 
             let slot = self.slot(slot_id)?;
-            let required_use_grant = match use_authority {
-                SettingUseAuthority::IndependentLocal { .. } => None,
-                SettingUseAuthority::GrantDependent {
-                    control_runtime,
-                    grant_id,
-                    ..
-                } => Some((control_runtime, grant_id)),
-            };
+            let required_use_grant = required_use_grant_of(use_authority);
 
             let auth_generation = if probe_kind.is_keyless() {
                 if let Some((expected_runtime, grant_id)) = required_use_grant {
@@ -3066,14 +3064,7 @@ impl LocalNexusRuntime {
             {
                 return Err(NexusError::Conflict);
             }
-            let required_use_grant = match use_authority {
-                SettingUseAuthority::IndependentLocal { .. } => None,
-                SettingUseAuthority::GrantDependent {
-                    control_runtime,
-                    grant_id,
-                    ..
-                } => Some((control_runtime, grant_id)),
-            };
+            let required_use_grant = required_use_grant_of(use_authority);
             let live_rev = self.verify_setting_credential_live(
                 &slot,
                 &registration,
@@ -3203,7 +3194,20 @@ impl LocalNexusRuntime {
         let slot_id = ticket.slot_id.ok_or(NexusError::Forbidden)?;
         let slot = self.slot(slot_id)?;
 
-        {
+        // Single lock window: CatalogManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s).
+        let evidence = {
+            let mut catalogs_inner = self
+                .catalogs
+                .inner
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            if !catalogs_inner
+                .active_probes
+                .contains_key(&ticket.probe_task_id)
+            {
+                return Err(NexusError::Conflict);
+            }
+
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let entry = profile_inner
                 .settings
@@ -3221,14 +3225,7 @@ impl LocalNexusRuntime {
             {
                 return Err(NexusError::Conflict);
             }
-            let required_use_grant = match use_authority {
-                SettingUseAuthority::IndependentLocal { .. } => None,
-                SettingUseAuthority::GrantDependent {
-                    control_runtime,
-                    grant_id,
-                    ..
-                } => Some((control_runtime, grant_id)),
-            };
+            let required_use_grant = required_use_grant_of(use_authority);
             match ticket.auth_generation {
                 AuthGeneration::NexusCredentialRev(expected_rev) => {
                     let live_rev = self.verify_setting_credential_live(
@@ -3249,22 +3246,20 @@ impl LocalNexusRuntime {
                             expected_runtime,
                             grant_id,
                         )?;
-                    } else {
-                        let _permit = ticket.registration.try_permit()?;
                     }
                 }
-                _ => {
-                    let _permit = ticket.registration.try_permit()?;
-                }
+                _ => {}
             }
-        }
 
-        let evidence = self.catalogs.commit_probe_evidence(
-            ticket.probe_task_id,
-            self.host_run_id,
-            result_code,
-            duration_ms,
-        )?;
+            let _permit = ticket.registration.try_permit()?;
+            CatalogManager::commit_probe_evidence_locked(
+                &mut catalogs_inner,
+                ticket.probe_task_id,
+                self.host_run_id,
+                result_code,
+                duration_ms,
+            )?
+        };
         ticket.released = true;
         self.subscriptions.notify_change();
         Ok(evidence)
@@ -3301,6 +3296,7 @@ impl LocalNexusRuntime {
             if !self.check_isolation_current(
                 profile,
                 setting_id,
+                &ev.source_id,
                 ev.binding_id,
                 ev.dispatch_rev,
                 ev.use_auth_id,
@@ -3355,6 +3351,39 @@ impl LocalNexusRuntime {
         slot.verify_grant_active(registration, ctrl_ctx)
     }
 
+    fn reserve_control_for_grant(
+        &self,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+    ) -> Result<
+        (
+            ControlRuntimeId,
+            Registration,
+            keynexus_core::PoolLease,
+            Arc<keynexus_core::ControlClockGuard>,
+        ),
+        NexusError,
+    > {
+        let ctrl = self
+            .active_control()
+            .ok_or(if required_use_grant.is_some() {
+                NexusError::Forbidden
+            } else {
+                NexusError::Unavailable
+            })?;
+        if let Some((expected_runtime, _)) = required_use_grant {
+            if ctrl.control_runtime_id() != expected_runtime {
+                return Err(NexusError::Forbidden);
+            }
+        }
+        ctrl.reserve_dispatch_control().map_err(|err| {
+            if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
+                NexusError::Forbidden
+            } else {
+                err
+            }
+        })
+    }
+
     fn verify_setting_credential_live(
         &self,
         slot: &SlotCore,
@@ -3369,26 +3398,8 @@ impl LocalNexusRuntime {
             binding_id,
         };
         if slot_snapshot.state == SlotStateKind::Leased || required_use_grant.is_some() {
-            let ctrl = self
-                .active_control()
-                .ok_or(if required_use_grant.is_some() {
-                    NexusError::Forbidden
-                } else {
-                    NexusError::Unavailable
-                })?;
-            if let Some((expected_runtime, _)) = required_use_grant {
-                if ctrl.control_runtime_id() != expected_runtime {
-                    return Err(NexusError::Forbidden);
-                }
-            }
             let (control_runtime, control_reg, _lease, clock_guard) =
-                ctrl.reserve_dispatch_control().map_err(|err| {
-                    if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
-                        NexusError::Forbidden
-                    } else {
-                        err
-                    }
-                })?;
+                self.reserve_control_for_grant(required_use_grant)?;
             let ctrl_ctx = ControlAdmissionContext {
                 control_runtime,
                 control_registration: &control_reg,
@@ -3408,26 +3419,8 @@ impl LocalNexusRuntime {
     ) -> Result<Option<PreparedControlAttempt>, NexusError> {
         let slot_state = slot.snapshot()?.state;
         if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
-            let ctrl = self
-                .active_control()
-                .ok_or(if required_use_grant.is_some() {
-                    NexusError::Forbidden
-                } else {
-                    NexusError::Unavailable
-                })?;
-            if let Some((expected_runtime, _)) = required_use_grant {
-                if ctrl.control_runtime_id() != expected_runtime {
-                    return Err(NexusError::Forbidden);
-                }
-            }
             let (control_runtime, control_registration, control_attempt_lease, clock_guard) =
-                ctrl.reserve_dispatch_control().map_err(|err| {
-                    if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
-                        NexusError::Forbidden
-                    } else {
-                        err
-                    }
-                })?;
+                self.reserve_control_for_grant(required_use_grant)?;
             Ok(Some(PreparedControlAttempt {
                 control_runtime,
                 control_registration,
@@ -3445,6 +3438,7 @@ impl LocalNexusRuntime {
         &self,
         profile: &ProfileDirectory,
         setting_id: SettingId,
+        source_id: &CatalogSourceRef,
         binding_id: keynexus_types::BindingId,
         dispatch_rev: u64,
         use_auth_id: Option<UseAuthId>,
@@ -3469,6 +3463,11 @@ impl LocalNexusRuntime {
         let Some(slot_id) = entry.source_slot_id else {
             return false;
         };
+        if let CatalogSourceRef::NexusSlot(expected_slot) = source_id {
+            if *expected_slot != slot_id {
+                return false;
+            }
+        }
         let Some(use_authority) = entry.use_authority else {
             return false;
         };
@@ -3639,10 +3638,25 @@ impl LocalNexusRuntime {
             deps
         };
 
+        let (is_new, base_rev, next_intent_gen, next_target_rev) =
+            if let Some(existing) = routes_inner.routes.get(&draft.route_id) {
+                let next_intent = existing
+                    .route_intent_gen
+                    .checked_add(1)
+                    .ok_or(NexusError::Unavailable)?;
+                let next_target = existing
+                    .active_route_rev
+                    .max(existing.last_issued_target_rev)
+                    .checked_add(1)
+                    .ok_or(NexusError::Unavailable)?;
+                (false, existing.active_route_rev, next_intent, next_target)
+            } else {
+                (true, 0, 1, 1)
+            };
+
         let _permit = registration.try_permit()?;
         let ticket_id = RouteTicketId::from_bytes(random_id()?);
 
-        let is_new = !routes_inner.routes.contains_key(&draft.route_id);
         if is_new {
             *routes_inner
                 .profile_route_counts
@@ -3667,26 +3681,14 @@ impl LocalNexusRuntime {
                 pending_intent: None,
             });
 
-        let next_intent_gen = record
-            .route_intent_gen
-            .checked_add(1)
-            .ok_or(NexusError::Unavailable)?;
-        let base_rev = record.active_route_rev;
-        let next_target_rev = record
-            .active_route_rev
-            .max(record.last_issued_target_rev)
-            .checked_add(1)
-            .ok_or(NexusError::Unavailable)?;
-
         record.route_intent_gen = next_intent_gen;
         record.last_issued_target_rev = next_target_rev;
-        record.adapter_id = draft.adapter_id;
-        record.source_version = draft.source_version.clone();
-        record.mode = draft.mode;
-        record.verification_level = draft.verification_level;
 
         // Non-preference structural updates immediately close the active projection so stale
         // paths cannot admit new requests while the new projection is being compiled/installed.
+        // Active metadata (adapter_id / source_version / mode / verification_level) is only
+        // updated once publish_route_projection commits so cancelled or expired intents never
+        // corrupt the currently serving route snapshot.
         if !draft.pure_preference_only {
             record.active_projection = None;
             record.state = RouteEntryState::PendingApply;
@@ -3698,7 +3700,7 @@ impl LocalNexusRuntime {
             route_id: draft.route_id,
             profile_id: draft.profile_id,
             adapter_id: draft.adapter_id,
-            source_version: draft.source_version,
+            source_version: draft.source_version.clone(),
             base_route_rev: base_rev,
             route_intent_gen: next_intent_gen,
             target_route_rev: next_target_rev,
@@ -3710,6 +3712,10 @@ impl LocalNexusRuntime {
         record.pending_intent = Some(PendingRouteIntent {
             ticket: ticket.clone(),
             candidate_projection: validated.projection,
+            candidate_adapter_id: draft.adapter_id,
+            candidate_source_version: draft.source_version,
+            candidate_mode: draft.mode,
+            candidate_verification_level: draft.verification_level,
             leaf_dependencies,
         });
         drop(routes_inner);
@@ -3749,6 +3755,13 @@ impl LocalNexusRuntime {
             .checked_add(1)
             .ok_or(NexusError::Unavailable)?;
         record.pending_intent = None;
+        if record.active_projection.is_none() && record.state == RouteEntryState::PendingApply {
+            record.state = if record.active_route_rev == 0 {
+                RouteEntryState::Draft
+            } else {
+                RouteEntryState::Disabled
+            };
+        }
         let new_gen = record.route_intent_gen;
         drop(routes_inner);
         self.subscriptions.notify_change();
@@ -3854,70 +3867,77 @@ impl LocalNexusRuntime {
             return Err(NexusError::Conflict);
         }
 
-        // Re-verify all approved leaf dependencies are still live and unchanged before swapping!
-        {
-            let pending = record.pending_intent.as_ref().ok_or(NexusError::Conflict)?;
+        // Re-verify all approved leaf dependencies and atomically swap while holding
+        // RouteManager -> ProfileDirectory -> (single SlotCore) -> CommitPermit.
+        let receipt = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            for dep in &pending.leaf_dependencies {
-                let entry = profile_inner
-                    .settings
-                    .get(&dep.leaf.setting_id)
-                    .ok_or(NexusError::NotFound)?;
-                if entry.local_disabled || entry.storage_blocked {
-                    return Err(NexusError::Forbidden);
-                }
-                let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
-                let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
-                if entry.source_slot_id != Some(dep.slot_id)
-                    || binding.binding_id != dep.leaf.binding_id
-                    || entry.dispatch_rev != dep.dispatch_rev
-                    || use_authority.use_auth_id() != dep.use_auth_id
-                {
-                    return Err(NexusError::Conflict);
-                }
-                let model = entry
-                    .models
-                    .get(&dep.leaf.model_entry_id)
-                    .ok_or(NexusError::NoModelSelected)?;
-                if !model.enabled
-                    || profile_inner.is_model_host_blocked(
-                        binding.binding_id,
-                        &model.provider_model_id,
-                        dep.leaf.operation,
-                    )
-                {
-                    return Err(NexusError::ModelDisabled);
-                }
-                if !model.operations.contains(dep.leaf.operation) {
-                    return Err(NexusError::OperationNotAllowed);
-                }
-                if let Some((expected_runtime, grant_id)) = dep.required_use_grant {
-                    let slot = self.slot(dep.slot_id)?;
-                    self.verify_dependent_grant_live(
-                        &slot,
-                        &registration,
-                        expected_runtime,
-                        grant_id,
-                    )?;
+            {
+                let pending = record.pending_intent.as_ref().ok_or(NexusError::Conflict)?;
+                for dep in &pending.leaf_dependencies {
+                    let entry = profile_inner
+                        .settings
+                        .get(&dep.leaf.setting_id)
+                        .ok_or(NexusError::NotFound)?;
+                    if entry.local_disabled || entry.storage_blocked {
+                        return Err(NexusError::Forbidden);
+                    }
+                    let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+                    let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+                    if entry.source_slot_id != Some(dep.slot_id)
+                        || binding.binding_id != dep.leaf.binding_id
+                        || entry.dispatch_rev != dep.dispatch_rev
+                        || use_authority.use_auth_id() != dep.use_auth_id
+                    {
+                        return Err(NexusError::Conflict);
+                    }
+                    let model = entry
+                        .models
+                        .get(&dep.leaf.model_entry_id)
+                        .ok_or(NexusError::NoModelSelected)?;
+                    if !model.enabled
+                        || profile_inner.is_model_host_blocked(
+                            binding.binding_id,
+                            &model.provider_model_id,
+                            dep.leaf.operation,
+                        )
+                    {
+                        return Err(NexusError::ModelDisabled);
+                    }
+                    if !model.operations.contains(dep.leaf.operation) {
+                        return Err(NexusError::OperationNotAllowed);
+                    }
+                    if let Some((expected_runtime, grant_id)) = dep.required_use_grant {
+                        let slot = self.slot(dep.slot_id)?;
+                        self.verify_dependent_grant_live(
+                            &slot,
+                            &registration,
+                            expected_runtime,
+                            grant_id,
+                        )?;
+                    }
                 }
             }
-        }
 
-        let _permit = registration.try_permit()?;
-        let pending = record.pending_intent.take().ok_or(NexusError::Conflict)?;
-        let installed_rev = pending.ticket.target_route_rev;
-        let digest = pending.candidate_projection.digest;
-        record.active_projection = Some(pending.candidate_projection);
-        record.active_route_rev = installed_rev;
-        record.state = RouteEntryState::Applied;
-        let receipt = RouteInstallReceipt {
-            ticket_id: ticket.ticket_id,
-            host_run_id: self.host_run_id,
-            route_id: ticket.route_id,
-            installed_route_rev: installed_rev,
-            route_intent_gen: ticket.route_intent_gen,
-            projection_digest: digest,
-            installed_at_ms: now_ms,
+            let _permit = registration.try_permit()?;
+            let pending = record.pending_intent.take().ok_or(NexusError::Conflict)?;
+            let installed_rev = pending.ticket.target_route_rev;
+            let digest = pending.candidate_projection.digest;
+            record.adapter_id = pending.candidate_adapter_id;
+            record.source_version = pending.candidate_source_version;
+            record.mode = pending.candidate_mode;
+            record.verification_level = pending.candidate_verification_level;
+            record.active_projection = Some(pending.candidate_projection);
+            record.active_route_rev = installed_rev;
+            record.state = RouteEntryState::Applied;
+            RouteInstallReceipt {
+                ticket_id: ticket.ticket_id,
+                host_run_id: self.host_run_id,
+                route_id: ticket.route_id,
+                installed_route_rev: installed_rev,
+                route_intent_gen: ticket.route_intent_gen,
+                projection_digest: digest,
+                installed_at_ms: now_ms,
+            }
         };
         drop(routes_inner);
         self.subscriptions.notify_change();
@@ -4028,14 +4048,7 @@ impl LocalNexusRuntime {
             if resolved.binding_id != chosen_leaf.binding_id {
                 return Err(NexusError::DestinationMismatch);
             }
-            let required_use_grant = match resolved.use_authority {
-                SettingUseAuthority::IndependentLocal { .. } => None,
-                SettingUseAuthority::GrantDependent {
-                    control_runtime,
-                    grant_id,
-                    ..
-                } => Some((control_runtime, grant_id)),
-            };
+            let required_use_grant = required_use_grant_of(resolved.use_authority);
             profile_inner.in_flight_dispatches = profile_inner
                 .in_flight_dispatches
                 .checked_add(1)
@@ -4157,6 +4170,9 @@ impl LocalNexusRuntime {
         {
             return Err(NexusError::Conflict);
         }
+        if !binding.allowed_operations.contains(attempt.leaf.operation) {
+            return Err(NexusError::OperationNotAllowed);
+        }
         let model = entry
             .models
             .get(&attempt.leaf.model_entry_id)
@@ -4255,25 +4271,17 @@ impl LocalNexusRuntime {
         verified_conn: &VerifiedConnection,
     ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
         let level = validate_plugin_boundary(plugin)?;
+        let auth_mode = self.slot(attempt.slot_id)?.spec().auth_mode;
         let mut auth_buf = AuthBuffer::<N>::new();
         let admitted = self.admit_prepared_auth_into(attempt, verified_conn, &mut auth_buf)?;
-        let request = PluginAdmissionRequest {
-            verified_destination: admitted.destination.clone(),
-            auth_mode: keynexus_types::AuthMode::ApiKey,
-            operation: admitted.operation,
-            provider_model_id: admitted.provider_model_id.clone(),
-            credential_rev: admitted.admission.credential_rev,
-            integration_level: level,
-        };
-        let cancel = PluginCancellationToken {
-            admission: &attempt.admission,
-        };
-        let result = self.enter_callback_scope(|| {
-            plugin.send_with_admitted_auth(&request, auth_buf.as_bytes(), &cancel)
-        });
-        auth_buf.clear();
-        let outcome = result?;
-        Ok((admitted, outcome))
+        self.invoke_plugin_with_admitted(
+            plugin,
+            level,
+            auth_mode,
+            admitted,
+            &attempt.admission,
+            &mut auth_buf,
+        )
     }
 
     /// Executes a single prepared route dispatch through a trusted [`HostPluginAdapter`]
@@ -4285,25 +4293,56 @@ impl LocalNexusRuntime {
         verified_conn: &VerifiedConnection,
     ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
         let level = validate_plugin_boundary(plugin)?;
+        let auth_mode = self.slot(attempt.slot_id)?.spec().auth_mode;
         let mut auth_buf = AuthBuffer::<N>::new();
         let admitted = self.admit_route_attempt_into(attempt, verified_conn, &mut auth_buf)?;
+        self.invoke_plugin_with_admitted(
+            plugin,
+            level,
+            auth_mode,
+            admitted,
+            &attempt.admission,
+            &mut auth_buf,
+        )
+    }
+
+    fn invoke_plugin_with_admitted<const N: usize>(
+        &self,
+        plugin: &dyn HostPluginAdapter,
+        level: keynexus_types::IntegrationLevel,
+        auth_mode: keynexus_types::AuthMode,
+        admitted: AdmittedDispatch,
+        admission: &keynexus_core::AttemptAdmission,
+        auth_buf: &mut AuthBuffer<N>,
+    ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
         let request = PluginAdmissionRequest {
             verified_destination: admitted.destination.clone(),
-            auth_mode: keynexus_types::AuthMode::ApiKey,
+            auth_mode,
             operation: admitted.operation,
             provider_model_id: admitted.provider_model_id.clone(),
             credential_rev: admitted.admission.credential_rev,
             integration_level: level,
         };
-        let cancel = PluginCancellationToken {
-            admission: &attempt.admission,
-        };
+        let cancel = PluginCancellationToken { admission };
         let result = self.enter_callback_scope(|| {
             plugin.send_with_admitted_auth(&request, auth_buf.as_bytes(), &cancel)
         });
         auth_buf.clear();
         let outcome = result?;
         Ok((admitted, outcome))
+    }
+}
+
+fn required_use_grant_of(
+    use_authority: SettingUseAuthority,
+) -> Option<(ControlRuntimeId, GrantId)> {
+    match use_authority {
+        SettingUseAuthority::IndependentLocal { .. } => None,
+        SettingUseAuthority::GrantDependent {
+            control_runtime,
+            grant_id,
+            ..
+        } => Some((control_runtime, grant_id)),
     }
 }
 

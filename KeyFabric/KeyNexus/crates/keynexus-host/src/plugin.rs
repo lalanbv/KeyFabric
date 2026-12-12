@@ -56,18 +56,7 @@ impl RequestAdmitter {
         verified_dest: VerifiedDestinationRef,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmissionRecord, NexusError> {
-        out.clear();
-        if verified_dest.host_run_id != self.host_run_id
-            || verified_dest.slot_id != self.slot.slot_id()
-        {
-            return Err(NexusError::WrongTarget);
-        }
-        if verified_dest.binding_id != self.binding_id {
-            return Err(NexusError::DestinationMismatch);
-        }
-        let registration = self.host_gate.register()?;
-        self.slot
-            .admit_auth_into(&registration, verified_dest, None, out)
+        self.admit_inner(verified_dest, None, out)
     }
 
     /// Admits the local `Baseline` credential into `out` only if its `credentialRev` matches
@@ -76,6 +65,15 @@ impl RequestAdmitter {
         &self,
         verified_dest: VerifiedDestinationRef,
         expected_credential_rev: u64,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
+        self.admit_inner(verified_dest, Some(expected_credential_rev), out)
+    }
+
+    fn admit_inner<const N: usize>(
+        &self,
+        verified_dest: VerifiedDestinationRef,
+        expected_credential_rev: Option<u64>,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmissionRecord, NexusError> {
         out.clear();
@@ -88,12 +86,8 @@ impl RequestAdmitter {
             return Err(NexusError::DestinationMismatch);
         }
         let registration = self.host_gate.register()?;
-        self.slot.admit_auth_into(
-            &registration,
-            verified_dest,
-            Some(expected_credential_rev),
-            out,
-        )
+        self.slot
+            .admit_auth_into(&registration, verified_dest, expected_credential_rev, out)
     }
 }
 

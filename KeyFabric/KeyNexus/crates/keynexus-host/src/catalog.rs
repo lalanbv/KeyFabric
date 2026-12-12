@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use keynexus_core::{AttemptAdmission, ControlAdmissionContext, PoolLease, Registration};
@@ -66,7 +66,7 @@ pub(crate) struct CatalogManagerInner {
     pub(crate) total_cached_bytes: usize,
     pub(crate) max_cache_bytes: usize,
     pub(crate) lru_clock: u64,
-    pub(crate) probe_evidences: BTreeMap<SettingId, Vec<StoredProbeEvidence>>,
+    pub(crate) probe_evidences: BTreeMap<SettingId, VecDeque<StoredProbeEvidence>>,
 }
 
 /// Authoritative host coordinator for provider catalog refresh budgets, two-phase
@@ -206,21 +206,23 @@ impl CatalogManager {
         }
     }
 
-    pub(crate) fn record_page_token_and_advance(
+    /// Read-only validation before preparing a page attempt so transient failures (e.g., busy
+    /// attempt/control pools) never poison `seen_tokens` before an attempt is actually created.
+    pub(crate) fn inspect_refresh_for_page(
         &self,
         task_id: CatalogTaskId,
         next_page_token: Option<&UpstreamPageToken>,
     ) -> Result<(usize, CatalogIsolationKey, CatalogSourceKind), NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let state = inner
             .active_refreshes
-            .get_mut(&task_id)
+            .get(&task_id)
             .ok_or(NexusError::Conflict)?;
         if state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND {
             return Err(NexusError::LimitExceeded);
         }
         if let Some(token) = next_page_token {
-            if !state.seen_tokens.insert(token.as_str().to_owned()) {
+            if state.seen_tokens.contains(token.as_str()) {
                 return Err(NexusError::Conflict);
             }
         }
@@ -231,45 +233,98 @@ impl CatalogManager {
         ))
     }
 
-    pub(crate) fn stage_and_publish_page(
+    /// Commits `next_page_token` into `seen_tokens` once page attempt preparation succeeds,
+    /// re-verifying the task is still active at `expected_page_index` and not cyclic.
+    pub(crate) fn commit_page_token(
         &self,
+        task_id: CatalogTaskId,
+        expected_page_index: usize,
+        next_page_token: Option<&UpstreamPageToken>,
+    ) -> Result<(), NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let state = inner
+            .active_refreshes
+            .get_mut(&task_id)
+            .ok_or(NexusError::Conflict)?;
+        if state.pages_fetched != expected_page_index {
+            return Err(NexusError::Conflict);
+        }
+        if state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND {
+            return Err(NexusError::LimitExceeded);
+        }
+        if let Some(token) = next_page_token {
+            if !state.seen_tokens.insert(token.as_str().to_owned()) {
+                return Err(NexusError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pre-validates a page draft against an active refresh task while holding `CatalogManager`.
+    pub(crate) fn validate_page_commit_locked(
+        inner: &CatalogManagerInner,
+        task_id: CatalogTaskId,
+        page_draft: &CatalogPageDraft,
+    ) -> Result<(), NexusError> {
+        let state = inner
+            .active_refreshes
+            .get(&task_id)
+            .ok_or(NexusError::Conflict)?;
+        if page_draft.page_index != state.pages_fetched {
+            return Err(NexusError::Conflict);
+        }
+        if state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND {
+            return Err(NexusError::LimitExceeded);
+        }
+        if let Some(ref next_tok) = page_draft.next_page_token {
+            if state.seen_tokens.contains(next_tok.as_str()) {
+                return Err(NexusError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stages and publishes a validated catalog page atomically while the caller holds
+    /// `CatalogManager -> ProfileDirectory -> CommitPermit` (`16-provider-catalog.md`).
+    pub(crate) fn stage_and_publish_page_locked(
+        inner: &mut CatalogManagerInner,
         task_id: CatalogTaskId,
         page_draft: CatalogPageDraft,
         is_final: bool,
     ) -> Result<CatalogSnapshot, NexusError> {
-        page_draft.validate()?;
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (
-            isolation_key,
-            source_kind,
-            required_use_grant,
-            snapshot,
-            finished,
-            setting_id,
-            new_bytes,
-        ) = {
+        Self::validate_page_commit_locked(inner, task_id, &page_draft)?;
+        let max_cache_bytes = inner.max_cache_bytes;
+        let (required_use_grant, snapshot, finished, setting_id, new_bytes) = {
             let state = inner
                 .active_refreshes
                 .get_mut(&task_id)
                 .ok_or(NexusError::Conflict)?;
-            if page_draft.page_index != state.pages_fetched {
-                return Err(NexusError::Conflict);
+
+            let mut hit_cache_cap = false;
+            for item in page_draft.items {
+                let item_bytes = item.effective_bytes();
+                if state.staged_bytes.saturating_add(item_bytes) > max_cache_bytes {
+                    state.truncated = true;
+                    hit_cache_cap = true;
+                    break;
+                }
+                state.staged_bytes = state.staged_bytes.saturating_add(item_bytes);
+                state.staged_items.push(item);
             }
-            if state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND {
-                return Err(NexusError::LimitExceeded);
-            }
-            if let Some(ref next_tok) = page_draft.next_page_token {
-                if state.seen_tokens.contains(next_tok.as_str()) {
-                    return Err(NexusError::Conflict);
+            // If max_cache_bytes shrank since an earlier page, trim tail items to stay within cap.
+            while state.staged_bytes > max_cache_bytes {
+                hit_cache_cap = true;
+                if let Some(dropped) = state.staged_items.pop() {
+                    state.staged_bytes =
+                        state.staged_bytes.saturating_sub(dropped.effective_bytes());
+                    state.truncated = true;
+                } else {
+                    state.staged_bytes = 0;
+                    state.truncated = true;
+                    break;
                 }
             }
 
-            let mut page_bytes: usize = 0;
-            for item in page_draft.items {
-                page_bytes = page_bytes.saturating_add(item.estimated_bytes);
-                state.staged_items.push(item);
-            }
-            state.staged_bytes = state.staged_bytes.saturating_add(page_bytes);
             state.pages_fetched += 1;
             if page_draft.truncated {
                 state.truncated = true;
@@ -280,7 +335,7 @@ impl CatalogManager {
             if hit_page_cap {
                 state.truncated = true;
             }
-            let finished = is_final || hit_page_cap;
+            let finished = is_final || hit_page_cap || hit_cache_cap;
 
             let completeness = if !finished {
                 CatalogCompleteness::Loading
@@ -304,8 +359,6 @@ impl CatalogManager {
             };
 
             (
-                state.isolation_key.clone(),
-                state.source_kind,
                 state.required_use_grant,
                 snapshot,
                 finished,
@@ -314,7 +367,6 @@ impl CatalogManager {
             )
         };
 
-        let _ = (isolation_key, source_kind);
         // Publish into bounded host reference cache, evicting LRU entries from OTHER settings
         // first if total_cached_bytes would exceed max_cache_bytes. Manual models and ACLs live
         // in ProfileDirectory and are NEVER evicted.
@@ -325,48 +377,41 @@ impl CatalogManager {
         }
         inner.lru_clock = inner.lru_clock.saturating_add(1);
         let tick = inner.lru_clock;
-        if new_bytes <= inner.max_cache_bytes {
-            inner.total_cached_bytes = inner.total_cached_bytes.saturating_add(new_bytes);
-            inner.published_catalogs.insert(
-                setting_id,
-                PublishedCatalogEntry {
-                    snapshot: snapshot.clone(),
-                    lru_tick: tick,
-                    required_use_grant,
-                },
-            );
-            evict_cache_to_budget(&mut inner, Some(setting_id));
-        } else {
-            // Single entry exceeds the entire host reference cache cap: mark truncated and do not
-            // exceed the global budget.
-            evict_cache_to_budget(&mut inner, None);
-        }
+        inner.total_cached_bytes = inner.total_cached_bytes.saturating_add(new_bytes);
+        inner.published_catalogs.insert(
+            setting_id,
+            PublishedCatalogEntry {
+                snapshot: snapshot.clone(),
+                lru_tick: tick,
+                required_use_grant,
+            },
+        );
+        evict_cache_to_budget(inner, Some(setting_id));
 
         if finished {
             if let Some(state) = inner.active_refreshes.remove(&task_id) {
                 if inner.setting_active_refreshes.get(&setting_id) == Some(&task_id) {
                     inner.setting_active_refreshes.remove(&setting_id);
                 }
-                decrement_op_counts(&mut inner, &state.isolation_key.profile_id);
+                decrement_op_counts(inner, &state.isolation_key.profile_id);
             }
         }
 
         Ok(snapshot)
     }
 
-    pub(crate) fn commit_probe_evidence(
-        &self,
+    pub(crate) fn commit_probe_evidence_locked(
+        inner: &mut CatalogManagerInner,
         probe_task_id: ProbeTaskId,
         host_run_id: HostRunId,
         result_code: ProbeResultCode,
         duration_ms: u64,
     ) -> Result<ProbeEvidence, NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let state = inner
             .active_probes
             .remove(&probe_task_id)
             .ok_or(NexusError::Conflict)?;
-        decrement_op_counts(&mut inner, &state.profile_id);
+        decrement_op_counts(inner, &state.profile_id);
 
         let evidence = ProbeEvidence {
             probe_task_id,
@@ -389,9 +434,9 @@ impl CatalogManager {
 
         let list = inner.probe_evidences.entry(state.setting_id).or_default();
         if list.len() >= MAX_PROBE_EVIDENCES_PER_SETTING {
-            list.remove(0);
+            list.pop_front();
         }
-        list.push(StoredProbeEvidence {
+        list.push_back(StoredProbeEvidence {
             evidence: evidence.clone(),
             required_use_grant: state.required_use_grant,
         });
