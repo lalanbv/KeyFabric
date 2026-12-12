@@ -2,7 +2,7 @@ name: PR checks
 
 # 只读检查：不使用 secret，不写仓库，不运行在特权的 pull_request_target 上。
 # 覆盖 30 号文档「提交前验证」中可自动化的部分：差异、文档链接、Rust 格式与 Clippy、
-# 公共契约向量（Rust / Python / C#）、契约与宿主运行时测试、回环 HTTPS 交接，以及 MSRV。
+# 公共契约向量（Rust / Python / C#）、契约与宿主运行时测试、SDK 独立核对、回环 HTTPS 交接，以及 MSRV。
 
 on:
   pull_request:
@@ -26,6 +26,7 @@ env:
   CONTRACT: KeyFabric/Tests/contract/Cargo.toml
   NEXUS_SDK: KeyFabric/KeyNexus/Cargo.toml
   RUNTIME: KeyFabric/KeyNexus/Tests/runtime/Cargo.toml
+  SDK_CHECK: KeyFabric/KeyNexus/Tests/sdk-check/Cargo.toml
   PLATFORM: KeyFabric/Tests/platform/Cargo.toml
   LOCAL_MODEL: KeyFabric/Tests/model/local-slot/Cargo.toml
   LOOM_MODEL: KeyFabric/Tests/model/loom/Cargo.toml
@@ -91,7 +92,7 @@ jobs:
 
       - name: Rust format and Clippy
         run: |
-          for m in "$CONTRACT" "$NEXUS_SDK" "$RUNTIME" "$PLATFORM" "$LOCAL_MODEL" "$LOOM_MODEL"; do
+          for m in "$CONTRACT" "$NEXUS_SDK" "$RUNTIME" "$SDK_CHECK" "$PLATFORM" "$LOCAL_MODEL" "$LOOM_MODEL"; do
             [ -f "$m" ] || continue
             echo "::group::$m"
             cargo fmt --manifest-path "$m" --check
@@ -121,6 +122,10 @@ jobs:
         run: |
           cargo test --locked
           cargo test --locked --release --test zero_alloc_admission
+
+      - name: KeyNexus SDK independent checks
+        working-directory: KeyFabric/KeyNexus
+        run: cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 
       - name: Host runtime fixtures
         working-directory: KeyFabric/KeyNexus
@@ -182,6 +187,7 @@ jobs:
           cargo +1.85.0 test --manifest-path "$CONTRACT" --locked
           cargo +1.85.0 test --manifest-path "$NEXUS_SDK" --locked
           cargo +1.85.0 test --manifest-path "$RUNTIME" --locked
+          cargo +1.85.0 test --manifest-path "$SDK_CHECK" --locked
           cargo +1.85.0 test --manifest-path "$PLATFORM" --locked
           cargo +1.85.0 test --manifest-path "$LOCAL_MODEL" --locked
           cargo +1.85.0 test --manifest-path "$LOOM_MODEL" --locked

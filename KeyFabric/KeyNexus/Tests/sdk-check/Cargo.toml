@@ -1,0 +1,15 @@
+[package]
+name = "keynexus-sdk-check"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+# 自成工作区：不加入 KeyNexus SDK 工作区，也不改动其清单与锁文件。
+[workspace]
+
+[dev-dependencies]
+keynexus-core = { path = "../../crates/keynexus-core" }
+# 独立参照实现，只用于测试对照。
+hmac = "0.12.1"
+sha2 = "0.10.9"
