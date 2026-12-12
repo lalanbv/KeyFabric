@@ -28,7 +28,7 @@ cargo test --locked --test local_persistence
 cargo test --locked --release --test zero_alloc_admission
 ```
 
-提交前还应对该清单运行 `cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings`；整仓入口见 [PR checks](../../../.github/workflows/pr-checks.yml)。
+提交前还应对该清单运行 `cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings`；整仓入口见 [PR checks](https://github.com/lalanbv/KeyFabric/blob/main/.github/workflows/pr-checks.yml)。
 
 ## 边界说明
 

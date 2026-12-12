@@ -4,13 +4,18 @@
 - 相对链接（含 `#锚点`）与同文件锚点；
 - 指向本仓库 `main` 的 GitHub 绝对链接（SDK 文档在镜像中须使用此形式）。
 
+`--mirror <子树>` 只检查该子树内的 Markdown，并把子树当作镜像仓库的根：
+相对链接解析到子树之外即判为失效（镜像检出中不存在该文件），离开子树的
+链接须改用上述绝对链接。绝对链接仍按本仓库核对。
+
 锚点按 GitHub 规则生成：取标题的渲染文本，转小写，删除字母、数字、
 标记、连接符标点、空格和连字符以外的字符，空格换成连字符，重名依次加 -1、-2。
 
-用法：python -B KeyFabric/Tools/check_doc_links.py [仓库根目录]
+用法：python -B KeyFabric/Tools/check_doc_links.py [--mirror 子树] [仓库根目录]
 有失效链接时以非零状态退出，并逐条列出「文件:行 → 目标」。仅用标准库。
 """
 
+import posixpath
 import re
 import subprocess
 import sys
@@ -24,8 +29,15 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"^\s*(```|~~~)")
 
 
-def tracked_markdown(root: Path) -> list[Path]:
-    out = subprocess.run(["git", "-C", str(root), "ls-files", "*.md"], check=True, capture_output=True, text=True).stdout
+def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
+    out = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--", f":(glob){scope}/**/*.md", f":(glob){scope}/*.md"]
+        if scope != "."
+        else ["git", "-C", str(root), "ls-files", "*.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
     return [root / line for line in out.splitlines() if line]
 
 
@@ -88,16 +100,63 @@ def resolve(root: Path, src: Path, target: str):
     if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):
         return None
     path_part, _, anchor = target.partition("#")
-    dest = src if not path_part else (src.parent / unquote(path_part))
+    if path_part.startswith("/"):
+        # GitHub 把以 / 开头的链接解析到仓库根，而非文件系统根。
+        dest = root / unquote(path_part.lstrip("/"))
+    else:
+        dest = src if not path_part else (src.parent / unquote(path_part))
     return dest, unquote(anchor) if anchor else None
 
 
+def outside(dest: Path, mirror: Path) -> bool:
+    try:
+        dest.resolve().relative_to(mirror)
+    except ValueError:
+        return True
+    return False
+
+
+def leaves_mirror(src: Path, target: str, mirror: Path) -> bool:
+    """按链接字面判断：路径任一步越过子树根即在镜像中失效，即使之后又回到子树内。"""
+    path_part = unquote(target.partition("#")[0])
+    if not path_part:
+        return False
+    if path_part.startswith("/"):
+        return True
+    base = src.parent.resolve().relative_to(mirror).as_posix()
+    depth = 0 if base == "." else len(base.split("/"))
+    for part in path_part.split("/"):
+        if part == "..":
+            depth -= 1
+            if depth < 0:
+                return True
+        elif part not in ("", "."):
+            depth += 1
+    return False
+
+
 def main() -> int:
-    root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    args = sys.argv[1:]
+    scope = None
+    if args[:1] == ["--mirror"]:
+        if len(args) < 2:
+            print("--mirror 缺少子树路径", file=sys.stderr)
+            return 2
+        scope, args = args[1].strip("/") or ".", args[2:]
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        print("用法：check_doc_links.py [--mirror 子树] [仓库根目录]", file=sys.stderr)
+        return 2
+    root = Path(args[0] if args else ".").resolve()
+    mirror = None
+    if scope is not None:
+        mirror = (root / scope).resolve()
+        if not mirror.is_dir() or outside(mirror, root):
+            print(f"子树不存在或不在仓库内：{scope}", file=sys.stderr)
+            return 2
     cache: dict = {}
     checked = 0
     broken = []
-    for md in tracked_markdown(root):
+    for md in tracked_markdown(root, scope or "."):
         for no, target in links_in(md):
             r = resolve(root, md, target)
             if r is None:
@@ -105,14 +164,17 @@ def main() -> int:
             dest, anchor = r
             checked += 1
             rel = md.relative_to(root).as_posix()
-            if not dest.exists():
+            if mirror is not None and not REPO_URL.match(target) and leaves_mirror(md, target, mirror):
+                broken.append(f"{rel}:{no} → {target}（在镜像中失效：目标在 {scope} 之外，须用绝对链接）")
+            elif not dest.exists():
                 broken.append(f"{rel}:{no} → {target}（目标不存在）")
             elif anchor is not None and dest.is_file() and dest.suffix.lower() == ".md":
                 if anchor.lower() not in anchors_of(dest.resolve(), cache):
                     broken.append(f"{rel}:{no} → {target}（锚点不存在）")
     for b in broken:
         print(b)
-    print(f"Docs: {checked - len(broken)}/{checked} links resolved")
+    label = f"Docs ({scope} mirror)" if scope else "Docs"
+    print(f"{label}: {checked - len(broken)}/{checked} links resolved")
     return 1 if broken else 0
 
 
