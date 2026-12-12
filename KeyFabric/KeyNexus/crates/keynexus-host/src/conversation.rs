@@ -505,6 +505,22 @@ impl ConversationManager {
         inner.conversations.remove(&conversation_id);
         Ok(())
     }
+
+    /// Returns `(active_conversations, active_turns)` for non-secret resource watermarks.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        self.inner
+            .lock()
+            .map(|inner| {
+                let conversations = inner.conversations.len();
+                let active_turns = inner
+                    .conversations
+                    .values()
+                    .filter(|c| c.active_turn.is_some())
+                    .count();
+                (conversations, active_turns)
+            })
+            .unwrap_or((0, 0))
+    }
 }
 
 /// RAII token tracking one prepared in-flight step inside an active conversation turn.

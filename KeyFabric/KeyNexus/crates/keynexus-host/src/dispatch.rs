@@ -1,15 +1,44 @@
-use keynexus_core::{AttemptAdmission, ControlAdmissionContext, PoolLease, Registration};
+use std::sync::Arc;
+
+use keynexus_core::{
+    AttemptAdmission, ControlAdmissionContext, ControlClockGuard, PoolLease, Registration,
+};
 use keynexus_types::{
-    AdmissionRecord, AttemptId, BindingId, CanonicalDestination, ExistingTarget, HostRunId,
-    ModelEntryId, NexusError, NoAuthTarget, OperationKind, ProfileId, ProviderModelId, SettingId,
-    SlotId, SwitchId, UseAuthId,
+    AdmissionRecord, AttemptId, BindingId, CanonicalDestination, ControlRuntimeId, ExistingTarget,
+    GrantId, HostRunId, ModelEntryId, NexusError, NoAuthTarget, OperationKind, ProfileId,
+    ProviderModelId, SettingId, SlotId, SwitchId, UseAuthId,
 };
 
 use crate::catalog::{CatalogPageAttempt, ProbeAttempt};
-use crate::control::PreparedControlAttempt;
 use crate::conversation::TurnStepPin;
 use crate::directory::ProfileDispatchToken;
 use crate::routing::PreparedRouteAttempt;
+
+/// Control-epoch attachment carried by a [`PreparedAttempt`] when targeting a `Leased` slot
+/// or a setting whose `use` authority explicitly depends on a control grant on the same slot.
+pub(crate) struct PreparedControlAttempt {
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
+    pub(crate) control_runtime: ControlRuntimeId,
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
+    pub(crate) control_registration: Registration,
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
+    pub(crate) _control_attempt_lease: PoolLease,
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
+    pub(crate) clock_guard: Arc<ControlClockGuard>,
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
+    pub(crate) required_use_grant: Option<GrantId>,
+}
+
+impl PreparedControlAttempt {
+    pub(crate) fn as_admission_context(&self) -> ControlAdmissionContext<'_> {
+        ControlAdmissionContext {
+            control_registration: &self.control_registration,
+            control_runtime: self.control_runtime,
+            clock: &self.clock_guard,
+            required_use_grant: self.required_use_grant,
+        }
+    }
+}
 
 /// Single-attempt dispatch handle holding the host's in-flight registration
 /// and attempt pool reservation until response/cancellation cleanup finishes.

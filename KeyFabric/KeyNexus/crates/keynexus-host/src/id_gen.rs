@@ -78,4 +78,8 @@ impl IssuedIdRegistry {
         issued.insert(id);
         Ok(())
     }
+
+    pub(crate) fn len(&self) -> usize {
+        self.issued.lock().map(|g| g.len()).unwrap_or(0)
+    }
 }

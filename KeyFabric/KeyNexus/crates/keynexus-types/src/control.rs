@@ -2,8 +2,8 @@ use crate::limits::{MAX_CA_DER_BYTES, MAX_GRANT_TTL_MS, MIN_GRANT_TTL_MS};
 use crate::{
     ApplicationId, AuthMode, BindingId, CanonicalDestination, CertFingerprint, DisplayLabel,
     EndpointId, EpochId, GrantId, InstanceId, LeaseId, ModelEntryId, NexusError, OfferId,
-    ProfileId, ProviderId, ReadId, SettingId, SlotAccessPolicy, SlotId, SlotLabel, SlotStateKind,
-    SlotVisibility, VersionLabel,
+    PoolWatermarkSnapshot, ProfileId, ProviderId, ReadId, SettingId, SlotAccessPolicy, SlotId,
+    SlotLabel, SlotStateKind, SlotVisibility, VersionLabel,
 };
 
 /// Pair `(instanceId, epoch)` uniquely identifying one control runtime generation.
@@ -205,6 +205,36 @@ pub struct RegistryCandidate {
     pub instance_id: InstanceId,
     pub epoch: EpochId,
     pub label: Option<DisplayLabel>,
+}
+
+impl RegistryCandidate {
+    /// Returns the canonical registry filename `<32-lower-hex-instance-id>.json` (`04-protocol.md` §1).
+    #[must_use]
+    pub fn registry_filename(&self) -> String {
+        format!("{}.json", self.instance_id.to_hex())
+    }
+}
+
+/// Non-secret directed pairing locator delivered over a trusted out-of-band channel
+/// (`Contracts/0/pairing.md`).
+///
+/// Unlike [`RegistryCandidate`], `DirectedTarget` is available whenever the control epoch
+/// is serving and listener-ready, even if every slot is `Private` or has `discover == false`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct DirectedTarget {
+    pub instance_id: InstanceId,
+    pub epoch: EpochId,
+}
+
+impl DirectedTarget {
+    /// Returns the `(instanceId, epoch)` control runtime identity.
+    #[must_use]
+    pub const fn control_runtime(&self) -> ControlRuntimeId {
+        ControlRuntimeId {
+            instance_id: self.instance_id,
+            epoch: self.epoch,
+        }
+    }
 }
 
 /// Verified TLS/mTLS peer identity supplied by the transport boundary.
@@ -460,6 +490,28 @@ pub struct KeyReadAuditEvent {
     pub client_leaf_sha256: CertFingerprint,
     pub policy_rev: u64,
     pub credential_rev: u64,
+}
+
+/// Non-secret per-pool resource watermark snapshot for an active control epoch
+/// (`Contracts/0/runtime-budgets.md`, `07-validation.md` §性能预算).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlResourceWatermarks {
+    pub control_registrations: usize,
+    pub prebind_connections: PoolWatermarkSnapshot,
+    pub bound_connections: PoolWatermarkSnapshot,
+    pub in_flight_bound_requests: usize,
+    pub grants: PoolWatermarkSnapshot,
+    pub external_key_reads: PoolWatermarkSnapshot,
+    pub key_read_audit_events: PoolWatermarkSnapshot,
+    pub control_dispatch_attempts: PoolWatermarkSnapshot,
+    pub used_offers: usize,
+    pub used_client_leaves: usize,
+    pub issued_grant_ids: usize,
+    pub issued_lease_ids: usize,
+    pub issued_read_ids: usize,
+    pub active_cursor_chains: usize,
+    pub prebind_timeouts_reaped: u64,
+    pub bound_timeouts_reaped: u64,
 }
 
 #[cfg(test)]

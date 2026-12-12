@@ -1,0 +1,908 @@
+//! End-to-end verification of `keynexus-host::wire` (`04-protocol.md`, `Contracts/0/*`):
+//! - Incremental `FrameReadAccumulator` split/coalesced reads & pre-body `LimitExceeded` rejection.
+//! - All 14 `keyfabric/0` wire methods dispatched through `ControlRuntime::dispatch_wire_frame`.
+//! - Dedicated zeroizable `SecretWireFrameBuffer` for `GetKey` double-fence (with `"` and `\`
+//!   escaping and failure buffer zeroization + connection close).
+//! - All 5 pairing material JSON codecs (`Registry`, `DirectedTarget`, `PairingOffer`,
+//!   `PairingApproval`, `BindingConfirmation`) + `DirectedTarget` availability on private slots.
+//! - Connection timeouts (2 s prebind, 30 s idle, 60 s bound max) + `reap_expired_connections`
+//!   without revoking grants/leases, plus monotonic per-connection request `id` & `u64::MAX` close.
+//! - `ControlFairScheduler` + `dispatch_wire_request_with_guard` integration.
+//! - `HostResourceWatermarks` & `ControlResourceWatermarks` peak/rejection tracking and zero
+//!   secret sentinel leakage.
+
+use std::sync::Arc;
+
+use keynexus_core::{ManualClock, SecretInput};
+use keynexus_host::{
+    BindingDisclosureSpec, ControlFairScheduler, ControlRuntime, ControlStartConfig,
+    FrameReadAccumulator, LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder,
+    SecretWireFrameBuffer, WireDispatchAction, WireErrorCode, decode_binding_confirmation_json,
+    decode_directed_target_json, decode_frame_length, decode_pairing_approval_json,
+    decode_pairing_offer_json, decode_registry_candidate_json, decode_wire_request_frame,
+    encode_binding_confirmation_json, encode_directed_target_json, encode_frame_bytes,
+    encode_pairing_approval_json, encode_pairing_offer_json, encode_registry_candidate_json,
+};
+use keynexus_types::limits::{
+    CONTROL_BOUND_IDLE_TIMEOUT_MS, CONTROL_BOUND_MAX_LIFETIME_MS, CONTROL_PREBIND_TIMEOUT_MS,
+    MAX_FRAME_BODY_BYTES, OPERATION_RETENTION_MS,
+};
+use keynexus_types::{
+    AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
+    CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, OfferId, OperationKind,
+    OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
+    ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress,
+    TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+};
+
+fn make_host_and_control(
+    policy: SlotAccessPolicy,
+) -> (
+    LocalNexusRuntime,
+    ControlRuntime,
+    Arc<ManualClock>,
+    ProfileId,
+    SlotId,
+    TargetAddress,
+) {
+    let profile_id = ProfileId::new("wire-profile").unwrap();
+    let mut builder = NexusBuilder::new(ApplicationId::new("wire-host-app").unwrap())
+        .display_name(DisplayLabel::new("Wire Host").unwrap())
+        .application_version(VersionLabel::new("1.2.3+build1").unwrap())
+        .keynexus_sdk_version(VersionLabel::new("0.1.0").unwrap());
+    builder
+        .register_profile(profile_id.clone(), DisplayLabel::new("Main").unwrap())
+        .unwrap();
+
+    let binding = ProviderBinding {
+        binding_id: BindingId::from_bytes([0x22; 16]),
+        provider_id: ProviderId::new("openai").unwrap(),
+        endpoint_id: EndpointId::new("primary").unwrap(),
+        destination: CanonicalDestination::parse_https("https://api.example.test/v1").unwrap(),
+        auth_mode: AuthMode::ApiKey,
+        allowed_operations: AllowedOperations::from_slice(&[
+            OperationKind::OpenAiResponses,
+            OperationKind::OpenAiChatCompletions,
+        ]),
+    };
+    builder
+        .register_local_setting(
+            &profile_id,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Primary Setting").unwrap(),
+                slot_label: Some(SlotLabel::new("Primary Slot").unwrap()),
+                binding,
+                access_policy: policy,
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("gpt-wire-1").unwrap(),
+                    label: DisplayLabel::new("Wire Model").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+
+    let started = builder.start_local().unwrap();
+    let runtime = started.runtime;
+    let slot_id = started.registered_settings[0].slot_id;
+    let clock = ManualClock::new(10_000);
+    let control = runtime
+        .start_control(ControlStartConfig {
+            clock: Arc::clone(&clock) as Arc<dyn keynexus_core::MonotonicClock>,
+            server_ca_der: vec![0x30, 0x82, 0x01, 0x0a],
+            server_leaf_sha256: CertFingerprint::from_bytes([0xaa; 32]),
+            registry_label: Some(DisplayLabel::new("Wire Host Label").unwrap()),
+        })
+        .unwrap();
+    let ctrl_id = control.control_runtime_id();
+    control.mark_listener_ready(ctrl_id).unwrap();
+    let target = TargetAddress {
+        instance_id: ctrl_id.instance_id,
+        epoch: ctrl_id.epoch,
+        profile_id: profile_id.clone(),
+        slot_id,
+    };
+    (runtime, control, clock, profile_id, slot_id, target)
+}
+
+fn approve_full_grant(
+    control: &ControlRuntime,
+    profile_id: &ProfileId,
+    slot_id: SlotId,
+    offer_seed: u8,
+    leaf_seed: u8,
+    owner_seed: u8,
+    allow_get_key: bool,
+) -> (
+    GrantId,
+    VerifiedPeerIdentity,
+    keynexus_types::ApprovedGrantMaterial,
+) {
+    let ctrl_id = control.control_runtime_id();
+    let offer = PairingOffer {
+        offer_id: OfferId::from_bytes([offer_seed; 16]),
+        instance_id: ctrl_id.instance_id,
+        epoch: ctrl_id.epoch,
+        client_ca_der: vec![0x30, 0x45, offer_seed],
+        client_leaf_sha256: CertFingerprint::from_bytes([leaf_seed; 32]),
+    };
+    // Round-trip PairingOffer JSON before importing into host.
+    let offer_json = encode_pairing_offer_json(&offer).unwrap();
+    let decoded_offer = decode_pairing_offer_json(&offer_json).unwrap();
+    assert_eq!(decoded_offer, offer);
+
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        renew: true,
+        get_key: allow_get_key,
+        preview_config: true,
+        edit_own_settings: true,
+    };
+    let disclosure = BindingDisclosureSpec {
+        audience: "openai.example.test".to_string(),
+        dialect: ProviderId::new("openai").unwrap(),
+        api_version: Some(VersionLabel::new("2026-01").unwrap()),
+        auth_scheme: AuthScheme::Bearer,
+        scope: Some("inference".to_string()),
+        tls_boundary: TlsBoundary::Direct,
+    };
+    let pending = control
+        .import_pairing_offer(
+            profile_id,
+            slot_id,
+            decoded_offer,
+            caps,
+            600_000,
+            Some(disclosure),
+        )
+        .unwrap();
+    let (_rev, material) = control
+        .approve_grant_with_owner(&pending, Some(OwnerId::from_bytes([owner_seed; 16])))
+        .unwrap();
+    let grant_id = material.approval.grant_id;
+    let peer = VerifiedPeerIdentity {
+        instance_id: ctrl_id.instance_id,
+        epoch: ctrl_id.epoch,
+        client_leaf_sha256: CertFingerprint::from_bytes([leaf_seed; 32]),
+    };
+    (grant_id, peer, material)
+}
+
+fn build_request_frame(
+    id: u64,
+    method: &str,
+    target: &TargetAddress,
+    grant_id: GrantId,
+    params_json: &str,
+) -> Vec<u8> {
+    let body = format!(
+        r#"{{"id":"{id}","method":"{method}","instanceId":"{}","epoch":"{}","profileId":"{}","slotId":"{}","grantId":"{}","params":{params_json}}}"#,
+        target.instance_id.to_base64url(),
+        target.epoch.to_base64url(),
+        target.profile_id.as_str(),
+        target.slot_id.to_base64url(),
+        grant_id.to_base64url(),
+    );
+    encode_frame_bytes(body.as_bytes()).unwrap()
+}
+
+fn unwrap_frame_body(frame: &[u8]) -> &str {
+    assert!(frame.len() >= 4);
+    let len = decode_frame_length([frame[0], frame[1], frame[2], frame[3]]).unwrap();
+    assert_eq!(frame.len(), 4 + len);
+    std::str::from_utf8(&frame[4..]).unwrap()
+}
+
+fn extract_json_string_field<'a>(body: &'a str, key: &str) -> &'a str {
+    let needle = format!(r#""{key}":""#);
+    let start = body.find(&needle).unwrap() + needle.len();
+    let end = body[start..].find('"').unwrap() + start;
+    &body[start..end]
+}
+
+#[test]
+fn frame_accumulator_handles_split_coalesced_and_pre_body_oversize_rejection() {
+    let mut acc = FrameReadAccumulator::new();
+
+    // Declared length > 16384 rejected immediately upon receiving the 4-byte prefix.
+    let bad_prefix = ((MAX_FRAME_BODY_BYTES as u32) + 1).to_be_bytes();
+    assert_eq!(
+        acc.push_bytes(&bad_prefix),
+        Err(WireErrorCode::LimitExceeded)
+    );
+    assert_eq!(acc.buffered_len(), 0);
+
+    // Zero length rejected as BadRequest.
+    assert_eq!(
+        acc.push_bytes(&0u32.to_be_bytes()),
+        Err(WireErrorCode::BadRequest)
+    );
+
+    // Coalesced + 1-byte split stream yields exact frames in order.
+    let f1 = encode_frame_bytes(br#"{"a":1}"#).unwrap();
+    let f2 = encode_frame_bytes(br#"{"b":2}"#).unwrap();
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&f1);
+    stream.extend_from_slice(&f2);
+
+    let mut popped = Vec::new();
+    for chunk in stream.chunks(1) {
+        acc.push_bytes(chunk).unwrap();
+        while let Some(frame) = acc.try_pop_frame().unwrap() {
+            popped.push(frame);
+        }
+    }
+    assert_eq!(popped.len(), 2);
+    assert_eq!(popped[0], f1);
+    assert_eq!(popped[1], f2);
+    assert_eq!(acc.buffered_len(), 0);
+}
+
+#[test]
+fn five_pairing_materials_codec_and_private_directed_target() {
+    // Private slot: discovery_candidate is None, but directed_target is Some!
+    let private_policy = SlotAccessPolicy {
+        visibility: SlotVisibility::Private,
+        discover: false,
+        pair: true,
+        inspect: true,
+        write_credential: true,
+        get_key: false,
+        preview_config: true,
+        write_config: true,
+    };
+    let (runtime, control, _clock, profile_id, slot_id, _target) =
+        make_host_and_control(private_policy);
+    assert!(control.discovery_candidate().is_none());
+    let directed = control
+        .directed_target()
+        .expect("directed target available");
+    let directed_json = encode_directed_target_json(&directed).unwrap();
+    assert_eq!(
+        decode_directed_target_json(&directed_json).unwrap(),
+        directed
+    );
+
+    // Flip to public + discover: RegistryCandidate now available with exact filename.
+    let admin = runtime.local_admin(slot_id).unwrap();
+    let public_policy = SlotAccessPolicy {
+        visibility: SlotVisibility::Public,
+        discover: true,
+        pair: true,
+        inspect: true,
+        write_credential: true,
+        get_key: true,
+        preview_config: true,
+        write_config: true,
+    };
+    let _rev = admin.set_access_policy(0, public_policy).unwrap();
+
+    let reg_cand = control
+        .discovery_candidate()
+        .expect("public discoverable slot publishes registry");
+    let fname = reg_cand.registry_filename();
+    assert!(fname.ends_with(".json") && fname.len() == 37);
+    let reg_json = encode_registry_candidate_json(&reg_cand).unwrap();
+    let decoded_reg = decode_registry_candidate_json(&reg_json, Some(&fname)).unwrap();
+    assert_eq!(decoded_reg.instance_id, reg_cand.instance_id);
+    assert_eq!(decoded_reg.epoch, reg_cand.epoch);
+    assert_eq!(
+        decoded_reg.label.as_ref().map(|l| l.as_str()),
+        Some("Wire Host Label")
+    );
+    // Mismatched filename rejected.
+    assert_eq!(
+        decode_registry_candidate_json(&reg_json, Some("00000000000000000000000000000000.json")),
+        Err(WireErrorCode::BadRequest)
+    );
+
+    // Round-trip PairingApproval and BindingConfirmation.
+    let (_grant_id, _peer, material) =
+        approve_full_grant(&control, &profile_id, slot_id, 0x31, 0x41, 0x51, true);
+    let approval_json = encode_pairing_approval_json(&material.approval).unwrap();
+    assert_eq!(
+        decode_pairing_approval_json(&approval_json).unwrap(),
+        material.approval
+    );
+    let binding = material
+        .binding_confirmation
+        .as_ref()
+        .expect("write/get_key requires binding confirmation");
+    let binding_json = encode_binding_confirmation_json(binding).unwrap();
+    assert_eq!(
+        decode_binding_confirmation_json(&binding_json).unwrap(),
+        *binding
+    );
+
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+#[test]
+fn all_14_wire_methods_get_key_double_fence_and_sentinel_non_leakage() {
+    let public_policy = SlotAccessPolicy {
+        visibility: SlotVisibility::Public,
+        discover: true,
+        pair: true,
+        inspect: true,
+        write_credential: true,
+        get_key: true,
+        preview_config: true,
+        write_config: true,
+    };
+    let (runtime, control, clock, profile_id, slot_id, target) =
+        make_host_and_control(public_policy);
+    let admin = runtime.local_admin(slot_id).unwrap();
+
+    let (grant_id, peer, _mat) =
+        approve_full_grant(&control, &profile_id, slot_id, 0x10, 0x20, 0x30, true);
+    let rev_after_allow = admin.allow_external(1).unwrap();
+    assert_eq!(rev_after_allow, 2);
+
+    // Prebind non-BindTarget first request closes connection & releases prebind slot.
+    let bad_conn = control.accept_connection().unwrap();
+    let get_slot_first = build_request_frame(1, "GetSlot", &target, grant_id, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(bad_conn, Some(peer), &get_slot_first),
+        WireDispatchAction::CloseConnection
+    ));
+    assert_eq!(control.prebind_connection_count(), 0);
+
+    // 1. BindTarget
+    let conn = control.accept_connection().unwrap();
+    let bind_frame = build_request_frame(1, "BindTarget", &target, grant_id, "{}");
+    let WireDispatchAction::SendFrame(bind_resp) =
+        control.dispatch_wire_frame(conn, Some(peer), &bind_frame)
+    else {
+        panic!("expected SendFrame for BindTarget");
+    };
+    assert_eq!(unwrap_frame_body(&bind_resp), r#"{"id":"1","result":{}}"#);
+
+    // 2. GetSlot
+    let get_slot_frame = build_request_frame(2, "GetSlot", &target, grant_id, "{}");
+    let WireDispatchAction::SendFrame(slot_resp) =
+        control.dispatch_wire_frame(conn, Some(peer), &get_slot_frame)
+    else {
+        panic!("expected SendFrame for GetSlot");
+    };
+    let slot_body = unwrap_frame_body(&slot_resp);
+    assert!(slot_body.contains(r#""state":"blocked""#));
+    assert!(slot_body.contains(r#""externalWritesAllowed":true"#));
+    assert!(slot_body.contains(r#""rev":"2""#));
+
+    // 3. Acquire with sentinel containing `"` and `\` to verify secret-safe JSON escaping/decoding.
+    let sentinel_a = r#"sk-wire-sentinel-A-\"quoted\""#;
+    let acq_params = r#"{"seq":"1","ifRev":"2","mode":"unleased","ttlMs":60000,"apiKey":"sk-wire-sentinel-A-\\\"quoted\\\""}"#;
+    let acq_frame = build_request_frame(3, "Acquire", &target, grant_id, acq_params);
+    let WireDispatchAction::SendFrame(acq_resp) =
+        control.dispatch_wire_frame(conn, Some(peer), &acq_frame)
+    else {
+        panic!("expected SendFrame for Acquire");
+    };
+    let acq_body = unwrap_frame_body(&acq_resp);
+    assert!(acq_body.contains(r#""status":"complete""#));
+    assert!(acq_body.contains(r#""rev":"3""#));
+    assert!(!acq_body.contains("sk-wire-sentinel"));
+    let lease_id_b64 = extract_json_string_field(acq_body, "leaseId").to_string();
+
+    // 4. Rotate
+    let rot_params = format!(
+        r#"{{"seq":"2","ifRev":"3","leaseId":"{lease_id_b64}","apiKey":"sk-wire-sentinel-B-\"esc\"\\end"}}"#
+    );
+    let rot_frame = build_request_frame(4, "Rotate", &target, grant_id, &rot_params);
+    let WireDispatchAction::SendFrame(rot_resp) =
+        control.dispatch_wire_frame(conn, Some(peer), &rot_frame)
+    else {
+        panic!("expected SendFrame for Rotate");
+    };
+    let rot_body = unwrap_frame_body(&rot_resp);
+    assert!(rot_body.contains(r#""rev":"4""#));
+    assert!(!rot_body.contains("sk-wire-sentinel"));
+
+    // 5. Renew
+    let renew_params =
+        format!(r#"{{"seq":"3","ifRev":"4","leaseId":"{lease_id_b64}","ttlMs":120000}}"#);
+    let renew_frame = build_request_frame(5, "Renew", &target, grant_id, &renew_params);
+    let WireDispatchAction::SendFrame(renew_resp) =
+        control.dispatch_wire_frame(conn, Some(peer), &renew_frame)
+    else {
+        panic!("expected SendFrame for Renew");
+    };
+    assert!(unwrap_frame_body(&renew_resp).contains(r#""rev":"5""#));
+
+    // 6. GetKey via PreparedGetKey + SecretWireFrameBuffer
+    let read_token = control
+        .approve_key_read(&profile_id, slot_id, grant_id, 0, 4)
+        .unwrap();
+    let get_key_params = format!(
+        r#"{{"readId":"{}","expectedCredentialRev":"4"}}"#,
+        read_token.read_id.to_base64url()
+    );
+    let get_key_frame = build_request_frame(6, "GetKey", &target, grant_id, &get_key_params);
+    let WireDispatchAction::PreparedGetKey {
+        request_id,
+        target: gk_target,
+        mut prepared,
+        close_after_send,
+    } = control.dispatch_wire_frame(conn, Some(peer), &get_key_frame)
+    else {
+        panic!("expected PreparedGetKey for GetKey");
+    };
+    assert_eq!(request_id, 6);
+    assert!(!close_after_send);
+
+    let mut secret_wire_buf = SecretWireFrameBuffer::new();
+    let frame_len = control
+        .handoff_get_key_wire_frame(request_id, &gk_target, &mut prepared, &mut secret_wire_buf)
+        .unwrap();
+    assert_eq!(frame_len, secret_wire_buf.len());
+    let gk_body = unwrap_frame_body(secret_wire_buf.as_bytes());
+    assert_eq!(
+        gk_body,
+        r#"{"id":"6","result":{"credentialRev":"4","apiKey":"sk-wire-sentinel-B-\"esc\"\\end"}}"#
+    );
+    secret_wire_buf.clear();
+    assert!(secret_wire_buf.is_empty());
+    drop(prepared);
+
+    // Audit events contain zero secrets.
+    let audits = control.drain_key_read_audit_events().unwrap();
+    assert_eq!(audits.len(), 1);
+    assert!(!format!("{audits:?}").contains("sk-wire-sentinel"));
+
+    // Second GetKey where slot flips private BEFORE send-admission fence -> fails, clears buffer, closes conn!
+    let read_token2 = control
+        .approve_key_read(&profile_id, slot_id, grant_id, 0, 4)
+        .unwrap();
+    let gk_params2 = format!(
+        r#"{{"readId":"{}","expectedCredentialRev":"4"}}"#,
+        read_token2.read_id.to_base64url()
+    );
+    let gk_frame2 = build_request_frame(7, "GetKey", &target, grant_id, &gk_params2);
+    let WireDispatchAction::PreparedGetKey {
+        request_id: req_id2,
+        target: gk_target2,
+        prepared: mut prepared2,
+        ..
+    } = control.dispatch_wire_frame(conn, Some(peer), &gk_frame2)
+    else {
+        panic!("expected PreparedGetKey");
+    };
+    // Flip slot to private before second fence!
+    let rev_priv = admin
+        .set_access_policy(
+            5,
+            SlotAccessPolicy {
+                visibility: SlotVisibility::Private,
+                discover: false,
+                pair: true,
+                inspect: true,
+                write_credential: true,
+                get_key: false,
+                preview_config: true,
+                write_config: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(rev_priv, 6);
+    assert_eq!(
+        control.handoff_get_key_wire_frame(
+            req_id2,
+            &gk_target2,
+            &mut prepared2,
+            &mut secret_wire_buf
+        ),
+        Err(keynexus_types::NexusError::ConnectionClosed)
+    );
+    assert!(secret_wire_buf.is_empty());
+    drop(prepared2);
+    assert_eq!(control.bound_connection_count(), 0);
+
+    // Reconnect and exercise remaining methods: CreateSetting, PreviewConfig, ListSettings,
+    // UpdateOwnSetting (all 5 variants), ListSettingModels, CopySetting, GetOperation, Release.
+    let conn2 = control.accept_connection().unwrap();
+    let bind2 = build_request_frame(1, "BindTarget", &target, grant_id, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn2, Some(peer), &bind2),
+        WireDispatchAction::SendFrame(_)
+    ));
+
+    // 7. CreateSetting
+    let create_frame = build_request_frame(
+        2,
+        "CreateSetting",
+        &target,
+        grant_id,
+        r#"{"seq":"4","ifRev":"6","label":"Draft One"}"#,
+    );
+    let WireDispatchAction::SendFrame(create_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &create_frame)
+    else {
+        panic!("expected SendFrame for CreateSetting");
+    };
+    let create_body = unwrap_frame_body(&create_resp);
+    assert!(create_body.contains(r#""settingRev":"0""#));
+    let draft_id_b64 = extract_json_string_field(create_body, "settingId").to_string();
+
+    // 8. PreviewConfig
+    let prev_frame = build_request_frame(
+        3,
+        "PreviewConfig",
+        &target,
+        grant_id,
+        &format!(r#"{{"settingId":"{draft_id_b64}"}}"#),
+    );
+    let WireDispatchAction::SendFrame(prev_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &prev_frame)
+    else {
+        panic!("expected SendFrame for PreviewConfig");
+    };
+    assert!(unwrap_frame_body(&prev_resp).contains(r#""label":"Draft One""#));
+
+    // 9. UpdateOwnSetting: rename, addModel, renameModel, setModelEnabled, removeModel
+    let upd1 = build_request_frame(
+        4,
+        "UpdateOwnSetting",
+        &target,
+        grant_id,
+        &format!(
+            r#"{{"seq":"5","ifRev":"6","settingId":"{draft_id_b64}","ifSettingRev":"0","change":{{"kind":"rename","label":"Draft Renamed"}}}}"#
+        ),
+    );
+    let WireDispatchAction::SendFrame(r1) = control.dispatch_wire_frame(conn2, Some(peer), &upd1)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&r1).contains(r#""settingRev":"1""#));
+
+    let upd2 = build_request_frame(
+        5,
+        "UpdateOwnSetting",
+        &target,
+        grant_id,
+        &format!(
+            r#"{{"seq":"6","ifRev":"6","settingId":"{draft_id_b64}","ifSettingRev":"1","change":{{"label":"M1","operations":["openai.responses"],"providerModelId":"gpt-m1","kind":"addModel"}}}}"#
+        ),
+    );
+    let WireDispatchAction::SendFrame(r2) = control.dispatch_wire_frame(conn2, Some(peer), &upd2)
+    else {
+        panic!("expected SendFrame");
+    };
+    let r2_body = unwrap_frame_body(&r2);
+    assert!(r2_body.contains(r#""settingRev":"2""#));
+    let model_id_b64 = extract_json_string_field(r2_body, "modelEntryId").to_string();
+
+    // 10. ListSettingModels
+    let list_models = build_request_frame(
+        6,
+        "ListSettingModels",
+        &target,
+        grant_id,
+        &format!(r#"{{"settingId":"{draft_id_b64}","cursor":null,"limit":16}}"#),
+    );
+    let WireDispatchAction::SendFrame(lm_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &list_models)
+    else {
+        panic!("expected SendFrame");
+    };
+    let lm_body = unwrap_frame_body(&lm_resp);
+    assert!(lm_body.contains(&model_id_b64));
+    assert!(lm_body.contains(r#""catalogEvidence":"unverified""#));
+
+    // 11. CopySetting
+    let copy_frame = build_request_frame(
+        7,
+        "CopySetting",
+        &target,
+        grant_id,
+        &format!(
+            r#"{{"seq":"7","ifRev":"6","settingId":"{draft_id_b64}","ifSettingRev":"2","label":"Draft Copy"}}"#
+        ),
+    );
+    let WireDispatchAction::SendFrame(copy_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &copy_frame)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&copy_resp).contains(r#""settingRev":"0""#));
+
+    // 12. ListSettings (with pagination limit=1 -> non-null cursor -> page 2)
+    let list1 = build_request_frame(
+        8,
+        "ListSettings",
+        &target,
+        grant_id,
+        r#"{"cursor":null,"limit":1}"#,
+    );
+    let WireDispatchAction::SendFrame(l1_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &list1)
+    else {
+        panic!("expected SendFrame");
+    };
+    let l1_body = unwrap_frame_body(&l1_resp);
+    let next_cursor = extract_json_string_field(l1_body, "nextCursor").to_string();
+    let list2 = build_request_frame(
+        9,
+        "ListSettings",
+        &target,
+        grant_id,
+        &format!(r#"{{"cursor":"{next_cursor}","limit":1}}"#),
+    );
+    let WireDispatchAction::SendFrame(l2_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &list2)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&l2_resp).contains(r#""nextCursor":null"#));
+
+    // 13. GetOperation (complete + notSeen + SEQ_GAP)
+    let get_op_ok = build_request_frame(10, "GetOperation", &target, grant_id, r#"{"seq":"7"}"#);
+    let WireDispatchAction::SendFrame(op_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &get_op_ok)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&op_resp).contains(r#""status":"complete""#));
+
+    let get_op_next = build_request_frame(11, "GetOperation", &target, grant_id, r#"{"seq":"8"}"#);
+    let WireDispatchAction::SendFrame(op_next_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &get_op_next)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&op_next_resp).contains(r#""status":"notSeen""#));
+
+    let get_op_gap = build_request_frame(12, "GetOperation", &target, grant_id, r#"{"seq":"9"}"#);
+    let WireDispatchAction::SendFrame(op_gap_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &get_op_gap)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&op_gap_resp).contains(r#""code":"SEQ_GAP""#));
+
+    // 14. Exercise remaining UpdateOwnSetting variants, 8-slot receipt pool saturation (`BUSY`
+    // preserving `seq`), 60s receipt expiry (`outcomeExpired`), and `Release`.
+    let upd3 = build_request_frame(
+        13,
+        "UpdateOwnSetting",
+        &target,
+        grant_id,
+        &format!(
+            r#"{{"seq":"8","ifRev":"6","settingId":"{draft_id_b64}","ifSettingRev":"2","change":{{"kind":"renameModel","modelEntryId":"{model_id_b64}","label":"M1 Renamed"}}}}"#
+        ),
+    );
+    let WireDispatchAction::SendFrame(r3) = control.dispatch_wire_frame(conn2, Some(peer), &upd3)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&r3).contains(r#""settingRev":"3""#));
+
+    // 8 receipts (seq 1..=8) are now unexpired -> seq 9 returns top-level BUSY without consuming seq 9!
+    let upd4 = build_request_frame(
+        14,
+        "UpdateOwnSetting",
+        &target,
+        grant_id,
+        &format!(
+            r#"{{"seq":"9","ifRev":"6","settingId":"{draft_id_b64}","ifSettingRev":"3","change":{{"kind":"setModelEnabled","modelEntryId":"{model_id_b64}","enabled":false}}}}"#
+        ),
+    );
+    let WireDispatchAction::SendFrame(busy_resp) =
+        control.dispatch_wire_frame(conn2, Some(peer), &upd4)
+    else {
+        panic!("expected SendFrame BUSY");
+    };
+    assert_eq!(
+        unwrap_frame_body(&busy_resp),
+        r#"{"id":"14","error":{"code":"BUSY"}}"#
+    );
+
+    // Advance 60s: receipts expire (freeing pool) AND bound connection hits 60s lifetime -> reconnect.
+    clock.advance(OPERATION_RETENTION_MS);
+    control.reap_expired_connections().unwrap();
+    let conn3 = control.accept_connection().unwrap();
+    let bind3 = build_request_frame(1, "BindTarget", &target, grant_id, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn3, Some(peer), &bind3),
+        WireDispatchAction::SendFrame(_)
+    ));
+
+    // Querying expired seq 1 returns `outcomeExpired`.
+    let get_op_exp = build_request_frame(2, "GetOperation", &target, grant_id, r#"{"seq":"1"}"#);
+    let WireDispatchAction::SendFrame(exp_resp) =
+        control.dispatch_wire_frame(conn3, Some(peer), &get_op_exp)
+    else {
+        panic!("expected SendFrame outcomeExpired");
+    };
+    assert!(unwrap_frame_body(&exp_resp).contains(r#""status":"outcomeExpired""#));
+
+    // Now seq 9 (preserved across BUSY!) succeeds.
+    let upd4_retry = build_request_frame(
+        3,
+        "UpdateOwnSetting",
+        &target,
+        grant_id,
+        &format!(
+            r#"{{"seq":"9","ifRev":"6","settingId":"{draft_id_b64}","ifSettingRev":"3","change":{{"kind":"setModelEnabled","modelEntryId":"{model_id_b64}","enabled":false}}}}"#
+        ),
+    );
+    let WireDispatchAction::SendFrame(r4) =
+        control.dispatch_wire_frame(conn3, Some(peer), &upd4_retry)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&r4).contains(r#""settingRev":"4""#));
+
+    let upd5 = build_request_frame(
+        4,
+        "UpdateOwnSetting",
+        &target,
+        grant_id,
+        &format!(
+            r#"{{"seq":"10","ifRev":"6","settingId":"{draft_id_b64}","ifSettingRev":"4","change":{{"kind":"removeModel","modelEntryId":"{model_id_b64}"}}}}"#
+        ),
+    );
+    let WireDispatchAction::SendFrame(r5) = control.dispatch_wire_frame(conn3, Some(peer), &upd5)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&r5).contains(r#""settingRev":"5""#));
+
+    let rel_frame = build_request_frame(
+        5,
+        "Release",
+        &target,
+        grant_id,
+        &format!(r#"{{"seq":"11","ifRev":"6","leaseId":"{lease_id_b64}"}}"#),
+    );
+    let WireDispatchAction::SendFrame(rel_resp) =
+        control.dispatch_wire_frame(conn3, Some(peer), &rel_frame)
+    else {
+        panic!("expected SendFrame");
+    };
+    assert!(unwrap_frame_body(&rel_resp).contains(r#""rev":"7""#));
+
+    // Verify watermarks contain zero sentinel strings.
+    let cwm = control.resource_watermarks().unwrap();
+    assert!(cwm.bound_connections.peak_in_use >= 1);
+    assert!(cwm.grants.in_use >= 1);
+    assert!(!format!("{cwm:?}").contains("sk-wire-sentinel"));
+
+    // Reference `sentinel_a` to silence unused warning and double-check it's absent from watermarks.
+    assert!(!format!("{cwm:?}").contains(sentinel_a));
+
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+#[test]
+fn connection_timeouts_monotonic_request_ids_and_fair_scheduler_wire_dispatch() {
+    let policy = SlotAccessPolicy {
+        visibility: SlotVisibility::Private,
+        discover: false,
+        pair: true,
+        inspect: true,
+        write_credential: true,
+        get_key: false,
+        preview_config: true,
+        write_config: true,
+    };
+    let (runtime, control, clock, profile_id, slot_id, target) = make_host_and_control(policy);
+    let admin = runtime.local_admin(slot_id).unwrap();
+    let (grant_a, peer_a, _) =
+        approve_full_grant(&control, &profile_id, slot_id, 0x71, 0x81, 0x91, false);
+    let _ = admin.allow_external(1).unwrap();
+    // Seed a baseline key so grant stays active across timeout tests.
+    let _ = admin
+        .set_local(
+            2,
+            SecretInput::from_bytes(b"sk-timeout-check-0001").unwrap(),
+        )
+        .unwrap();
+
+    // 1. Prebind 2s timeout reaps idle prebind connection cleanly.
+    let stale_prebind = control.accept_connection().unwrap();
+    assert_eq!(control.prebind_connection_count(), 1);
+    clock.advance(CONTROL_PREBIND_TIMEOUT_MS);
+    let (reaped_pre, reaped_bound) = control.reap_expired_connections().unwrap();
+    assert_eq!((reaped_pre, reaped_bound), (1, 0));
+    assert_eq!(control.prebind_connection_count(), 0);
+    let bind_late = build_request_frame(1, "BindTarget", &target, grant_a, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(stale_prebind, Some(peer_a), &bind_late),
+        WireDispatchAction::CloseConnection
+    ));
+
+    // 2. Bound 30s idle timeout reaps connection WITHOUT revoking grant.
+    let conn1 = control.accept_connection().unwrap();
+    let bind1 = build_request_frame(1, "BindTarget", &target, grant_a, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn1, Some(peer_a), &bind1),
+        WireDispatchAction::SendFrame(_)
+    ));
+    assert!(control.bound_connection_deadlines(conn1).is_some());
+    clock.advance(CONTROL_BOUND_IDLE_TIMEOUT_MS);
+    let (_, reaped_idle) = control.reap_expired_connections().unwrap();
+    assert_eq!(reaped_idle, 1);
+    assert_eq!(control.bound_connection_count(), 0);
+    assert_eq!(admin.list_grants().unwrap().len(), 1);
+
+    // 3. Bound 60s absolute max lifetime cannot be extended by sliding activity past 60s.
+    let conn2 = control.accept_connection().unwrap();
+    assert!(matches!(
+        control.dispatch_wire_frame(conn2, Some(peer_a), &bind1),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let (max_dl, _) = control.bound_connection_deadlines(conn2).unwrap();
+    clock.advance(25_000);
+    let slot_req2 = build_request_frame(2, "GetSlot", &target, grant_a, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn2, Some(peer_a), &slot_req2),
+        WireDispatchAction::SendFrame(_)
+    ));
+    clock.advance(25_000);
+    let slot_req3 = build_request_frame(3, "GetSlot", &target, grant_a, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn2, Some(peer_a), &slot_req3),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let (max_dl_after, idle_dl_after) = control.bound_connection_deadlines(conn2).unwrap();
+    assert_eq!(max_dl_after, max_dl);
+    assert_eq!(idle_dl_after, max_dl);
+    // Advance remaining 10s to reach 60s total -> expires even though idle was only 10s.
+    clock.advance(CONTROL_BOUND_MAX_LIFETIME_MS - 50_000);
+    let slot_req4 = build_request_frame(4, "GetSlot", &target, grant_a, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn2, Some(peer_a), &slot_req4),
+        WireDispatchAction::CloseConnection
+    ));
+    assert_eq!(control.bound_connection_count(), 0);
+
+    // 4. Non-monotonic request `id` closes connection; `u64::MAX` returns SendFrameAndClose.
+    let conn3 = control.accept_connection().unwrap();
+    let bind3 = build_request_frame(5, "BindTarget", &target, grant_a, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn3, Some(peer_a), &bind3),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let dup_id = build_request_frame(5, "GetSlot", &target, grant_a, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn3, Some(peer_a), &dup_id),
+        WireDispatchAction::CloseConnection
+    ));
+
+    let conn4 = control.accept_connection().unwrap();
+    assert!(matches!(
+        control.dispatch_wire_frame(conn4, Some(peer_a), &bind1),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let max_id_req = build_request_frame(u64::MAX, "GetSlot", &target, grant_a, "{}");
+    assert!(matches!(
+        control.dispatch_wire_frame(conn4, Some(peer_a), &max_id_req),
+        WireDispatchAction::SendFrameAndClose(_)
+    ));
+    assert_eq!(control.bound_connection_count(), 0);
+
+    // 5. ControlFairScheduler + dispatch_wire_request_with_guard integration.
+    let conn5 = control.accept_connection().unwrap();
+    assert!(matches!(
+        control.dispatch_wire_frame(conn5, Some(peer_a), &bind1),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let mut sched = ControlFairScheduler::new();
+    let raw_req = build_request_frame(2, "GetSlot", &target, grant_a, "{}");
+    let decoded = decode_wire_request_frame(&raw_req).unwrap();
+    sched
+        .enqueue(&control, conn5, target.clone(), grant_a, None, decoded)
+        .unwrap();
+    let (guard, req) = sched.dequeue_next(&control).unwrap().unwrap();
+    let action = control.dispatch_wire_request_with_guard(&guard, req);
+    guard.finish();
+    assert!(matches!(action, WireDispatchAction::SendFrame(_)));
+
+    let cwm = control.resource_watermarks().unwrap();
+    assert!(cwm.prebind_timeouts_reaped >= 1);
+    assert!(cwm.bound_timeouts_reaped >= 2);
+
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

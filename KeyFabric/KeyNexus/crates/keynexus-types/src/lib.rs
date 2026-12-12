@@ -27,10 +27,11 @@ pub use catalog::{
     ProbeKind, ProbeResultCode, UpstreamPageToken,
 };
 pub use control::{
-    AcquireMode, ApprovedGrantMaterial, AuthScheme, BindingConfirmation, ControlRuntimeId,
-    ExternalSlotSnapshot, GrantCapabilities, GrantSummary, KeyReadApprovalToken, KeyReadAuditEvent,
-    LeaseProjection, OperationOutcome, OperationQueryResult, PairingApproval, PairingOffer,
-    RegistryCandidate, TargetAddress, TlsBoundary, VerifiedPeerIdentity,
+    AcquireMode, ApprovedGrantMaterial, AuthScheme, BindingConfirmation, ControlResourceWatermarks,
+    ControlRuntimeId, DirectedTarget, ExternalSlotSnapshot, GrantCapabilities, GrantSummary,
+    KeyReadApprovalToken, KeyReadAuditEvent, LeaseProjection, OperationOutcome,
+    OperationQueryResult, PairingApproval, PairingOffer, RegistryCandidate, TargetAddress,
+    TlsBoundary, VerifiedPeerIdentity,
 };
 pub use conversation::{
     ConversationLeaf, ConversationTargetMode, ConversationUiState, MigrationContextPolicy,
@@ -69,7 +70,8 @@ pub use settings::{
     validate_page_limit,
 };
 pub use snapshot::{
-    AdmissionRecord, RuntimeLifecycleState, ShutdownDeadline, SlotSnapshot, SlotSpec,
+    AdmissionRecord, HostResourceWatermarks, PoolWatermarkSnapshot, RuntimeLifecycleState,
+    ShutdownDeadline, SlotSnapshot, SlotSpec,
 };
 pub use source::{
     BlockedConfirmationReason, ExistingTarget, NoAuthTarget, SelectedSource, SourceIntentRecord,

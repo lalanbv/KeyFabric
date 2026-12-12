@@ -16,8 +16,8 @@
 
 ```bash
 cargo fmt --manifest-path KeyFabric/KeyNexus/Cargo.toml --check
-cargo clippy --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-targets -- -D warnings
-cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked
+cargo clippy --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-targets --all-features -- -D warnings
+cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-features
 cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release -p keynexus-core --test zero_alloc_admission
 ```
 

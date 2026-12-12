@@ -1,0 +1,10 @@
+[package]
+name = "keynexus-plugin-api"
+description = "Versioned, least-privilege trusted host plugin contract for KeyNexus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+keynexus-types.workspace = true

@@ -15,8 +15,8 @@ use keynexus_types::{
     ProviderModelId, SettingId, SlotId, UpstreamPageToken, UseAuthId,
 };
 
-use crate::control::PreparedControlAttempt;
 use crate::directory::ProfileDispatchToken;
+use crate::dispatch::PreparedControlAttempt;
 
 pub(crate) struct ActiveRefreshState {
     pub(crate) isolation_key: CatalogIsolationKey,
@@ -459,6 +459,11 @@ impl CatalogManager {
     pub(crate) fn total_cached_bytes(&self) -> Result<usize, NexusError> {
         let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         Ok(inner.total_cached_bytes)
+    }
+
+    pub(crate) fn host_active_counts(&self) -> Result<(usize, usize), NexusError> {
+        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        Ok((inner.active_refreshes.len(), inner.active_probes.len()))
     }
 }
 

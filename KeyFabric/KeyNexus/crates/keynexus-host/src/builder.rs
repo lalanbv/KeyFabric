@@ -3,10 +3,11 @@ use std::sync::{Arc, RwLock};
 
 use keynexus_core::{BoundedPool, HostSlotMetadata, RuntimeGate, SlotCore};
 use keynexus_types::limits::{
-    MAX_HOST_LOCAL_REGISTRATIONS, MAX_ISSUED_EPOCH_IDS_PER_HOST, MAX_ISSUED_INSTANCE_IDS_PER_HOST,
-    MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_LOCAL_ATTEMPTS, MAX_LOCAL_VIEWS,
-    MAX_LOCAL_WRITE_PREPARATIONS, MAX_SLOTS_PER_HOST,
+    MAX_HOST_LOCAL_REGISTRATIONS, MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_LOCAL_ATTEMPTS,
+    MAX_LOCAL_VIEWS, MAX_LOCAL_WRITE_PREPARATIONS, MAX_SLOTS_PER_HOST,
 };
+#[cfg(feature = "control")]
+use keynexus_types::limits::{MAX_ISSUED_EPOCH_IDS_PER_HOST, MAX_ISSUED_INSTANCE_IDS_PER_HOST};
 use keynexus_types::{
     ApplicationId, BlockedConfirmationReason, CatalogEvidence, DisplayLabel, HostRunId,
     ModelEntryId, NexusError, ProfileId, ProviderBinding, SettingId, SettingOwner,
@@ -245,7 +246,9 @@ impl NexusBuilder {
         let attempt_pool = BoundedPool::new(MAX_LOCAL_ATTEMPTS);
         let subscriptions = SubscriptionHub::new();
         let issued_slot_ids = Arc::new(IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST));
+        #[cfg(feature = "control")]
         let issued_instance_ids = IssuedIdRegistry::new(MAX_ISSUED_INSTANCE_IDS_PER_HOST);
+        #[cfg(feature = "control")]
         let issued_epoch_ids = IssuedIdRegistry::new(MAX_ISSUED_EPOCH_IDS_PER_HOST);
 
         let mut slots = BTreeMap::new();
@@ -339,7 +342,9 @@ impl NexusBuilder {
             attempt_pool,
             subscriptions,
             issued_slot_ids,
+            #[cfg(feature = "control")]
             issued_instance_ids,
+            #[cfg(feature = "control")]
             issued_epoch_ids,
             Arc::new(RwLock::new(slots)),
             Arc::new(profiles),

@@ -16,9 +16,9 @@
 
 ```bash
 cargo fmt --manifest-path KeyFabric/KeyNexus/Cargo.toml --check
-cargo clippy --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-targets -- -D warnings
-cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --test existing_and_managed_e2e
-cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked
+cargo clippy --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-targets --all-features -- -D warnings
+cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-features --test existing_and_managed_e2e
+cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-features
 ```
 
 ## 当前边界与待补项

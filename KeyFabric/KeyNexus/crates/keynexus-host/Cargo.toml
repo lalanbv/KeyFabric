@@ -6,9 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Opt-in external control plane (`12-rust-sdk.md` §1): enables ControlRuntime,
+# multi-grant admission, fair overload scheduling, and keyfabric/0 host wire dispatch.
+control = []
+
 [dependencies]
 getrandom = "0.2.17"
 keynexus-core.workspace = true
+keynexus-plugin-api.workspace = true
 keynexus-types.workspace = true
 zeroize.workspace = true
 
@@ -16,3 +23,47 @@ zeroize.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+
+[[test]]
+name = "catalog_and_probes"
+required-features = ["control"]
+
+[[test]]
+name = "control_admission"
+required-features = ["control"]
+
+[[test]]
+name = "control_overload_g18"
+required-features = ["control"]
+
+[[test]]
+name = "existing_and_managed_e2e"
+required-features = ["control"]
+
+[[test]]
+name = "local_persistence"
+required-features = ["control"]
+
+[[test]]
+name = "runtime_barriers_g16_g17"
+required-features = ["control"]
+
+[[test]]
+name = "secret_sentinel_audit"
+required-features = ["control"]
+
+[[test]]
+name = "setting_ownership"
+required-features = ["control"]
+
+[[test]]
+name = "wire_protocol_dispatch"
+required-features = ["control"]
+
+[[example]]
+name = "perf_nexus_alloc"
+required-features = ["control"]
+
+[[example]]
+name = "perf_nexus_latency"
+required-features = ["control"]

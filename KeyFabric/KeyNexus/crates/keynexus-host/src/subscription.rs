@@ -96,6 +96,10 @@ impl SubscriptionHub {
             state.subscribers.remove(&id);
         }
     }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.state.lock().map(|s| s.subscribers.len()).unwrap_or(0)
+    }
 }
 
 /// Local non-secret change-watermark subscription handle.

@@ -83,3 +83,32 @@ pub struct AdmissionRecord {
     pub credential_rev: u64,
     pub len: usize,
 }
+
+/// Non-secret snapshot of one bounded runtime pool's current occupancy, peak watermark,
+/// and capacity-exhaustion rejections (`Contracts/0/runtime-budgets.md`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct PoolWatermarkSnapshot {
+    pub capacity: usize,
+    pub in_use: usize,
+    pub peak_in_use: usize,
+    pub rejections: u64,
+}
+
+/// Non-secret host runtime resource watermark snapshot (`Contracts/0/runtime-budgets.md`,
+/// `07-validation.md` §性能预算).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostResourceWatermarks {
+    pub slots_active: usize,
+    pub slots_capacity: usize,
+    pub host_registrations: usize,
+    pub local_write_preparations: PoolWatermarkSnapshot,
+    pub local_views: PoolWatermarkSnapshot,
+    pub local_attempts: PoolWatermarkSnapshot,
+    pub subscriptions_active: usize,
+    pub issued_slot_ids: usize,
+    pub active_conversations: usize,
+    pub active_turns: usize,
+    pub catalog_cached_bytes: usize,
+    pub active_probes: usize,
+    pub active_catalog_refreshes: usize,
+}

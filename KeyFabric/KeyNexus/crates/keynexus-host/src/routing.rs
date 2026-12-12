@@ -16,8 +16,8 @@ use keynexus_types::{
     VersionLabel,
 };
 
-use crate::control::PreparedControlAttempt;
 use crate::directory::ProfileDispatchToken;
+use crate::dispatch::PreparedControlAttempt;
 
 const ROUTE_PROJECTION_DIGEST_DOMAIN: &[u8] = b"keyfabric/0/route-projection\0";
 

@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
 use keynexus_core::{
-    BoundedPool, ConfirmationMatch, ControlAdmissionContext, ControlClockGuard, EpochMacKey,
-    ExternalWriteCommand, HostSlotMetadata, MonotonicClock, OperationReceipt,
-    PendingConfirmationInfo, PoolLease, PreparedExternalKeyRead, PreparedGrantApproval,
-    Registration, RevealBuffer, RuntimeGate, SecretBuffer, SecretInput, SlotCore, WriteMethodKind,
-    acquire_dual_permits, validate_lease_ttl_ms,
+    BoundedPool, ConfirmationMatch, ControlClockGuard, EpochMacKey, ExternalWriteCommand,
+    HostSlotMetadata, MonotonicClock, OperationReceipt, PendingConfirmationInfo, PoolLease,
+    PreparedExternalKeyRead, PreparedGrantApproval, Registration, RevealBuffer, RuntimeGate,
+    SecretBuffer, SecretInput, SlotCore, WriteMethodKind, acquire_dual_permits,
+    validate_lease_ttl_ms,
 };
 use keynexus_types::limits::{
+    CONTROL_BOUND_IDLE_TIMEOUT_MS, CONTROL_BOUND_MAX_LIFETIME_MS, CONTROL_PREBIND_TIMEOUT_MS,
     CURSOR_TTL_MS, MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT, MAX_BOUND_CONNECTIONS, MAX_CA_DER_BYTES,
     MAX_CONTROL_DISPATCH_ATTEMPTS, MAX_CONTROL_REGISTRATIONS, MAX_EXTERNAL_GET_KEY_CONCURRENT,
     MAX_GRANTS_PER_INSTANCE, MAX_ISSUED_GRANT_IDS_PER_EPOCH, MAX_ISSUED_LEASE_IDS_PER_EPOCH,
@@ -20,15 +21,15 @@ use keynexus_types::limits::{
 };
 use keynexus_types::{
     AcquireMode, ApprovedGrantMaterial, AuthScheme, BindingConfirmation, CatalogEvidence,
-    CertFingerprint, ConfirmationTicketId, ControlRuntimeId, DisplayLabel, EpochId,
-    ExternalModelProjection, ExternalSettingModelsPage, ExternalSettingProjection,
-    ExternalSettingsPage, ExternalSlotSnapshot, GrantCapabilities, GrantId, HostRunId, InstanceId,
-    KeyReadApprovalToken, KeyReadAuditEvent, LeaseId, ModelEntryId, NexusError, OfferId,
-    OperationOutcome, OperationQueryResult, OwnerId, PairingApproval, PairingOffer, ProfileId,
-    ProviderBinding, ProviderId, ReadId, RegistryCandidate, RuntimeLifecycleState, SettingChange,
-    SettingId, SettingOwner, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec,
-    TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel, validate_cursor_token,
-    validate_page_limit,
+    CertFingerprint, ConfirmationTicketId, ControlResourceWatermarks, ControlRuntimeId,
+    DirectedTarget, DisplayLabel, EpochId, ExternalModelProjection, ExternalSettingModelsPage,
+    ExternalSettingProjection, ExternalSettingsPage, ExternalSlotSnapshot, GrantCapabilities,
+    GrantId, HostRunId, InstanceId, KeyReadApprovalToken, KeyReadAuditEvent, LeaseId, ModelEntryId,
+    NexusError, OfferId, OperationOutcome, OperationQueryResult, OwnerId, PairingApproval,
+    PairingOffer, ProfileId, ProviderBinding, ProviderId, ReadId, RegistryCandidate,
+    RuntimeLifecycleState, SettingChange, SettingId, SettingOwner, ShutdownDeadline,
+    SlotAccessPolicy, SlotId, SlotLabel, SlotSpec, TargetAddress, TlsBoundary,
+    VerifiedPeerIdentity, VersionLabel, validate_cursor_token, validate_page_limit,
 };
 
 use crate::directory::{
@@ -103,6 +104,7 @@ pub struct PendingPairingConfirmation {
 }
 
 struct PrebindEntry {
+    prebind_deadline_ms: u64,
     _lease: PoolLease,
 }
 
@@ -111,6 +113,9 @@ struct BoundEntry {
     grant_id: GrantId,
     peer: VerifiedPeerIdentity,
     in_flight_request: bool,
+    bound_max_deadline_ms: u64,
+    idle_deadline_ms: u64,
+    last_request_id: u64,
     _lease: PoolLease,
 }
 
@@ -121,6 +126,8 @@ struct PairingCoordinator {
     prebind_connections: BTreeMap<u64, PrebindEntry>,
     bound_connections: BTreeMap<u64, BoundEntry>,
     audit_events: VecDeque<(KeyReadAuditEvent, PoolLease)>,
+    prebind_timeouts_reaped: u64,
+    bound_timeouts_reaped: u64,
 }
 
 impl PairingCoordinator {
@@ -132,7 +139,31 @@ impl PairingCoordinator {
             prebind_connections: BTreeMap::new(),
             bound_connections: BTreeMap::new(),
             audit_events: VecDeque::with_capacity(MAX_KEY_READ_AUDIT_EVENTS),
+            prebind_timeouts_reaped: 0,
+            bound_timeouts_reaped: 0,
         }
+    }
+
+    fn reap_expired(&mut self, sample: keynexus_core::ClockSample) -> (usize, usize) {
+        let before_prebind = self.prebind_connections.len();
+        self.prebind_connections
+            .retain(|_, entry| sample.is_before(entry.prebind_deadline_ms));
+        let reaped_prebind = before_prebind - self.prebind_connections.len();
+
+        let before_bound = self.bound_connections.len();
+        self.bound_connections.retain(|_, entry| {
+            sample.is_before(entry.bound_max_deadline_ms)
+                && sample.is_before(entry.idle_deadline_ms)
+        });
+        let reaped_bound = before_bound - self.bound_connections.len();
+
+        self.prebind_timeouts_reaped = self
+            .prebind_timeouts_reaped
+            .saturating_add(reaped_prebind as u64);
+        self.bound_timeouts_reaped = self
+            .bound_timeouts_reaped
+            .saturating_add(reaped_bound as u64);
+        (reaped_prebind, reaped_bound)
     }
 
     fn identity_is_unused(&self, offer_id: OfferId, leaf: CertFingerprint) -> bool {
@@ -533,6 +564,94 @@ impl ControlRuntime {
             instance_id: self.inner.control_runtime_id.instance_id,
             epoch: self.inner.control_runtime_id.epoch,
             label: self.inner.registry_label.clone(),
+        })
+    }
+
+    /// Returns the non-secret [`DirectedTarget`] locator for trusted out-of-band pairing
+    /// (`Contracts/0/pairing.md`).
+    ///
+    /// Available whenever this control epoch is serving and listener-ready, even when no
+    /// public discoverable slots exist.
+    #[must_use]
+    pub fn directed_target(&self) -> Option<DirectedTarget> {
+        if !self.inner.is_ready() {
+            return None;
+        }
+        Some(DirectedTarget {
+            instance_id: self.inner.control_runtime_id.instance_id,
+            epoch: self.inner.control_runtime_id.epoch,
+        })
+    }
+
+    /// Reaps expired pre-binding (2 s) and bound (30 s idle / 60 s max) connections using a
+    /// verified monotonic clock sample (`04-protocol.md` §7).
+    ///
+    /// Reaping releases connection pool slots without revoking grants or active leases.
+    /// Returns `(reaped_prebind, reaped_bound)`.
+    pub fn reap_expired_connections(&self) -> Result<(usize, usize), NexusError> {
+        self.inner.require_ready()?;
+        let sample = self.inner.clock_guard.sample_verified()?;
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        Ok(coord.reap_expired(sample))
+    }
+
+    /// Returns `(bound_max_deadline_ms, idle_deadline_ms)` for a live bound connection, if present.
+    #[must_use]
+    pub fn bound_connection_deadlines(&self, conn_id: u64) -> Option<(u64, u64)> {
+        let coord = self.inner.coordinator.lock().ok()?;
+        coord
+            .bound_connections
+            .get(&conn_id)
+            .map(|e| (e.bound_max_deadline_ms, e.idle_deadline_ms))
+    }
+
+    /// Returns a non-secret per-pool resource watermark snapshot for this control epoch
+    /// (`Contracts/0/runtime-budgets.md`, `07-validation.md` §性能预算).
+    pub fn resource_watermarks(&self) -> Result<ControlResourceWatermarks, NexusError> {
+        let coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let in_flight_bound_requests = coord
+            .bound_connections
+            .values()
+            .filter(|e| e.in_flight_request)
+            .count();
+        let used_offers = coord.used_offers.len();
+        let used_client_leaves = coord.used_client_leaves.len();
+        let prebind_timeouts_reaped = coord.prebind_timeouts_reaped;
+        let bound_timeouts_reaped = coord.bound_timeouts_reaped;
+        drop(coord);
+
+        let active_cursor_chains = self
+            .inner
+            .cursors
+            .lock()
+            .map(|c| c.by_token.len())
+            .unwrap_or(0);
+
+        Ok(ControlResourceWatermarks {
+            control_registrations: self.inner.control_gate.active_registrations(),
+            prebind_connections: self.inner.prebind_pool.watermark(),
+            bound_connections: self.inner.bound_pool.watermark(),
+            in_flight_bound_requests,
+            grants: self.inner.grant_pool.watermark(),
+            external_key_reads: self.inner.external_key_read_pool.watermark(),
+            key_read_audit_events: self.inner.audit_pool.watermark(),
+            control_dispatch_attempts: self.inner.control_dispatch_pool.watermark(),
+            used_offers,
+            used_client_leaves,
+            issued_grant_ids: self.inner.issued_grant_ids.len(),
+            issued_lease_ids: self.inner.issued_lease_ids.len(),
+            issued_read_ids: self.inner.issued_read_ids.len(),
+            active_cursor_chains,
+            prebind_timeouts_reaped,
+            bound_timeouts_reaped,
         })
     }
 
@@ -987,6 +1106,10 @@ impl ControlRuntime {
     /// closes the connection immediately before handshake/binding.
     pub fn accept_connection(&self) -> Result<u64, NexusError> {
         self.inner.require_ready()?;
+        let sample = self.inner.clock_guard.sample_verified()?;
+        let prebind_deadline_ms = sample
+            .earliest_ms()
+            .saturating_add(CONTROL_PREBIND_TIMEOUT_MS);
         let lease = self
             .inner
             .prebind_pool
@@ -998,9 +1121,13 @@ impl ControlRuntime {
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
-        coord
-            .prebind_connections
-            .insert(conn_id, PrebindEntry { _lease: lease });
+        coord.prebind_connections.insert(
+            conn_id,
+            PrebindEntry {
+                prebind_deadline_ms,
+                _lease: lease,
+            },
+        );
         Ok(conn_id)
     }
 
@@ -1065,6 +1192,14 @@ impl ControlRuntime {
         {
             return Err(NexusError::Busy);
         }
+        let sample = self.inner.clock_guard.sample_verified()?;
+        let bound_max_deadline_ms = sample
+            .earliest_ms()
+            .saturating_add(CONTROL_BOUND_MAX_LIFETIME_MS);
+        let idle_deadline_ms = sample
+            .earliest_ms()
+            .saturating_add(CONTROL_BOUND_IDLE_TIMEOUT_MS)
+            .min(bound_max_deadline_ms);
         let bound_lease = self
             .inner
             .bound_pool
@@ -1077,6 +1212,9 @@ impl ControlRuntime {
                 grant_id,
                 peer,
                 in_flight_request: false,
+                bound_max_deadline_ms,
+                idle_deadline_ms,
+                last_request_id: 0,
                 _lease: bound_lease,
             },
         );
@@ -2435,6 +2573,121 @@ impl ControlRuntime {
         ))
     }
 
+    pub(crate) fn is_prebind_connection(&self, conn_id: u64) -> bool {
+        self.inner
+            .coordinator
+            .lock()
+            .map(|c| c.prebind_connections.contains_key(&conn_id))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn is_bound_connection(&self, conn_id: u64) -> bool {
+        self.inner
+            .coordinator
+            .lock()
+            .map(|c| c.bound_connections.contains_key(&conn_id))
+            .unwrap_or(false)
+    }
+
+    /// Checks and advances the monotonic per-connection wire request `id` (`04-protocol.md` §2)
+    /// and enforces bound connection max/idle deadlines (`04-protocol.md` §7) while taking
+    /// the single in-flight request guard.
+    pub(crate) fn begin_wire_bound_request(
+        &self,
+        conn_id: u64,
+        request_id: u64,
+        peer: Option<VerifiedPeerIdentity>,
+        target: TargetAddress,
+        grant_id: GrantId,
+        processing_deadline_ms: Option<u64>,
+    ) -> Result<BoundRequestGuard, NexusError> {
+        self.inner.require_ready()?;
+        let sample = self.inner.clock_guard.sample_verified()?;
+        if let Some(deadline_ms) = processing_deadline_ms {
+            if !sample.is_before(deadline_ms) {
+                return Err(NexusError::Busy);
+            }
+        }
+        let host_reg = self.inner.host_gate.register()?;
+        let control_reg = self.inner.control_gate.register()?;
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+
+        // Reap expired connections first; if this connection timed out, close it cleanly.
+        coord.reap_expired(sample);
+
+        let entry = coord
+            .bound_connections
+            .get_mut(&conn_id)
+            .ok_or(NexusError::ConnectionClosed)?;
+
+        // Enforce strictly increasing positive wire request `id` per connection (`04-protocol.md` §2).
+        if request_id == 0 || request_id <= entry.last_request_id {
+            coord.bound_connections.remove(&conn_id);
+            return Err(NexusError::ConnectionClosed);
+        }
+
+        // Verify peer identity matches the bound connection if provided.
+        if let Some(p) = peer {
+            if p != entry.peer {
+                return Err(NexusError::Forbidden);
+            }
+        }
+        if entry.target != target || entry.grant_id != grant_id {
+            return Err(NexusError::Forbidden);
+        }
+        if entry.in_flight_request {
+            return Err(NexusError::Busy);
+        }
+
+        entry.last_request_id = request_id;
+        entry.in_flight_request = true;
+        // Slide idle deadline on activity, never exceeding the absolute 60s bound lifetime.
+        entry.idle_deadline_ms = sample
+            .earliest_ms()
+            .saturating_add(CONTROL_BOUND_IDLE_TIMEOUT_MS)
+            .min(entry.bound_max_deadline_ms);
+        let verified_peer = entry.peer;
+        drop(coord);
+        Ok(BoundRequestGuard {
+            inner: Arc::clone(&self.inner),
+            conn_id,
+            target,
+            grant_id,
+            peer: verified_peer,
+            processing_deadline_ms,
+            _host_reg: host_reg,
+            _control_reg: control_reg,
+            released: false,
+        })
+    }
+
+    pub(crate) fn record_initial_bind_request_id(&self, conn_id: u64, request_id: u64) {
+        if let Ok(mut coord) = self.inner.coordinator.lock() {
+            if let Some(entry) = coord.bound_connections.get_mut(&conn_id) {
+                entry.last_request_id = request_id;
+            }
+        }
+    }
+
+    pub(crate) fn check_prebind_not_expired(&self, conn_id: u64) -> Result<(), NexusError> {
+        let sample = self.inner.clock_guard.sample_verified()?;
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        coord.reap_expired(sample);
+        if coord.prebind_connections.contains_key(&conn_id) {
+            Ok(())
+        } else {
+            Err(NexusError::ConnectionClosed)
+        }
+    }
+
     fn verify_bound_connection(
         &self,
         conn_id: u64,
@@ -2482,27 +2735,6 @@ impl ControlRuntime {
             .values()
             .find(|entry| entry.source_slot_id == Some(slot_id))
             .and_then(|entry| entry.binding.clone()))
-    }
-}
-
-/// Control-epoch attachment carried by a [`crate::PreparedAttempt`] when targeting a `Leased` slot
-/// or a setting whose `use` authority explicitly depends on a control grant on the same slot.
-pub(crate) struct PreparedControlAttempt {
-    pub(crate) control_runtime: ControlRuntimeId,
-    pub(crate) control_registration: Registration,
-    pub(crate) _control_attempt_lease: PoolLease,
-    pub(crate) clock_guard: Arc<ControlClockGuard>,
-    pub(crate) required_use_grant: Option<GrantId>,
-}
-
-impl PreparedControlAttempt {
-    pub(crate) fn as_admission_context(&self) -> ControlAdmissionContext<'_> {
-        ControlAdmissionContext {
-            control_registration: &self.control_registration,
-            control_runtime: self.control_runtime,
-            clock: &self.clock_guard,
-            required_use_grant: self.required_use_grant,
-        }
     }
 }
 

@@ -22,9 +22,9 @@
 ```bash
 # 在 KeyFabric/KeyNexus 目录执行（支持独立克隆）
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo test --locked --test setting_ownership
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo test --locked --all-features --test setting_ownership
 cargo test --locked --release --test zero_alloc_admission
 ```
 

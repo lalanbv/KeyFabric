@@ -97,6 +97,9 @@ jobs:
             echo "::group::$m"
             cargo fmt --manifest-path "$m" --check
             cargo clippy --manifest-path "$m" --locked --all-targets -- -D warnings
+            if [ "$m" = "$NEXUS_SDK" ]; then
+              cargo clippy --manifest-path "$m" --locked --all-targets --all-features -- -D warnings
+            fi
             echo "::endgroup::"
           done
 
@@ -120,11 +123,14 @@ jobs:
       - name: KeyNexus SDK (KF-08–KF-20 A-track)
         working-directory: KeyFabric/KeyNexus
         run: |
+          # Default local-only build (without `control` feature)
           cargo test --locked
           cargo test --locked --release --test zero_alloc_admission
           cargo test --locked --release --test zero_alloc_route_admission
-          cargo run --locked --release --example perf_nexus_alloc -- --quick
-          cargo run --locked --release --example perf_nexus_latency -- --quick
+          # Full build with opt-in `control` feature and `keyfabric/0` host wire dispatch
+          cargo test --locked --all-features
+          cargo run --locked --release --all-features --example perf_nexus_alloc -- --quick
+          cargo run --locked --release --all-features --example perf_nexus_latency -- --quick
 
       - name: KeyNexus SDK independent checks
         working-directory: KeyFabric/KeyNexus
@@ -189,6 +195,7 @@ jobs:
         run: |
           cargo +1.85.0 test --manifest-path "$CONTRACT" --locked
           cargo +1.85.0 test --manifest-path "$NEXUS_SDK" --locked
+          cargo +1.85.0 test --manifest-path "$NEXUS_SDK" --locked --all-features
           cargo +1.85.0 test --manifest-path "$RUNTIME" --locked
           cargo +1.85.0 test --manifest-path "$SDK_CHECK" --locked
           cargo +1.85.0 test --manifest-path "$PLATFORM" --locked

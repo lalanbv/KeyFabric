@@ -23,14 +23,15 @@
 # 在 KeyFabric/KeyNexus 目录执行（支持独立克隆）
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo test --locked --test control_overload_g18
-cargo test --locked --test secret_sentinel_audit
-cargo test --locked --test runtime_barriers_g16_g17
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo test --locked --all-features --test control_overload_g18
+cargo test --locked --all-features --test secret_sentinel_audit
+cargo test --locked --all-features --test runtime_barriers_g16_g17
 cargo test --locked --release --test zero_alloc_admission
 cargo test --locked --release --test zero_alloc_route_admission
-cargo run --locked --release --example perf_nexus_alloc
-cargo run --locked --release --example perf_nexus_latency
+cargo run --locked --release --all-features --example perf_nexus_alloc
+cargo run --locked --release --all-features --example perf_nexus_latency
 ```
 
 ## 本机参考实测记录（2026-12-12）

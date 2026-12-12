@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/keynexus-types",
     "crates/keynexus-core",
+    "crates/keynexus-plugin-api",
     "crates/keynexus-host",
 ]
 exclude = [
@@ -18,4 +19,5 @@ publish = false
 [workspace.dependencies]
 keynexus-types = { path = "crates/keynexus-types" }
 keynexus-core = { path = "crates/keynexus-core" }
+keynexus-plugin-api = { path = "crates/keynexus-plugin-api" }
 zeroize = { version = "1.8.1", default-features = false }

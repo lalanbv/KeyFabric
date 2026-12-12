@@ -3,12 +3,33 @@ use std::sync::Arc;
 use keynexus_core::{
     AttemptAdmission, AuthBuffer, Registration, RuntimeGate, SlotCore, VerifiedDestinationRef,
 };
+pub use keynexus_plugin_api::{
+    CancellationProbe, HostPluginAdapter, PLUGIN_API_VERSION, PluginAdmissionOutcome,
+    PluginAdmissionRequest, PluginCancellationToken, PluginDescriptor, validate_plugin_boundary,
+};
 use keynexus_types::{
-    AdmissionRecord, AuthMode, BindingId, CanonicalDestination, HostRunId, IntegrationLevel,
-    NexusError, OperationKind, ProviderModelId, RuntimeLifecycleState, SlotId,
+    AdmissionRecord, AuthMode, BindingId, HostRunId, NexusError, RuntimeLifecycleState, SlotId,
 };
 
 use crate::runtime::LocalNexusRuntime;
+
+/// Bridges [`AttemptAdmission`] cancellation state into [`CancellationProbe`] without
+/// exposing `keynexus-core` internals across `keynexus-plugin-api`.
+pub(crate) struct AttemptCancellationProbe<'a> {
+    admission: &'a AttemptAdmission,
+}
+
+impl<'a> AttemptCancellationProbe<'a> {
+    pub(crate) const fn new(admission: &'a AttemptAdmission) -> Self {
+        Self { admission }
+    }
+}
+
+impl CancellationProbe for AttemptCancellationProbe<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.admission.is_cancelled()
+    }
+}
 
 /// Capability-restricted local request admission handle scoped to one slot (`rust-sdk.md`).
 ///
@@ -89,88 +110,6 @@ impl RequestAdmitter {
         self.slot
             .admit_auth_into(&registration, verified_dest, expected_credential_rev, out)
     }
-}
-
-/// Non-secret cancellation signal passed to a trusted host plugin during one bounded send.
-pub struct PluginCancellationToken<'a> {
-    pub(crate) admission: &'a AttemptAdmission,
-}
-
-impl PluginCancellationToken<'_> {
-    /// Returns true if the host or caller has cancelled this attempt.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.admission.is_cancelled()
-    }
-}
-
-/// Non-secret metadata handed to a trusted [`HostPluginAdapter`] (`rust-sdk.md` §宿主插件).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PluginAdmissionRequest {
-    pub verified_destination: CanonicalDestination,
-    pub auth_mode: AuthMode,
-    pub operation: OperationKind,
-    pub provider_model_id: ProviderModelId,
-    pub credential_rev: u64,
-    pub integration_level: IntegrationLevel,
-}
-
-/// Non-secret outcome reported by a [`HostPluginAdapter`] after one bounded send attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum PluginAdmissionOutcome {
-    Delivered,
-    Cancelled,
-    TransportFailed,
-    RejectedByUpstream,
-    Unsupported,
-}
-
-/// Trusted host provider plugin boundary (`rust-sdk.md` §宿主插件).
-///
-/// Plugins receive ONLY:
-/// - a verified destination and auth mode ([`PluginAdmissionRequest`]),
-/// - a transient slice into a host-owned fixed-capacity [`AuthBuffer`] (immediately zeroized
-///   upon return),
-/// - a non-secret `credential_rev`, cancellation signal, and result code.
-///
-/// Plugins cannot obtain a permanent secret handle, mutate slot policy, pair controllers,
-/// create grants, or decide routes. Adapters that cannot prove they own the actual request
-/// boundary are capped at [`IntegrationLevel::Bridge`] and rejected for managed admission.
-pub trait HostPluginAdapter: Send + Sync {
-    /// Integration level claimed by this plugin.
-    fn integration_level(&self) -> IntegrationLevel;
-
-    /// Returns true ONLY when this plugin controls and verifies the actual outbound TLS peer
-    /// and request handoff boundary.
-    fn proves_verified_request_boundary(&self) -> bool;
-
-    /// Performs one bounded outbound send using the transient `auth_bytes` slice.
-    ///
-    /// Implementations MUST NOT persist or log `auth_bytes` beyond this single handoff.
-    fn send_with_admitted_auth(
-        &self,
-        request: &PluginAdmissionRequest,
-        auth_bytes: &[u8],
-        cancel: &PluginCancellationToken<'_>,
-    ) -> Result<PluginAdmissionOutcome, NexusError>;
-}
-
-/// Validates that a plugin's claimed [`IntegrationLevel`] is consistent with its ability to
-/// prove the actual request boundary (`rust-sdk.md` §宿主插件).
-pub fn validate_plugin_boundary(
-    plugin: &dyn HostPluginAdapter,
-) -> Result<IntegrationLevel, NexusError> {
-    let claimed = plugin.integration_level();
-    let proves_boundary = plugin.proves_verified_request_boundary();
-    if !proves_boundary {
-        // An adapter unable to prove the actual request boundary can at most be `BRIDGE`
-        // and MUST NOT receive managed KeyNexus credential admission.
-        return Err(NexusError::Forbidden);
-    }
-    if !claimed.proves_verified_request_boundary() {
-        return Err(NexusError::Forbidden);
-    }
-    Ok(claimed)
 }
 
 /// Explicit FFI / external callback registration guard (`07-validation.md` G16, `12-rust-sdk.md` §6).

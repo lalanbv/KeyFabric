@@ -3,18 +3,23 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use keynexus_core::Registration;
+use keynexus_types::limits::MAX_MEMBERS_PER_ROUTE_GROUP;
+#[cfg(feature = "control")]
 use keynexus_types::limits::{
     MAX_COPY_MODELS, MAX_COPY_TYPED_BYTES, MAX_DRAFTS_PER_GRANT, MAX_ISSUED_SLOT_IDS_PER_HOST,
-    MAX_MEMBERS_PER_ROUTE_GROUP,
 };
 use keynexus_types::{
     AllowedOperations, BindingId, BlockedConfirmationReason, CanonicalDestination, CatalogEvidence,
-    ControlRuntimeId, ConversationLeaf, CredentialRelation, DisplayLabel, ExternalModelProjection,
-    ExternalSettingProjection, GrantId, HostRunId, ModelEntryId, NexusError, OperationKind,
-    OwnerId, OwnerRelation, ProfileId, ProviderBinding, ProviderModelId, RouteGroupId,
-    RouteGroupMember, RouteGroupSnapshot, RouteMemberUseId, SelectedSource, SettingChange,
-    SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotId,
+    ControlRuntimeId, ConversationLeaf, DisplayLabel, GrantId, HostRunId, ModelEntryId, NexusError,
+    OperationKind, OwnerId, ProfileId, ProviderBinding, ProviderModelId, RouteGroupId,
+    RouteGroupMember, RouteGroupSnapshot, RouteMemberUseId, SelectedSource, SettingId,
+    SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotId,
     SourceIntentRecord, SourceIntentState, SwitchId, UseAuthId,
+};
+#[cfg(feature = "control")]
+use keynexus_types::{
+    CredentialRelation, ExternalModelProjection, ExternalSettingProjection, OwnerRelation,
+    SettingChange,
 };
 
 use crate::id_gen::{IssuedIdRegistry, random_id};
@@ -117,6 +122,7 @@ pub(crate) struct SettingEntry {
     pub(crate) binding: Option<ProviderBinding>,
     pub(crate) owner: SettingOwner,
     pub(crate) use_authority: Option<SettingUseAuthority>,
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
     pub(crate) created_by_grant: Option<(ControlRuntimeId, GrantId)>,
     pub(crate) label: DisplayLabel,
     pub(crate) setting_rev: u64,
@@ -163,6 +169,7 @@ impl SettingEntry {
 
     /// Constructs a non-secret wire projection for `ListSettings` / `PreviewConfig`
     /// (`Contracts/0/settings.md`).
+    #[cfg(feature = "control")]
     pub(crate) fn external_projection(
         &self,
         target_slot_id: SlotId,
@@ -359,6 +366,7 @@ impl ProfileInner {
     }
 
     /// Returns the `OwnerRelation` if `setting` is in `scope_slot_id` and visible to the caller.
+    #[cfg(feature = "control")]
     pub(crate) fn setting_visibility_for(
         &self,
         scope_slot_id: SlotId,
@@ -386,6 +394,7 @@ impl ProfileInner {
     }
 
     /// Returns true if the caller may copy `setting` inside `scope_slot_id` (`view` + `copy`).
+    #[cfg(feature = "control")]
     pub(crate) fn can_copy_setting(
         &self,
         scope_slot_id: SlotId,
@@ -408,6 +417,7 @@ impl ProfileInner {
     }
 
     /// Returns true if the caller owns `setting` inside `scope_slot_id` (required for `UpdateOwnSetting`).
+    #[cfg(feature = "control")]
     pub(crate) fn can_edit_setting(
         &self,
         scope_slot_id: SlotId,
@@ -419,6 +429,7 @@ impl ProfileInner {
     }
 
     /// Returns the combined visible-list generation for `ListSettings` on `(control_runtime, grant_id, scope_slot_id)`.
+    #[cfg(feature = "control")]
     pub(crate) fn list_visible_rev(
         &self,
         scope_slot_id: SlotId,
@@ -468,6 +479,7 @@ impl ProfileInner {
     }
 
     /// Counts currently active unbound drafts created by `(control_runtime, grant_id)`.
+    #[cfg(feature = "control")]
     pub(crate) fn draft_count_for_grant(
         &self,
         control_runtime: ControlRuntimeId,
@@ -483,6 +495,7 @@ impl ProfileInner {
 
     /// Estimates the typed byte size of copying `source` with `new_label` for `CopySetting`
     /// (`17-multi-config-catalog.md` §5: max 128 models & 64 KiB typed input).
+    #[cfg(feature = "control")]
     pub(crate) fn check_copy_budget(
         source: &SettingEntry,
         new_label: &DisplayLabel,
@@ -506,6 +519,7 @@ impl ProfileInner {
 
     /// Creates a new independent draft setting owned by `owner_id` inside `scope_slot_id`
     /// (`CreateSetting`). Enforces `MAX_DRAFTS_PER_GRANT`.
+    #[cfg(feature = "control")]
     pub(crate) fn create_external_draft(
         &mut self,
         scope_slot_id: SlotId,
@@ -552,6 +566,7 @@ impl ProfileInner {
     ///
     /// Copies ZERO keys, ZERO slot/binding references, ZERO ACLs, ZERO `use` authority, and resets
     /// all copied models' `catalog_evidence` to [`CatalogEvidence::Unverified`].
+    #[cfg(feature = "control")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn copy_external_setting(
         &mut self,
@@ -641,6 +656,7 @@ impl ProfileInner {
     ///
     /// Returns `Ok(None)` when `ifSettingRev` conflicts (consumes `seq`).
     /// Never mutates slot `rev`, `credentialRev`, binding, or user selection.
+    #[cfg(feature = "control")]
     pub(crate) fn update_external_own_setting(
         &mut self,
         scope_slot_id: SlotId,
@@ -1210,6 +1226,7 @@ impl ProfileDirectory {
     }
 
     /// Clears all per-grant ACLs and shared visible-rev entries for a stopped control epoch.
+    #[cfg(feature = "control")]
     pub(crate) fn clear_control_epoch_acls(
         &self,
         control_runtime: ControlRuntimeId,
@@ -1225,6 +1242,7 @@ impl ProfileDirectory {
     }
 
     /// Clears per-grant ACLs for one removed grant.
+    #[cfg(feature = "control")]
     pub(crate) fn clear_grant_acls(&self, control_runtime: ControlRuntimeId, grant_id: GrantId) {
         if let Ok(mut inner) = self.inner.lock() {
             inner
@@ -1787,6 +1805,7 @@ pub(crate) fn resolve_current_selection(
     resolve_current_selection_ref(inner).map(|resolved| resolved.to_owned())
 }
 
+#[cfg(feature = "control")]
 pub(crate) fn external_model_projection(model: &ModelEntry) -> ExternalModelProjection {
     ExternalModelProjection {
         model_entry_id: model.model_entry_id,

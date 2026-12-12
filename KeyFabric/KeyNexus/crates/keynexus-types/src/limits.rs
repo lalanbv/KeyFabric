@@ -117,6 +117,40 @@ pub const MAX_CANONICAL_MAC_INPUT_BYTES: usize = 8_192;
 /// Maximum byte length of a `keyfabric/0` control frame body (`04-protocol.md` §2).
 pub const MAX_FRAME_BODY_BYTES: usize = 16_384;
 
+/// Maximum JSON container nesting depth in `keyfabric/0` frames and pairing materials (`04-protocol.md` §2).
+pub const MAX_JSON_DEPTH: usize = 6;
+
+/// Maximum UTF-8 byte length of a `Registry` discovery candidate JSON file (`Contracts/0/pairing.md`).
+pub const MAX_REGISTRY_BYTES: usize = 2_048;
+
+/// Maximum UTF-8 byte length of `DirectedTarget`, `PairingOffer`, `PairingApproval`, or
+/// `BindingConfirmation` JSON materials (`Contracts/0/pairing.md`).
+pub const MAX_PAIRING_MATERIAL_BYTES: usize = 8_192;
+
+/// Maximum directory entries inspected in one discovery scan (`04-protocol.md` §7).
+pub const MAX_DISCOVERY_SCAN_ENTRIES: usize = 256;
+
+/// Control TLS handshake timeout in milliseconds (`04-protocol.md` §7).
+pub const CONTROL_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
+
+/// Pre-binding `BindTarget` timeout in milliseconds (`04-protocol.md` §7).
+pub const CONTROL_PREBIND_TIMEOUT_MS: u64 = 2_000;
+
+/// Control full-frame read timeout in milliseconds (`04-protocol.md` §7).
+pub const CONTROL_FRAME_READ_TIMEOUT_MS: u64 = 2_000;
+
+/// Control server request processing timeout in milliseconds (`04-protocol.md` §7).
+pub const CONTROL_PROCESSING_TIMEOUT_MS: u64 = 2_000;
+
+/// Control full-frame write timeout in milliseconds (`04-protocol.md` §7).
+pub const CONTROL_FRAME_WRITE_TIMEOUT_MS: u64 = 2_000;
+
+/// Maximum lifetime of a bound control connection in milliseconds (`04-protocol.md` §7).
+pub const CONTROL_BOUND_MAX_LIFETIME_MS: u64 = 60_000;
+
+/// Idle timeout of a bound control connection in milliseconds (`04-protocol.md` §7).
+pub const CONTROL_BOUND_IDLE_TIMEOUT_MS: u64 = 30_000;
+
 /// Maximum page item limit for `ListSettings` and `ListSettingModels` (`Contracts/0/settings.md`).
 pub const MAX_PAGE_ITEMS: u8 = 16;
 
