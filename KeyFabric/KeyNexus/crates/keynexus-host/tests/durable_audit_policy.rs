@@ -198,6 +198,16 @@ fn durable_audit_policy_fails_closed_on_get_key_never_leaks_read_id_and_never_bl
     let (runtime, control, profile_id, slot_id, target, grant_id, conn_id, policy_rev, cred_rev) =
         setup_get_key_env(secret);
 
+    // 0. ApproveGrant audit event was emitted and SlotDependencySummary reflects 1 active grant.
+    let initial_audit = runtime.drain_host_audit_events().unwrap();
+    assert!(
+        initial_audit
+            .iter()
+            .any(|e| e.action == HostAuditAction::ApproveGrant && e.slot_id == Some(slot_id))
+    );
+    let dep_summary = runtime.slot_dependency_summary(slot_id).unwrap();
+    assert_eq!(dep_summary.active_grant_count, 1);
+
     // 1. Require durable audit with NO sink installed -> approve_key_read fails closed (Forbidden).
     runtime.set_require_durable_audit_for_get_key(true);
     assert_eq!(

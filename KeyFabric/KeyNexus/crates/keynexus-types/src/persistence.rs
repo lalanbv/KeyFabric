@@ -1,8 +1,8 @@
 use core::fmt;
 
 use crate::{
-    AutoRecoveryApprovalId, BindingId, CanonicalDestination, HostRunId, NexusError, ProfileId,
-    SecretRefId, SettingId, SlotId, StorageTaskId,
+    AutoRecoveryApprovalId, BindingId, BlockedConfirmationReason, CanonicalDestination, HostRunId,
+    NexusError, ProfileId, SecretRefId, SettingId, SlotId, SourceIntentRecord, StorageTaskId,
 };
 
 /// Current non-secret persistence metadata schema version (`G13`).
@@ -233,4 +233,38 @@ pub struct StartupRecoveryReport {
     pub clean_previous_exit: bool,
     pub revoked_stale_approvals: bool,
     pub entries: Vec<EntryRecoveryOutcome>,
+}
+
+/// Outcome of a two-phase durable mixed-source switch (`14-existing-app-integration.md` §4,
+/// `18-implementation-review.md` §持久化与恢复 #4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DurableSourceSwitchOutcome {
+    /// Pending intent was persisted, in-flight dispatches drained, runtime switched, and final
+    /// `Active` intent was durably confirmed.
+    Committed(SourceIntentRecord),
+    /// Definite pre-commit failure (no durable switch committed); original source remains intact.
+    AbortedUncommitted {
+        restored_record: SourceIntentRecord,
+        storage_error: StorageError,
+    },
+    /// Pending or final intent write returned an unknown/post-commit failure; runtime profile is
+    /// explicitly blocked (`BlockedPendingConfirmation`) and NEVER silently falls back to `Existing`.
+    BlockedSwitchOutcomeUnknown {
+        record: SourceIntentRecord,
+        storage_error: StorageError,
+    },
+}
+
+/// Outcome of restoring a mixed-source profile's durable [`SourceIntentRecord`] on host startup
+/// (`14-existing-app-integration.md` §4, `18-implementation-review.md` §持久化与恢复 #4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceIntentRestoreOutcome {
+    /// Verified, non-backup-restored `Active(Existing | NoAuth)` or `Unselected` intent resumed.
+    Resumed(SourceIntentRecord),
+    /// Profile booted into `BlockedPendingConfirmation` (missing, corrupted, backup-restored,
+    /// pending switch, or previously targeting `Nexus`) and requires explicit user confirmation.
+    BlockedPendingConfirmation {
+        record: SourceIntentRecord,
+        reason: BlockedConfirmationReason,
+    },
 }

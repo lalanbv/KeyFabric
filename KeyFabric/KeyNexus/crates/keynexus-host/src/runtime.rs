@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "control")]
@@ -13,22 +13,23 @@ use keynexus_types::limits::{
     MAX_SLOTS_PER_HOST,
 };
 use keynexus_types::{
-    AdmissionRecord, ApplicationId, AttemptId, AuthGeneration, CanonicalDestination,
-    CatalogCompleteness, CatalogEvidence, CatalogIsolationKey, CatalogPageDraft, CatalogQueryScope,
-    CatalogSnapshot, CatalogSourceKind, CatalogSourceRef, CatalogTaskId, ConditionalTurnTicket,
-    ControlRuntimeId, ConversationId, ConversationLeaf, ConversationTargetMode,
-    ConversationUiState, DisplayLabel, EgressNetworkPolicy, GrantId, GrantSummary, HostAuditAction,
-    HostAuditActor, HostAuditEvent, HostAuditOutcome, HostResourceWatermarks, HostRunId,
-    MigrationContextPolicy, MigrationProposal, MigrationProposalId, ModelEntryId, NexusError,
-    OperationKind, OwnerId, PreparedRouteProjection, ProbeEvidence, ProbeKind, ProbeResultCode,
-    ProbeTaskId, ProfileId, ProviderBinding, ProviderModelId, RouteDraft, RouteEntryState,
-    RouteGroupId, RouteGroupSnapshot, RouteId, RouteInstallReceipt, RouteLeafTarget,
-    RouteMemberUseId, RouteProjectionSnapshot, RouteProjectionTicket, RouteTicketId,
-    RuntimeLifecycleState, SelectedSource, SettingId, SettingObjectAcl, SettingOwner,
-    SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec,
-    SlotStateKind, SourceIntentRecord, SwitchId, ToolActionId, ToolActionOutcome,
-    TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState, UpstreamPageToken, UseAuthId,
-    VersionLabel,
+    AdmissionRecord, ApplicationId, AttemptId, AuthGeneration, BlockedConfirmationReason,
+    CanonicalDestination, CatalogCompleteness, CatalogEvidence, CatalogIsolationKey,
+    CatalogPageDraft, CatalogQueryScope, CatalogSnapshot, CatalogSourceKind, CatalogSourceRef,
+    CatalogTaskId, ConditionalTurnTicket, ControlRuntimeId, ConversationId, ConversationLeaf,
+    ConversationTargetMode, ConversationUiState, DisplayLabel, EgressNetworkPolicy, GrantId,
+    GrantSummary, HostAuditAction, HostAuditActor, HostAuditEvent, HostAuditOutcome,
+    HostResourceWatermarks, HostRunId, MigrationContextPolicy, MigrationProposal,
+    MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId, PreparedRouteProjection,
+    ProbeEvidence, ProbeKind, ProbeResultCode, ProbeTaskId, ProfileId, ProjectionApplyState,
+    ProviderBinding, ProviderModelId, RouteDraft, RouteEntryState, RouteGroupId,
+    RouteGroupSnapshot, RouteId, RouteInstallReceipt, RouteLeafTarget, RouteMemberUseId,
+    RouteProjectionSnapshot, RouteProjectionTicket, RouteTicketId, RuntimeLifecycleState,
+    SelectedSource, SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority,
+    ShutdownDeadline, SlotAccessPolicy, SlotDependencySummary, SlotId, SlotSnapshot, SlotSpec,
+    SlotStateKind, SourceIntentRecord, SourceIntentState, SwitchId, ToolActionId,
+    ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
+    UpstreamPageToken, UseAuthId, VersionLabel,
 };
 #[cfg(feature = "control")]
 use keynexus_types::{EpochId, InstanceId};
@@ -773,6 +774,80 @@ impl LocalNexusRuntime {
         Ok(snap)
     }
 
+    /// Returns a non-secret impact summary for one canonical slot so trusted host UIs can
+    /// display exact dependent settings, active profile selection, affected route entries, and
+    /// active external grant count before `BlockAndDisarm` or `close_canonical_slot`
+    /// (`20-release-readiness.md` §宿主操作和影响范围, `17-multi-config-catalog.md` §4).
+    pub fn slot_dependency_summary(
+        &self,
+        slot_id: SlotId,
+    ) -> Result<SlotDependencySummary, NexusError> {
+        let slot = self.slot(slot_id)?;
+        let profile_id = slot.spec().profile_id.clone();
+        let profile = self.profile(&profile_id)?;
+
+        // Follow strict lock order: RouteManager -> ProfileDirectory (no slot lock held across either).
+        let (referencing_settings, selected_by_profile, active_route_ids) = {
+            let routes_inner = self
+                .routes
+                .inner
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let referencing: Vec<SettingId> = profile_inner
+                .settings
+                .values()
+                .filter(|s| s.source_slot_id == Some(slot_id) && s.use_authority.is_some())
+                .map(|s| s.setting_id)
+                .collect();
+            let selected = match &profile_inner.source_state {
+                SourceIntentState::Active(SelectedSource::Nexus { setting_id, .. }) => {
+                    referencing.contains(setting_id)
+                }
+                _ => false,
+            };
+            let affected_routes: Vec<RouteId> = routes_inner
+                .routes
+                .values()
+                .filter(|r| {
+                    r.profile_id == profile_id
+                        && r.state == RouteEntryState::Applied
+                        && r.references_any_setting(&referencing)
+                })
+                .map(|r| r.route_id)
+                .collect();
+            (referencing, selected, affected_routes)
+        };
+
+        let active_grant_count = {
+            #[cfg(feature = "control")]
+            {
+                let ctrl = self.active_control.lock().ok().and_then(|g| g.clone());
+                match ctrl {
+                    Some(ctrl) => slot
+                        .list_grants(ctrl.control_runtime_id, &ctrl.clock_guard)
+                        .map(|g| g.len())
+                        .unwrap_or(0),
+                    None => 0,
+                }
+            }
+            #[cfg(not(feature = "control"))]
+            {
+                0
+            }
+        };
+
+        Ok(SlotDependencySummary {
+            host_run_id: self.host_run_id,
+            profile_id,
+            slot_id,
+            referencing_settings,
+            selected_by_profile,
+            active_route_ids,
+            active_grant_count,
+        })
+    }
+
     /// Explicitly confirms a unified [`SelectedSource`] (`Existing`, `Nexus`, or `NoAuth`)
     /// for `profile_id` when no scoped switch is active (`14-existing-app-integration.md` §2).
     pub fn confirm_source_selection(
@@ -781,10 +856,22 @@ impl LocalNexusRuntime {
         expected_selection_rev: u64,
         source: SelectedSource,
     ) -> Result<SourceIntentRecord, NexusError> {
+        let started = std::time::Instant::now();
         let profile = self.profile(profile_id)?;
         let reg = self.host_gate.register()?;
         let record = profile.confirm_source_selection(&reg, expected_selection_rev, source)?;
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: None,
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::SourceSwitch,
+            rev: Some(record.selection_rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(record)
     }
 
@@ -825,6 +912,7 @@ impl LocalNexusRuntime {
         handle: &SourceSwitchHandle,
         drain_deadline: ShutdownDeadline,
     ) -> Result<SourceIntentRecord, NexusError> {
+        let started = std::time::Instant::now();
         if handle.host_run_id != self.host_run_id {
             return Err(NexusError::WrongTarget);
         }
@@ -832,6 +920,17 @@ impl LocalNexusRuntime {
         let reg = self.host_gate.register()?;
         let record = profile.complete_source_switch(&reg, handle.switch_id, drain_deadline)?;
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: None,
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::SourceSwitch,
+            rev: Some(record.selection_rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(record)
     }
 
@@ -860,6 +959,33 @@ impl LocalNexusRuntime {
         }
         let profile = self.profile(&handle.profile_id)?;
         let record = profile.mark_source_switch_unknown(handle.switch_id)?;
+        self.subscriptions.notify_change();
+        Ok(record)
+    }
+
+    /// Transitions `profile_id` into `BlockedPendingConfirmation` with `reason` without ever
+    /// silently falling back to `Existing` (`14-existing-app-integration.md` §4).
+    pub fn block_profile_pending_confirmation(
+        &self,
+        profile_id: &ProfileId,
+        reason: BlockedConfirmationReason,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let record = profile.block_pending_confirmation(reason)?;
+        self.subscriptions.notify_change();
+        Ok(record)
+    }
+
+    /// Applies a startup-restored [`SourceIntentState`] onto an idle profile (`18` §持久化与恢复 #4).
+    pub fn apply_restored_source_intent(
+        &self,
+        profile_id: &ProfileId,
+        state: SourceIntentState,
+        selection_rev: u64,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let reg = self.host_gate.register()?;
+        let record = profile.apply_restored_source_intent(&reg, state, selection_rev)?;
         self.subscriptions.notify_change();
         Ok(record)
     }
@@ -3077,6 +3203,9 @@ impl LocalNexusRuntime {
         if entry.local_disabled || entry.storage_blocked {
             return Err(NexusError::Forbidden);
         }
+        if entry.projection_state != ProjectionApplyState::Applied {
+            return Err(NexusError::Unavailable);
+        }
         let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
         let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
         if entry.source_slot_id != Some(slot_id)
@@ -3529,6 +3658,9 @@ impl LocalNexusRuntime {
             .ok_or(NexusError::NotFound)?;
         if entry.local_disabled || entry.storage_blocked {
             return Err(NexusError::Forbidden);
+        }
+        if entry.projection_state != ProjectionApplyState::Applied {
+            return Err(NexusError::Unavailable);
         }
         let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
         let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
@@ -4114,6 +4246,7 @@ impl LocalNexusRuntime {
                 route_intent_gen: 0,
                 active_projection: None,
                 pending_intent: None,
+                install_receipts: VecDeque::new(),
             });
 
         record.route_intent_gen = next_intent_gen;
@@ -4243,6 +4376,90 @@ impl LocalNexusRuntime {
         Ok(rev)
     }
 
+    /// Marks a route entry as `RestartRequired` (for non-hot-reloadable adapters), immediately
+    /// closing active managed dispatch and fencing stale tickets until a fresh projection is
+    /// installed (`11-routing.md` §4).
+    pub fn mark_route_restart_required(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+    ) -> Result<u64, NexusError> {
+        self.transition_route_blocked_state(profile_id, route_id, RouteEntryState::RestartRequired)
+    }
+
+    /// Marks a route entry's installation state as `Unknown` (e.g. lost reply before sender-domain
+    /// receipt reconciliation), immediately blocking managed route dispatch (`11-routing.md` §3-4).
+    pub fn mark_route_unknown(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+    ) -> Result<u64, NexusError> {
+        self.transition_route_blocked_state(profile_id, route_id, RouteEntryState::Unknown)
+    }
+
+    fn transition_route_blocked_state(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+        target_state: RouteEntryState,
+    ) -> Result<u64, NexusError> {
+        let registration = self.host_gate.register()?;
+        let mut routes_inner = self
+            .routes
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let record = routes_inner
+            .routes
+            .get_mut(&route_id)
+            .ok_or(NexusError::NotFound)?;
+        if &record.profile_id != profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let _permit = registration.try_permit()?;
+        record.route_intent_gen = record
+            .route_intent_gen
+            .checked_add(1)
+            .ok_or(NexusError::Unavailable)?;
+        record.active_route_rev = record
+            .active_route_rev
+            .max(record.last_issued_target_rev)
+            .checked_add(1)
+            .ok_or(NexusError::Unavailable)?;
+        record.last_issued_target_rev = record.active_route_rev;
+        record.active_projection = None;
+        record.pending_intent = None;
+        record.state = target_state;
+        let rev = record.active_route_rev;
+        drop(routes_inner);
+        self.subscriptions.notify_change();
+        Ok(rev)
+    }
+
+    /// Queries the authoritative sender domain for the retained [`RouteInstallReceipt`] of a
+    /// specific `(route_id, route_intent_gen)` when an earlier publish reply was lost
+    /// (`11-routing.md` §3: "结果不明确时按同一意图查询权威发送端").
+    pub fn route_install_receipt(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+        route_intent_gen: u64,
+    ) -> Result<Option<RouteInstallReceipt>, NexusError> {
+        let routes_inner = self
+            .routes
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let record = routes_inner
+            .routes
+            .get(&route_id)
+            .ok_or(NexusError::NotFound)?;
+        if &record.profile_id != profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        Ok(record.receipt_for_intent(route_intent_gen))
+    }
+
     /// Authoritative sender-domain commit installing an approved [`PreparedRouteProjection`]
     /// and consuming its single-use [`RouteProjectionTicket`] (`rust-sdk.md`, `11-routing.md` §3).
     ///
@@ -4254,6 +4471,7 @@ impl LocalNexusRuntime {
         prepared: PreparedRouteProjection,
         now_ms: u64,
     ) -> Result<RouteInstallReceipt, NexusError> {
+        let started = std::time::Instant::now();
         if ticket.host_run_id != self.host_run_id {
             return Err(NexusError::WrongTarget);
         }
@@ -4316,6 +4534,9 @@ impl LocalNexusRuntime {
                     if entry.local_disabled || entry.storage_blocked {
                         return Err(NexusError::Forbidden);
                     }
+                    if entry.projection_state != ProjectionApplyState::Applied {
+                        return Err(NexusError::Unavailable);
+                    }
                     let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
                     let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
                     if entry.source_slot_id != Some(dep.slot_id)
@@ -4364,7 +4585,7 @@ impl LocalNexusRuntime {
             record.active_projection = Some(pending.candidate_projection);
             record.active_route_rev = installed_rev;
             record.state = RouteEntryState::Applied;
-            RouteInstallReceipt {
+            let receipt = RouteInstallReceipt {
                 ticket_id: ticket.ticket_id,
                 host_run_id: self.host_run_id,
                 route_id: ticket.route_id,
@@ -4372,10 +4593,23 @@ impl LocalNexusRuntime {
                 route_intent_gen: ticket.route_intent_gen,
                 projection_digest: digest,
                 installed_at_ms: now_ms,
-            }
+            };
+            record.record_install_receipt(receipt.clone());
+            receipt
         };
         drop(routes_inner);
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: None,
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::RouteProjectionPublish,
+            rev: Some(receipt.installed_route_rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(receipt)
     }
 
@@ -4595,6 +4829,9 @@ impl LocalNexusRuntime {
             .ok_or(NexusError::NotFound)?;
         if entry.local_disabled || entry.storage_blocked {
             return Err(NexusError::Forbidden);
+        }
+        if entry.projection_state != ProjectionApplyState::Applied {
+            return Err(NexusError::Unavailable);
         }
         let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
         let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;

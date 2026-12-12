@@ -1857,6 +1857,52 @@ impl ProfileDirectory {
         })
     }
 
+    pub(crate) fn block_pending_confirmation(
+        &self,
+        reason: BlockedConfirmationReason,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let last_intended = match &inner.source_state {
+            SourceIntentState::Active(src) => Some(src.clone()),
+            SourceIntentState::PendingSwitch { target, .. } => Some(target.clone()),
+            SourceIntentState::BlockedPendingConfirmation { last_intended, .. } => {
+                last_intended.clone()
+            }
+            SourceIntentState::Unselected => None,
+        };
+        inner.previous_before_switch = None;
+        inner.source_state = SourceIntentState::BlockedPendingConfirmation {
+            reason,
+            last_intended,
+        };
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
+            selection_rev: inner.selection_rev,
+            state: inner.source_state.clone(),
+        })
+    }
+
+    pub(crate) fn apply_restored_source_intent(
+        &self,
+        reg: &Registration,
+        state: SourceIntentState,
+        selection_rev: u64,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        if inner.in_flight_dispatches > 0 {
+            return Err(NexusError::Busy);
+        }
+        inner.previous_before_switch = None;
+        inner.selection_rev = inner.selection_rev.max(selection_rev);
+        inner.source_state = state;
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
+            selection_rev: inner.selection_rev,
+            state: inner.source_state.clone(),
+        })
+    }
+
     pub(crate) fn acquire_dispatch_source(
         self: &Arc<Self>,
     ) -> Result<

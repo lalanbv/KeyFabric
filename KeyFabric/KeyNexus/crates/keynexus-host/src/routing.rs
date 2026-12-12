@@ -1,19 +1,19 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use keynexus_core::{AttemptAdmission, ControlAdmissionContext, PoolLease, Registration, sha256};
 use keynexus_types::limits::{
     MAX_ROUTE_GROUP_DEPTH, MAX_ROUTE_GROUP_DIRECT_MEMBERS, MAX_ROUTE_GROUP_EXPANDED_LEAVES,
-    MAX_ROUTE_GROUPS_PER_PROFILE, MAX_ROUTE_PROJECTION_BYTES, MAX_ROUTE_TOTAL_EDGES,
-    MAX_ROUTES_PER_PROFILE,
+    MAX_ROUTE_GROUPS_PER_PROFILE, MAX_ROUTE_PROJECTION_BYTES, MAX_ROUTE_RECEIPTS_PER_ROUTE,
+    MAX_ROUTE_TOTAL_EDGES, MAX_ROUTES_PER_PROFILE,
 };
 use keynexus_types::{
     AllowedOperations, AttemptId, BindingId, CanonicalDestination, ControlRuntimeId, GrantId,
     HostRunId, IntegrationLevel, ModelEntryId, NexusError, OperationKind, PreparedRouteProjection,
     ProfileId, ProjectionDigest, ProviderModelId, RouteAdapterId, RouteAliasTarget, RouteDraft,
-    RouteEntryState, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
-    RoutePolicyKind, RouteProjectionSnapshot, RouteProjectionTicket, SettingId, SlotId, UseAuthId,
-    VersionLabel,
+    RouteEntryState, RouteGroupId, RouteGroupMemberRef, RouteId, RouteInstallReceipt,
+    RouteLeafTarget, RouteMode, RoutePolicyKind, RouteProjectionSnapshot, RouteProjectionTicket,
+    SettingId, SlotId, UseAuthId, VersionLabel,
 };
 
 use crate::directory::ProfileDispatchToken;
@@ -220,9 +220,34 @@ pub(crate) struct RouteRecord {
     pub(crate) route_intent_gen: u64,
     pub(crate) active_projection: Option<ActiveRouteProjection>,
     pub(crate) pending_intent: Option<PendingRouteIntent>,
+    pub(crate) install_receipts: VecDeque<RouteInstallReceipt>,
 }
 
 impl RouteRecord {
+    pub(crate) fn record_install_receipt(&mut self, receipt: RouteInstallReceipt) {
+        if self.install_receipts.len() >= MAX_ROUTE_RECEIPTS_PER_ROUTE {
+            let _ = self.install_receipts.pop_front();
+        }
+        self.install_receipts.push_back(receipt);
+    }
+
+    pub(crate) fn receipt_for_intent(&self, route_intent_gen: u64) -> Option<RouteInstallReceipt> {
+        self.install_receipts
+            .iter()
+            .rev()
+            .find(|r| r.route_intent_gen == route_intent_gen)
+            .cloned()
+    }
+
+    pub(crate) fn references_any_setting(&self, setting_ids: &[SettingId]) -> bool {
+        let Some(proj) = &self.active_projection else {
+            return false;
+        };
+        proj.active_leaves
+            .iter()
+            .any(|leaf| setting_ids.contains(&leaf.setting_id))
+    }
+
     pub(crate) fn snapshot(&self, host_run_id: HostRunId) -> RouteProjectionSnapshot {
         let (alias_count, group_count, expanded_leaf_count) = match &self.active_projection {
             Some(proj) => (

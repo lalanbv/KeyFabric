@@ -22,5 +22,6 @@ KeyNexus 负责宿主侧本地配置、授权受理和逐请求准入。Rust SDK
 | [I7 过载调度、哨兵审计与生产性能核对](i7-release-and-perf-checks.md) | G18 公平过载调度、G4 秘密哨兵审计、G16/G17 多线程屏障交错与 KF-20 生产级 Release 零分配/分轮时延实测说明。 |
 | [I7 插件独立契约、control 特性、线协议桥接与水位核对](i7-wire-plugin-and-feature-checks.md) | 独立版本化 `keynexus-plugin-api`、默认本地/可选 `control` 构建特性、零依赖 `keyfabric/0` 宿主线协议派发与逐池峰值水位说明。 |
 | [I7 宿主审计、出站边界、两阶段投影与条件票据核对](i7-audit-egress-projection-checks.md) | `GetKey` 审计脱敏与持久化门禁、出站 IP/代理/NoAuth 校验、两阶段设置投影与 RT-04 退役池、迁移时限与单次条件回合票据说明。 |
+| [I7 混合来源耐久恢复、路由回执与槽位影响摘要核对](i7-source-intent-and-route-lifecycle-checks.md) | 混合来源两阶段耐久切换与备份/崩溃启动恢复、权威路由安装回执与阻断态、`NoAuth` 回环 HTTP 与槽位影响摘要说明。 |
 
 接入两侧的通用设计和互操作要求见 [KeyFabric 文档](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/README.md)。

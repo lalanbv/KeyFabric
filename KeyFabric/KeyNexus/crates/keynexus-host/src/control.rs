@@ -760,6 +760,7 @@ impl ControlRuntime {
         confirmation: &PendingPairingConfirmation,
         owner_id: Option<OwnerId>,
     ) -> Result<(u64, ApprovedGrantMaterial), NexusError> {
+        let started = std::time::Instant::now();
         self.inner.require_ready()?;
         confirmation.offer.validate()?;
         confirmation.capabilities.validate()?;
@@ -844,6 +845,17 @@ impl ControlRuntime {
         drop(coord);
 
         self.inner.subscriptions.notify_change();
+        self.inner.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.inner.host_run_id,
+            instance_id: Some(self.inner.control_runtime_id.instance_id),
+            slot_id: Some(confirmation.slot_id),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::ApproveGrant,
+            rev: Some(rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok((rev, material))
     }
 
@@ -908,6 +920,7 @@ impl ControlRuntime {
         row: ConfigTargetRowSpec,
         owner_id: Option<OwnerId>,
     ) -> Result<ApprovedConfigTargetRow, NexusError> {
+        let started = std::time::Instant::now();
         self.inner.require_ready()?;
         row.offer.validate()?;
         row.binding.validate()?;
@@ -1093,6 +1106,17 @@ impl ControlRuntime {
         coord.record_used_identity(row.offer.offer_id, row.offer.client_leaf_sha256);
         drop(coord);
         self.inner.subscriptions.notify_change();
+        self.inner.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.inner.host_run_id,
+            instance_id: Some(self.inner.control_runtime_id.instance_id),
+            slot_id: Some(slot_id),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::ApproveGrant,
+            rev: Some(slot_rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
 
         Ok(ApprovedConfigTargetRow {
             profile_id: row.profile_id,

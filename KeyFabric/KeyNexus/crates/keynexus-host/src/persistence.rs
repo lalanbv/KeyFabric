@@ -3,10 +3,12 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
 use keynexus_core::{SecretBuffer, SecretInput, SlotCore};
 use keynexus_types::{
-    AutoRecoveryApproval, AutoRecoveryApprovalId, EntryRecoveryOutcome, HostRunId, NexusError,
+    AutoRecoveryApproval, AutoRecoveryApprovalId, BlockedConfirmationReason,
+    DurableSourceSwitchOutcome, EntryRecoveryOutcome, HostRunId, NexusError,
     PERSISTENCE_SCHEMA_VERSION, PendingStorageIntent, PendingStorageOpKind, PersistedEntryState,
     PersistedMetadataRecord, PersistenceStageOutcome, ProfileId, RecoveryHoldReason,
-    RunExitMarkerState, SecretRefId, SettingId, ShutdownDeadline, SlotId, StartupRecoveryReport,
+    RunExitMarkerState, SecretRefId, SelectedSource, SettingId, ShutdownDeadline, SlotId,
+    SourceIntentRecord, SourceIntentRestoreOutcome, SourceIntentState, StartupRecoveryReport,
     StorageError, StorageTaskId, VaultRecordMetadata,
 };
 
@@ -104,6 +106,20 @@ pub trait MetadataStoreBackend: Send + Sync {
         new_host_run_id: HostRunId,
         revoke_all_auto_recovery: bool,
     ) -> Result<Vec<PersistedMetadataRecord>, StorageError>;
+
+    /// Reads the durable non-secret mixed-source [`SourceIntentRecord`] for `profile_id`
+    /// (`14-existing-app-integration.md` §4, `18-implementation-review.md` §持久化与恢复 #4).
+    fn get_source_intent(
+        &self,
+        _profile_id: &ProfileId,
+    ) -> Result<Option<SourceIntentRecord>, StorageError> {
+        Err(StorageError::Unavailable)
+    }
+
+    /// Atomically persists the non-secret [`SourceIntentRecord`] for `record.profile_id`.
+    fn put_source_intent(&self, _record: SourceIntentRecord) -> Result<(), StorageError> {
+        Err(StorageError::Unavailable)
+    }
 }
 
 impl<T: MetadataStoreBackend + ?Sized> MetadataStoreBackend for Arc<T> {
@@ -144,6 +160,17 @@ impl<T: MetadataStoreBackend + ?Sized> MetadataStoreBackend for Arc<T> {
     ) -> Result<Vec<PersistedMetadataRecord>, StorageError> {
         (**self).atomic_startup_transition(new_host_run_id, revoke_all_auto_recovery)
     }
+
+    fn get_source_intent(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<Option<SourceIntentRecord>, StorageError> {
+        (**self).get_source_intent(profile_id)
+    }
+
+    fn put_source_intent(&self, record: SourceIntentRecord) -> Result<(), StorageError> {
+        (**self).put_source_intent(record)
+    }
 }
 
 /// Fault-injection controls for [`InMemoryPersistenceBackend`] (`G13`).
@@ -155,6 +182,8 @@ pub struct FaultInjectionConfig {
     pub next_metadata_put_err: Option<StorageError>,
     pub next_startup_transition_err: Option<StorageError>,
     pub next_exit_marker_write_err: Option<StorageError>,
+    pub next_source_intent_put_err: Option<StorageError>,
+    pub next_source_intent_get_err: Option<StorageError>,
     pub vault_max_entries: Option<usize>,
     pub schema_version_override: Option<u32>,
 }
@@ -175,6 +204,7 @@ struct InMemoryBackendInner {
     exit_marker: Option<keynexus_types::CleanExitMarker>,
     vault: BTreeMap<SecretRefId, StoredVaultSecret>,
     metadata: BTreeMap<SettingId, PersistedMetadataRecord>,
+    source_intents: BTreeMap<ProfileId, SourceIntentRecord>,
     faults: FaultInjectionConfig,
 }
 
@@ -194,6 +224,7 @@ impl InMemoryPersistenceBackend {
                 exit_marker: None,
                 vault: BTreeMap::new(),
                 metadata: BTreeMap::new(),
+                source_intents: BTreeMap::new(),
                 faults: FaultInjectionConfig::default(),
             }),
         }
@@ -387,6 +418,28 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
             }
         }
         Ok(inner.metadata.values().cloned().collect())
+    }
+
+    fn get_source_intent(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<Option<SourceIntentRecord>, StorageError> {
+        let mut inner = self.inner.lock().map_err(|_| StorageError::Unavailable)?;
+        if let Some(err) = inner.faults.next_source_intent_get_err.take() {
+            return Err(err);
+        }
+        Ok(inner.source_intents.get(profile_id).cloned())
+    }
+
+    fn put_source_intent(&self, record: SourceIntentRecord) -> Result<(), StorageError> {
+        let mut inner = self.inner.lock().map_err(|_| StorageError::Unavailable)?;
+        if let Some(err) = inner.faults.next_source_intent_put_err.take() {
+            return Err(err);
+        }
+        inner
+            .source_intents
+            .insert(record.profile_id.clone(), record);
+        Ok(())
     }
 }
 
@@ -1985,6 +2038,168 @@ where
             })
             .map_err(|_| NexusError::Unavailable)?;
         Ok(())
+    }
+
+    /// Durably records a profile's current authoritative non-secret [`SourceIntentRecord`]
+    /// when onboarding that profile into mixed-source management (`18-implementation-review.md` §4).
+    pub fn record_initial_source_intent(
+        &self,
+        runtime: &LocalNexusRuntime,
+        profile_id: &ProfileId,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let record = runtime.source_intent_record(profile_id)?;
+        self.metadata
+            .put_source_intent(record.clone())
+            .map_err(|_| NexusError::Unavailable)?;
+        Ok(record)
+    }
+
+    /// Two-phase durable mixed-source switch (`14-existing-app-integration.md` §4,
+    /// `18-implementation-review.md` §持久化与恢复 #4):
+    ///
+    /// 1. Enters `PendingSwitch` on `profile_id` (blocking new dispatches on this profile).
+    /// 2. Persists the non-secret `PendingSwitch` intent off-lock:
+    ///    - Definite failure (`!= WriteOutcomeUnknown`): aborts cleanly and restores previous source.
+    ///    - `WriteOutcomeUnknown`: blocks profile as `SwitchOutcomeUnknown` (never falls back!).
+    /// 3. Drains in-flight dispatches and commits the new runtime selection.
+    /// 4. Persists the finalized `Active` intent off-lock; if this fails or is unknown, blocks the
+    ///    profile (`SwitchOutcomeUnknown`) so runtime never runs ahead of unconfirmed durable intent.
+    pub fn switch_source_durably(
+        &self,
+        runtime: &LocalNexusRuntime,
+        profile_id: &ProfileId,
+        expected_selection_rev: u64,
+        target: SelectedSource,
+        drain_deadline: ShutdownDeadline,
+    ) -> Result<DurableSourceSwitchOutcome, NexusError> {
+        let (handle, pending_record) =
+            runtime.begin_source_switch(profile_id, expected_selection_rev, target)?;
+
+        if let Err(storage_error) = self.metadata.put_source_intent(pending_record) {
+            return match storage_error {
+                StorageError::WriteOutcomeUnknown => {
+                    let blocked = runtime.mark_source_switch_unknown(handle)?;
+                    Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
+                        record: blocked,
+                        storage_error,
+                    })
+                }
+                _ => {
+                    let restored_record = runtime.abort_source_switch_if_uncommitted(handle)?;
+                    Ok(DurableSourceSwitchOutcome::AbortedUncommitted {
+                        restored_record,
+                        storage_error,
+                    })
+                }
+            };
+        }
+
+        let committed_record = runtime.complete_source_switch(&handle, drain_deadline)?;
+
+        if let Err(storage_error) = self.metadata.put_source_intent(committed_record.clone()) {
+            let blocked = runtime.block_profile_pending_confirmation(
+                profile_id,
+                BlockedConfirmationReason::SwitchOutcomeUnknown,
+            )?;
+            return Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
+                record: blocked,
+                storage_error,
+            });
+        }
+
+        Ok(DurableSourceSwitchOutcome::Committed(committed_record))
+    }
+
+    /// Restores a mixed-source profile's durable [`SourceIntentRecord`] on host startup
+    /// (`14-existing-app-integration.md` §4, `18-implementation-review.md` §持久化与恢复 #4):
+    ///
+    /// - Missing, corrupted, or schema-mismatched record -> `BlockedPendingConfirmation(CorruptedOrIncompleteIntent)`
+    ///   (never treated as "never enabled"!).
+    /// - Backup-restored store (`restored_from_backup == true`) or corrupted exit marker ->
+    ///   `BlockedPendingConfirmation(RestartRequiresConfirmation)` even for `Active(Existing)`.
+    /// - `Active(Nexus)` / `PendingSwitch` / `BlockedPendingConfirmation` ->
+    ///   `BlockedPendingConfirmation` (never silently falls back to `Existing`).
+    /// - Verified, non-backup-restored `Active(Existing | NoAuth)` or `Unselected` -> resumes directly.
+    pub fn restore_mixed_source_intent_on_startup(
+        &self,
+        runtime: &LocalNexusRuntime,
+        profile_id: &ProfileId,
+    ) -> Result<SourceIntentRestoreOutcome, NexusError> {
+        let schema_ok = self
+            .metadata
+            .schema_version()
+            .is_ok_and(|v| v == PERSISTENCE_SCHEMA_VERSION);
+        if !schema_ok {
+            let record = runtime.block_profile_pending_confirmation(
+                profile_id,
+                BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            )?;
+            return Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                record,
+                reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            });
+        }
+
+        let marker_opt = match self.metadata.read_exit_marker() {
+            Ok(marker) => marker,
+            Err(_) => {
+                let record = runtime.block_profile_pending_confirmation(
+                    profile_id,
+                    BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+                )?;
+                return Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                    record,
+                    reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+                });
+            }
+        };
+        let backup_or_corrupt_marker = marker_opt.is_some_and(|m| {
+            m.restored_from_backup || m.state == RunExitMarkerState::CorruptedOrUnknown
+        });
+
+        let saved_opt = match self.metadata.get_source_intent(profile_id) {
+            Ok(Some(rec)) if rec.profile_id == *profile_id => Some(rec),
+            Ok(Some(_)) | Ok(None) | Err(_) => None,
+        };
+        let Some(saved) = saved_opt else {
+            let record = runtime.block_profile_pending_confirmation(
+                profile_id,
+                BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            )?;
+            return Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                record,
+                reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            });
+        };
+
+        let saved_rev = saved.selection_rev;
+        let post_state = if backup_or_corrupt_marker {
+            let last_intended = match saved.state {
+                SourceIntentState::Active(src) => Some(src),
+                SourceIntentState::PendingSwitch { target, .. } => Some(target),
+                SourceIntentState::BlockedPendingConfirmation { last_intended, .. } => {
+                    last_intended
+                }
+                SourceIntentState::Unselected => None,
+            };
+            SourceIntentState::BlockedPendingConfirmation {
+                reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+                last_intended,
+            }
+        } else {
+            saved.into_post_restart_state()
+        };
+
+        let applied = runtime.apply_restored_source_intent(profile_id, post_state, saved_rev)?;
+        match &applied.state {
+            SourceIntentState::BlockedPendingConfirmation { reason, .. } => {
+                Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                    reason: *reason,
+                    record: applied,
+                })
+            }
+            _ => Ok(SourceIntentRestoreOutcome::Resumed(applied)),
+        }
     }
 }
 
