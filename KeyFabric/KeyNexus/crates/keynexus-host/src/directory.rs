@@ -207,6 +207,25 @@ pub(crate) struct HostModelBlockKey {
     pub(crate) operation: OperationKind,
 }
 
+impl ProfileInner {
+    /// Zero-allocation check whether `(binding_id, provider_model_id, operation)` is host-blocked.
+    pub(crate) fn is_model_host_blocked(
+        &self,
+        binding_id: BindingId,
+        provider_model_id: &ProviderModelId,
+        operation: OperationKind,
+    ) -> bool {
+        if self.host_model_blocks.is_empty() {
+            return false;
+        }
+        self.host_model_blocks.iter().any(|k| {
+            k.binding_id == binding_id
+                && k.operation == operation
+                && k.provider_model_id.as_str() == provider_model_id.as_str()
+        })
+    }
+}
+
 /// Resolved non-secret dispatch target verified under the profile lock.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedDispatch {

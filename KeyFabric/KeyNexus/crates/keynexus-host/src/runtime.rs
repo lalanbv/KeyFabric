@@ -12,12 +12,14 @@ use keynexus_types::{
     CatalogSourceKind, CatalogSourceRef, CatalogTaskId, ControlRuntimeId, ConversationId,
     ConversationLeaf, ConversationTargetMode, ConversationUiState, DisplayLabel, EpochId, GrantId,
     GrantSummary, HostRunId, InstanceId, MigrationContextPolicy, MigrationProposal,
-    MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId, ProbeEvidence,
-    ProbeKind, ProbeResultCode, ProbeTaskId, ProfileId, ProviderBinding, ProviderModelId,
-    RouteGroupId, RouteGroupSnapshot, RouteMemberUseId, RuntimeLifecycleState, SelectedSource,
-    SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline,
-    SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SwitchId,
-    ToolActionId, ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
+    MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId, PreparedRouteProjection,
+    ProbeEvidence, ProbeKind, ProbeResultCode, ProbeTaskId, ProfileId, ProviderBinding,
+    ProviderModelId, RouteDraft, RouteEntryState, RouteGroupId, RouteGroupSnapshot, RouteId,
+    RouteInstallReceipt, RouteLeafTarget, RouteMemberUseId, RouteProjectionSnapshot,
+    RouteProjectionTicket, RouteTicketId, RuntimeLifecycleState, SelectedSource, SettingId,
+    SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy,
+    SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SwitchId, ToolActionId,
+    ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
     UpstreamPageToken, UseAuthId, VersionLabel,
 };
 
@@ -41,6 +43,10 @@ use crate::dispatch::{
     PreparedAttempt, SourceSwitchHandle, VerifiedConnection,
 };
 use crate::id_gen::{IssuedIdRegistry, next_attempt_bytes, random_id};
+use crate::routing::{
+    ApprovedLeafDependency, PendingRouteIntent, PreparedRouteAttempt, RouteManager, RouteRecord,
+    validate_and_compile_draft,
+};
 use crate::shutdown::ShutdownCompletion;
 use crate::subscription::{Subscription, SubscriptionHub};
 
@@ -67,6 +73,7 @@ pub struct LocalNexusRuntime {
     shutdown: ShutdownCompletion,
     conversations: Arc<ConversationManager>,
     catalogs: Arc<CatalogManager>,
+    routes: Arc<RouteManager>,
 }
 
 impl LocalNexusRuntime {
@@ -105,6 +112,7 @@ impl LocalNexusRuntime {
             shutdown: ShutdownCompletion::default(),
             conversations: ConversationManager::new(),
             catalogs: CatalogManager::new(),
+            routes: RouteManager::new(),
         }
     }
 
@@ -3493,6 +3501,707 @@ impl LocalNexusRuntime {
             }
             _ => true,
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // KF-17: Authoritative route projection approval, installation & admission
+    // -------------------------------------------------------------------------
+
+    /// Trusted host approval of a non-secret [`RouteDraft`] (`rust-sdk.md`, `11-routing.md` §3, KF-17).
+    ///
+    /// Validates graph limits (cycles, depth <= 8, direct members <= 64, expanded leaves <= 256,
+    /// total edges <= 1024, groups <= 128, bytes <= 256 KiB), rejects uninterpreted semantics and
+    /// unaccepted opaque gateways, verifies all reachable leaves in `draft.profile_id`, advances
+    /// `routeIntentGen`, and issues a single-use time-bounded [`RouteProjectionTicket`].
+    ///
+    /// Structural updates (`pure_preference_only == false`) immediately close the active projection
+    /// before returning the ticket; pure preference updates keep the active projection serving
+    /// until authoritative sender installation via [`Self::publish_route_projection`].
+    pub fn approve_route_draft(
+        &self,
+        draft: RouteDraft,
+        expected_route_rev: u64,
+        expected_intent_gen: u64,
+        now_ms: u64,
+        ticket_ttl_ms: u64,
+    ) -> Result<RouteProjectionTicket, NexusError> {
+        if ticket_ttl_ms == 0 {
+            return Err(NexusError::InvalidArgument);
+        }
+        let deadline_ms = now_ms
+            .checked_add(ticket_ttl_ms)
+            .ok_or(NexusError::InvalidArgument)?;
+
+        let registration = self.host_gate.register()?;
+        let profile = self.profile(&draft.profile_id)?;
+        let validated = validate_and_compile_draft(&draft)?;
+
+        // Strict lock order: RouteManager -> ProfileDirectory -> single SlotCore (per leaf) -> CommitPermit(s).
+        let mut routes_inner = self
+            .routes
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        RouteManager::enforce_profile_route_cap(&routes_inner, &draft.profile_id, draft.route_id)?;
+
+        if let Some(existing) = routes_inner.routes.get(&draft.route_id) {
+            if existing.profile_id != draft.profile_id {
+                return Err(NexusError::WrongTarget);
+            }
+            if existing.active_route_rev != expected_route_rev
+                || existing.route_intent_gen != expected_intent_gen
+            {
+                return Err(NexusError::Conflict);
+            }
+            if draft.pure_preference_only {
+                let active = existing
+                    .active_projection
+                    .as_ref()
+                    .filter(|_| existing.state == RouteEntryState::Applied)
+                    .ok_or(NexusError::Conflict)?;
+                if active.structural_scope != validated.projection.structural_scope {
+                    return Err(NexusError::Conflict);
+                }
+            }
+        } else {
+            if expected_route_rev != 0 || expected_intent_gen != 0 || draft.pure_preference_only {
+                return Err(NexusError::Conflict);
+            }
+        }
+
+        // Verify all reachable leaves exist in the same profile, are enabled/unblocked, match
+        // binding & operation, and capture their exact dependency snapshot.
+        let leaf_dependencies = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let mut deps = Vec::with_capacity(validated.unique_leaves.len());
+            for &leaf in &validated.unique_leaves {
+                let entry = profile_inner
+                    .settings
+                    .get(&leaf.setting_id)
+                    .ok_or(NexusError::NotFound)?;
+                if entry.local_disabled || entry.storage_blocked {
+                    return Err(NexusError::Forbidden);
+                }
+                let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+                let slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
+                let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+                if binding.binding_id != leaf.binding_id {
+                    return Err(NexusError::DestinationMismatch);
+                }
+                if !binding.allowed_operations.contains(leaf.operation) {
+                    return Err(NexusError::OperationNotAllowed);
+                }
+                let model = entry
+                    .models
+                    .get(&leaf.model_entry_id)
+                    .ok_or(NexusError::NoModelSelected)?;
+                if !model.enabled
+                    || profile_inner.is_model_host_blocked(
+                        binding.binding_id,
+                        &model.provider_model_id,
+                        leaf.operation,
+                    )
+                {
+                    return Err(NexusError::ModelDisabled);
+                }
+                if !model.operations.contains(leaf.operation) {
+                    return Err(NexusError::OperationNotAllowed);
+                }
+                let required_use_grant = match use_authority {
+                    SettingUseAuthority::IndependentLocal { .. } => None,
+                    SettingUseAuthority::GrantDependent {
+                        control_runtime,
+                        grant_id,
+                        ..
+                    } => {
+                        let slot = self.slot(slot_id)?;
+                        self.verify_dependent_grant_live(
+                            &slot,
+                            &registration,
+                            control_runtime,
+                            grant_id,
+                        )?;
+                        Some((control_runtime, grant_id))
+                    }
+                };
+                deps.push(ApprovedLeafDependency {
+                    leaf,
+                    slot_id,
+                    dispatch_rev: entry.dispatch_rev,
+                    use_auth_id: use_authority.use_auth_id(),
+                    required_use_grant,
+                });
+            }
+            deps
+        };
+
+        let _permit = registration.try_permit()?;
+        let ticket_id = RouteTicketId::from_bytes(random_id()?);
+
+        let is_new = !routes_inner.routes.contains_key(&draft.route_id);
+        if is_new {
+            *routes_inner
+                .profile_route_counts
+                .entry(draft.profile_id.clone())
+                .or_insert(0) += 1;
+        }
+        let record = routes_inner
+            .routes
+            .entry(draft.route_id)
+            .or_insert_with(|| RouteRecord {
+                profile_id: draft.profile_id.clone(),
+                route_id: draft.route_id,
+                adapter_id: draft.adapter_id,
+                source_version: draft.source_version.clone(),
+                mode: draft.mode,
+                verification_level: draft.verification_level,
+                state: RouteEntryState::Draft,
+                active_route_rev: 0,
+                last_issued_target_rev: 0,
+                route_intent_gen: 0,
+                active_projection: None,
+                pending_intent: None,
+            });
+
+        let next_intent_gen = record
+            .route_intent_gen
+            .checked_add(1)
+            .ok_or(NexusError::Unavailable)?;
+        let base_rev = record.active_route_rev;
+        let next_target_rev = record
+            .active_route_rev
+            .max(record.last_issued_target_rev)
+            .checked_add(1)
+            .ok_or(NexusError::Unavailable)?;
+
+        record.route_intent_gen = next_intent_gen;
+        record.last_issued_target_rev = next_target_rev;
+        record.adapter_id = draft.adapter_id;
+        record.source_version = draft.source_version.clone();
+        record.mode = draft.mode;
+        record.verification_level = draft.verification_level;
+
+        // Non-preference structural updates immediately close the active projection so stale
+        // paths cannot admit new requests while the new projection is being compiled/installed.
+        if !draft.pure_preference_only {
+            record.active_projection = None;
+            record.state = RouteEntryState::PendingApply;
+        }
+
+        let ticket = RouteProjectionTicket {
+            ticket_id,
+            host_run_id: self.host_run_id,
+            route_id: draft.route_id,
+            profile_id: draft.profile_id,
+            adapter_id: draft.adapter_id,
+            source_version: draft.source_version,
+            base_route_rev: base_rev,
+            route_intent_gen: next_intent_gen,
+            target_route_rev: next_target_rev,
+            approved_projection_digest: validated.projection.digest,
+            pure_preference_only: draft.pure_preference_only,
+            deadline_ms,
+        };
+
+        record.pending_intent = Some(PendingRouteIntent {
+            ticket: ticket.clone(),
+            candidate_projection: validated.projection,
+            leaf_dependencies,
+        });
+        drop(routes_inner);
+        self.subscriptions.notify_change();
+        Ok(ticket)
+    }
+
+    /// Cancels a pending route intent by advancing `routeIntentGen` (`11-routing.md` §3).
+    ///
+    /// Cancelling a newer intent (e.g. C) NEVER resurrects an older superseded intent (e.g. B)
+    /// or re-opens a closed projection; rollback always requires a fresh approval.
+    pub fn cancel_route_intent(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+        expected_intent_gen: u64,
+    ) -> Result<u64, NexusError> {
+        let registration = self.host_gate.register()?;
+        let mut routes_inner = self
+            .routes
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let record = routes_inner
+            .routes
+            .get_mut(&route_id)
+            .ok_or(NexusError::NotFound)?;
+        if &record.profile_id != profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        if record.route_intent_gen != expected_intent_gen {
+            return Err(NexusError::Conflict);
+        }
+        let _permit = registration.try_permit()?;
+        record.route_intent_gen = record
+            .route_intent_gen
+            .checked_add(1)
+            .ok_or(NexusError::Unavailable)?;
+        record.pending_intent = None;
+        let new_gen = record.route_intent_gen;
+        drop(routes_inner);
+        self.subscriptions.notify_change();
+        Ok(new_gen)
+    }
+
+    /// Immediately disables a route entry, closing its active projection and invalidating
+    /// any pending installation tickets (`11-routing.md` §3).
+    pub fn disable_route_entry(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+    ) -> Result<u64, NexusError> {
+        let registration = self.host_gate.register()?;
+        let mut routes_inner = self
+            .routes
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let record = routes_inner
+            .routes
+            .get_mut(&route_id)
+            .ok_or(NexusError::NotFound)?;
+        if &record.profile_id != profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let _permit = registration.try_permit()?;
+        record.route_intent_gen = record
+            .route_intent_gen
+            .checked_add(1)
+            .ok_or(NexusError::Unavailable)?;
+        record.active_route_rev = record
+            .active_route_rev
+            .max(record.last_issued_target_rev)
+            .checked_add(1)
+            .ok_or(NexusError::Unavailable)?;
+        record.last_issued_target_rev = record.active_route_rev;
+        record.active_projection = None;
+        record.pending_intent = None;
+        record.state = RouteEntryState::Disabled;
+        let rev = record.active_route_rev;
+        drop(routes_inner);
+        self.subscriptions.notify_change();
+        Ok(rev)
+    }
+
+    /// Authoritative sender-domain commit installing an approved [`PreparedRouteProjection`]
+    /// and consuming its single-use [`RouteProjectionTicket`] (`rust-sdk.md`, `11-routing.md` §3).
+    ///
+    /// Rejects expired, replayed, superseded (out-of-order B after C), cancelled, mismatched-digest,
+    /// shutdown-raced, or dependency-revoked tickets without mutating the active projection.
+    pub fn publish_route_projection(
+        &self,
+        ticket: RouteProjectionTicket,
+        prepared: PreparedRouteProjection,
+        now_ms: u64,
+    ) -> Result<RouteInstallReceipt, NexusError> {
+        if ticket.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        if now_ms >= ticket.deadline_ms {
+            return Err(NexusError::Forbidden);
+        }
+        if prepared.route_id != ticket.route_id
+            || prepared.adapter_id != ticket.adapter_id
+            || prepared.source_version != ticket.source_version
+            || prepared.digest != ticket.approved_projection_digest
+        {
+            return Err(NexusError::Conflict);
+        }
+
+        let registration = self.host_gate.register()?;
+        let profile = self.profile(&ticket.profile_id)?;
+
+        // Serialized sender commit domain: RouteManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s).
+        let mut routes_inner = self
+            .routes
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let record = routes_inner
+            .routes
+            .get_mut(&ticket.route_id)
+            .ok_or(NexusError::NotFound)?;
+        if record.profile_id != ticket.profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        if record.route_intent_gen != ticket.route_intent_gen
+            || record.active_route_rev != ticket.base_route_rev
+        {
+            return Err(NexusError::Conflict);
+        }
+        let pending_matches = record.pending_intent.as_ref().is_some_and(|pending| {
+            pending.ticket.ticket_id == ticket.ticket_id
+                && pending.ticket.route_intent_gen == ticket.route_intent_gen
+                && pending.ticket.base_route_rev == ticket.base_route_rev
+                && pending.ticket.target_route_rev == ticket.target_route_rev
+                && pending.ticket.approved_projection_digest == ticket.approved_projection_digest
+                && pending.ticket.adapter_id == ticket.adapter_id
+                && pending.ticket.source_version == ticket.source_version
+        });
+        if !pending_matches {
+            return Err(NexusError::Conflict);
+        }
+
+        // Re-verify all approved leaf dependencies are still live and unchanged before swapping!
+        {
+            let pending = record.pending_intent.as_ref().ok_or(NexusError::Conflict)?;
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            for dep in &pending.leaf_dependencies {
+                let entry = profile_inner
+                    .settings
+                    .get(&dep.leaf.setting_id)
+                    .ok_or(NexusError::NotFound)?;
+                if entry.local_disabled || entry.storage_blocked {
+                    return Err(NexusError::Forbidden);
+                }
+                let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+                let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+                if entry.source_slot_id != Some(dep.slot_id)
+                    || binding.binding_id != dep.leaf.binding_id
+                    || entry.dispatch_rev != dep.dispatch_rev
+                    || use_authority.use_auth_id() != dep.use_auth_id
+                {
+                    return Err(NexusError::Conflict);
+                }
+                let model = entry
+                    .models
+                    .get(&dep.leaf.model_entry_id)
+                    .ok_or(NexusError::NoModelSelected)?;
+                if !model.enabled
+                    || profile_inner.is_model_host_blocked(
+                        binding.binding_id,
+                        &model.provider_model_id,
+                        dep.leaf.operation,
+                    )
+                {
+                    return Err(NexusError::ModelDisabled);
+                }
+                if !model.operations.contains(dep.leaf.operation) {
+                    return Err(NexusError::OperationNotAllowed);
+                }
+                if let Some((expected_runtime, grant_id)) = dep.required_use_grant {
+                    let slot = self.slot(dep.slot_id)?;
+                    self.verify_dependent_grant_live(
+                        &slot,
+                        &registration,
+                        expected_runtime,
+                        grant_id,
+                    )?;
+                }
+            }
+        }
+
+        let _permit = registration.try_permit()?;
+        let pending = record.pending_intent.take().ok_or(NexusError::Conflict)?;
+        let installed_rev = pending.ticket.target_route_rev;
+        let digest = pending.candidate_projection.digest;
+        record.active_projection = Some(pending.candidate_projection);
+        record.active_route_rev = installed_rev;
+        record.state = RouteEntryState::Applied;
+        let receipt = RouteInstallReceipt {
+            ticket_id: ticket.ticket_id,
+            host_run_id: self.host_run_id,
+            route_id: ticket.route_id,
+            installed_route_rev: installed_rev,
+            route_intent_gen: ticket.route_intent_gen,
+            projection_digest: digest,
+            installed_at_ms: now_ms,
+        };
+        drop(routes_inner);
+        self.subscriptions.notify_change();
+        Ok(receipt)
+    }
+
+    /// Returns a non-secret [`RouteProjectionSnapshot`] for `route_id`.
+    pub fn route_projection_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+    ) -> Result<RouteProjectionSnapshot, NexusError> {
+        let inner = self
+            .routes
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let record = inner.routes.get(&route_id).ok_or(NexusError::NotFound)?;
+        if &record.profile_id != profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        Ok(record.snapshot(self.host_run_id))
+    }
+
+    /// Prepares a single route dispatch attempt for a concrete `chosen_leaf` selected by a
+    /// trusted sender/data plane under the currently applied projection of `route_id`
+    /// (`11-routing.md` §3, `rust-sdk.md`).
+    ///
+    /// When `wire_model_id` is supplied, matches it strictly and case-sensitively:
+    /// - A disabled concrete alias returns [`NexusError::ModelDisabled`] and NEVER falls back
+    ///   to an explicit default rule.
+    /// - An unknown alias falls back ONLY to an enabled explicit default rule when present.
+    pub fn prepare_route_attempt(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+        wire_model_id: Option<&ProviderModelId>,
+        chosen_leaf: RouteLeafTarget,
+    ) -> Result<PreparedRouteAttempt, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let registration = self.host_gate.register()?;
+
+        // Strict lock order: RouteManager -> ProfileDirectory -> single SlotCore.
+        let (
+            route_rev,
+            selection_rev,
+            provider_model_id,
+            slot_id,
+            destination,
+            dispatch_rev,
+            use_auth_id,
+            required_use_grant,
+            profile_dispatch,
+        ) = {
+            let routes_inner = self
+                .routes
+                .inner
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            let record = routes_inner
+                .routes
+                .get(&route_id)
+                .ok_or(NexusError::NotFound)?;
+            if &record.profile_id != profile_id {
+                return Err(NexusError::WrongTarget);
+            }
+            if record.state != RouteEntryState::Applied {
+                return Err(NexusError::Forbidden);
+            }
+            let proj = record
+                .active_projection
+                .as_ref()
+                .ok_or(NexusError::Forbidden)?;
+
+            if let Some(alias_id) = wire_model_id {
+                if let Some(alias_proj) = proj.aliases.get(alias_id.as_str()) {
+                    if !alias_proj.enabled {
+                        // Disabled concrete alias MUST NOT fall back to explicit default!
+                        return Err(NexusError::ModelDisabled);
+                    }
+                    if alias_proj.leaves.binary_search(&chosen_leaf).is_err() {
+                        return Err(NexusError::Forbidden);
+                    }
+                } else if let Some(default_proj) = &proj.explicit_default {
+                    if !default_proj.enabled {
+                        return Err(NexusError::ModelDisabled);
+                    }
+                    if default_proj.leaves.binary_search(&chosen_leaf).is_err() {
+                        return Err(NexusError::Forbidden);
+                    }
+                } else {
+                    return Err(NexusError::NotFound);
+                }
+            } else if proj.active_leaves.binary_search(&chosen_leaf).is_err() {
+                return Err(NexusError::Forbidden);
+            }
+            let route_rev = record.active_route_rev;
+
+            let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let resolved = resolve_leaf_in_profile(
+                &profile_inner,
+                ConversationLeaf {
+                    setting_id: chosen_leaf.setting_id,
+                    model_entry_id: chosen_leaf.model_entry_id,
+                    operation: chosen_leaf.operation,
+                },
+            )?;
+            if resolved.binding_id != chosen_leaf.binding_id {
+                return Err(NexusError::DestinationMismatch);
+            }
+            let required_use_grant = match resolved.use_authority {
+                SettingUseAuthority::IndependentLocal { .. } => None,
+                SettingUseAuthority::GrantDependent {
+                    control_runtime,
+                    grant_id,
+                    ..
+                } => Some((control_runtime, grant_id)),
+            };
+            profile_inner.in_flight_dispatches = profile_inner
+                .in_flight_dispatches
+                .checked_add(1)
+                .ok_or(NexusError::CapacityExhausted)?;
+            (
+                route_rev,
+                resolved.selection_rev,
+                resolved.provider_model_id,
+                resolved.slot_id,
+                resolved.destination,
+                resolved.dispatch_rev,
+                resolved.use_authority.use_auth_id(),
+                required_use_grant,
+                crate::directory::ProfileDispatchToken::new(Arc::clone(profile)),
+            )
+        };
+
+        let attempt_lease = self.attempt_pool.try_reserve()?;
+        let slot = self.slot(slot_id)?;
+        let credential_rev = slot.snapshot()?.credential_rev;
+        let control = self.prepare_optional_control_for_slot(&slot, required_use_grant)?;
+        let attempt_id = AttemptId::from_bytes(next_attempt_bytes(self.host_run_id)?);
+
+        Ok(PreparedRouteAttempt {
+            host_run_id: self.host_run_id,
+            attempt_id,
+            profile_id: profile_id.clone(),
+            route_id,
+            route_rev,
+            selection_rev,
+            leaf: chosen_leaf,
+            provider_model_id,
+            slot_id,
+            destination,
+            dispatch_rev,
+            use_auth_id,
+            credential_rev,
+            _attempt_lease: attempt_lease,
+            _profile_dispatch: profile_dispatch,
+            control,
+            admission: keynexus_core::AttemptAdmission::default(),
+            registration,
+        })
+    }
+
+    /// Authoritative zero-allocation hot-path admission for a [`PreparedRouteAttempt`] bound
+    /// to a [`VerifiedConnection`] (`11-routing.md` §3.4, `07-validation.md` §性能预算).
+    ///
+    /// Executes in a single logical view (`RouteManager -> ProfileDirectory -> single SlotCore ->
+    /// CommitPermit(s)`) with `O(log N)` pre-indexed leaf verification, zero group scanning, and
+    /// zero heap allocations on both success and failure.
+    pub fn admit_route_attempt_record_into<const N: usize>(
+        &self,
+        attempt: &PreparedRouteAttempt,
+        verified_conn: &VerifiedConnection,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
+        out.clear();
+        if attempt.is_cancelled() {
+            return Err(NexusError::Forbidden);
+        }
+        if attempt.host_run_id != self.host_run_id
+            || verified_conn.host_run_id != self.host_run_id
+            || verified_conn.attempt_id != attempt.attempt_id
+            || !attempt.registration.belongs_to(&self.host_gate)
+        {
+            return Err(NexusError::WrongTarget);
+        }
+        if verified_conn.destination != attempt.destination {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if attempt.admission.admitted_rev().is_some() {
+            return Err(NexusError::AlreadyExists);
+        }
+
+        let profile = self.profile(&attempt.profile_id)?;
+        let slot = self.slot(attempt.slot_id)?;
+
+        // Single logical view (`11-routing.md` §3.4):
+        // RouteManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s).
+        let routes_inner = self
+            .routes
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let record = routes_inner
+            .routes
+            .get(&attempt.route_id)
+            .ok_or(NexusError::NotFound)?;
+        if record.profile_id != attempt.profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        if record.state != RouteEntryState::Applied || record.active_route_rev != attempt.route_rev
+        {
+            return Err(NexusError::Conflict);
+        }
+        let proj = record
+            .active_projection
+            .as_ref()
+            .ok_or(NexusError::Forbidden)?;
+        if proj.active_leaves.binary_search(&attempt.leaf).is_err() {
+            return Err(NexusError::Forbidden);
+        }
+
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let entry = profile_inner
+            .settings
+            .get(&attempt.leaf.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        if entry.local_disabled || entry.storage_blocked {
+            return Err(NexusError::Forbidden);
+        }
+        let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+        let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+        if entry.source_slot_id != Some(attempt.slot_id)
+            || binding.binding_id != attempt.leaf.binding_id
+            || entry.dispatch_rev != attempt.dispatch_rev
+            || use_authority.use_auth_id() != attempt.use_auth_id
+        {
+            return Err(NexusError::Conflict);
+        }
+        let model = entry
+            .models
+            .get(&attempt.leaf.model_entry_id)
+            .ok_or(NexusError::NoModelSelected)?;
+        if !model.enabled
+            || profile_inner.is_model_host_blocked(
+                binding.binding_id,
+                &model.provider_model_id,
+                attempt.leaf.operation,
+            )
+        {
+            return Err(NexusError::ModelDisabled);
+        }
+        if !model.operations.contains(attempt.leaf.operation) {
+            return Err(NexusError::OperationNotAllowed);
+        }
+
+        let verified_ref = VerifiedDestinationRef {
+            host_run_id: self.host_run_id,
+            slot_id: attempt.slot_id,
+            binding_id: attempt.leaf.binding_id,
+        };
+        slot.admit_attempt_auth_into(
+            &attempt.registration,
+            attempt.control_admission_context(),
+            verified_ref,
+            attempt.credential_rev,
+            &attempt.admission,
+            out,
+        )
+    }
+
+    /// Ergonomic wrapper around [`Self::admit_route_attempt_record_into`] returning full
+    /// non-secret [`AdmittedDispatch`] metadata.
+    pub fn admit_route_attempt_into<const N: usize>(
+        &self,
+        attempt: &PreparedRouteAttempt,
+        verified_conn: &VerifiedConnection,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmittedDispatch, NexusError> {
+        let admission = self.admit_route_attempt_record_into(attempt, verified_conn, out)?;
+        Ok(AdmittedDispatch {
+            admission,
+            setting_id: attempt.leaf.setting_id,
+            model_entry_id: attempt.leaf.model_entry_id,
+            provider_model_id: attempt.provider_model_id.clone(),
+            operation: attempt.leaf.operation,
+            destination: attempt.destination.clone(),
+        })
     }
 }
 

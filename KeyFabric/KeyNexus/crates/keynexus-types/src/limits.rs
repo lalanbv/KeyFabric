@@ -185,3 +185,24 @@ pub const MAX_UPSTREAM_PAGE_TOKEN_BYTES: usize = 512;
 
 /// Maximum retained probe evidence entries per setting.
 pub const MAX_PROBE_EVIDENCES_PER_SETTING: usize = 64;
+
+/// Maximum route entries per profile (`07-validation.md` §性能预算).
+pub const MAX_ROUTES_PER_PROFILE: usize = 64;
+
+/// Maximum route groups per profile (`11-routing.md` §4).
+pub const MAX_ROUTE_GROUPS_PER_PROFILE: usize = 128;
+
+/// Maximum direct members per route group (`11-routing.md` §4).
+pub const MAX_ROUTE_GROUP_DIRECT_MEMBERS: usize = 64;
+
+/// Maximum nested route group depth (`11-routing.md` §4).
+pub const MAX_ROUTE_GROUP_DEPTH: usize = 8;
+
+/// Maximum expanded distinct leaves per route group (`11-routing.md` §4).
+pub const MAX_ROUTE_GROUP_EXPANDED_LEAVES: usize = 256;
+
+/// Maximum total group-to-member edges in one route projection (`11-routing.md` §4).
+pub const MAX_ROUTE_TOTAL_EDGES: usize = 1024;
+
+/// Maximum estimated byte budget for one compiled route projection (`11-routing.md` §4).
+pub const MAX_ROUTE_PROJECTION_BYTES: usize = 256 * 1024;

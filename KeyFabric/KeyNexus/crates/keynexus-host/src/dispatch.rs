@@ -9,6 +9,7 @@ use crate::catalog::{CatalogPageAttempt, ProbeAttempt};
 use crate::control::PreparedControlAttempt;
 use crate::conversation::TurnStepPin;
 use crate::directory::ProfileDispatchToken;
+use crate::routing::PreparedRouteAttempt;
 
 /// Single-attempt dispatch handle holding the host's in-flight registration
 /// and attempt pool reservation until response/cancellation cleanup finishes.
@@ -223,6 +224,29 @@ impl VerifiedConnection {
     /// Constructs a verified connection token for one [`ProbeAttempt`].
     pub fn verify_probe(
         attempt: &ProbeAttempt,
+        dialed_destination: CanonicalDestination,
+        verified_tls_server_name: &str,
+        tls_chain_verified: bool,
+    ) -> Result<Self, NexusError> {
+        if !tls_chain_verified {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if dialed_destination != attempt.destination {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if !verified_tls_server_name.eq_ignore_ascii_case(attempt.destination.tls_server_name()) {
+            return Err(NexusError::DestinationMismatch);
+        }
+        Ok(Self {
+            host_run_id: attempt.host_run_id,
+            attempt_id: attempt.attempt_id,
+            destination: dialed_destination,
+        })
+    }
+
+    /// Constructs a verified connection token for one [`PreparedRouteAttempt`].
+    pub fn verify_route_attempt(
+        attempt: &PreparedRouteAttempt,
         dialed_destination: CanonicalDestination,
         verified_tls_server_name: &str,
         tls_chain_verified: bool,
