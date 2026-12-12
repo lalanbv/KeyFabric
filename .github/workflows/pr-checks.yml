@@ -82,7 +82,12 @@ jobs:
           fi
 
       - name: Documentation links
-        run: ${{ matrix.python }} -B KeyFabric/Tools/check_doc_links.py .
+        run: |
+          ${{ matrix.python }} -B KeyFabric/Tools/check_doc_links.py .
+          # 每个 SDK 子树单独当作镜像根检查：相对链接不得离开子树。
+          for mirror in KeyFabric/KeyNexus KeyFabric/KeyScout; do
+            ${{ matrix.python }} -B KeyFabric/Tools/check_doc_links.py --mirror "$mirror" .
+          done
 
       - name: Rust format and Clippy
         run: |
