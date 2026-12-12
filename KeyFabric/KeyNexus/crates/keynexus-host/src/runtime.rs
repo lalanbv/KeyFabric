@@ -43,6 +43,10 @@ use crate::dispatch::{
     PreparedAttempt, SourceSwitchHandle, VerifiedConnection,
 };
 use crate::id_gen::{IssuedIdRegistry, next_attempt_bytes, random_id};
+use crate::plugin::{
+    ExternalCallbackHandle, HostPluginAdapter, PluginAdmissionOutcome, PluginAdmissionRequest,
+    PluginCancellationToken, RequestAdmitter, validate_plugin_boundary,
+};
 use crate::routing::{
     ApprovedLeafDependency, PendingRouteIntent, PreparedRouteAttempt, RouteManager, RouteRecord,
     validate_and_compile_draft,
@@ -4202,6 +4206,104 @@ impl LocalNexusRuntime {
             operation: attempt.leaf.operation,
             destination: attempt.destination.clone(),
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // Host plugin boundary, RequestAdmitter, and FFI external callback handles
+    // -------------------------------------------------------------------------
+
+    /// Returns a capability-restricted [`RequestAdmitter`] scoped to `slot_id` (`rust-sdk.md`).
+    ///
+    /// Grants ONLY local `Baseline` credential admission into caller-owned [`AuthBuffer`]s;
+    /// cannot mutate slot policy, read raw keys via `GetKey`, approve grants, or change routes.
+    pub fn request_admitter(&self, slot_id: SlotId) -> Result<RequestAdmitter, NexusError> {
+        let _reg = self.host_gate.register()?;
+        let slot = self.slot(slot_id)?;
+        let spec = slot.spec();
+        Ok(RequestAdmitter {
+            host_run_id: self.host_run_id,
+            slot: Arc::clone(&slot),
+            host_gate: Arc::clone(&self.host_gate),
+            binding_id: spec.binding_id,
+            auth_mode: spec.auth_mode,
+        })
+    }
+
+    /// Registers an explicit external/FFI callback handle holding a live host registration
+    /// until [`ExternalCallbackHandle::unregister`] or `Drop` (`07-validation.md` G16).
+    ///
+    /// Guarantees the runtime stays in `Draining` and cannot report `Stopped` or unload while
+    /// any registered external callback or FFI handoff remains live.
+    pub fn register_external_callback_handle(&self) -> Result<ExternalCallbackHandle, NexusError> {
+        let registration = self.host_gate.register()?;
+        Ok(ExternalCallbackHandle {
+            host_run_id: self.host_run_id,
+            host_gate: Arc::clone(&self.host_gate),
+            registration: Some(registration),
+        })
+    }
+
+    /// Executes a single prepared dispatch through a trusted [`HostPluginAdapter`] (`rust-sdk.md` §宿主插件).
+    ///
+    /// Enforces verified request-boundary eligibility, admits auth into a host-owned fixed
+    /// [`AuthBuffer`], invokes the plugin inside [`Self::enter_callback_scope`] (blocking
+    /// self-deadlocking `stop()`), and unconditionally clears the buffer immediately on return.
+    pub fn execute_plugin_dispatch<const N: usize>(
+        &self,
+        plugin: &dyn HostPluginAdapter,
+        attempt: &PreparedAttempt,
+        verified_conn: &VerifiedConnection,
+    ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
+        let level = validate_plugin_boundary(plugin)?;
+        let mut auth_buf = AuthBuffer::<N>::new();
+        let admitted = self.admit_prepared_auth_into(attempt, verified_conn, &mut auth_buf)?;
+        let request = PluginAdmissionRequest {
+            verified_destination: admitted.destination.clone(),
+            auth_mode: keynexus_types::AuthMode::ApiKey,
+            operation: admitted.operation,
+            provider_model_id: admitted.provider_model_id.clone(),
+            credential_rev: admitted.admission.credential_rev,
+            integration_level: level,
+        };
+        let cancel = PluginCancellationToken {
+            admission: &attempt.admission,
+        };
+        let result = self.enter_callback_scope(|| {
+            plugin.send_with_admitted_auth(&request, auth_buf.as_bytes(), &cancel)
+        });
+        auth_buf.clear();
+        let outcome = result?;
+        Ok((admitted, outcome))
+    }
+
+    /// Executes a single prepared route dispatch through a trusted [`HostPluginAdapter`]
+    /// (`rust-sdk.md` §宿主插件, `11-routing.md` §3).
+    pub fn execute_plugin_route_dispatch<const N: usize>(
+        &self,
+        plugin: &dyn HostPluginAdapter,
+        attempt: &PreparedRouteAttempt,
+        verified_conn: &VerifiedConnection,
+    ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
+        let level = validate_plugin_boundary(plugin)?;
+        let mut auth_buf = AuthBuffer::<N>::new();
+        let admitted = self.admit_route_attempt_into(attempt, verified_conn, &mut auth_buf)?;
+        let request = PluginAdmissionRequest {
+            verified_destination: admitted.destination.clone(),
+            auth_mode: keynexus_types::AuthMode::ApiKey,
+            operation: admitted.operation,
+            provider_model_id: admitted.provider_model_id.clone(),
+            credential_rev: admitted.admission.credential_rev,
+            integration_level: level,
+        };
+        let cancel = PluginCancellationToken {
+            admission: &attempt.admission,
+        };
+        let result = self.enter_callback_scope(|| {
+            plugin.send_with_admitted_auth(&request, auth_buf.as_bytes(), &cancel)
+        });
+        auth_buf.clear();
+        let outcome = result?;
+        Ok((admitted, outcome))
     }
 }
 

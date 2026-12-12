@@ -111,11 +111,12 @@ jobs:
       - name: Contract tests
         run: cargo test --manifest-path "$CONTRACT" --locked
 
-      - name: KeyNexus local SDK (KF-08/KF-09)
+      - name: KeyNexus SDK (KF-08–KF-19)
         working-directory: KeyFabric/KeyNexus
         run: |
           cargo test --locked
           cargo test --locked --release --test zero_alloc_admission
+          cargo test --locked --release --test zero_alloc_route_admission
 
       - name: Host runtime fixtures
         working-directory: KeyFabric/KeyNexus

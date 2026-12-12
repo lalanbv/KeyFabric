@@ -16,6 +16,7 @@ pub mod directory;
 pub mod dispatch;
 pub mod id_gen;
 pub mod persistence;
+pub mod plugin;
 pub mod routing;
 pub mod runtime;
 mod shutdown;
@@ -38,6 +39,10 @@ pub use dispatch::{
 pub use persistence::{
     FaultInjectionConfig, InMemoryPersistenceBackend, LocalPersistenceManager,
     MetadataStoreBackend, SecretVaultBackend,
+};
+pub use plugin::{
+    ExternalCallbackHandle, HostPluginAdapter, PluginAdmissionOutcome, PluginAdmissionRequest,
+    PluginCancellationToken, RequestAdmitter, validate_plugin_boundary,
 };
 pub use routing::{
     PreparedRouteAttempt, compile_route_projection, compute_route_projection_digest,
