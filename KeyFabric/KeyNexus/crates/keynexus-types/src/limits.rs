@@ -252,3 +252,6 @@ pub const MAX_ROUTE_TOTAL_EDGES: usize = 1024;
 
 /// Maximum estimated byte budget for one compiled route projection (`11-routing.md` §4).
 pub const MAX_ROUTE_PROJECTION_BYTES: usize = 256 * 1024;
+
+/// Maximum authoritative install receipts retained per route entry (`11-routing.md` §3).
+pub const MAX_ROUTE_RECEIPTS_PER_ROUTE: usize = 8;

@@ -1,8 +1,8 @@
 use core::time::Duration;
 
 use crate::{
-    AuthMode, BindingId, EndpointId, HostRunId, ProfileId, ProviderId, SlotAccessPolicy, SlotId,
-    SlotLabel, SlotStateKind,
+    AuthMode, BindingId, EndpointId, HostRunId, ProfileId, ProviderId, RouteId, SettingId,
+    SlotAccessPolicy, SlotId, SlotLabel, SlotStateKind,
 };
 
 /// Lifecycle state of a KeyNexus host or control runtime (`rust-sdk.md`).
@@ -115,4 +115,22 @@ pub struct HostResourceWatermarks {
     pub retired_projections: PoolWatermarkSnapshot,
     pub audit_dropped_events: u64,
     pub audit_sink_failures: u64,
+}
+
+/// Non-secret impact summary for one canonical slot, used by trusted host UIs before
+/// `BlockAndDisarm` or `close_canonical_slot` (`20-release-readiness.md` §宿主操作和影响范围,
+/// `17-multi-config-catalog.md` §4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlotDependencySummary {
+    pub host_run_id: HostRunId,
+    pub profile_id: ProfileId,
+    pub slot_id: SlotId,
+    /// Settings in `profile_id` currently referencing `slot_id` with active `use` authority.
+    pub referencing_settings: Vec<SettingId>,
+    /// True if `profile_id`'s current active selection targets a setting backed by `slot_id`.
+    pub selected_by_profile: bool,
+    /// Active route entries whose compiled projection references a leaf backed by `slot_id`.
+    pub active_route_ids: Vec<RouteId>,
+    /// Number of currently live external grants on `slot_id` (`0` when control is inactive).
+    pub active_grant_count: usize,
 }

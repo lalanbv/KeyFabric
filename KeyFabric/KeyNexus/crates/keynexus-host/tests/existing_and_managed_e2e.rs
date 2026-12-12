@@ -710,10 +710,10 @@ fn existing_local_managed_and_no_auth_coexist_with_scoped_drain_and_no_silent_fa
         .begin_source_switch(
             &work,
             switched_rec.selection_rev,
-            SelectedSource::NoAuth(NoAuthTarget {
-                destination: no_auth_dest,
-                operation: OperationKind::OpenAiChatCompletions,
-            }),
+            SelectedSource::NoAuth(NoAuthTarget::https(
+                no_auth_dest,
+                OperationKind::OpenAiChatCompletions,
+            )),
         )
         .unwrap();
     let no_auth_rec = runtime

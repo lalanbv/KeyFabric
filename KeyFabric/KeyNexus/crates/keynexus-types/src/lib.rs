@@ -55,10 +55,10 @@ pub use label::{
     ProviderModelId, SlotLabel, VersionLabel,
 };
 pub use persistence::{
-    AutoRecoveryApproval, CleanExitMarker, EntryRecoveryOutcome, PERSISTENCE_SCHEMA_VERSION,
-    PendingStorageIntent, PendingStorageOpKind, PersistedEntryState, PersistedMetadataRecord,
-    PersistenceStageOutcome, RecoveryHoldReason, RunExitMarkerState, StartupRecoveryReport,
-    StorageError, VaultRecordMetadata,
+    AutoRecoveryApproval, CleanExitMarker, DurableSourceSwitchOutcome, EntryRecoveryOutcome,
+    PERSISTENCE_SCHEMA_VERSION, PendingStorageIntent, PendingStorageOpKind, PersistedEntryState,
+    PersistedMetadataRecord, PersistenceStageOutcome, RecoveryHoldReason, RunExitMarkerState,
+    SourceIntentRestoreOutcome, StartupRecoveryReport, StorageError, VaultRecordMetadata,
 };
 pub use policy::{SlotAccessPolicy, SlotStateKind, SlotVisibility};
 pub use routing::{
@@ -75,7 +75,7 @@ pub use settings::{
 };
 pub use snapshot::{
     AdmissionRecord, HostResourceWatermarks, PoolWatermarkSnapshot, RuntimeLifecycleState,
-    ShutdownDeadline, SlotSnapshot, SlotSpec,
+    ShutdownDeadline, SlotDependencySummary, SlotSnapshot, SlotSpec,
 };
 pub use source::{
     BlockedConfirmationReason, ExistingTarget, NoAuthTarget, SelectedSource, SourceIntentRecord,

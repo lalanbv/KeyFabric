@@ -1,6 +1,6 @@
 use crate::{
-    CanonicalDestination, ExistingEntryId, ModelEntryId, OperationKind, ProfileId, ProviderModelId,
-    SettingId, SwitchId,
+    CanonicalDestination, ExistingEntryId, ModelEntryId, NexusError, NoAuthDestination,
+    OperationKind, ProfileId, ProviderModelId, SettingId, SwitchId,
 };
 
 /// Non-secret reference to a host application's own legacy credential entry (`Existing`).
@@ -14,11 +14,35 @@ pub struct ExistingTarget {
     pub operation: OperationKind,
 }
 
-/// Non-secret target for an explicitly approved credential-free (`NoAuth`) dispatch path.
+/// Non-secret target for an explicitly approved credential-free (`NoAuth`) dispatch path
+/// (`16-provider-catalog.md` §认证绑定, `14-existing-app-integration.md` §2-3).
+///
+/// Permits either a validated HTTPS [`CanonicalDestination`] or a loopback-only HTTP
+/// [`NoAuthDestination`] (`http://127.0.0.1`, `http://[::1]`, `http://localhost`).
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct NoAuthTarget {
-    pub destination: CanonicalDestination,
+    pub destination: NoAuthDestination,
     pub operation: OperationKind,
+}
+
+impl NoAuthTarget {
+    /// Constructs a `NoAuth` target pointing at a validated HTTPS endpoint.
+    #[must_use]
+    pub fn https(destination: CanonicalDestination, operation: OperationKind) -> Self {
+        Self {
+            destination: NoAuthDestination::Https(destination),
+            operation,
+        }
+    }
+
+    /// Constructs a `NoAuth` target pointing at a validated loopback-only HTTP endpoint
+    /// (`http://127.0.0.1`, `http://[::1]`, or `http://localhost`).
+    pub fn loopback_http(raw_url: &str, operation: OperationKind) -> Result<Self, NexusError> {
+        Ok(Self {
+            destination: NoAuthDestination::parse_loopback_http(raw_url)?,
+            operation,
+        })
+    }
 }
 
 /// Unified credential-source selection for one host profile (`14-existing-app-integration.md` §2–3).

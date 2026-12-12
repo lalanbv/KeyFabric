@@ -641,6 +641,12 @@ impl NoAuthDestination {
     }
 }
 
+impl From<CanonicalDestination> for NoAuthDestination {
+    fn from(dest: CanonicalDestination) -> Self {
+        Self::Https(dest)
+    }
+}
+
 fn parse_authority_with_default_port(
     authority: &str,
     default_port: u16,
