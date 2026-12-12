@@ -19,7 +19,7 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pair
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test pairing_boundaries
 ```
 
-`pairing_boundaries` 是 B 侧的独立对照，依据 [27 §1 的决定点](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#登记配对和绑定的决定点)、[04 §7](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#7-初始上限与握手验收) 和 [配对候选](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md#关联与操作顺序)。两套夹具分别验证确认过期回收、有效确认不被新导入替换，以及原材料仅在相同目标、身份和当前授权下重取。B 侧另检查已用记录达到 2048 上限、两个连接池、首帧须为 `BindTarget`、停控后拒绝新决定，以及旧连接在新 epoch 不可复用。文字未指定错误码时，只断言行为，不冻结夹具内部错误码。
+`pairing_boundaries` 是 B 侧的独立对照，依据 [27 §1 的决定点](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#登记配对和绑定的决定点)、[04 §7](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#7-初始上限与握手验收) 和 [配对候选](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md#关联与操作顺序)。两套夹具分别验证确认过期回收、有效确认不被新导入替换，以及原材料仅在相同目标、身份和当前授权下重取。B 侧另检查已用记录达到 2048 上限、两个连接池、首帧须为 `BindTarget`、停控后拒绝新决定，以及旧连接在新 epoch 不可复用。B 侧还按 [04 §3 宿主本地动作](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#宿主本地动作) 的 `ApproveGrant` 和 `RemoveGrant` 核对以下行为：只有成功批准和实际撤权各推进一次本 slot 的 `rev`；撤权清退本 slot 的待确认；未匹配的撤权不改变 `rev` 和确认；取消须指明精确的确认身份；迟到的批准或取消、同一提议重新导入，都不影响新的确认。文字未指定错误码时，只断言行为，不冻结夹具内部错误码。
 
 ## RT-01 · 可控时间
 
