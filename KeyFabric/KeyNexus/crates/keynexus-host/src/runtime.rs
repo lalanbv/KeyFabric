@@ -2096,44 +2096,14 @@ impl LocalNexusRuntime {
         now_ms: u64,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmittedDispatch, NexusError> {
-        let started = std::time::Instant::now();
-        out.clear();
-        if ticket.host_run_id != self.host_run_id {
-            return Err(NexusError::WrongTarget);
-        }
-        let consumed = self
-            .conversations
-            .consume_conditional_ticket(ticket, now_ms)?;
-        let attempt = self.prepare_turn_step(consumed.conversation_id, consumed.turn_id)?;
-        if attempt.dispatch_rev != consumed.expected_dispatch_rev
-            || attempt.credential_rev != Some(consumed.expected_credential_rev)
-        {
-            return Err(NexusError::Conflict);
-        }
-        let verified_conn = VerifiedConnection::verify(
-            &attempt,
-            dialed_destination,
-            verified_tls_server_name,
-            tls_chain_verified,
-        )?;
-        let admitted = self.admit_prepared_auth_with_rev_into(
-            &attempt,
-            &verified_conn,
-            Some(consumed.expected_credential_rev),
-            out,
-        )?;
-        self.audit_log.record_best_effort(HostAuditEvent {
-            host_run_id: self.host_run_id,
-            instance_id: None,
-            slot_id: Some(admitted.admission.slot_id),
-            actor: HostAuditActor::Local,
-            action: HostAuditAction::ConditionalTurnAdmit,
-            rev: None,
-            credential_rev: Some(admitted.admission.credential_rev),
-            outcome: HostAuditOutcome::Ok,
-            elapsed_us: started.elapsed().as_micros() as u64,
-        });
-        Ok(admitted)
+        self.admit_conditional_turn_ticket_inner(ticket, now_ms, out, |attempt| {
+            VerifiedConnection::verify(
+                attempt,
+                dialed_destination,
+                verified_tls_server_name,
+                tls_chain_verified,
+            )
+        })
     }
 
     /// Consumes a single-use [`ConditionalTurnTicket`] while ALSO validating full egress IP
@@ -2147,6 +2117,18 @@ impl LocalNexusRuntime {
         now_ms: u64,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmittedDispatch, NexusError> {
+        self.admit_conditional_turn_ticket_inner(ticket, now_ms, out, |attempt| {
+            VerifiedConnection::verify_with_egress_policy(attempt, evidence, policy)
+        })
+    }
+
+    fn admit_conditional_turn_ticket_inner<const N: usize>(
+        &self,
+        ticket: &ConditionalTurnTicket,
+        now_ms: u64,
+        out: &mut AuthBuffer<N>,
+        verify_conn: impl FnOnce(&PreparedAttempt) -> Result<VerifiedConnection, NexusError>,
+    ) -> Result<AdmittedDispatch, NexusError> {
         let started = std::time::Instant::now();
         out.clear();
         if ticket.host_run_id != self.host_run_id {
@@ -2156,13 +2138,19 @@ impl LocalNexusRuntime {
             .conversations
             .consume_conditional_ticket(ticket, now_ms)?;
         let attempt = self.prepare_turn_step(consumed.conversation_id, consumed.turn_id)?;
-        if attempt.dispatch_rev != consumed.expected_dispatch_rev
+        if attempt.profile_id != consumed.profile_id
+            || attempt.setting_id != consumed.setting_id
+            || attempt.model_entry_id != consumed.model_entry_id
+            || attempt.slot_id != consumed.slot_id
+            || attempt.binding_id != consumed.binding_id
+            || attempt.operation != consumed.operation
+            || attempt.destination != consumed.destination
+            || attempt.dispatch_rev != consumed.expected_dispatch_rev
             || attempt.credential_rev != Some(consumed.expected_credential_rev)
         {
             return Err(NexusError::Conflict);
         }
-        let verified_conn =
-            VerifiedConnection::verify_with_egress_policy(&attempt, evidence, policy)?;
+        let verified_conn = verify_conn(&attempt)?;
         let admitted = self.admit_prepared_auth_with_rev_into(
             &attempt,
             &verified_conn,
@@ -2501,6 +2489,11 @@ impl LocalNexusRuntime {
                 if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
                     conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
                 }
+                if !conv_inner.conditional_tickets.is_empty() {
+                    conv_inner
+                        .conditional_tickets
+                        .retain(|_, t| t.turn_id != pin.turn_id);
+                }
                 return Err(err);
             }
 
@@ -2535,6 +2528,11 @@ impl LocalNexusRuntime {
                     };
                     if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
                         conv.seal_active_turn(reason);
+                    }
+                    if !conv_inner.conditional_tickets.is_empty() {
+                        conv_inner
+                            .conditional_tickets
+                            .retain(|_, t| t.turn_id != pin.turn_id);
                     }
                     return Err(err);
                 }
@@ -2951,9 +2949,7 @@ impl LocalNexusRuntime {
                 .settings
                 .get(&setting_id)
                 .ok_or(NexusError::NotFound)?;
-            if entry.local_disabled || entry.storage_blocked {
-                return Err(NexusError::Forbidden);
-            }
+            ensure_setting_dispatchable(entry)?;
             let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
             let slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
             let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
@@ -3071,9 +3067,7 @@ impl LocalNexusRuntime {
                 .settings
                 .get(&isolation_key.setting_id)
                 .ok_or(NexusError::NotFound)?;
-            if entry.local_disabled || entry.storage_blocked {
-                return Err(NexusError::Forbidden);
-            }
+            ensure_setting_dispatchable(entry)?;
             let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
             let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
             if entry.source_slot_id != Some(slot_id)
@@ -3200,12 +3194,7 @@ impl LocalNexusRuntime {
             .settings
             .get(&attempt.setting_id)
             .ok_or(NexusError::NotFound)?;
-        if entry.local_disabled || entry.storage_blocked {
-            return Err(NexusError::Forbidden);
-        }
-        if entry.projection_state != ProjectionApplyState::Applied {
-            return Err(NexusError::Unavailable);
-        }
+        ensure_setting_dispatchable(entry)?;
         let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
         let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
         if entry.source_slot_id != Some(slot_id)
@@ -3277,9 +3266,7 @@ impl LocalNexusRuntime {
                 .settings
                 .get(&ticket.isolation_key.setting_id)
                 .ok_or(NexusError::NotFound)?;
-            if entry.local_disabled || entry.storage_blocked {
-                return Err(NexusError::Forbidden);
-            }
+            ensure_setting_dispatchable(entry)?;
             let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
             let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
             if entry.source_slot_id != Some(slot_id)
@@ -3431,9 +3418,7 @@ impl LocalNexusRuntime {
                 .settings
                 .get(&setting_id)
                 .ok_or(NexusError::NotFound)?;
-            if entry.local_disabled || entry.storage_blocked {
-                return Err(NexusError::Forbidden);
-            }
+            ensure_setting_dispatchable(entry)?;
             let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
             let slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
             let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
@@ -3567,9 +3552,7 @@ impl LocalNexusRuntime {
                 .settings
                 .get(&ticket.setting_id)
                 .ok_or(NexusError::NotFound)?;
-            if entry.local_disabled || entry.storage_blocked {
-                return Err(NexusError::Forbidden);
-            }
+            ensure_setting_dispatchable(entry)?;
             let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
             let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
             if entry.source_slot_id != Some(slot_id)
@@ -3656,12 +3639,7 @@ impl LocalNexusRuntime {
             .settings
             .get(&attempt.setting_id)
             .ok_or(NexusError::NotFound)?;
-        if entry.local_disabled || entry.storage_blocked {
-            return Err(NexusError::Forbidden);
-        }
-        if entry.projection_state != ProjectionApplyState::Applied {
-            return Err(NexusError::Unavailable);
-        }
+        ensure_setting_dispatchable(entry)?;
         let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
         let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
         if entry.source_slot_id != Some(attempt.slot_id)
@@ -3731,9 +3709,7 @@ impl LocalNexusRuntime {
                 .settings
                 .get(&ticket.setting_id)
                 .ok_or(NexusError::NotFound)?;
-            if entry.local_disabled || entry.storage_blocked {
-                return Err(NexusError::Forbidden);
-            }
+            ensure_setting_dispatchable(entry)?;
             let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
             let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
             if entry.source_slot_id != Some(slot_id)
@@ -4021,7 +3997,7 @@ impl LocalNexusRuntime {
         let Some(entry) = profile_inner.settings.get(&setting_id) else {
             return false;
         };
-        if entry.local_disabled || entry.storage_blocked {
+        if ensure_setting_dispatchable(entry).is_err() {
             return false;
         }
         let Some(binding) = entry.binding.as_ref() else {
@@ -4149,9 +4125,7 @@ impl LocalNexusRuntime {
                     .settings
                     .get(&leaf.setting_id)
                     .ok_or(NexusError::NotFound)?;
-                if entry.local_disabled || entry.storage_blocked {
-                    return Err(NexusError::Forbidden);
-                }
+                ensure_setting_dispatchable(entry)?;
                 let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
                 let slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
                 let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
@@ -4531,12 +4505,7 @@ impl LocalNexusRuntime {
                         .settings
                         .get(&dep.leaf.setting_id)
                         .ok_or(NexusError::NotFound)?;
-                    if entry.local_disabled || entry.storage_blocked {
-                        return Err(NexusError::Forbidden);
-                    }
-                    if entry.projection_state != ProjectionApplyState::Applied {
-                        return Err(NexusError::Unavailable);
-                    }
+                    ensure_setting_dispatchable(entry)?;
                     let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
                     let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
                     if entry.source_slot_id != Some(dep.slot_id)
@@ -4827,12 +4796,7 @@ impl LocalNexusRuntime {
             .settings
             .get(&attempt.leaf.setting_id)
             .ok_or(NexusError::NotFound)?;
-        if entry.local_disabled || entry.storage_blocked {
-            return Err(NexusError::Forbidden);
-        }
-        if entry.projection_state != ProjectionApplyState::Applied {
-            return Err(NexusError::Unavailable);
-        }
+        ensure_setting_dispatchable(entry)?;
         let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
         let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
         if entry.source_slot_id != Some(attempt.slot_id)
@@ -5011,6 +4975,17 @@ impl LocalNexusRuntime {
         let outcome = result?;
         Ok((admitted, outcome))
     }
+}
+
+#[inline]
+fn ensure_setting_dispatchable(entry: &SettingEntry) -> Result<(), NexusError> {
+    if entry.local_disabled || entry.storage_blocked {
+        return Err(NexusError::Forbidden);
+    }
+    if !matches!(entry.projection_state, ProjectionApplyState::Applied) {
+        return Err(NexusError::Unavailable);
+    }
+    Ok(())
 }
 
 fn required_use_grant_of(

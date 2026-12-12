@@ -21,15 +21,17 @@ use keynexus_host::{
     NexusBuilder, RegisteredLocalSetting, SelectionSpec, VerifiedConnection,
 };
 use keynexus_types::limits::{
-    MAX_API_KEY_LEN, MAX_CONCURRENT_PROJECTION_BUILDS, MAX_HOST_AUDIT_EVENTS,
-    MAX_RETIRED_PROJECTIONS,
+    MAX_API_KEY_LEN, MAX_CONCURRENT_PROJECTION_BUILDS, MAX_CONDITIONAL_TURN_TICKETS,
+    MAX_HOST_AUDIT_EVENTS, MAX_RETIRED_PROJECTIONS,
 };
 use keynexus_types::{
-    AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, ConversationLeaf,
-    ConversationTargetMode, DisplayLabel, EgressNetworkPolicy, EndpointId, HostAuditAction,
-    HostAuditActor, HostAuditEvent, MigrationContextPolicy, NexusError, OperationKind, ProfileId,
-    ProjectionApplyState, ProviderBinding, ProviderId, ProviderModelId, ShutdownDeadline,
-    SlotAccessPolicy, TlsBoundary,
+    AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, CatalogQueryScope,
+    ConversationLeaf, ConversationTargetMode, DisplayLabel, EgressNetworkPolicy, EndpointId,
+    HostAuditAction, HostAuditActor, HostAuditEvent, IntegrationLevel, MigrationContextPolicy,
+    NexusError, OperationKind, ProbeKind, ProfileId, ProjectionApplyState, ProviderBinding,
+    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
+    RouteId, RouteLeafTarget, RouteMode, ShutdownDeadline, SlotAccessPolicy, TlsBoundary,
+    VersionLabel,
 };
 
 struct ToggleAuditSink {
@@ -619,6 +621,157 @@ fn bounded_host_audit_ring_handles_failing_sink_overflow_and_zero_sentinel_leaka
     // Debug representation of every audit event must NEVER contain the secret sentinel.
     let rendered = format!("{events:?}");
     assert!(!rendered.contains("AUDIT-SENTINEL"));
+
+    rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+#[test]
+fn non_applied_projection_blocks_catalog_probe_and_routes_and_cancelled_turn_prunes_tickets() {
+    let (rt, profile, reg_a, _reg_b) = setup_two_settings(b"sk-proj-guard-a", b"sk-proj-guard-b");
+    let binding_a = rt
+        .setting_snapshot(&profile, reg_a.setting_id)
+        .unwrap()
+        .binding
+        .unwrap();
+
+    // Put Setting A into PendingApply: catalog refresh, probe, and route draft approval MUST all
+    // fail closed with Unavailable (not just prepare_selected_dispatch).
+    let pending_ticket = rt
+        .begin_setting_projection_update(&profile, reg_a.setting_id)
+        .unwrap();
+    assert_eq!(
+        rt.begin_catalog_refresh(
+            &profile,
+            reg_a.setting_id,
+            CatalogQueryScope {
+                operation: Some(OperationKind::OpenAiResponses),
+                filter_prefix: None,
+                public_reference_only: false,
+            },
+        )
+        .err(),
+        Some(NexusError::Unavailable)
+    );
+    assert_eq!(
+        rt.begin_probe(
+            &profile,
+            reg_a.setting_id,
+            ProbeKind::TestBaseUrl,
+            None,
+            None,
+            false,
+        )
+        .err(),
+        Some(NexusError::Unavailable)
+    );
+    let route_draft = RouteDraft {
+        route_id: RouteId::from_bytes([0x51; 16]),
+        profile_id: profile.clone(),
+        adapter_id: RouteAdapterId::from_bytes([0x52; 16]),
+        source_version: VersionLabel::new("1.0.0").unwrap(),
+        mode: RouteMode::Aggregation,
+        verification_level: IntegrationLevel::RouteEgress,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+        aliases: vec![RouteAliasDef {
+            wire_model_id: ProviderModelId::new("alias-a").unwrap(),
+            target: RouteAliasTarget::Leaf(RouteLeafTarget {
+                setting_id: reg_a.setting_id,
+                model_entry_id: reg_a.model_entry_ids[0],
+                binding_id: binding_a.binding_id,
+                operation: OperationKind::OpenAiResponses,
+                is_gateway_entry: false,
+                opaque_downstream_accepted: false,
+            }),
+            is_explicit_default: false,
+            enabled: true,
+        }],
+        groups: Vec::new(),
+        uninterpreted_semantics: Vec::new(),
+        pure_preference_only: false,
+        estimated_projection_bytes: 2_048,
+    };
+    assert_eq!(
+        rt.approve_route_draft(route_draft.clone(), 0, 0, 1_000, 10_000)
+            .err(),
+        Some(NexusError::Unavailable)
+    );
+    rt.publish_setting_projection(pending_ticket).unwrap();
+    let approved = rt
+        .approve_route_draft(route_draft, 0, 0, 1_000, 10_000)
+        .unwrap();
+    assert_eq!(approved.target_route_rev, 1);
+
+    // NAT64 and 6to4 embedded loopback/link-local IPs MUST be rejected by public_direct policy.
+    rt.confirm_selection(
+        0,
+        SelectionSpec {
+            profile_id: profile.clone(),
+            setting_id: reg_a.setting_id,
+            model_entry_id: Some(reg_a.model_entry_ids[0]),
+            operation: OperationKind::OpenAiResponses,
+        },
+    )
+    .unwrap();
+    let attempt = rt.prepare_selected_dispatch(&profile).unwrap();
+    let strict = EgressNetworkPolicy::public_direct();
+    for ip_str in [
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "2002:7f00:0001::1",
+        "2001:0::1",
+    ] {
+        let ev = DialedConnectionEvidence {
+            dialed_destination: attempt.destination().clone(),
+            resolved_ip: ip_str.parse::<IpAddr>().unwrap(),
+            verified_tls_server_name: "a.egress.test".to_string(),
+            tls_chain_verified: true,
+            tls_boundary: TlsBoundary::Direct,
+            proxy_authority: None,
+            followed_redirect: false,
+            reused_from_pool: false,
+            pool_policy_epoch: 1,
+            current_policy_epoch: 1,
+        };
+        assert_eq!(
+            VerifiedConnection::verify_with_egress_policy(&attempt, &ev, &strict),
+            Err(NexusError::DestinationMismatch),
+            "expected egress rejection for {ip_str}"
+        );
+    }
+    attempt.finish();
+
+    // Cancelling a turn MUST immediately prune its conditional tickets so bounded capacity is freed.
+    let conv = rt
+        .create_conversation(
+            &profile,
+            ConversationTargetMode::FixedLeaf(ConversationLeaf {
+                setting_id: reg_a.setting_id,
+                model_entry_id: reg_a.model_entry_ids[0],
+                operation: OperationKind::OpenAiResponses,
+            }),
+        )
+        .unwrap();
+    let turn1 = rt.open_conversation_turn(conv).unwrap();
+    for _ in 0..MAX_CONDITIONAL_TURN_TICKETS {
+        rt.issue_conditional_turn_ticket(conv, turn1.turn_id, 10_000, 60_000)
+            .unwrap();
+    }
+    assert_eq!(
+        rt.issue_conditional_turn_ticket(conv, turn1.turn_id, 10_000, 60_000)
+            .err(),
+        Some(NexusError::CapacityExhausted)
+    );
+    rt.cancel_conversation_turn(conv, turn1.turn_id).unwrap();
+    rt.acknowledge_blocked_turn_checkpoint(conv, None, true)
+        .unwrap();
+
+    // Immediately (at the exact same timestamp, well before 60_000ms TTL) a new turn can issue tickets!
+    let turn2 = rt.open_conversation_turn(conv).unwrap();
+    let fresh = rt
+        .issue_conditional_turn_ticket(conv, turn2.turn_id, 10_000, 5_000)
+        .unwrap();
+    assert_eq!(fresh.turn_id, turn2.turn_id);
+    rt.complete_conversation_turn(conv, turn2.turn_id).unwrap();
 
     rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }

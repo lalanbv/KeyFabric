@@ -895,15 +895,19 @@ fn g18_local_emergency_block_and_disarm_and_independent_local_admission_succeed_
         let ops_c = Arc::clone(&poll_ops);
         workers.push(thread::spawn(move || {
             barrier_c.wait();
-            while !stop_c.load(Ordering::Relaxed) {
+            while !stop_c.load(Ordering::Acquire) {
                 let _ = ctrl_c.accept_connection();
                 let _ = ctrl_c.get_slot(conn, &target_c, grant_id);
-                ops_c.fetch_add(1, Ordering::Relaxed);
+                ops_c.fetch_add(1, Ordering::Release);
             }
         }));
     }
 
     start_barrier.wait();
+    // Ensure background overload threads are actively hammering control before testing local paths.
+    while poll_ops.load(Ordering::Acquire) == 0 {
+        thread::yield_now();
+    }
 
     // While control is overloaded, independent local admission succeeds repeatedly.
     let local_dest = keynexus_core::VerifiedDestinationRef {
@@ -946,11 +950,11 @@ fn g18_local_emergency_block_and_disarm_and_independent_local_admission_succeed_
     assert!(auth_buf.is_empty());
     drop(prepared_before);
 
-    stop_flag.store(true, Ordering::Relaxed);
+    stop_flag.store(true, Ordering::Release);
     for w in workers {
         w.join().unwrap();
     }
-    assert!(poll_ops.load(Ordering::Relaxed) > 0);
+    assert!(poll_ops.load(Ordering::Acquire) > 0);
     for c in prebinds {
         ctrl.disconnect(c);
     }

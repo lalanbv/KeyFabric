@@ -958,7 +958,7 @@ impl ProfileDirectory {
     ) -> Result<u64, NexusError> {
         let new_proj = ActiveSettingProjection::new(expected_dispatch_rev);
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
+        let permit = reg.try_permit()?;
         let entry = inner
             .settings
             .get_mut(&setting_id)
@@ -977,6 +977,7 @@ impl ProfileDirectory {
         }
         let old_proj = core::mem::replace(&mut entry.active_projection, new_proj);
         entry.projection_state = ProjectionApplyState::Applied;
+        drop(permit);
         drop(inner);
         drop(old_proj);
         Ok(expected_dispatch_rev)

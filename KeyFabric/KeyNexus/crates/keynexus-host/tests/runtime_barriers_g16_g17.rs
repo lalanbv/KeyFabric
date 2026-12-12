@@ -520,6 +520,7 @@ fn g16_concurrent_admission_vs_emergency_block_and_disarm_barrier_race() {
 
     let barrier = Arc::new(Barrier::new(9));
     let disarmed_completed = Arc::new(AtomicBool::new(false));
+    let pre_disarm_admissions = Arc::new(AtomicUsize::new(0));
     let post_disarm_leaks = Arc::new(AtomicUsize::new(0));
     let post_disarm_rejections = Arc::new(AtomicUsize::new(0));
 
@@ -533,12 +534,16 @@ fn g16_concurrent_admission_vs_emergency_block_and_disarm_barrier_race() {
         };
         let b = Arc::clone(&barrier);
         let done = Arc::clone(&disarmed_completed);
+        let pre_ok = Arc::clone(&pre_disarm_admissions);
         let leaks = Arc::clone(&post_disarm_leaks);
         let rejects = Arc::clone(&post_disarm_rejections);
         handles.push(thread::spawn(move || {
             let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
             b.wait();
-            for _ in 0..400 {
+            // Phase 1: actively race admission against `block_and_disarm()` until disarm completes.
+            // Yield periodically so the main thread is never starved on low-vCPU CI runners.
+            let mut iters = 0usize;
+            loop {
                 let started_after_disarm = done.load(Ordering::Acquire);
                 match admitter.admit_auth_into(dest, &mut buf) {
                     Ok(_) => {
@@ -546,6 +551,8 @@ fn g16_concurrent_admission_vs_emergency_block_and_disarm_barrier_race() {
                         buf.clear();
                         if started_after_disarm {
                             leaks.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            pre_ok.fetch_add(1, Ordering::Release);
                         }
                     }
                     Err(err) => {
@@ -556,12 +563,36 @@ fn g16_concurrent_admission_vs_emergency_block_and_disarm_barrier_race() {
                         }
                     }
                 }
+                if started_after_disarm {
+                    break;
+                }
+                iters = iters.wrapping_add(1);
+                if iters % 64 == 0 {
+                    thread::yield_now();
+                }
+            }
+            // Phase 2: deterministic post-disarm verification batch on every worker thread.
+            for _ in 0..200 {
+                match admitter.admit_auth_into(dest, &mut buf) {
+                    Ok(_) => {
+                        buf.clear();
+                        leaks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        assert_eq!(err, NexusError::NoCurrentValue);
+                        assert!(buf.is_empty());
+                        rejects.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }));
     }
 
     barrier.wait();
-    thread::yield_now();
+    // Wait until workers are actively admitting so `block_and_disarm()` races real traffic.
+    while pre_disarm_admissions.load(Ordering::Acquire) == 0 {
+        thread::yield_now();
+    }
     admin.block_and_disarm().unwrap();
     disarmed_completed.store(true, Ordering::Release);
 
@@ -569,12 +600,13 @@ fn g16_concurrent_admission_vs_emergency_block_and_disarm_barrier_race() {
         h.join().unwrap();
     }
 
+    assert!(pre_disarm_admissions.load(Ordering::Acquire) > 0);
     assert_eq!(
         post_disarm_leaks.load(Ordering::Relaxed),
         0,
         "NO admission started after block_and_disarm() may ever observe the disarmed key"
     );
-    assert!(post_disarm_rejections.load(Ordering::Relaxed) > 0);
+    assert!(post_disarm_rejections.load(Ordering::Relaxed) >= 8 * 200);
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
 }
 

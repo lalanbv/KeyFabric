@@ -255,44 +255,7 @@ impl fmt::Debug for CanonicalDestination {
 }
 
 fn parse_authority(authority: &str) -> Result<(String, u16), NexusError> {
-    if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            return Err(NexusError::InvalidDestination);
-        };
-        let ip_inner = &authority[1..end];
-        if ip_inner.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(NexusError::InvalidDestination);
-        }
-        let host = format!("[{}]", ip_inner.to_ascii_lowercase());
-        let tail = &authority[end + 1..];
-        let port = parse_optional_port(tail)?;
-        return Ok((host, port));
-    }
-
-    let (raw_host, port) = match authority.rfind(':') {
-        Some(idx) => (&authority[..idx], parse_optional_port(&authority[idx..])?),
-        None => (authority, 443),
-    };
-    if raw_host.is_empty()
-        || raw_host.contains(':')
-        || raw_host.starts_with('.')
-        || raw_host.ends_with('.')
-        || raw_host.contains("..")
-    {
-        return Err(NexusError::InvalidDestination);
-    }
-    if !raw_host
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        return Err(NexusError::InvalidDestination);
-    }
-    for label in raw_host.split('.') {
-        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
-            return Err(NexusError::InvalidDestination);
-        }
-    }
-    Ok((raw_host.to_ascii_lowercase(), port))
+    parse_authority_with_default_port(authority, 443)
 }
 
 fn parse_optional_port(tail: &str) -> Result<u16, NexusError> {
@@ -447,15 +410,26 @@ fn classify_ipv4(v4: Ipv4Addr) -> IpAddressClass {
     if v4.is_multicast() {
         return IpAddressClass::Multicast;
     }
-    // Broadcast, documentation (TEST-NET-1/2/3), benchmarking (198.18.0.0/15), reserved (240.0.0.0/4)
+    // Broadcast, documentation (TEST-NET-1/2/3), IETF protocol assignments (192.0.0.0/24),
+    // benchmarking (198.18.0.0/15), and reserved (240.0.0.0/4).
     if v4.is_broadcast()
         || v4.is_documentation()
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         || o[0] >= 240
     {
         return IpAddressClass::ReservedOrDocumentation;
     }
     IpAddressClass::GlobalPublic
+}
+
+fn embedded_ipv4_tail(s: [u16; 8]) -> Ipv4Addr {
+    Ipv4Addr::new(
+        (s[6] >> 8) as u8,
+        (s[6] & 0xff) as u8,
+        (s[7] >> 8) as u8,
+        (s[7] & 0xff) as u8,
+    )
 }
 
 fn classify_ipv6(v6: Ipv6Addr) -> IpAddressClass {
@@ -469,6 +443,38 @@ fn classify_ipv6(v6: Ipv6Addr) -> IpAddressClass {
     if v6.is_multicast() {
         return IpAddressClass::Multicast;
     }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and IPv4-translated ::ffff:0:0/96 (RFC 2765):
+    // unwrap embedded IPv4 so mapped loopback/private/link-local/CGNAT cannot bypass egress policy.
+    if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+        || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
+    {
+        return classify_ipv4(embedded_ipv4_tail(s));
+    }
+    // Deprecated IPv4-compatible IPv6 ::/96 (excluding :: and ::1 already handled above):
+    // unwrap non-global IPv4 classes and otherwise treat as reserved.
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        let inner = classify_ipv4(embedded_ipv4_tail(s));
+        return if inner == IpAddressClass::GlobalPublic {
+            IpAddressClass::ReservedOrDocumentation
+        } else {
+            inner
+        };
+    }
+    // Deprecated 6to4 2002::/16 embeds an IPv4 address in segments[1..=2].
+    if s[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
+        );
+        let inner = classify_ipv4(embedded);
+        return if inner == IpAddressClass::GlobalPublic {
+            IpAddressClass::ReservedOrDocumentation
+        } else {
+            inner
+        };
+    }
     // Link-local fe80::/10
     if (s[0] & 0xffc0) == 0xfe80 {
         return IpAddressClass::LinkLocal;
@@ -477,8 +483,15 @@ fn classify_ipv6(v6: Ipv6Addr) -> IpAddressClass {
     if (s[0] & 0xfe00) == 0xfc00 {
         return IpAddressClass::UniqueLocalIpv6;
     }
-    // Documentation 2001:db8::/32 or site-local fec0::/10 or discard 100::/64
-    if (s[0] == 0x2001 && s[1] == 0x0db8)
+    // NAT64 local-use 64:ff9b:1::/48 (RFC 8215), Teredo 2001::/32, benchmarking 2001:2::/48,
+    // ORCHID/ORCHIDv2 2001:10::/28 & 2001:20::/28, documentation 2001:db8::/32,
+    // deprecated site-local fec0::/10, and discard 100::/64.
+    if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+        || (s[0] == 0x2001 && s[1] == 0)
+        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
         || (s[0] & 0xffc0) == 0xfec0
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
     {
@@ -656,10 +669,10 @@ fn parse_authority_with_default_port(
             return Err(NexusError::InvalidDestination);
         };
         let ip_inner = &authority[1..end];
-        if ip_inner.parse::<Ipv6Addr>().is_err() {
-            return Err(NexusError::InvalidDestination);
-        }
-        let host = format!("[{}]", ip_inner.to_ascii_lowercase());
+        let ipv6 = ip_inner
+            .parse::<Ipv6Addr>()
+            .map_err(|_| NexusError::InvalidDestination)?;
+        let host = format!("[{ipv6}]");
         let tail = &authority[end + 1..];
         let port = if tail.is_empty() {
             default_port
@@ -801,13 +814,23 @@ mod tests {
             IpAddressClass::Unspecified
         );
 
-        // IPv4-mapped IPv6 MUST be classified identically to the underlying IPv4 address!
+        // IPv4-mapped IPv6, NAT64, 6to4, Teredo, and reserved transition prefixes MUST NOT bypass policy!
         for (mapped, expected) in [
             ("::ffff:127.0.0.1", IpAddressClass::Loopback),
             ("::ffff:10.0.0.1", IpAddressClass::PrivateRfc1918),
             ("::ffff:169.254.169.254", IpAddressClass::LinkLocal),
             ("::ffff:100.64.0.1", IpAddressClass::Cgnat),
             ("::ffff:93.184.216.34", IpAddressClass::GlobalPublic),
+            ("64:ff9b::127.0.0.1", IpAddressClass::Loopback),
+            ("64:ff9b::169.254.169.254", IpAddressClass::LinkLocal),
+            ("64:ff9b::10.0.0.1", IpAddressClass::PrivateRfc1918),
+            ("64:ff9b:1::1", IpAddressClass::ReservedOrDocumentation),
+            ("::ffff:0:127.0.0.1", IpAddressClass::Loopback),
+            ("2002:7f00:0001::1", IpAddressClass::Loopback),
+            ("2002:a9fe:a9fe::1", IpAddressClass::LinkLocal),
+            ("2001:0::1", IpAddressClass::ReservedOrDocumentation),
+            ("2001:2::1", IpAddressClass::ReservedOrDocumentation),
+            ("2001:20::1", IpAddressClass::ReservedOrDocumentation),
             ("::1", IpAddressClass::Loopback),
             ("fc00::1", IpAddressClass::UniqueLocalIpv6),
             ("fe80::1", IpAddressClass::LinkLocal),
@@ -874,6 +897,14 @@ mod tests {
 
         let local_v6 = NoAuthDestination::parse_loopback_http("http://[::1]:8080/api").unwrap();
         assert_eq!(local_v6.canonical_url(), "http://[::1]:8080/api");
+
+        let expanded_v6 =
+            NoAuthDestination::parse_loopback_http("http://[0:0:0:0:0:0:0:1]:8080/api").unwrap();
+        assert_eq!(expanded_v6, local_v6);
+        assert_eq!(
+            CanonicalDestination::parse_https("https://[0:0:0:0:0:0:0:1]:8443/v1").unwrap(),
+            CanonicalDestination::parse_https("https://[::1]:8443/v1").unwrap()
+        );
 
         let localhost = NoAuthDestination::parse_loopback_http("http://LOCALHOST/v1").unwrap();
         assert_eq!(localhost.canonical_url(), "http://localhost/v1");

@@ -51,8 +51,11 @@ impl BoundedHostAuditLog {
     }
 
     pub(crate) fn set_sink(&self, sink: Option<Arc<dyn HostAuditSink>>) -> Result<(), NexusError> {
-        let mut guard = self.sink.lock().map_err(|_| NexusError::Unavailable)?;
-        *guard = sink;
+        let prev = {
+            let mut guard = self.sink.lock().map_err(|_| NexusError::Unavailable)?;
+            core::mem::replace(&mut *guard, sink)
+        };
+        drop(prev);
         Ok(())
     }
 

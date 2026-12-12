@@ -286,7 +286,11 @@ impl ConversationManager {
         }
         *slot = outcome;
         if outcome == ToolActionOutcome::Unknown {
-            return Ok(conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown));
+            let state = conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown);
+            inner
+                .conditional_tickets
+                .retain(|_, t| t.turn_id != turn_id);
+            return Ok(state);
         }
         conv.maybe_finish_drain();
         Ok(conv.turn_state)
@@ -309,7 +313,11 @@ impl ConversationManager {
         if !active_matches {
             return Err(NexusError::Forbidden);
         }
-        Ok(conv.seal_active_turn(TurnBlockedReason::Cancelled))
+        let state = conv.seal_active_turn(TurnBlockedReason::Cancelled);
+        inner
+            .conditional_tickets
+            .retain(|_, t| t.turn_id != turn_id);
+        Ok(state)
     }
 
     pub(crate) fn mark_delivery_unknown(
@@ -329,7 +337,11 @@ impl ConversationManager {
         if !active_matches {
             return Err(NexusError::Forbidden);
         }
-        Ok(conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown))
+        let state = conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown);
+        inner
+            .conditional_tickets
+            .retain(|_, t| t.turn_id != turn_id);
+        Ok(state)
     }
 
     pub(crate) fn complete_turn(
@@ -416,7 +428,11 @@ impl ConversationManager {
         conv.approved_next_recipient = None;
         conv.pending_proposal = None;
         conv.turn_state = TurnState::Idle;
-        Ok(conv.selection_rev)
+        let rev = conv.selection_rev;
+        inner
+            .conditional_tickets
+            .retain(|_, t| t.conversation_id != conversation_id);
+        Ok(rev)
     }
 
     /// Explicitly approves sending prior conversation history to a specific next recipient

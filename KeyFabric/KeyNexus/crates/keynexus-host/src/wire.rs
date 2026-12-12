@@ -118,11 +118,15 @@ impl Default for FrameReadAccumulator {
 
 impl FrameReadAccumulator {
     /// Creates an empty accumulator capped at two maximum frames (`32776` B).
+    ///
+    /// Pre-allocates the full bounded capacity up front so incoming secret frames never
+    /// trigger heap `realloc` copies of unzeroized bytes.
     #[must_use]
     pub fn new() -> Self {
+        let max_buffer_bytes = MAX_WIRE_FRAME_BYTES * 2;
         Self {
-            buf: Vec::new(),
-            max_buffer_bytes: MAX_WIRE_FRAME_BYTES * 2,
+            buf: Vec::with_capacity(max_buffer_bytes),
+            max_buffer_bytes,
         }
     }
 
@@ -164,8 +168,14 @@ impl FrameReadAccumulator {
             return Ok(None);
         }
         let frame = self.buf[..total].to_vec();
-        self.buf[..total].zeroize();
-        self.buf.drain(..total);
+        let old_len = self.buf.len();
+        let new_len = old_len - total;
+        if new_len > 0 {
+            self.buf.copy_within(total..old_len, 0);
+        }
+        // Zeroize the vacated tail so coalesced secret frames never leave residue in spare capacity.
+        self.buf[new_len..old_len].zeroize();
+        self.buf.truncate(new_len);
         Ok(Some(frame))
     }
 
@@ -261,6 +271,20 @@ impl SecretWireFrameBuffer {
         self.bytes[self.len] = b;
         self.len += 1;
         Ok(())
+    }
+
+    fn push_u64_decimal(&mut self, mut value: u64) -> Result<(), NexusError> {
+        let mut digits = [0u8; 20];
+        let mut idx = digits.len();
+        if value == 0 {
+            return self.push_byte(b'0');
+        }
+        while value > 0 {
+            idx -= 1;
+            digits[idx] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+        self.push_slice(&digits[idx..])
     }
 }
 
@@ -1523,6 +1547,7 @@ impl ControlRuntime {
                     .saturating_add(CONTROL_PROCESSING_TIMEOUT_MS),
             ),
             Err(_) => {
+                self.disconnect(conn_id);
                 return match encode_error_response_frame(request_id, WireErrorCode::Unavailable) {
                     Ok(f) => WireDispatchAction::SendFrameAndClose(f),
                     Err(_) => WireDispatchAction::CloseConnection,
@@ -1626,6 +1651,7 @@ impl ControlRuntime {
             }
             Err(NexusError::ConnectionClosed) => WireDispatchAction::CloseConnection,
             Err(err) => {
+                self.disconnect(conn_id);
                 let code = map_error_for_method(err, &WireMethodRequest::BindTarget);
                 match encode_error_response_frame(request_id, code) {
                     Ok(f) => WireDispatchAction::SendFrameAndClose(f),
@@ -1888,12 +1914,13 @@ fn encode_get_key_frame_into(
     out: &mut SecretWireFrameBuffer,
 ) -> Result<usize, NexusError> {
     out.clear();
-    // Reserve 4-byte length prefix placeholder.
+    // Reserve 4-byte length prefix placeholder and encode directly into `out` with 0 heap allocations.
     out.push_slice(&[0, 0, 0, 0])?;
-    let header = format!(
-        r#"{{"id":"{request_id}","result":{{"credentialRev":"{credential_rev}","apiKey":""#
-    );
-    out.push_slice(header.as_bytes())?;
+    out.push_slice(br#"{"id":""#)?;
+    out.push_u64_decimal(request_id)?;
+    out.push_slice(br#"","result":{"credentialRev":""#)?;
+    out.push_u64_decimal(credential_rev)?;
+    out.push_slice(br#"","apiKey":""#)?;
     for &b in api_key {
         if !(0x21..=0x7e).contains(&b) {
             return Err(NexusError::InvalidSecretByte);
