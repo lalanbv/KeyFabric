@@ -152,3 +152,36 @@ pub const MAX_TOOL_ACTIONS_PER_TURN: usize = 32;
 
 /// Maximum members in one host route group (`07-validation.md` §性能预算).
 pub const MAX_MEMBERS_PER_ROUTE_GROUP: usize = 64;
+
+/// Maximum concurrent provider probes or catalog refreshes across a host runtime (`16-provider-catalog.md`).
+pub const MAX_HOST_CONCURRENT_PROBES: usize = 4;
+
+/// Maximum concurrent provider probes or catalog refreshes per profile (`16-provider-catalog.md`).
+pub const MAX_PROFILE_CONCURRENT_PROBES: usize = 2;
+
+/// Maximum concurrent catalog refreshes per setting (`16-provider-catalog.md`).
+pub const MAX_SETTING_CONCURRENT_REFRESHES: usize = 1;
+
+/// Maximum items decoded from one upstream catalog page (`16-provider-catalog.md`).
+pub const MAX_CATALOG_PAGE_ITEMS: usize = 256;
+
+/// Maximum decoded UTF-8 bytes accepted from one upstream catalog page (`16-provider-catalog.md`).
+pub const MAX_CATALOG_PAGE_BYTES: usize = 1024 * 1024;
+
+/// Maximum upstream catalog pages fetched in one refresh round (`16-provider-catalog.md`).
+pub const MAX_CATALOG_PAGES_PER_ROUND: usize = 8;
+
+/// Maximum host-wide reference catalog cache size in bytes (`16-provider-catalog.md`).
+pub const MAX_HOST_REFERENCE_CATALOG_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Candidate per-page timeout in milliseconds for catalog fetches (`16-provider-catalog.md`).
+pub const CATALOG_PAGE_TIMEOUT_MS: u64 = 5_000;
+
+/// Candidate per-round timeout in milliseconds for catalog refreshes (`16-provider-catalog.md`).
+pub const CATALOG_ROUND_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum UTF-8 byte length of an opaque upstream pagination token (`16-provider-catalog.md`).
+pub const MAX_UPSTREAM_PAGE_TOKEN_BYTES: usize = 512;
+
+/// Maximum retained probe evidence entries per setting.
+pub const MAX_PROBE_EVIDENCES_PER_SETTING: usize = 64;

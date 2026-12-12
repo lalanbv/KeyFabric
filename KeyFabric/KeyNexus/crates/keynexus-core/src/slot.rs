@@ -2564,6 +2564,49 @@ impl SlotCore {
         result
     }
 
+    /// Non-secret verification that a required `use`-dependent control grant is still live and
+    /// unexpired on this slot, without requiring an active credential value (`16-provider-catalog.md`).
+    pub fn verify_grant_active(
+        &self,
+        registration: &Registration,
+        control_ctx: ControlAdmissionContext<'_>,
+    ) -> Result<(), NexusError> {
+        if !registration.belongs_to(&self.host_gate) {
+            return Err(NexusError::WrongTarget);
+        }
+        let req_grant_id = control_ctx
+            .required_use_grant
+            .ok_or(NexusError::InvalidArgument)?;
+        let (result, retired) = {
+            let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+                return Err(NexusError::Closed);
+            }
+            let (_h, _c) = acquire_dual_permits(registration, control_ctx.control_registration)?;
+            let sample = control_ctx.clock.sample_verified()?;
+            let retired = inner.settle_expired(sample)?;
+            let outcome = if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+                Err(NexusError::Closed)
+            } else if !inner.organization_allows {
+                Err(NexusError::Forbidden)
+            } else {
+                let grant_valid = inner
+                    .control
+                    .find_grant_index(control_ctx.control_runtime, req_grant_id)
+                    .and_then(|idx| inner.control.grants[idx].as_ref())
+                    .is_some_and(|grant| sample.is_before(grant.deadline_ms));
+                if grant_valid {
+                    Ok(())
+                } else {
+                    Err(NexusError::Forbidden)
+                }
+            };
+            (outcome, retired)
+        };
+        drop(retired);
+        result
+    }
+
     /// Hot-path credential admission into a caller-owned [`AuthBuffer`] for local `Baseline` slots.
     ///
     /// Performs zero heap allocations on both success and failure in initialized builds.

@@ -9,6 +9,7 @@
 //! explicitly via [`LocalNexusRuntime::start_control`].
 
 pub mod builder;
+pub mod catalog;
 pub mod control;
 pub mod conversation;
 pub mod directory;
@@ -20,6 +21,7 @@ mod shutdown;
 pub mod subscription;
 
 pub use builder::{LocalSettingSpec, NexusBuilder, RegisteredLocalSetting, StartedLocalNexus};
+pub use catalog::{CatalogPageAttempt, CatalogRefreshTicket, ProbeAttempt, ProbeTicket};
 pub use control::{
     ApprovedConfigTargetRow, BindingDisclosureSpec, ConfigTargetRowSpec, ControlRuntime,
     ControlStartConfig, PendingPairingConfirmation,

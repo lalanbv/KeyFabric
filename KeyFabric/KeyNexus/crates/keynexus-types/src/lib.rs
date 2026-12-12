@@ -4,6 +4,7 @@
 //! and non-secret snapshots for KeyNexus.
 
 pub mod binding;
+pub mod catalog;
 pub mod control;
 pub mod conversation;
 pub mod error;
@@ -19,6 +20,11 @@ pub mod source;
 pub use binding::{
     AllowedOperations, AuthMode, CanonicalDestination, OperationKind, ProviderBinding,
 };
+pub use catalog::{
+    AuthGeneration, CatalogCompleteness, CatalogIsolationKey, CatalogModelItem, CatalogPageDraft,
+    CatalogQueryScope, CatalogSnapshot, CatalogSourceKind, CatalogSourceRef, ProbeEvidence,
+    ProbeKind, ProbeResultCode, UpstreamPageToken,
+};
 pub use control::{
     AcquireMode, ApprovedGrantMaterial, AuthScheme, BindingConfirmation, ControlRuntimeId,
     ExternalSlotSnapshot, GrantCapabilities, GrantSummary, KeyReadApprovalToken, KeyReadAuditEvent,
@@ -32,10 +38,11 @@ pub use conversation::{
 };
 pub use error::NexusError;
 pub use id::{
-    AttemptId, AutoRecoveryApprovalId, BindingId, CertFingerprint, ConfirmationTicketId,
-    ConversationId, EpochId, GrantId, HostRunId, InstanceId, LeaseId, MigrationProposalId,
-    ModelEntryId, OfferId, OwnerId, ReadId, RouteGroupId, RouteMemberUseId, SecretRefId, SettingId,
-    SlotId, StorageTaskId, SwitchId, ToolActionId, TurnId, UseAuthId,
+    AttemptId, AutoRecoveryApprovalId, BindingId, CatalogTaskId, CertFingerprint,
+    ConfirmationTicketId, ConversationId, EpochId, GrantId, HostRunId, InstanceId, LeaseId,
+    MigrationProposalId, ModelEntryId, OfferId, OwnerId, ProbeTaskId, ReadId, RouteGroupId,
+    RouteMemberUseId, SecretRefId, SettingId, SlotId, StorageTaskId, SwitchId, ToolActionId,
+    TurnId, UseAuthId,
 };
 pub use label::{
     ApplicationId, DisplayLabel, EndpointId, ExistingEntryId, ProfileId, ProviderId,

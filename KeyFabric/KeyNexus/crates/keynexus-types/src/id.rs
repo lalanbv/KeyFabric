@@ -255,6 +255,16 @@ define_opaque_id!(
     AutoRecoveryApprovalId
 );
 
+define_opaque_id!(
+    /// Host-minted identifier for one catalog refresh task (`16-provider-catalog.md`).
+    CatalogTaskId
+);
+
+define_opaque_id!(
+    /// Host-minted identifier for one host-initiated provider/protocol probe task (`16-provider-catalog.md`).
+    ProbeTaskId
+);
+
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
