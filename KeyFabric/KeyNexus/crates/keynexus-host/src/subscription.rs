@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keynexus_types::NexusError;
 use keynexus_types::limits::MAX_LOCAL_SUBSCRIPTIONS;
@@ -115,6 +115,7 @@ impl Subscription {
     /// Waits up to `timeout` for a newer `change_seq` watermark, returning `Ok(Some(seq))`
     /// on change, `Ok(None)` on timeout, or `Err(RuntimeStopping)` when the host shuts down.
     pub fn wait_change(&mut self, timeout: Duration) -> Result<Option<u64>, NexusError> {
+        let until = Instant::now().checked_add(timeout);
         let mut state = self.hub.state.lock().map_err(|_| NexusError::Unavailable)?;
         loop {
             let Some(entry) = state.subscribers.get(&self.id) else {
@@ -127,10 +128,17 @@ impl Subscription {
             if entry.closed || state.closed {
                 return Err(NexusError::RuntimeStopping);
             }
+            let remaining = match until {
+                Some(end) => end.saturating_duration_since(Instant::now()),
+                None => timeout,
+            };
+            if remaining.is_zero() {
+                return Ok(None);
+            }
             let (next_state, wait_res) = self
                 .hub
                 .changed
-                .wait_timeout(state, timeout)
+                .wait_timeout(state, remaining)
                 .map_err(|_| NexusError::Unavailable)?;
             state = next_state;
             if wait_res.timed_out() {

@@ -270,6 +270,25 @@ impl<const N: usize> RevealBuffer<N> {
         Ok(written)
     }
 
+    /// Directly copies active bytes from another [`RevealBuffer`] without creating an
+    /// intermediate stack secret buffer.
+    pub(crate) fn copy_from_reveal<const M: usize>(
+        &mut self,
+        src: &RevealBuffer<M>,
+    ) -> Result<usize, NexusError> {
+        self.clear();
+        if src.len == 0 {
+            return Err(NexusError::NoCurrentValue);
+        }
+        let target = self
+            .bytes
+            .get_mut(..src.len)
+            .ok_or(NexusError::BufferTooSmall)?;
+        target.copy_from_slice(&src.bytes[..src.len]);
+        self.len = src.len;
+        Ok(src.len)
+    }
+
     #[cfg(test)]
     pub(crate) fn dirty_for_test(&mut self, fill: u8) {
         self.bytes.fill(fill);
@@ -331,7 +350,19 @@ mod tests {
         reveal.write_from_secret(&long).unwrap();
         reveal.write_from_secret(&short).unwrap();
         assert!(reveal.backing_for_test()[16..].iter().all(|&b| b == 0));
+
+        let mut reveal_dst = RevealBuffer::<64>::new();
+        assert_eq!(reveal_dst.copy_from_reveal(&reveal), Ok(16));
+        assert_eq!(reveal_dst.as_bytes(), &[b'B'; 16]);
+        assert!(reveal_dst.backing_for_test()[16..].iter().all(|&b| b == 0));
+        reveal_dst.clear();
+        assert!(reveal_dst.backing_for_test().iter().all(|&b| b == 0));
+
         reveal.clear();
         assert!(reveal.backing_for_test().iter().all(|&b| b == 0));
+        assert_eq!(
+            reveal_dst.copy_from_reveal(&reveal),
+            Err(keynexus_types::NexusError::NoCurrentValue)
+        );
     }
 }

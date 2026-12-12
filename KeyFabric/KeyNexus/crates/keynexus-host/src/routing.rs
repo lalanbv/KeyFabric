@@ -538,12 +538,12 @@ pub(crate) struct RouteManager {
 
 impl RouteManager {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: Mutex::new(RouteManagerInner {
-                routes: BTreeMap::new(),
-                profile_route_counts: BTreeMap::new(),
-            }),
-        })
+        let inner = Mutex::new(RouteManagerInner {
+            routes: BTreeMap::new(),
+            profile_route_counts: BTreeMap::new(),
+        });
+        drop(inner.lock());
+        Arc::new(Self { inner })
     }
 
     pub(crate) fn enforce_profile_route_cap(

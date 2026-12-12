@@ -654,3 +654,70 @@ fn cancel_unknown_delivery_and_unsettled_tool_migration_fences() {
     runtime.close_conversation(conv).unwrap();
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+#[test]
+fn unknown_tool_outcome_immediately_drains_active_turn_until_sibling_tool_settles() {
+    let (runtime, profile, _reg_a, _reg_b, leaf_a, _leaf_b) = setup_two_model_runtime();
+    let conv = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conv).unwrap();
+
+    let tool_1 = runtime
+        .register_turn_tool_action(conv, turn.turn_id)
+        .unwrap();
+    let tool_2 = runtime
+        .register_turn_tool_action(conv, turn.turn_id)
+        .unwrap();
+
+    // Settling one tool as Unknown while another tool is still InFlight must immediately move
+    // the turn from Active -> Draining (never leave it Active).
+    let state = runtime
+        .settle_turn_tool_action(conv, turn.turn_id, tool_1, ToolActionOutcome::Unknown)
+        .unwrap();
+    assert_eq!(
+        state,
+        TurnState::Draining {
+            turn_id: turn.turn_id
+        }
+    );
+    assert_eq!(
+        runtime.register_turn_tool_action(conv, turn.turn_id),
+        Err(NexusError::Forbidden)
+    );
+
+    // Settling the remaining tool finishes draining into Blocked { DeliveryUnknown }.
+    let final_state = runtime
+        .settle_turn_tool_action(conv, turn.turn_id, tool_2, ToolActionOutcome::Succeeded)
+        .unwrap();
+    assert_eq!(
+        final_state,
+        TurnState::Blocked {
+            reason: TurnBlockedReason::DeliveryUnknown
+        }
+    );
+
+    // Cancelling first and then settling an in-flight tool as Unknown must still block with DeliveryUnknown.
+    runtime
+        .acknowledge_blocked_turn_checkpoint(conv, None, true)
+        .unwrap();
+    let turn2 = runtime.open_conversation_turn(conv).unwrap();
+    let tool_3 = runtime
+        .register_turn_tool_action(conv, turn2.turn_id)
+        .unwrap();
+    assert_eq!(
+        runtime.cancel_conversation_turn(conv, turn2.turn_id),
+        Ok(TurnState::Draining {
+            turn_id: turn2.turn_id
+        })
+    );
+    assert_eq!(
+        runtime.settle_turn_tool_action(conv, turn2.turn_id, tool_3, ToolActionOutcome::Unknown),
+        Ok(TurnState::Blocked {
+            reason: TurnBlockedReason::DeliveryUnknown
+        })
+    );
+
+    runtime.close_conversation(conv).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

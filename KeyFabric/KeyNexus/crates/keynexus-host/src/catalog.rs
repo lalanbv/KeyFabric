@@ -80,21 +80,21 @@ pub(crate) struct CatalogManager {
 
 impl CatalogManager {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: Mutex::new(CatalogManagerInner {
-                host_active_ops: 0,
-                profile_active_ops: BTreeMap::new(),
-                setting_active_refreshes: BTreeMap::new(),
-                refresh_generations: BTreeMap::new(),
-                active_refreshes: BTreeMap::new(),
-                active_probes: BTreeMap::new(),
-                published_catalogs: BTreeMap::new(),
-                total_cached_bytes: 0,
-                max_cache_bytes: MAX_HOST_REFERENCE_CATALOG_CACHE_BYTES,
-                lru_clock: 0,
-                probe_evidences: BTreeMap::new(),
-            }),
-        })
+        let inner = Mutex::new(CatalogManagerInner {
+            host_active_ops: 0,
+            profile_active_ops: BTreeMap::new(),
+            setting_active_refreshes: BTreeMap::new(),
+            refresh_generations: BTreeMap::new(),
+            active_refreshes: BTreeMap::new(),
+            active_probes: BTreeMap::new(),
+            published_catalogs: BTreeMap::new(),
+            total_cached_bytes: 0,
+            max_cache_bytes: MAX_HOST_REFERENCE_CATALOG_CACHE_BYTES,
+            lru_clock: 0,
+            probe_evidences: BTreeMap::new(),
+        });
+        drop(inner.lock());
+        Arc::new(Self { inner })
     }
 
     pub(crate) fn set_max_cache_bytes(&self, max_bytes: usize) -> Result<(), NexusError> {

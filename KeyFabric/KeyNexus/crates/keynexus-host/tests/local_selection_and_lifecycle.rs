@@ -546,3 +546,24 @@ fn dispatch_capacity_counts_concurrent_attempts_not_lifetime_requests() {
     attempt.finish();
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+#[test]
+fn subscription_zero_timeout_returns_none_immediately_without_changes() {
+    let (started, _profile) =
+        build_two_config_host("https://localhost:18443/v1", "https://localhost:18443/v1");
+    let runtime = started.runtime;
+    let mut sub = runtime.subscribe().unwrap();
+
+    assert_eq!(sub.wait_change(Duration::ZERO), Ok(None));
+
+    let admin = runtime
+        .local_admin(started.registered_settings[0].slot_id)
+        .unwrap();
+    admin
+        .set_local(0, SecretInput::from_bytes(b"synthetic-sub-key").unwrap())
+        .unwrap();
+    assert!(sub.wait_change(Duration::ZERO).unwrap().is_some());
+    assert_eq!(sub.wait_change(Duration::ZERO), Ok(None));
+
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

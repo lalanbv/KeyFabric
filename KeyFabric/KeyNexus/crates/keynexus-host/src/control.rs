@@ -219,8 +219,8 @@ impl CursorTable {
         self.by_token.get(token).cloned()
     }
 
-    fn remove_token(&mut self, token: &str) {
-        self.by_token.remove(token);
+    fn remove_token(&mut self, token: &str) -> bool {
+        self.by_token.remove(token).is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,6 +238,13 @@ impl CursorTable {
         if self.by_token.contains_key(&token) {
             return Err(NexusError::Unavailable);
         }
+        // Atomically consume previous token when continuing a chain so concurrent
+        // requests with the same cursor cannot fork one chain into two active tokens.
+        if let Some(old) = prev_token {
+            if self.by_token.remove(old).is_none() {
+                return Err(NexusError::CursorStale);
+            }
+        }
         let chain_id = if let Some(id) = prev_chain_id {
             id
         } else {
@@ -245,10 +252,6 @@ impl CursorTable {
             self.next_chain_id = id.checked_add(1).ok_or(NexusError::LimitExceeded)?;
             id
         };
-        // Remove previous token for this chain if continuing.
-        if let Some(old) = prev_token {
-            self.by_token.remove(old);
-        }
 
         // Prune expired chains for this grant first.
         let grant_id = scope.grant_id;
@@ -1606,7 +1609,7 @@ impl ControlRuntime {
                 grant_id,
                 recheck.owner_id,
             );
-            if current_visible_rev != visible_rev {
+            if current_visible_rev != visible_rev || !recheck.sample.is_before(chain_deadline_ms) {
                 return Err(NexusError::CursorStale);
             }
             recheck.sample
@@ -1636,7 +1639,9 @@ impl ControlRuntime {
                 )?)
             } else {
                 if let Some(old) = cursor {
-                    table.remove_token(old);
+                    if !table.remove_token(old) {
+                        return Err(NexusError::CursorStale);
+                    }
                 }
                 None
             }
@@ -1829,7 +1834,9 @@ impl ControlRuntime {
             {
                 return Err(NexusError::Forbidden);
             }
-            if entry.models_visible_rev != visible_rev {
+            if entry.models_visible_rev != visible_rev
+                || !recheck.sample.is_before(chain_deadline_ms)
+            {
                 return Err(NexusError::CursorStale);
             }
             recheck.sample
@@ -1859,7 +1866,9 @@ impl ControlRuntime {
                 )?)
             } else {
                 if let Some(old) = cursor {
-                    table.remove_token(old);
+                    if !table.remove_token(old) {
+                        return Err(NexusError::CursorStale);
+                    }
                 }
                 None
             }
@@ -2653,13 +2662,13 @@ fn model_projection_json_bytes(item: &ExternalModelProjection) -> usize {
     base_keys + model_id + provider_model_id + label + ops_bytes + enabled + evidence
 }
 
-fn fit_settings_page(
-    remaining: Vec<ExternalSettingProjection>,
+fn fit_page<T>(
+    remaining: Vec<T>,
     max_items: usize,
-) -> Result<(Vec<ExternalSettingProjection>, bool), NexusError> {
-    // Wrapper: {"items":[...],"nextCursor":null|"<22>"}
-    let wrapper_null = r#"{"items":[],"nextCursor":null}"#.len();
-    let wrapper_cursor = r#"{"items":[],"nextCursor":"0123456789012345678901"}"#.len();
+    wrapper_null: usize,
+    wrapper_cursor: usize,
+    item_json_bytes: impl Fn(&T) -> usize,
+) -> Result<(Vec<T>, bool), NexusError> {
     let total = remaining.len();
     let mut items = Vec::new();
     let mut items_bytes = 0usize;
@@ -2668,7 +2677,7 @@ fn fit_settings_page(
         if items.len() >= max_items {
             return Ok((items, true));
         }
-        let item_bytes = setting_projection_json_bytes(&item);
+        let item_bytes = item_json_bytes(&item);
         let sep = usize::from(!items.is_empty());
         let has_following = idx + 1 < total;
         let wrapper = if has_following {
@@ -2688,43 +2697,34 @@ fn fit_settings_page(
     Ok((items, false))
 }
 
+fn fit_settings_page(
+    remaining: Vec<ExternalSettingProjection>,
+    max_items: usize,
+) -> Result<(Vec<ExternalSettingProjection>, bool), NexusError> {
+    // Wrapper: {"items":[...],"nextCursor":null|"<22>"}
+    fit_page(
+        remaining,
+        max_items,
+        r#"{"items":[],"nextCursor":null}"#.len(),
+        r#"{"items":[],"nextCursor":"0123456789012345678901"}"#.len(),
+        setting_projection_json_bytes,
+    )
+}
+
 fn fit_models_page(
     _setting_id: SettingId,
     remaining: Vec<ExternalModelProjection>,
     max_items: usize,
 ) -> Result<(Vec<ExternalModelProjection>, bool), NexusError> {
     // Wrapper: {"settingId":"<22>","items":[...],"nextCursor":null|"<22>"}
-    let wrapper_null =
-        r#"{"settingId":"0123456789012345678901","items":[],"nextCursor":null}"#.len();
-    let wrapper_cursor =
+    fit_page(
+        remaining,
+        max_items,
+        r#"{"settingId":"0123456789012345678901","items":[],"nextCursor":null}"#.len(),
         r#"{"settingId":"0123456789012345678901","items":[],"nextCursor":"0123456789012345678901"}"#
-            .len();
-    let total = remaining.len();
-    let mut items = Vec::new();
-    let mut items_bytes = 0usize;
-
-    for (idx, item) in remaining.into_iter().enumerate() {
-        if items.len() >= max_items {
-            return Ok((items, true));
-        }
-        let item_bytes = model_projection_json_bytes(&item);
-        let sep = usize::from(!items.is_empty());
-        let has_following = idx + 1 < total;
-        let wrapper = if has_following {
-            wrapper_cursor
-        } else {
-            wrapper_null
-        };
-        if wrapper + items_bytes + sep + item_bytes > MAX_PAGE_RESULT_BYTES {
-            if items.is_empty() {
-                return Err(NexusError::LimitExceeded);
-            }
-            return Ok((items, true));
-        }
-        items_bytes += sep + item_bytes;
-        items.push(item);
-    }
-    Ok((items, false))
+            .len(),
+        model_projection_json_bytes,
+    )
 }
 
 fn validate_binding_disclosure(disclosure: &BindingDisclosureSpec) -> Result<(), NexusError> {
@@ -2942,8 +2942,23 @@ impl<T> ControlFairScheduler<T> {
                 return Err(NexusError::Busy);
             }
         }
-        if self.by_grant.contains_key(&grant_id) || self.by_grant.len() >= MAX_BOUND_CONNECTIONS {
-            return Err(NexusError::Busy);
+        if let Some(existing) = self.by_grant.get(&grant_id) {
+            // `verify_bound_connection` above proved `conn_id` is currently bound to `grant_id`.
+            // Because each grant allows at most one bound connection, any queued entry from a
+            // different `conn_id` belongs to a disconnected prior connection and can be pruned.
+            if existing.conn_id != conn_id {
+                self.by_grant.remove(&grant_id);
+                self.ring.retain(|gid| *gid != grant_id);
+                self.disconnected_dropped = self.disconnected_dropped.saturating_add(1);
+            } else {
+                return Err(NexusError::Busy);
+            }
+        }
+        if self.by_grant.len() >= MAX_BOUND_CONNECTIONS {
+            self.prune_inactive_entries(control)?;
+            if self.by_grant.len() >= MAX_BOUND_CONNECTIONS {
+                return Err(NexusError::Busy);
+            }
         }
         self.by_grant.insert(
             grant_id,
@@ -2956,6 +2971,43 @@ impl<T> ControlFairScheduler<T> {
             },
         );
         self.ring.push_back(grant_id);
+        Ok(())
+    }
+
+    fn prune_inactive_entries(&mut self, control: &ControlRuntime) -> Result<(), NexusError> {
+        let mut to_remove: Vec<(GrantId, bool)> = Vec::new();
+        let mut cached_sample = None;
+        for (&gid, req) in &self.by_grant {
+            if control
+                .verify_bound_connection(req.conn_id, &req.target, req.grant_id)
+                .is_err()
+            {
+                to_remove.push((gid, false));
+                continue;
+            }
+            if let Some(deadline_ms) = req.processing_deadline_ms {
+                let sample = match cached_sample {
+                    Some(s) => s,
+                    None => {
+                        let s = control.inner.clock_guard.sample_verified()?;
+                        cached_sample = Some(s);
+                        s
+                    }
+                };
+                if !sample.is_before(deadline_ms) {
+                    to_remove.push((gid, true));
+                }
+            }
+        }
+        for (gid, is_expired) in to_remove {
+            self.by_grant.remove(&gid);
+            self.ring.retain(|id| *id != gid);
+            if is_expired {
+                self.expired_dropped = self.expired_dropped.saturating_add(1);
+            } else {
+                self.disconnected_dropped = self.disconnected_dropped.saturating_add(1);
+            }
+        }
         Ok(())
     }
 
@@ -2978,7 +3030,14 @@ impl<T> ControlFairScheduler<T> {
                 continue;
             };
             if let Some(deadline_ms) = req.processing_deadline_ms {
-                let sample = control.inner.clock_guard.sample_verified()?;
+                let sample = match control.inner.clock_guard.sample_verified() {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.by_grant.insert(grant_id, req);
+                        self.ring.push_front(grant_id);
+                        return Err(err);
+                    }
+                };
                 if !sample.is_before(deadline_ms) {
                     self.expired_dropped = self.expired_dropped.saturating_add(1);
                     continue;
@@ -2998,10 +3057,14 @@ impl<T> ControlFairScheduler<T> {
                     // Either processing deadline elapsed right at the boundary, or the connection
                     // still has an active guard; re-check deadline before deciding to drop vs defer.
                     let expired = match req.processing_deadline_ms {
-                        Some(deadline_ms) => {
-                            let sample = control.inner.clock_guard.sample_verified()?;
-                            !sample.is_before(deadline_ms)
-                        }
+                        Some(deadline_ms) => match control.inner.clock_guard.sample_verified() {
+                            Ok(sample) => !sample.is_before(deadline_ms),
+                            Err(err) => {
+                                self.by_grant.insert(grant_id, req);
+                                self.ring.push_front(grant_id);
+                                return Err(err);
+                            }
+                        },
                         None => false,
                     };
                     if expired {
@@ -3012,7 +3075,10 @@ impl<T> ControlFairScheduler<T> {
                     }
                 }
                 Err(err) => {
-                    // Runtime stopping or clock fault: put entry back or stop immediately.
+                    // Runtime stopping, capacity exhaustion, or clock fault: preserve entry at
+                    // the head of the ring before returning the error.
+                    self.by_grant.insert(grant_id, req);
+                    self.ring.push_front(grant_id);
                     return Err(err);
                 }
             }

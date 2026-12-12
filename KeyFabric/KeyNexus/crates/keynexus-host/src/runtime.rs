@@ -1705,15 +1705,8 @@ impl LocalNexusRuntime {
         )>,
         NexusError,
     > {
-        let slot_state = slot.snapshot()?.state;
-        let required_use_grant = match use_authority {
-            SettingUseAuthority::IndependentLocal { .. } => None,
-            SettingUseAuthority::GrantDependent {
-                control_runtime,
-                grant_id,
-                ..
-            } => Some((control_runtime, grant_id)),
-        };
+        let (slot_state, _) = slot.state_and_credential_rev()?;
+        let required_use_grant = required_use_grant_of(use_authority);
         if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
             let ctrl = self
                 .active_control()
@@ -1823,43 +1816,16 @@ impl LocalNexusRuntime {
     ) -> Result<PreparedAttempt, NexusError> {
         let attempt_lease = self.attempt_pool.try_reserve()?;
         let slot = self.slot(resolved.slot_id)?;
-        let slot_snapshot = slot.snapshot()?;
-        let slot_state = slot_snapshot.state;
-        let credential_rev = slot_snapshot.credential_rev;
+        let (slot_state, credential_rev) = slot.state_and_credential_rev()?;
         if expected_credential_rev.is_some_and(|expected| credential_rev != Some(expected)) {
             return Err(NexusError::Conflict);
         }
 
-        let required_use_grant = match resolved.use_authority {
-            SettingUseAuthority::IndependentLocal { .. } => None,
-            SettingUseAuthority::GrantDependent {
-                control_runtime,
-                grant_id,
-                ..
-            } => Some((control_runtime, grant_id)),
-        };
+        let required_use_grant = required_use_grant_of(resolved.use_authority);
 
         let control = if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
-            let ctrl = self
-                .active_control()
-                .ok_or(if required_use_grant.is_some() {
-                    NexusError::Forbidden
-                } else {
-                    NexusError::Unavailable
-                })?;
-            if let Some((expected_runtime, _)) = required_use_grant {
-                if ctrl.control_runtime_id() != expected_runtime {
-                    return Err(NexusError::Forbidden);
-                }
-            }
             let (control_runtime, control_registration, control_attempt_lease, clock_guard) =
-                ctrl.reserve_dispatch_control().map_err(|err| {
-                    if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
-                        NexusError::Forbidden
-                    } else {
-                        err
-                    }
-                })?;
+                self.reserve_control_for_grant(required_use_grant)?;
             Some(PreparedControlAttempt {
                 control_runtime,
                 control_registration,
@@ -2171,7 +2137,7 @@ impl LocalNexusRuntime {
                     match slot.clear_for_host_shutdown() {
                         Ok(_) | Err(NexusError::Closed) => {}
                         Err(err) => {
-                            if slot.snapshot()?.state != SlotStateKind::Closed {
+                            if slot.state_and_credential_rev()?.0 != SlotStateKind::Closed {
                                 return Err(err);
                             }
                         }
@@ -3414,13 +3380,13 @@ impl LocalNexusRuntime {
         binding_id: keynexus_types::BindingId,
         required_use_grant: Option<(ControlRuntimeId, GrantId)>,
     ) -> Result<u64, NexusError> {
-        let slot_snapshot = slot.snapshot()?;
+        let (slot_state, _) = slot.state_and_credential_rev()?;
         let verified_ref = VerifiedDestinationRef {
             host_run_id: self.host_run_id,
             slot_id: slot.slot_id(),
             binding_id,
         };
-        if slot_snapshot.state == SlotStateKind::Leased || required_use_grant.is_some() {
+        if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
             let (control_runtime, control_reg, _lease, clock_guard) =
                 self.reserve_control_for_grant(required_use_grant)?;
             let ctrl_ctx = ControlAdmissionContext {
@@ -3440,7 +3406,15 @@ impl LocalNexusRuntime {
         slot: &SlotCore,
         required_use_grant: Option<(ControlRuntimeId, GrantId)>,
     ) -> Result<Option<PreparedControlAttempt>, NexusError> {
-        let slot_state = slot.snapshot()?.state;
+        let (slot_state, _) = slot.state_and_credential_rev()?;
+        self.prepare_optional_control_for_state(slot_state, required_use_grant)
+    }
+
+    fn prepare_optional_control_for_state(
+        &self,
+        slot_state: SlotStateKind,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+    ) -> Result<Option<PreparedControlAttempt>, NexusError> {
         if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
             let (control_runtime, control_registration, control_attempt_lease, clock_guard) =
                 self.reserve_control_for_grant(required_use_grant)?;
@@ -4091,8 +4065,8 @@ impl LocalNexusRuntime {
 
         let attempt_lease = self.attempt_pool.try_reserve()?;
         let slot = self.slot(slot_id)?;
-        let credential_rev = slot.snapshot()?.credential_rev;
-        let control = self.prepare_optional_control_for_slot(&slot, required_use_grant)?;
+        let (slot_state, credential_rev) = slot.state_and_credential_rev()?;
+        let control = self.prepare_optional_control_for_state(slot_state, required_use_grant)?;
         let attempt_id = AttemptId::from_bytes(next_attempt_bytes(self.host_run_id)?);
 
         Ok(PreparedRouteAttempt {
@@ -4188,6 +4162,7 @@ impl LocalNexusRuntime {
         let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
         if entry.source_slot_id != Some(attempt.slot_id)
             || binding.binding_id != attempt.leaf.binding_id
+            || binding.destination != attempt.destination
             || entry.dispatch_rev != attempt.dispatch_rev
             || use_authority.use_auth_id() != attempt.use_auth_id
         {
@@ -4294,6 +4269,9 @@ impl LocalNexusRuntime {
         verified_conn: &VerifiedConnection,
     ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
         let level = validate_plugin_boundary(plugin)?;
+        if attempt.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
         let auth_mode = self.slot(attempt.slot_id)?.spec().auth_mode;
         let mut auth_buf = AuthBuffer::<N>::new();
         let admitted = self.admit_prepared_auth_into(attempt, verified_conn, &mut auth_buf)?;
@@ -4316,6 +4294,9 @@ impl LocalNexusRuntime {
         verified_conn: &VerifiedConnection,
     ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
         let level = validate_plugin_boundary(plugin)?;
+        if attempt.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
         let auth_mode = self.slot(attempt.slot_id)?.spec().auth_mode;
         let mut auth_buf = AuthBuffer::<N>::new();
         let admitted = self.admit_route_attempt_into(attempt, verified_conn, &mut auth_buf)?;
@@ -4468,7 +4449,9 @@ impl LocalSlotAdmin {
     /// Updates this slot's trusted organization policy gate.
     pub fn set_organization_allows(&self, allowed: bool) -> Result<(), NexusError> {
         let reg = self.host_gate.register()?;
-        self.slot.set_organization_allows(&reg, allowed)
+        self.slot.set_organization_allows(&reg, allowed)?;
+        self.subscriptions.notify_change();
+        Ok(())
     }
 
     /// Pauses temporary external credential writes without revoking grants (`PauseExternal`).
@@ -4563,7 +4546,7 @@ impl LocalSlotAdmin {
     ) -> Result<usize, NexusError> {
         out.clear();
         let reg = self.host_gate.register()?;
-        let state = self.slot.snapshot()?.state;
+        let (state, _) = self.slot.state_and_credential_rev()?;
         if state == SlotStateKind::Leased {
             let ctrl_inner = self
                 .active_control

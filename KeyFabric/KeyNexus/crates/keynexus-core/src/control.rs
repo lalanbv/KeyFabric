@@ -169,24 +169,29 @@ pub(crate) struct SlotControlState {
 }
 
 /// Fixed-size array of retired grants dropped outside the slot lock and commit permit.
+///
+/// Uses an outer `Option` so hot paths that retire zero grants pay only a single discriminant
+/// check on construction and drop, with zero stack zero-fill and zero heap allocation.
 pub(crate) struct RetiredGrants {
-    items: [Option<SlotGrantRecord>; MAX_GRANTS_PER_SLOT],
-    len: usize,
+    items: Option<([Option<SlotGrantRecord>; MAX_GRANTS_PER_SLOT], usize)>,
 }
 
 impl RetiredGrants {
-    pub(crate) fn new() -> Self {
-        Self {
-            items: [const { None }; MAX_GRANTS_PER_SLOT],
-            len: 0,
-        }
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { items: None }
     }
 
+    #[cold]
     pub(crate) fn push(&mut self, grant: SlotGrantRecord) {
-        debug_assert!(self.len < MAX_GRANTS_PER_SLOT);
-        if self.len < MAX_GRANTS_PER_SLOT {
-            self.items[self.len] = Some(grant);
-            self.len += 1;
+        if self.items.is_none() {
+            self.items = Some(([const { None }; MAX_GRANTS_PER_SLOT], 0));
+        }
+        let (items, len) = self.items.as_mut().expect("initialized above");
+        debug_assert!(*len < MAX_GRANTS_PER_SLOT);
+        if *len < MAX_GRANTS_PER_SLOT {
+            items[*len] = Some(grant);
+            *len += 1;
         }
     }
 }
@@ -206,14 +211,12 @@ impl SlotControlState {
         }
     }
 
-    pub(crate) fn take_all_grants(&mut self) -> RetiredGrants {
-        let mut retired = RetiredGrants::new();
+    pub(crate) fn drain_grants_into(&mut self, retired: &mut RetiredGrants) {
         for slot in &mut self.grants {
             if let Some(grant) = slot.take() {
                 retired.push(grant);
             }
         }
-        retired
     }
 
     pub(crate) fn find_grant_index(

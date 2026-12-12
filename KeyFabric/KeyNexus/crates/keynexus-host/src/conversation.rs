@@ -96,10 +96,14 @@ impl ConversationRecord {
     /// otherwise transitions to `Draining { turn_id }` until remaining work settles.
     pub(crate) fn seal_active_turn(&mut self, reason: TurnBlockedReason) -> TurnState {
         if let Some(active) = self.active_turn.as_mut() {
-            if active.sealed_reason.is_none() {
+            if active.sealed_reason.is_none() || reason == TurnBlockedReason::DeliveryUnknown {
                 active.sealed_reason = Some(reason);
             }
-            let effective_reason = active.sealed_reason.unwrap_or(reason);
+            let effective_reason = if active.has_unknown_tools() {
+                TurnBlockedReason::DeliveryUnknown
+            } else {
+                active.sealed_reason.unwrap_or(reason)
+            };
             let turn_id = active.binding.turn_id;
             if active.is_settled() {
                 self.active_turn = None;
@@ -277,8 +281,8 @@ impl ConversationManager {
             return Err(NexusError::Conflict);
         }
         *slot = outcome;
-        if outcome == ToolActionOutcome::Unknown && active.sealed_reason.is_none() {
-            active.sealed_reason = Some(TurnBlockedReason::DeliveryUnknown);
+        if outcome == ToolActionOutcome::Unknown {
+            return Ok(conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown));
         }
         conv.maybe_finish_drain();
         Ok(conv.turn_state)

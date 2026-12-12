@@ -1595,3 +1595,119 @@ fn set_local_on_leased_slot_ends_lease_pauses_external_and_keeps_valid_grants() 
     // Grant remains valid and can query its historical receipt even while paused!
     assert_eq!(ctrl.get_operation(conn, &target, grant_id, 1), Ok(acq));
 }
+
+#[test]
+fn organization_policy_blocks_external_credential_writes_and_notifies_subscribers() {
+    let (runtime, ctrl, _clock, profile_id, managed, _local_only) =
+        start_host_and_control(10_000, public_full_policy());
+    let admin = runtime.local_admin(managed.slot_id).unwrap();
+    let target = target_for(&ctrl, &profile_id, managed.slot_id);
+    let mut sub = runtime.subscribe().unwrap();
+
+    assert_eq!(admin.allow_external(0), Ok(1));
+    assert!(
+        sub.wait_change(std::time::Duration::from_millis(50))
+            .unwrap()
+            .is_some()
+    );
+
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        renew: true,
+        ..GrantCapabilities::empty()
+    };
+    let (grant_id, conn, _) = approve_and_bind(
+        &ctrl,
+        &profile_id,
+        managed.slot_id,
+        71,
+        72,
+        caps,
+        60_000,
+        true,
+    );
+    assert!(
+        sub.wait_change(std::time::Duration::from_millis(50))
+            .unwrap()
+            .is_some()
+    );
+
+    // Acquire a lease while org allows, then disable org policy.
+    let acq = ctrl
+        .acquire(
+            conn,
+            &target,
+            grant_id,
+            1,
+            2,
+            AcquireMode::Unleased,
+            30_000,
+            SecretInput::from_bytes(b"synthetic-org-allowed-key").unwrap(),
+            None,
+        )
+        .unwrap();
+    let lease_id = match acq {
+        OperationQueryResult::Complete {
+            outcome: OperationOutcome::Acquire { lease_id, rev: 3 },
+            ..
+        } => lease_id,
+        other => panic!("unexpected acquire outcome: {other:?}"),
+    };
+    assert!(
+        sub.wait_change(std::time::Duration::from_millis(50))
+            .unwrap()
+            .is_some()
+    );
+
+    // Disabling org policy must notify subscribers and reject all external credential writes
+    // (Rotate/Renew/Release/Acquire) with Forbidden without advancing seq.
+    admin.set_organization_allows(false).unwrap();
+    assert!(
+        sub.wait_change(std::time::Duration::from_millis(50))
+            .unwrap()
+            .is_some()
+    );
+
+    assert_eq!(
+        ctrl.rotate(
+            conn,
+            &target,
+            grant_id,
+            2,
+            3,
+            lease_id,
+            SecretInput::from_bytes(b"synthetic-org-blocked-rotate").unwrap(),
+            None,
+        ),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        ctrl.renew(conn, &target, grant_id, 2, 3, lease_id, 45_000, None),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        ctrl.release(conn, &target, grant_id, 2, 3, lease_id, None),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        ctrl.get_operation(conn, &target, grant_id, 2),
+        Err(NexusError::Forbidden)
+    );
+
+    // Re-enabling org policy restores writes cleanly and seq=2 was never consumed.
+    admin.set_organization_allows(true).unwrap();
+    assert_eq!(
+        ctrl.get_operation(conn, &target, grant_id, 2),
+        Ok(OperationQueryResult::NotSeen { seq: 2 })
+    );
+    assert!(matches!(
+        ctrl.release(conn, &target, grant_id, 2, 3, lease_id, None),
+        Ok(OperationQueryResult::Complete {
+            seq: 2,
+            outcome: OperationOutcome::Release { rev: 4 },
+        })
+    ));
+
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

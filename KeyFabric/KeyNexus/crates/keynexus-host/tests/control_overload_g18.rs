@@ -967,3 +967,63 @@ fn g18_local_emergency_block_and_disarm_and_independent_local_admission_succeed_
 
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
 }
+
+#[test]
+fn g18_scheduler_prunes_reconnected_grant_and_preserves_queue_on_clock_fault() {
+    let (runtime, ctrl, clock, profile_id, managed_a, _managed_b, _local_only) =
+        start_g18_host(10_000);
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        renew: true,
+        get_key: false,
+        preview_config: false,
+        edit_own_settings: false,
+    };
+    let target = target_for(&ctrl, &profile_id, managed_a.slot_id);
+    let (grant_a, offer_a) = approve_grant(&ctrl, &profile_id, managed_a.slot_id, 41, caps);
+    let conn_a1 = bind_grant(&ctrl, &profile_id, managed_a.slot_id, grant_a, &offer_a).unwrap();
+
+    let mut sched = ControlFairScheduler::new();
+    sched
+        .enqueue(
+            &ctrl,
+            conn_a1,
+            target.clone(),
+            grant_a,
+            Some(20_000),
+            "stale-conn-job",
+        )
+        .unwrap();
+    assert_eq!(sched.pending_len(), 1);
+
+    // Disconnect conn_a1 and reconnect grant_a on a new conn_a2 without calling cancel_connection.
+    // Enqueuing on conn_a2 must prune the stale conn_a1 entry instead of wedging grant_a with Busy.
+    ctrl.disconnect(conn_a1);
+    let conn_a2 = bind_grant(&ctrl, &profile_id, managed_a.slot_id, grant_a, &offer_a).unwrap();
+    sched
+        .enqueue(
+            &ctrl,
+            conn_a2,
+            target.clone(),
+            grant_a,
+            Some(20_000),
+            "fresh-conn-job",
+        )
+        .unwrap();
+    assert_eq!(sched.disconnected_dropped_count(), 1);
+    assert_eq!(sched.pending_len(), 1);
+
+    // A clock fault during dequeue_next must return ClockFault without losing the queued payload.
+    clock.set_faulted(true);
+    let err = match sched.dequeue_next(&ctrl) {
+        Err(err) => err,
+        Ok(_) => panic!("expected ClockFault"),
+    };
+    assert_eq!(err, NexusError::ClockFault);
+    assert_eq!(sched.pending_len(), 1);
+    assert_eq!(sched.cancel_connection(conn_a2), Some("fresh-conn-job"));
+    assert_eq!(sched.pending_len(), 0);
+
+    runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+}
