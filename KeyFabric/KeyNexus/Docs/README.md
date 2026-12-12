@@ -13,6 +13,7 @@ KeyNexus 负责宿主侧本地配置、授权受理和逐请求准入。Rust SDK
 | [I1 本地切片复跑](i1-local-checks.md) | KF-08 本地状态核与 KF-09 参考宿主本地回环 HTTPS 切片的独立复跑说明。 |
 | [I2 控制受理复跑](i2-control-checks.md) | KF-10 Nexus 控制受理、多 grant、CAS、回执恢复、逐行建档与专用 GetKey 双栅栏的独立复跑说明。 |
 | [I3 既有路径与真实发送复跑](i3-existing-and-send-checks.md) | KF-13 Existing/本地/受管/NoAuth 并存、作用域排空切换、禁止静默回退与回环 HTTPS 验收说明。 |
+| [I3 目录提交与探测门禁复跑](i3-catalog-and-probes-checks.md) | KF-14 宿主目录两阶段提交、分页代际、隔离键、并发/缓存预算与无钥/计费探测边界验收说明。 |
 | [I3 设置所有权与目录复跑](i3-setting-ownership-checks.md) | KF-15 设置所有权、对象 ACL、安全复制、分页游标、共用回执池与 `use` 准入验收说明。 |
 | [I4 可控回合与连续性复跑](i4-controlled-turns-checks.md) | KF-16 固定叶子、显式跟随、换钥/取消回合栅栏与 G19 迁移边界验收说明。 |
 | [I5 本地保存与条件恢复复跑](i5-local-persistence-checks.md) | KF-19 可选本地保存、显式应用、耐久停用/删除、外写互斥与 G13 故障注入验收说明。 |

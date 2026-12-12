@@ -7,18 +7,25 @@ use keynexus_core::{
 };
 use keynexus_types::limits::{MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_SLOTS_PER_HOST};
 use keynexus_types::{
-    ApplicationId, AttemptId, CatalogEvidence, ControlRuntimeId, ConversationId, ConversationLeaf,
-    ConversationTargetMode, ConversationUiState, DisplayLabel, EpochId, GrantId, GrantSummary,
-    HostRunId, InstanceId, MigrationContextPolicy, MigrationProposal, MigrationProposalId,
-    ModelEntryId, NexusError, OperationKind, OwnerId, ProfileId, ProviderBinding, ProviderModelId,
+    AdmissionRecord, ApplicationId, AttemptId, AuthGeneration, CatalogCompleteness,
+    CatalogEvidence, CatalogIsolationKey, CatalogPageDraft, CatalogQueryScope, CatalogSnapshot,
+    CatalogSourceKind, CatalogSourceRef, CatalogTaskId, ControlRuntimeId, ConversationId,
+    ConversationLeaf, ConversationTargetMode, ConversationUiState, DisplayLabel, EpochId, GrantId,
+    GrantSummary, HostRunId, InstanceId, MigrationContextPolicy, MigrationProposal,
+    MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId, ProbeEvidence,
+    ProbeKind, ProbeResultCode, ProbeTaskId, ProfileId, ProviderBinding, ProviderModelId,
     RouteGroupId, RouteGroupSnapshot, RouteMemberUseId, RuntimeLifecycleState, SelectedSource,
     SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline,
     SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SwitchId,
     ToolActionId, ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
-    UseAuthId, VersionLabel,
+    UpstreamPageToken, UseAuthId, VersionLabel,
 };
 
 use crate::builder::{LocalSettingSpec, RegisteredLocalSetting};
+use crate::catalog::{
+    ActiveProbeState, CatalogManager, CatalogPageAttempt, CatalogRefreshTicket, ProbeAttempt,
+    ProbeTicket,
+};
 use crate::control::{
     ControlRuntime, ControlRuntimeInner, ControlStartConfig, PreparedControlAttempt,
 };
@@ -59,6 +66,7 @@ pub struct LocalNexusRuntime {
     control_start: Mutex<()>,
     shutdown: ShutdownCompletion,
     conversations: Arc<ConversationManager>,
+    catalogs: Arc<CatalogManager>,
 }
 
 impl LocalNexusRuntime {
@@ -96,6 +104,7 @@ impl LocalNexusRuntime {
             control_start: Mutex::new(()),
             shutdown: ShutdownCompletion::default(),
             conversations: ConversationManager::new(),
+            catalogs: CatalogManager::new(),
         }
     }
 
@@ -2382,6 +2391,1108 @@ impl LocalNexusRuntime {
         })?;
         self.subscriptions.notify_change();
         Ok(rev)
+    }
+
+    // -------------------------------------------------------------------------
+    // KF-14: Authoritative host catalog commit, pagination generation, and probes
+    // -------------------------------------------------------------------------
+
+    /// Starts a bounded provider model catalog refresh round for `setting_id`
+    /// (`16-provider-catalog.md`, KF-14).
+    ///
+    /// Enforces host (4), per-profile (2), and per-setting (1) concurrency budgets and
+    /// captures the complete isolation key `(hostRunId, profileId, settingId, sourceId,
+    /// bindingId, dispatchRev, authGeneration, refreshGeneration, queryScope)`.
+    pub fn begin_catalog_refresh(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+        query_scope: CatalogQueryScope,
+    ) -> Result<CatalogRefreshTicket, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let registration = self.host_gate.register()?;
+
+        let (
+            slot_id,
+            binding_id,
+            destination,
+            dispatch_rev,
+            use_authority,
+            auth_generation,
+            source_kind,
+            required_use_grant,
+        ) = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let entry = profile_inner
+                .settings
+                .get(&setting_id)
+                .ok_or(NexusError::NotFound)?;
+            if entry.local_disabled || entry.storage_blocked {
+                return Err(NexusError::Forbidden);
+            }
+            let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+            let slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
+            let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+            if let Some(op) = query_scope.operation {
+                if !binding.allowed_operations.contains(op) {
+                    return Err(NexusError::OperationNotAllowed);
+                }
+            }
+
+            let slot = self.slot(slot_id)?;
+            let required_use_grant = match use_authority {
+                SettingUseAuthority::IndependentLocal { .. } => None,
+                SettingUseAuthority::GrantDependent {
+                    control_runtime,
+                    grant_id,
+                    ..
+                } => Some((control_runtime, grant_id)),
+            };
+
+            let (auth_generation, source_kind) = if query_scope.public_reference_only {
+                if let Some((expected_runtime, grant_id)) = required_use_grant {
+                    self.verify_dependent_grant_live(
+                        &slot,
+                        &registration,
+                        expected_runtime,
+                        grant_id,
+                    )?;
+                }
+                (
+                    AuthGeneration::Unauthenticated,
+                    CatalogSourceKind::PublicReference,
+                )
+            } else {
+                let cred_rev = self.verify_setting_credential_live(
+                    &slot,
+                    &registration,
+                    binding.binding_id,
+                    required_use_grant,
+                )?;
+                (
+                    AuthGeneration::NexusCredentialRev(cred_rev),
+                    CatalogSourceKind::AuthenticatedList,
+                )
+            };
+
+            (
+                slot_id,
+                binding.binding_id,
+                binding.destination.clone(),
+                entry.dispatch_rev,
+                use_authority,
+                auth_generation,
+                source_kind,
+                required_use_grant,
+            )
+        };
+
+        let task_id = CatalogTaskId::from_bytes(random_id()?);
+        let base_key = CatalogIsolationKey {
+            host_run_id: self.host_run_id,
+            profile_id: profile_id.clone(),
+            setting_id,
+            source_id: CatalogSourceRef::NexusSlot(slot_id),
+            binding_id,
+            dispatch_rev,
+            auth_generation,
+            refresh_generation: 0,
+            query_scope,
+            use_auth_id: Some(use_authority.use_auth_id()),
+        };
+
+        let isolation_key = self.catalogs.reserve_refresh_slot(
+            profile_id,
+            setting_id,
+            task_id,
+            base_key,
+            source_kind,
+            required_use_grant,
+        )?;
+
+        Ok(CatalogRefreshTicket {
+            task_id,
+            isolation_key,
+            source_kind,
+            destination,
+            slot_id: Some(slot_id),
+            manager: Arc::clone(&self.catalogs),
+            registration: Some(registration),
+            released: false,
+        })
+    }
+
+    /// Prepares a single page fetch attempt for an active [`CatalogRefreshTicket`].
+    ///
+    /// Rejects duplicate/cyclic upstream pagination tokens and enforces the per-round page
+    /// limit (`MAX_CATALOG_PAGES_PER_ROUND = 8`). Authenticated rounds require per-page
+    /// re-admission against a [`VerifiedConnection`]; public reference rounds never read a key.
+    pub fn prepare_catalog_page_attempt(
+        &self,
+        ticket: &CatalogRefreshTicket,
+        next_page_token: Option<&UpstreamPageToken>,
+    ) -> Result<CatalogPageAttempt, NexusError> {
+        if ticket.isolation_key.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let registration = self.host_gate.register()?;
+        let (page_index, isolation_key, source_kind) = self
+            .catalogs
+            .record_page_token_and_advance(ticket.task_id, next_page_token)?;
+        let requires_auth = matches!(source_kind, CatalogSourceKind::AuthenticatedList);
+
+        let profile = self.profile(&isolation_key.profile_id)?;
+        let slot_id = ticket.slot_id.ok_or(NexusError::Forbidden)?;
+        let slot = self.slot(slot_id)?;
+
+        let (expected_credential_rev, required_use_grant, profile_dispatch) = {
+            let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let entry = profile_inner
+                .settings
+                .get(&isolation_key.setting_id)
+                .ok_or(NexusError::NotFound)?;
+            if entry.local_disabled || entry.storage_blocked {
+                return Err(NexusError::Forbidden);
+            }
+            let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+            let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+            if entry.source_slot_id != Some(slot_id)
+                || binding.binding_id != isolation_key.binding_id
+                || entry.dispatch_rev != isolation_key.dispatch_rev
+                || Some(use_authority.use_auth_id()) != isolation_key.use_auth_id
+            {
+                return Err(NexusError::Conflict);
+            }
+            let required_use_grant = match use_authority {
+                SettingUseAuthority::IndependentLocal { .. } => None,
+                SettingUseAuthority::GrantDependent {
+                    control_runtime,
+                    grant_id,
+                    ..
+                } => Some((control_runtime, grant_id)),
+            };
+
+            let expected_rev = if requires_auth {
+                let expected = match isolation_key.auth_generation {
+                    AuthGeneration::NexusCredentialRev(r) => r,
+                    _ => return Err(NexusError::Conflict),
+                };
+                let live_rev = self.verify_setting_credential_live(
+                    &slot,
+                    &registration,
+                    binding.binding_id,
+                    required_use_grant,
+                )?;
+                if live_rev != expected {
+                    return Err(NexusError::Conflict);
+                }
+                profile_inner.in_flight_dispatches = profile_inner
+                    .in_flight_dispatches
+                    .checked_add(1)
+                    .ok_or(NexusError::CapacityExhausted)?;
+                Some(expected)
+            } else {
+                if let Some((expected_runtime, grant_id)) = required_use_grant {
+                    self.verify_dependent_grant_live(
+                        &slot,
+                        &registration,
+                        expected_runtime,
+                        grant_id,
+                    )?;
+                }
+                None
+            };
+            let profile_dispatch = if requires_auth {
+                Some(crate::directory::ProfileDispatchToken::new(Arc::clone(
+                    profile,
+                )))
+            } else {
+                None
+            };
+            (expected_rev, required_use_grant, profile_dispatch)
+        };
+
+        let (attempt_lease, control) = if requires_auth {
+            let lease = self.attempt_pool.try_reserve()?;
+            let ctrl = self.prepare_optional_control_for_slot(&slot, required_use_grant)?;
+            (Some(lease), ctrl)
+        } else {
+            (None, None)
+        };
+
+        let attempt_id = AttemptId::from_bytes(next_attempt_bytes(self.host_run_id)?);
+        Ok(CatalogPageAttempt {
+            host_run_id: self.host_run_id,
+            attempt_id,
+            task_id: ticket.task_id,
+            profile_id: isolation_key.profile_id,
+            setting_id: isolation_key.setting_id,
+            slot_id: Some(slot_id),
+            binding_id: isolation_key.binding_id,
+            destination: ticket.destination.clone(),
+            dispatch_rev: isolation_key.dispatch_rev,
+            use_auth_id: isolation_key.use_auth_id,
+            expected_credential_rev,
+            page_index,
+            requires_auth,
+            _attempt_lease: attempt_lease,
+            _profile_dispatch: profile_dispatch,
+            control,
+            admission: keynexus_core::AttemptAdmission::default(),
+            registration,
+        })
+    }
+
+    /// Admits the bound credential for one authenticated [`CatalogPageAttempt`] after TLS
+    /// destination verification. Public reference attempts are always rejected with
+    /// [`NexusError::Forbidden`].
+    pub fn admit_catalog_page_auth_into<const N: usize>(
+        &self,
+        attempt: &CatalogPageAttempt,
+        verified_conn: &VerifiedConnection,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
+        out.clear();
+        if !attempt.requires_auth {
+            return Err(NexusError::Forbidden);
+        }
+        if attempt.is_cancelled() {
+            return Err(NexusError::Forbidden);
+        }
+        if attempt.host_run_id != self.host_run_id
+            || verified_conn.host_run_id != self.host_run_id
+            || verified_conn.attempt_id != attempt.attempt_id
+            || !attempt.registration.belongs_to(&self.host_gate)
+        {
+            return Err(NexusError::WrongTarget);
+        }
+        if verified_conn.destination != attempt.destination {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if attempt.admission.admitted_rev().is_some() {
+            return Err(NexusError::AlreadyExists);
+        }
+
+        let profile = self.profile(&attempt.profile_id)?;
+        let slot_id = attempt.slot_id.ok_or(NexusError::Forbidden)?;
+        let slot = self.slot(slot_id)?;
+
+        // Strict lock order: ProfileDirectory -> single SlotCore -> CommitPermit(s).
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let entry = profile_inner
+            .settings
+            .get(&attempt.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        if entry.local_disabled || entry.storage_blocked {
+            return Err(NexusError::Forbidden);
+        }
+        let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+        let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+        if entry.source_slot_id != Some(slot_id)
+            || binding.binding_id != attempt.binding_id
+            || entry.dispatch_rev != attempt.dispatch_rev
+            || Some(use_authority.use_auth_id()) != attempt.use_auth_id
+        {
+            return Err(NexusError::Conflict);
+        }
+
+        let verified_ref = VerifiedDestinationRef {
+            host_run_id: self.host_run_id,
+            slot_id,
+            binding_id: attempt.binding_id,
+        };
+        let record = slot.admit_attempt_auth_into(
+            &attempt.registration,
+            attempt.control_admission_context(),
+            verified_ref,
+            attempt.expected_credential_rev,
+            &attempt.admission,
+            out,
+        )?;
+        Ok(record)
+    }
+
+    /// Two-phase host commit for one fetched catalog page (`16-provider-catalog.md`).
+    ///
+    /// Re-verifies exact `(hostRunId, settingId, bindingId, dispatchRev, authGeneration,
+    /// useAuthId, dependent grant)` and active task identity under `ProfileDirectory ->
+    /// single SlotCore -> CommitPermit(s)` before publishing into the bounded reference cache.
+    pub fn commit_catalog_refresh_page(
+        &self,
+        ticket: &mut CatalogRefreshTicket,
+        page_draft: CatalogPageDraft,
+        is_final: bool,
+    ) -> Result<CatalogSnapshot, NexusError> {
+        page_draft.validate()?;
+        if ticket.released {
+            return Err(NexusError::Conflict);
+        }
+        let ticket_registration = ticket.registration.as_ref().ok_or(NexusError::Conflict)?;
+        if ticket.isolation_key.host_run_id != self.host_run_id
+            || !ticket_registration.belongs_to(&self.host_gate)
+        {
+            return Err(NexusError::WrongTarget);
+        }
+
+        let profile = self.profile(&ticket.isolation_key.profile_id)?;
+        let slot_id = ticket.slot_id.ok_or(NexusError::Forbidden)?;
+        let slot = self.slot(slot_id)?;
+
+        // Phase 2 authoritative verification under ProfileDirectory -> single SlotCore -> CommitPermit(s).
+        {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let entry = profile_inner
+                .settings
+                .get(&ticket.isolation_key.setting_id)
+                .ok_or(NexusError::NotFound)?;
+            if entry.local_disabled || entry.storage_blocked {
+                return Err(NexusError::Forbidden);
+            }
+            let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+            let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+            if entry.source_slot_id != Some(slot_id)
+                || binding.binding_id != ticket.isolation_key.binding_id
+                || entry.dispatch_rev != ticket.isolation_key.dispatch_rev
+                || Some(use_authority.use_auth_id()) != ticket.isolation_key.use_auth_id
+            {
+                return Err(NexusError::Conflict);
+            }
+            let required_use_grant = match use_authority {
+                SettingUseAuthority::IndependentLocal { .. } => None,
+                SettingUseAuthority::GrantDependent {
+                    control_runtime,
+                    grant_id,
+                    ..
+                } => Some((control_runtime, grant_id)),
+            };
+
+            match ticket.isolation_key.auth_generation {
+                AuthGeneration::NexusCredentialRev(expected_rev) => {
+                    let live_rev = self.verify_setting_credential_live(
+                        &slot,
+                        ticket_registration,
+                        binding.binding_id,
+                        required_use_grant,
+                    )?;
+                    if live_rev != expected_rev {
+                        return Err(NexusError::Conflict);
+                    }
+                }
+                AuthGeneration::Unauthenticated => {
+                    if let Some((expected_runtime, grant_id)) = required_use_grant {
+                        self.verify_dependent_grant_live(
+                            &slot,
+                            ticket_registration,
+                            expected_runtime,
+                            grant_id,
+                        )?;
+                    } else {
+                        let _permit = ticket_registration.try_permit()?;
+                    }
+                }
+                _ => {
+                    let _permit = ticket_registration.try_permit()?;
+                }
+            }
+        }
+
+        let snapshot =
+            self.catalogs
+                .stage_and_publish_page(ticket.task_id, page_draft, is_final)?;
+        if snapshot.completeness != CatalogCompleteness::Loading {
+            ticket.released = true;
+            ticket.registration = None;
+        }
+        self.subscriptions.notify_change();
+        Ok(snapshot)
+    }
+
+    /// Cancels an active catalog refresh round and invalidates its task ID.
+    pub fn cancel_catalog_refresh(&self, ticket: CatalogRefreshTicket) {
+        ticket.cancel();
+    }
+
+    /// Returns the published reference catalog snapshot for `setting_id`, marking it `Stale`
+    /// if the setting's binding, `dispatchRev`, `credentialRev`, or `use`/grant authority has
+    /// changed since publication (`16-provider-catalog.md`).
+    pub fn catalog_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<Option<CatalogSnapshot>, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let entry_opt = {
+            let inner = self
+                .catalogs
+                .inner
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            inner
+                .published_catalogs
+                .get(&setting_id)
+                .map(|e| (e.snapshot.clone(), e.required_use_grant))
+        };
+        let Some((mut snapshot, required_use_grant)) = entry_opt else {
+            return Ok(None);
+        };
+        if snapshot.isolation_key.profile_id != *profile_id {
+            return Ok(None);
+        }
+        let is_current = self.check_isolation_current(
+            profile,
+            setting_id,
+            snapshot.isolation_key.binding_id,
+            snapshot.isolation_key.dispatch_rev,
+            snapshot.isolation_key.use_auth_id,
+            snapshot.isolation_key.auth_generation,
+            required_use_grant,
+        );
+        if !is_current {
+            snapshot.is_stale = true;
+            snapshot.completeness = CatalogCompleteness::Stale;
+        }
+        Ok(Some(snapshot))
+    }
+
+    /// Starts a host-initiated provider/protocol/inference probe (`16-provider-catalog.md`).
+    ///
+    /// - `TestBaseUrl` is strictly credential-free and works even on `Blocked`/empty slots.
+    /// - `TestInference` requires `user_confirmed_billable == true` and an enabled, unblocked model.
+    /// - Enforces host (4) and per-profile (2) probe/refresh concurrency budgets.
+    pub fn begin_probe(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+        probe_kind: ProbeKind,
+        operation: Option<OperationKind>,
+        model_entry_id: Option<ModelEntryId>,
+        user_confirmed_billable: bool,
+    ) -> Result<ProbeTicket, NexusError> {
+        if probe_kind.requires_billable_confirmation() {
+            if !user_confirmed_billable {
+                return Err(NexusError::Forbidden);
+            }
+            if model_entry_id.is_none() {
+                return Err(NexusError::NoModelSelected);
+            }
+            if operation.is_none() {
+                return Err(NexusError::InvalidArgument);
+            }
+        }
+
+        let profile = self.profile(profile_id)?;
+        let registration = self.host_gate.register()?;
+
+        let (
+            slot_id,
+            binding_id,
+            destination,
+            dispatch_rev,
+            use_authority,
+            required_use_grant,
+            auth_generation,
+            provider_model_id,
+        ) = {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let entry = profile_inner
+                .settings
+                .get(&setting_id)
+                .ok_or(NexusError::NotFound)?;
+            if entry.local_disabled || entry.storage_blocked {
+                return Err(NexusError::Forbidden);
+            }
+            let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+            let slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
+            let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+            if let Some(op) = operation {
+                if !binding.allowed_operations.contains(op) {
+                    return Err(NexusError::OperationNotAllowed);
+                }
+            }
+
+            let provider_model_id = if let Some(mid) = model_entry_id {
+                let model = entry.models.get(&mid).ok_or(NexusError::NoModelSelected)?;
+                if !model.enabled {
+                    return Err(NexusError::ModelDisabled);
+                }
+                if let Some(op) = operation {
+                    if !model.operations.contains(op) {
+                        return Err(NexusError::OperationNotAllowed);
+                    }
+                    let block_key = crate::directory::HostModelBlockKey {
+                        binding_id: binding.binding_id,
+                        provider_model_id: model.provider_model_id.clone(),
+                        operation: op,
+                    };
+                    if profile_inner.host_model_blocks.contains(&block_key) {
+                        return Err(NexusError::ModelDisabled);
+                    }
+                }
+                Some(model.provider_model_id.clone())
+            } else {
+                None
+            };
+
+            let slot = self.slot(slot_id)?;
+            let required_use_grant = match use_authority {
+                SettingUseAuthority::IndependentLocal { .. } => None,
+                SettingUseAuthority::GrantDependent {
+                    control_runtime,
+                    grant_id,
+                    ..
+                } => Some((control_runtime, grant_id)),
+            };
+
+            let auth_generation = if probe_kind.is_keyless() {
+                if let Some((expected_runtime, grant_id)) = required_use_grant {
+                    self.verify_dependent_grant_live(
+                        &slot,
+                        &registration,
+                        expected_runtime,
+                        grant_id,
+                    )?;
+                }
+                AuthGeneration::Unauthenticated
+            } else {
+                let cred_rev = self.verify_setting_credential_live(
+                    &slot,
+                    &registration,
+                    binding.binding_id,
+                    required_use_grant,
+                )?;
+                AuthGeneration::NexusCredentialRev(cred_rev)
+            };
+
+            (
+                slot_id,
+                binding.binding_id,
+                binding.destination.clone(),
+                entry.dispatch_rev,
+                use_authority,
+                required_use_grant,
+                auth_generation,
+                provider_model_id,
+            )
+        };
+
+        let probe_task_id = ProbeTaskId::from_bytes(random_id()?);
+        let requires_auth = !probe_kind.is_keyless();
+        self.catalogs.reserve_probe_slot(
+            probe_task_id,
+            ActiveProbeState {
+                profile_id: profile_id.clone(),
+                setting_id,
+                source_id: CatalogSourceRef::NexusSlot(slot_id),
+                binding_id,
+                dispatch_rev,
+                auth_generation,
+                use_auth_id: Some(use_authority.use_auth_id()),
+                required_use_grant,
+                probe_kind,
+                operation,
+                model_entry_id,
+                provider_model_id: provider_model_id.clone(),
+            },
+        )?;
+
+        Ok(ProbeTicket {
+            probe_task_id,
+            host_run_id: self.host_run_id,
+            profile_id: profile_id.clone(),
+            setting_id,
+            slot_id: Some(slot_id),
+            binding_id,
+            destination,
+            dispatch_rev,
+            auth_generation,
+            use_auth_id: Some(use_authority.use_auth_id()),
+            probe_kind,
+            operation,
+            model_entry_id,
+            provider_model_id,
+            requires_auth,
+            manager: Arc::clone(&self.catalogs),
+            registration,
+            released: false,
+        })
+    }
+
+    /// Prepares an authenticated [`ProbeAttempt`] for an active authenticated [`ProbeTicket`].
+    ///
+    /// Rejects `TestBaseUrl` with [`NexusError::Forbidden`] so keyless probes never read keys.
+    pub fn prepare_probe_attempt(&self, ticket: &ProbeTicket) -> Result<ProbeAttempt, NexusError> {
+        if !ticket.requires_auth {
+            return Err(NexusError::Forbidden);
+        }
+        if ticket.released || ticket.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let expected_credential_rev = match ticket.auth_generation {
+            AuthGeneration::NexusCredentialRev(r) => r,
+            _ => return Err(NexusError::Forbidden),
+        };
+        let profile = self.profile(&ticket.profile_id)?;
+        let slot_id = ticket.slot_id.ok_or(NexusError::Forbidden)?;
+        let slot = self.slot(slot_id)?;
+        let registration = self.host_gate.register()?;
+
+        let (use_auth_id, required_use_grant, profile_dispatch) = {
+            let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let entry = profile_inner
+                .settings
+                .get(&ticket.setting_id)
+                .ok_or(NexusError::NotFound)?;
+            if entry.local_disabled || entry.storage_blocked {
+                return Err(NexusError::Forbidden);
+            }
+            let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+            let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+            if entry.source_slot_id != Some(slot_id)
+                || binding.binding_id != ticket.binding_id
+                || entry.dispatch_rev != ticket.dispatch_rev
+                || Some(use_authority.use_auth_id()) != ticket.use_auth_id
+            {
+                return Err(NexusError::Conflict);
+            }
+            let required_use_grant = match use_authority {
+                SettingUseAuthority::IndependentLocal { .. } => None,
+                SettingUseAuthority::GrantDependent {
+                    control_runtime,
+                    grant_id,
+                    ..
+                } => Some((control_runtime, grant_id)),
+            };
+            let live_rev = self.verify_setting_credential_live(
+                &slot,
+                &registration,
+                binding.binding_id,
+                required_use_grant,
+            )?;
+            if live_rev != expected_credential_rev {
+                return Err(NexusError::Conflict);
+            }
+            profile_inner.in_flight_dispatches = profile_inner
+                .in_flight_dispatches
+                .checked_add(1)
+                .ok_or(NexusError::CapacityExhausted)?;
+            (
+                use_authority.use_auth_id(),
+                required_use_grant,
+                crate::directory::ProfileDispatchToken::new(Arc::clone(profile)),
+            )
+        };
+
+        let attempt_lease = self.attempt_pool.try_reserve()?;
+        let control = self.prepare_optional_control_for_slot(&slot, required_use_grant)?;
+        let attempt_id = AttemptId::from_bytes(next_attempt_bytes(self.host_run_id)?);
+
+        Ok(ProbeAttempt {
+            host_run_id: self.host_run_id,
+            attempt_id,
+            probe_task_id: ticket.probe_task_id,
+            profile_id: ticket.profile_id.clone(),
+            setting_id: ticket.setting_id,
+            slot_id,
+            binding_id: ticket.binding_id,
+            destination: ticket.destination.clone(),
+            dispatch_rev: ticket.dispatch_rev,
+            use_auth_id,
+            expected_credential_rev,
+            _attempt_lease: attempt_lease,
+            _profile_dispatch: profile_dispatch,
+            control,
+            admission: keynexus_core::AttemptAdmission::default(),
+            registration,
+        })
+    }
+
+    /// Admits the bound credential for one authenticated [`ProbeAttempt`] after TLS verification.
+    pub fn admit_probe_auth_into<const N: usize>(
+        &self,
+        attempt: &ProbeAttempt,
+        verified_conn: &VerifiedConnection,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
+        out.clear();
+        if attempt.is_cancelled() {
+            return Err(NexusError::Forbidden);
+        }
+        if attempt.host_run_id != self.host_run_id
+            || verified_conn.host_run_id != self.host_run_id
+            || verified_conn.attempt_id != attempt.attempt_id
+            || !attempt.registration.belongs_to(&self.host_gate)
+        {
+            return Err(NexusError::WrongTarget);
+        }
+        if verified_conn.destination != attempt.destination {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if attempt.admission.admitted_rev().is_some() {
+            return Err(NexusError::AlreadyExists);
+        }
+
+        let profile = self.profile(&attempt.profile_id)?;
+        let slot = self.slot(attempt.slot_id)?;
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let entry = profile_inner
+            .settings
+            .get(&attempt.setting_id)
+            .ok_or(NexusError::NotFound)?;
+        if entry.local_disabled || entry.storage_blocked {
+            return Err(NexusError::Forbidden);
+        }
+        let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+        let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+        if entry.source_slot_id != Some(attempt.slot_id)
+            || binding.binding_id != attempt.binding_id
+            || entry.dispatch_rev != attempt.dispatch_rev
+            || use_authority.use_auth_id() != attempt.use_auth_id
+        {
+            return Err(NexusError::Conflict);
+        }
+
+        let verified_ref = VerifiedDestinationRef {
+            host_run_id: self.host_run_id,
+            slot_id: attempt.slot_id,
+            binding_id: attempt.binding_id,
+        };
+        let record = slot.admit_attempt_auth_into(
+            &attempt.registration,
+            attempt.control_admission_context(),
+            verified_ref,
+            Some(attempt.expected_credential_rev),
+            &attempt.admission,
+            out,
+        )?;
+        Ok(record)
+    }
+
+    /// Commits non-secret [`ProbeEvidence`] after re-verifying the setting's exact isolation
+    /// key and `use`/grant authority (`16-provider-catalog.md`).
+    ///
+    /// An `AuthRejected401` or `AuthRejected403` result never revokes the slot's active key
+    /// or changes the user's selected source.
+    pub fn commit_probe_evidence(
+        &self,
+        mut ticket: ProbeTicket,
+        result_code: ProbeResultCode,
+        duration_ms: u64,
+    ) -> Result<ProbeEvidence, NexusError> {
+        if ticket.released {
+            return Err(NexusError::Conflict);
+        }
+        if ticket.host_run_id != self.host_run_id
+            || !ticket.registration.belongs_to(&self.host_gate)
+        {
+            return Err(NexusError::WrongTarget);
+        }
+
+        let profile = self.profile(&ticket.profile_id)?;
+        let slot_id = ticket.slot_id.ok_or(NexusError::Forbidden)?;
+        let slot = self.slot(slot_id)?;
+
+        {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let entry = profile_inner
+                .settings
+                .get(&ticket.setting_id)
+                .ok_or(NexusError::NotFound)?;
+            if entry.local_disabled || entry.storage_blocked {
+                return Err(NexusError::Forbidden);
+            }
+            let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+            let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+            if entry.source_slot_id != Some(slot_id)
+                || binding.binding_id != ticket.binding_id
+                || entry.dispatch_rev != ticket.dispatch_rev
+                || Some(use_authority.use_auth_id()) != ticket.use_auth_id
+            {
+                return Err(NexusError::Conflict);
+            }
+            let required_use_grant = match use_authority {
+                SettingUseAuthority::IndependentLocal { .. } => None,
+                SettingUseAuthority::GrantDependent {
+                    control_runtime,
+                    grant_id,
+                    ..
+                } => Some((control_runtime, grant_id)),
+            };
+            match ticket.auth_generation {
+                AuthGeneration::NexusCredentialRev(expected_rev) => {
+                    let live_rev = self.verify_setting_credential_live(
+                        &slot,
+                        &ticket.registration,
+                        binding.binding_id,
+                        required_use_grant,
+                    )?;
+                    if live_rev != expected_rev {
+                        return Err(NexusError::Conflict);
+                    }
+                }
+                AuthGeneration::Unauthenticated => {
+                    if let Some((expected_runtime, grant_id)) = required_use_grant {
+                        self.verify_dependent_grant_live(
+                            &slot,
+                            &ticket.registration,
+                            expected_runtime,
+                            grant_id,
+                        )?;
+                    } else {
+                        let _permit = ticket.registration.try_permit()?;
+                    }
+                }
+                _ => {
+                    let _permit = ticket.registration.try_permit()?;
+                }
+            }
+        }
+
+        let evidence = self.catalogs.commit_probe_evidence(
+            ticket.probe_task_id,
+            self.host_run_id,
+            result_code,
+            duration_ms,
+        )?;
+        ticket.released = true;
+        self.subscriptions.notify_change();
+        Ok(evidence)
+    }
+
+    /// Lists recorded probe evidences for `setting_id`, flagging any evidence whose binding,
+    /// `dispatchRev`, `credentialRev`, or `use`/grant authority has moved as `is_stale = true`.
+    pub fn probe_evidences(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<Vec<ProbeEvidence>, NexusError> {
+        let profile = self.profile(profile_id)?;
+        let stored = {
+            let inner = self
+                .catalogs
+                .inner
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            inner
+                .probe_evidences
+                .get(&setting_id)
+                .map(|list| {
+                    list.iter()
+                        .filter(|e| e.evidence.profile_id == *profile_id)
+                        .map(|e| (e.evidence.clone(), e.required_use_grant))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+
+        let mut out = Vec::with_capacity(stored.len());
+        for (mut ev, req_grant) in stored {
+            if !self.check_isolation_current(
+                profile,
+                setting_id,
+                ev.binding_id,
+                ev.dispatch_rev,
+                ev.use_auth_id,
+                ev.auth_generation,
+                req_grant,
+            ) {
+                ev.is_stale = true;
+            }
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    /// Returns `(host_active_ops, profile_active_ops)` for active catalog refreshes and probes.
+    pub fn catalog_active_operation_counts(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<(usize, usize), NexusError> {
+        self.catalogs.active_operation_counts(profile_id)
+    }
+
+    /// Returns current total bytes stored in the host's non-authoritative reference catalog cache.
+    pub fn catalog_cached_bytes(&self) -> Result<usize, NexusError> {
+        self.catalogs.total_cached_bytes()
+    }
+
+    /// Configures a smaller reference catalog cache cap for deterministic eviction tests.
+    pub fn set_catalog_cache_limit_for_test(&self, max_bytes: usize) -> Result<(), NexusError> {
+        self.catalogs.set_max_cache_bytes(max_bytes)
+    }
+
+    fn verify_dependent_grant_live(
+        &self,
+        slot: &SlotCore,
+        registration: &Registration,
+        expected_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+    ) -> Result<(), NexusError> {
+        let ctrl = self.active_control().ok_or(NexusError::Forbidden)?;
+        if ctrl.control_runtime_id() != expected_runtime {
+            return Err(NexusError::Forbidden);
+        }
+        let (control_runtime, control_reg, _lease, clock_guard) =
+            ctrl.reserve_dispatch_control()
+                .map_err(|_| NexusError::Forbidden)?;
+        let ctrl_ctx = ControlAdmissionContext {
+            control_runtime,
+            control_registration: &control_reg,
+            clock: &clock_guard,
+            required_use_grant: Some(grant_id),
+        };
+        slot.verify_grant_active(registration, ctrl_ctx)
+    }
+
+    fn verify_setting_credential_live(
+        &self,
+        slot: &SlotCore,
+        registration: &Registration,
+        binding_id: keynexus_types::BindingId,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+    ) -> Result<u64, NexusError> {
+        let slot_snapshot = slot.snapshot()?;
+        let verified_ref = VerifiedDestinationRef {
+            host_run_id: self.host_run_id,
+            slot_id: slot.slot_id(),
+            binding_id,
+        };
+        if slot_snapshot.state == SlotStateKind::Leased || required_use_grant.is_some() {
+            let ctrl = self
+                .active_control()
+                .ok_or(if required_use_grant.is_some() {
+                    NexusError::Forbidden
+                } else {
+                    NexusError::Unavailable
+                })?;
+            if let Some((expected_runtime, _)) = required_use_grant {
+                if ctrl.control_runtime_id() != expected_runtime {
+                    return Err(NexusError::Forbidden);
+                }
+            }
+            let (control_runtime, control_reg, _lease, clock_guard) =
+                ctrl.reserve_dispatch_control().map_err(|err| {
+                    if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
+                        NexusError::Forbidden
+                    } else {
+                        err
+                    }
+                })?;
+            let ctrl_ctx = ControlAdmissionContext {
+                control_runtime,
+                control_registration: &control_reg,
+                clock: &clock_guard,
+                required_use_grant: required_use_grant.map(|(_, gid)| gid),
+            };
+            slot.verify_turn_credential_state(registration, Some(ctrl_ctx), verified_ref)
+        } else {
+            slot.verify_turn_credential_state(registration, None, verified_ref)
+        }
+    }
+
+    fn prepare_optional_control_for_slot(
+        &self,
+        slot: &SlotCore,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+    ) -> Result<Option<PreparedControlAttempt>, NexusError> {
+        let slot_state = slot.snapshot()?.state;
+        if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
+            let ctrl = self
+                .active_control()
+                .ok_or(if required_use_grant.is_some() {
+                    NexusError::Forbidden
+                } else {
+                    NexusError::Unavailable
+                })?;
+            if let Some((expected_runtime, _)) = required_use_grant {
+                if ctrl.control_runtime_id() != expected_runtime {
+                    return Err(NexusError::Forbidden);
+                }
+            }
+            let (control_runtime, control_registration, control_attempt_lease, clock_guard) =
+                ctrl.reserve_dispatch_control().map_err(|err| {
+                    if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
+                        NexusError::Forbidden
+                    } else {
+                        err
+                    }
+                })?;
+            Ok(Some(PreparedControlAttempt {
+                control_runtime,
+                control_registration,
+                _control_attempt_lease: control_attempt_lease,
+                clock_guard,
+                required_use_grant: required_use_grant.map(|(_, gid)| gid),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_isolation_current(
+        &self,
+        profile: &ProfileDirectory,
+        setting_id: SettingId,
+        binding_id: keynexus_types::BindingId,
+        dispatch_rev: u64,
+        use_auth_id: Option<UseAuthId>,
+        auth_generation: AuthGeneration,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+    ) -> bool {
+        let Ok(registration) = self.host_gate.register() else {
+            return false;
+        };
+        let Ok(profile_inner) = profile.inner.lock() else {
+            return false;
+        };
+        let Some(entry) = profile_inner.settings.get(&setting_id) else {
+            return false;
+        };
+        if entry.local_disabled || entry.storage_blocked {
+            return false;
+        }
+        let Some(binding) = entry.binding.as_ref() else {
+            return false;
+        };
+        let Some(slot_id) = entry.source_slot_id else {
+            return false;
+        };
+        let Some(use_authority) = entry.use_authority else {
+            return false;
+        };
+        if binding.binding_id != binding_id
+            || entry.dispatch_rev != dispatch_rev
+            || Some(use_authority.use_auth_id()) != use_auth_id
+        {
+            return false;
+        }
+        let Ok(slot) = self.slot(slot_id) else {
+            return false;
+        };
+        match auth_generation {
+            AuthGeneration::NexusCredentialRev(expected_rev) => {
+                self.verify_setting_credential_live(
+                    &slot,
+                    &registration,
+                    binding_id,
+                    required_use_grant,
+                ) == Ok(expected_rev)
+            }
+            AuthGeneration::Unauthenticated => {
+                if let Some((expected_runtime, grant_id)) = required_use_grant {
+                    self.verify_dependent_grant_live(
+                        &slot,
+                        &registration,
+                        expected_runtime,
+                        grant_id,
+                    )
+                    .is_ok()
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
     }
 }
 
