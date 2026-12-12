@@ -1208,10 +1208,15 @@ fn dedicated_get_key_double_fence_audit_and_invalidation() {
         ctrl.handoff_get_key(&target, &mut prepared, &mut out),
         Err(NexusError::ConnectionClosed)
     );
-    // Verify "permitted return" audit event was recorded.
+    // Verify "permitted return" audit event was recorded WITHOUT leaking `readId` (`05-security.md` §4).
     let audits = ctrl.drain_key_read_audit_events().unwrap();
     assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].read_id, token.read_id);
+    assert_eq!(audits[0].grant_id, grant_gk);
+    assert_eq!(audits[0].credential_rev, 1);
+    assert!(
+        !format!("{audits:?}").contains(&token.read_id.to_base64url()),
+        "KeyReadAuditEvent MUST NOT record readId (05-security.md §4)"
+    );
 
     // Reconnect conn_gk (previous double-handoff failure closed it).
     let conn_gk = ctrl.accept_connection().unwrap();

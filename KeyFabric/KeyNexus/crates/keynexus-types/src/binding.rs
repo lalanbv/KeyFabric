@@ -1,6 +1,7 @@
 use core::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::{BindingId, EndpointId, NexusError, ProviderId};
+use crate::{BindingId, EndpointId, NexusError, ProviderId, TlsBoundary};
 
 /// Authentication mode fixed at slot registration (`04-protocol.md` §3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -395,6 +396,295 @@ impl ProviderBinding {
     }
 }
 
+/// Network classification of a resolved IP address, including IPv4-mapped IPv6 unwrapping
+/// (`16-provider-catalog.md` §认证绑定, `07-validation.md` §实际连接不变性).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum IpAddressClass {
+    GlobalPublic,
+    Loopback,
+    PrivateRfc1918,
+    LinkLocal,
+    Cgnat,
+    UniqueLocalIpv6,
+    Multicast,
+    Unspecified,
+    ReservedOrDocumentation,
+}
+
+/// Classifies an [`IpAddr`], unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`) so mapped
+/// private/loopback/link-local addresses cannot bypass egress IP policies.
+#[must_use]
+pub fn classify_ip_addr(ip: IpAddr) -> IpAddressClass {
+    match ip {
+        IpAddr::V4(v4) => classify_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return classify_ipv4(mapped);
+            }
+            classify_ipv6(v6)
+        }
+    }
+}
+
+fn classify_ipv4(v4: Ipv4Addr) -> IpAddressClass {
+    let o = v4.octets();
+    if v4.is_unspecified() || o[0] == 0 {
+        return IpAddressClass::Unspecified;
+    }
+    if v4.is_loopback() {
+        return IpAddressClass::Loopback;
+    }
+    if v4.is_private() {
+        return IpAddressClass::PrivateRfc1918;
+    }
+    if v4.is_link_local() {
+        return IpAddressClass::LinkLocal;
+    }
+    // RFC 6598 CGNAT 100.64.0.0/10
+    if o[0] == 100 && (64..=127).contains(&o[1]) {
+        return IpAddressClass::Cgnat;
+    }
+    if v4.is_multicast() {
+        return IpAddressClass::Multicast;
+    }
+    // Broadcast, documentation (TEST-NET-1/2/3), benchmarking (198.18.0.0/15), reserved (240.0.0.0/4)
+    if v4.is_broadcast()
+        || v4.is_documentation()
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 240
+    {
+        return IpAddressClass::ReservedOrDocumentation;
+    }
+    IpAddressClass::GlobalPublic
+}
+
+fn classify_ipv6(v6: Ipv6Addr) -> IpAddressClass {
+    let s = v6.segments();
+    if v6.is_unspecified() {
+        return IpAddressClass::Unspecified;
+    }
+    if v6.is_loopback() {
+        return IpAddressClass::Loopback;
+    }
+    if v6.is_multicast() {
+        return IpAddressClass::Multicast;
+    }
+    // Link-local fe80::/10
+    if (s[0] & 0xffc0) == 0xfe80 {
+        return IpAddressClass::LinkLocal;
+    }
+    // Unique local fc00::/7
+    if (s[0] & 0xfe00) == 0xfc00 {
+        return IpAddressClass::UniqueLocalIpv6;
+    }
+    // Documentation 2001:db8::/32 or site-local fec0::/10 or discard 100::/64
+    if (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+    {
+        return IpAddressClass::ReservedOrDocumentation;
+    }
+    IpAddressClass::GlobalPublic
+}
+
+/// Host-approved outbound network & TLS termination policy (`16-provider-catalog.md` §认证绑定).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EgressNetworkPolicy {
+    pub allow_loopback: bool,
+    pub allow_private_network: bool,
+    pub allow_link_local: bool,
+    pub allow_cgnat: bool,
+    pub tls_boundary: TlsBoundary,
+    pub approved_proxy_authority: Option<String>,
+}
+
+impl EgressNetworkPolicy {
+    /// Strict default policy: global public IPs only, direct TLS, no proxy termination.
+    #[must_use]
+    pub const fn public_direct() -> Self {
+        Self {
+            allow_loopback: false,
+            allow_private_network: false,
+            allow_link_local: false,
+            allow_cgnat: false,
+            tls_boundary: TlsBoundary::Direct,
+            approved_proxy_authority: None,
+        }
+    }
+
+    /// Explicit loopback-enabled direct TLS policy (e.g. local loopback HTTPS test upstreams).
+    #[must_use]
+    pub const fn loopback_direct() -> Self {
+        Self {
+            allow_loopback: true,
+            allow_private_network: false,
+            allow_link_local: false,
+            allow_cgnat: false,
+            tls_boundary: TlsBoundary::Direct,
+            approved_proxy_authority: None,
+        }
+    }
+
+    /// Validates that this policy is internally consistent (proxies require an explicit
+    /// approved authority; direct TLS forbids a proxy authority).
+    pub fn validate(&self) -> Result<(), NexusError> {
+        match self.tls_boundary {
+            TlsBoundary::Direct => {
+                if self.approved_proxy_authority.is_some() {
+                    return Err(NexusError::InvalidPolicy);
+                }
+            }
+            TlsBoundary::ProxyTunnel | TlsBoundary::ApprovedTermination => {
+                let Some(auth) = self.approved_proxy_authority.as_deref() else {
+                    return Err(NexusError::InvalidPolicy);
+                };
+                if auth.is_empty()
+                    || auth.len() > 256
+                    || auth.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+                {
+                    return Err(NexusError::InvalidPolicy);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates a resolved remote IP against this egress policy.
+    pub fn validate_resolved_ip(&self, ip: IpAddr) -> Result<(), NexusError> {
+        match classify_ip_addr(ip) {
+            IpAddressClass::GlobalPublic => Ok(()),
+            IpAddressClass::Loopback if self.allow_loopback => Ok(()),
+            IpAddressClass::PrivateRfc1918 | IpAddressClass::UniqueLocalIpv6
+                if self.allow_private_network =>
+            {
+                Ok(())
+            }
+            IpAddressClass::LinkLocal if self.allow_link_local => Ok(()),
+            IpAddressClass::Cgnat if self.allow_cgnat => Ok(()),
+            _ => Err(NexusError::DestinationMismatch),
+        }
+    }
+}
+
+/// Destination type exclusively for explicit `NoAuth` local sources (`16-provider-catalog.md` §认证绑定).
+///
+/// Permits either loopback HTTP (`http://127.0.0.1`, `http://[::1]`, `http://localhost`) or a
+/// validated HTTPS [`CanonicalDestination`]. Intentionally distinct from [`CanonicalDestination`]
+/// so a loopback HTTP endpoint can never be accepted by a managed API-key [`ProviderBinding`].
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum NoAuthDestination {
+    Https(CanonicalDestination),
+    LoopbackHttp {
+        host: String,
+        port: u16,
+        path_prefix: String,
+    },
+}
+
+impl NoAuthDestination {
+    /// Parses a loopback-only HTTP destination (`http://127.0.0.1`, `http://[::1]`, or `http://localhost`).
+    pub fn parse_loopback_http(raw: &str) -> Result<Self, NexusError> {
+        if raw.is_empty() || raw.len() > 2048 {
+            return Err(NexusError::InvalidDestination);
+        }
+        if raw
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'\\' | b'?' | b'#' | b'@'))
+        {
+            return Err(NexusError::InvalidDestination);
+        }
+        let Some(rest) = raw.strip_prefix("http://") else {
+            return Err(NexusError::InvalidDestination);
+        };
+        if rest.is_empty() {
+            return Err(NexusError::InvalidDestination);
+        }
+        let (authority, raw_path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        if authority.is_empty() {
+            return Err(NexusError::InvalidDestination);
+        }
+        let (host, port) = parse_authority_with_default_port(authority, 80)?;
+        let is_loopback_host = host == "localhost"
+            || host == "[::1]"
+            || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback_host {
+            return Err(NexusError::InvalidDestination);
+        }
+        let path_prefix = canonicalize_path_prefix(raw_path)?;
+        Ok(Self::LoopbackHttp {
+            host,
+            port,
+            path_prefix,
+        })
+    }
+
+    /// Formats the canonical URL string.
+    #[must_use]
+    pub fn canonical_url(&self) -> String {
+        match self {
+            Self::Https(d) => d.canonical_url(),
+            Self::LoopbackHttp {
+                host,
+                port,
+                path_prefix,
+            } => {
+                if *port == 80 {
+                    format!("http://{host}{path_prefix}")
+                } else {
+                    format!("http://{host}:{port}{path_prefix}")
+                }
+            }
+        }
+    }
+}
+
+fn parse_authority_with_default_port(
+    authority: &str,
+    default_port: u16,
+) -> Result<(String, u16), NexusError> {
+    if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return Err(NexusError::InvalidDestination);
+        };
+        let ip_inner = &authority[1..end];
+        if ip_inner.parse::<Ipv6Addr>().is_err() {
+            return Err(NexusError::InvalidDestination);
+        }
+        let host = format!("[{}]", ip_inner.to_ascii_lowercase());
+        let tail = &authority[end + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            parse_optional_port(tail)?
+        };
+        return Ok((host, port));
+    }
+    let (raw_host, port) = match authority.rfind(':') {
+        Some(idx) => (&authority[..idx], parse_optional_port(&authority[idx..])?),
+        None => (authority, default_port),
+    };
+    if raw_host.is_empty()
+        || raw_host.contains(':')
+        || raw_host.starts_with('.')
+        || raw_host.ends_with('.')
+        || raw_host.contains("..")
+        || !raw_host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err(NexusError::InvalidDestination);
+    }
+    for label in raw_host.split('.') {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            return Err(NexusError::InvalidDestination);
+        }
+    }
+    Ok((raw_host.to_ascii_lowercase(), port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +752,141 @@ mod tests {
             dest.join_operation_path("models/model%2Ev2").unwrap(),
             "/v1/models/model%2Ev2"
         );
+    }
+
+    #[test]
+    fn classify_ip_addr_unwraps_ipv4_mapped_ipv6_and_enforces_egress_policy() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            IpAddressClass::GlobalPublic
+        );
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            IpAddressClass::Loopback
+        );
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            IpAddressClass::PrivateRfc1918
+        );
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::new(172, 16, 5, 1))),
+            IpAddressClass::PrivateRfc1918
+        );
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+            IpAddressClass::PrivateRfc1918
+        );
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),
+            IpAddressClass::LinkLocal
+        );
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))),
+            IpAddressClass::Cgnat
+        );
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))),
+            IpAddressClass::Multicast
+        );
+        assert_eq!(
+            classify_ip_addr(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            IpAddressClass::Unspecified
+        );
+
+        // IPv4-mapped IPv6 MUST be classified identically to the underlying IPv4 address!
+        for (mapped, expected) in [
+            ("::ffff:127.0.0.1", IpAddressClass::Loopback),
+            ("::ffff:10.0.0.1", IpAddressClass::PrivateRfc1918),
+            ("::ffff:169.254.169.254", IpAddressClass::LinkLocal),
+            ("::ffff:100.64.0.1", IpAddressClass::Cgnat),
+            ("::ffff:93.184.216.34", IpAddressClass::GlobalPublic),
+            ("::1", IpAddressClass::Loopback),
+            ("fc00::1", IpAddressClass::UniqueLocalIpv6),
+            ("fe80::1", IpAddressClass::LinkLocal),
+            ("2001:db8::1", IpAddressClass::ReservedOrDocumentation),
+            (
+                "2606:2800:220:1:248:1893:25c8:1946",
+                IpAddressClass::GlobalPublic,
+            ),
+        ] {
+            let ip: Ipv6Addr = mapped.parse().unwrap();
+            assert_eq!(
+                classify_ip_addr(IpAddr::V6(ip)),
+                expected,
+                "unexpected class for {mapped}"
+            );
+        }
+
+        let strict = EgressNetworkPolicy::public_direct();
+        assert_eq!(strict.validate(), Ok(()));
+        assert_eq!(
+            strict.validate_resolved_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            Ok(())
+        );
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert_eq!(
+                strict.validate_resolved_ip(ip),
+                Err(NexusError::DestinationMismatch),
+                "strict policy should reject {blocked}"
+            );
+        }
+
+        let bad_proxy = EgressNetworkPolicy {
+            tls_boundary: TlsBoundary::ProxyTunnel,
+            approved_proxy_authority: None,
+            ..EgressNetworkPolicy::public_direct()
+        };
+        assert_eq!(bad_proxy.validate(), Err(NexusError::InvalidPolicy));
+
+        let bad_direct = EgressNetworkPolicy {
+            tls_boundary: TlsBoundary::Direct,
+            approved_proxy_authority: Some("proxy.corp.test:8443".to_string()),
+            ..EgressNetworkPolicy::public_direct()
+        };
+        assert_eq!(bad_direct.validate(), Err(NexusError::InvalidPolicy));
+    }
+
+    #[test]
+    fn no_auth_loopback_http_accepts_only_loopback_and_rejects_remote_or_ambiguous() {
+        let local_v4 =
+            NoAuthDestination::parse_loopback_http("http://127.0.0.1:11434/v1/").unwrap();
+        assert_eq!(local_v4.canonical_url(), "http://127.0.0.1:11434/v1");
+
+        let local_v6 = NoAuthDestination::parse_loopback_http("http://[::1]:8080/api").unwrap();
+        assert_eq!(local_v6.canonical_url(), "http://[::1]:8080/api");
+
+        let localhost = NoAuthDestination::parse_loopback_http("http://LOCALHOST/v1").unwrap();
+        assert_eq!(localhost.canonical_url(), "http://localhost/v1");
+
+        for bad in [
+            "https://127.0.0.1:11434/v1",
+            "http://example.com/v1",
+            "http://10.0.0.1:11434/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://user@127.0.0.1:11434/v1",
+            "http://127.0.0.1:11434/v1?q=1",
+            "http://127.0.0.1:11434/v1/../admin",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+        ] {
+            assert_eq!(
+                NoAuthDestination::parse_loopback_http(bad),
+                Err(NexusError::InvalidDestination),
+                "expected rejection for {bad}"
+            );
+        }
     }
 }

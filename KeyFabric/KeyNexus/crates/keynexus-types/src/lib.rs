@@ -3,6 +3,7 @@
 //! I/O-free value types, validated identifiers, policies, bindings, errors,
 //! and non-secret snapshots for KeyNexus.
 
+pub mod audit;
 pub mod binding;
 pub mod catalog;
 pub mod control;
@@ -18,8 +19,10 @@ pub mod settings;
 pub mod snapshot;
 pub mod source;
 
+pub use audit::{HostAuditAction, HostAuditActor, HostAuditEvent, HostAuditOutcome};
 pub use binding::{
-    AllowedOperations, AuthMode, CanonicalDestination, OperationKind, ProviderBinding,
+    AllowedOperations, AuthMode, CanonicalDestination, EgressNetworkPolicy, IpAddressClass,
+    NoAuthDestination, OperationKind, ProviderBinding, classify_ip_addr,
 };
 pub use catalog::{
     AuthGeneration, CatalogCompleteness, CatalogIsolationKey, CatalogModelItem, CatalogPageDraft,
@@ -34,17 +37,18 @@ pub use control::{
     TlsBoundary, VerifiedPeerIdentity,
 };
 pub use conversation::{
-    ConversationLeaf, ConversationTargetMode, ConversationUiState, MigrationContextPolicy,
-    MigrationProposal, RouteGroupMember, RouteGroupSnapshot, ToolActionOutcome,
-    TurnBindingSnapshot, TurnBlockedReason, TurnState,
+    ConditionalTurnTicket, ConversationLeaf, ConversationTargetMode, ConversationUiState,
+    MigrationContextPolicy, MigrationProposal, RouteGroupMember, RouteGroupSnapshot,
+    ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnState,
 };
 pub use error::NexusError;
 pub use id::{
     AttemptId, AutoRecoveryApprovalId, BindingId, CatalogTaskId, CertFingerprint,
-    ConfirmationTicketId, ConversationId, EpochId, GrantId, HostRunId, InstanceId, LeaseId,
-    MigrationProposalId, ModelEntryId, OfferId, OwnerId, ProbeTaskId, ProjectionDigest, ReadId,
-    RouteAdapterId, RouteGroupId, RouteId, RouteMemberUseId, RouteTicketId, SecretRefId, SettingId,
-    SlotId, StorageTaskId, SwitchId, ToolActionId, TurnId, UseAuthId,
+    ConditionalTurnTicketId, ConfirmationTicketId, ConversationId, EpochId, GrantId, HostRunId,
+    InstanceId, LeaseId, MigrationProposalId, ModelEntryId, OfferId, OwnerId, ProbeTaskId,
+    ProjectionDigest, ReadId, RouteAdapterId, RouteGroupId, RouteId, RouteMemberUseId,
+    RouteTicketId, SecretRefId, SettingId, SlotId, StorageTaskId, SwitchId, ToolActionId, TurnId,
+    UseAuthId,
 };
 pub use label::{
     ApplicationId, DisplayLabel, EndpointId, ExistingEntryId, ProfileId, ProviderId,
@@ -65,8 +69,8 @@ pub use routing::{
 };
 pub use settings::{
     CatalogEvidence, CredentialRelation, ExternalModelProjection, ExternalSettingModelsPage,
-    ExternalSettingProjection, ExternalSettingsPage, OwnerRelation, SettingChange,
-    SettingObjectAcl, SettingOwner, SettingUseAuthority, validate_cursor_token,
+    ExternalSettingProjection, ExternalSettingsPage, OwnerRelation, ProjectionApplyState,
+    SettingChange, SettingObjectAcl, SettingOwner, SettingUseAuthority, validate_cursor_token,
     validate_page_limit,
 };
 pub use snapshot::{

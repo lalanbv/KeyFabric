@@ -58,6 +58,24 @@ pub enum CatalogEvidence {
     AuthenticatedCatalog,
 }
 
+/// Host setting projection application state (`15-visibility-getkey-sharing-hotreload.md` §通知与热更新).
+///
+/// Distinguishes hot-applied projections from in-flight rebuilds (`PendingApply`),
+/// non-hot-reloadable legacy clients (`NeedsRestart`), and unconfirmed apply states (`Unknown`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ProjectionApplyState {
+    #[default]
+    Applied,
+    PendingApply {
+        expected_dispatch_rev: u64,
+        task_seq: u64,
+    },
+    NeedsRestart {
+        required_dispatch_rev: u64,
+    },
+    Unknown,
+}
+
 impl CatalogEvidence {
     #[must_use]
     pub const fn as_wire_str(self) -> &'static str {

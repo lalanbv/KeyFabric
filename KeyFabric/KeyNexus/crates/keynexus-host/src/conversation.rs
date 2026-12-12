@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use keynexus_types::limits::{
-    MAX_ACTIVE_TURNS_PER_HOST, MAX_CONVERSATIONS_PER_HOST, MAX_TOOL_ACTIONS_PER_TURN,
+    MAX_ACTIVE_TURNS_PER_HOST, MAX_CONDITIONAL_TURN_TICKETS, MAX_CONVERSATIONS_PER_HOST,
+    MAX_TOOL_ACTIONS_PER_TURN,
 };
 use keynexus_types::{
-    BindingId, ConversationId, ConversationTargetMode, ConversationUiState, MigrationContextPolicy,
+    BindingId, ConditionalTurnTicket, ConditionalTurnTicketId, ConversationId,
+    ConversationTargetMode, ConversationUiState, HostRunId, MigrationContextPolicy,
     MigrationProposal, MigrationProposalId, ModelEntryId, NexusError, OperationKind, ProfileId,
     RouteGroupId, RouteMemberUseId, SettingId, SlotId, ToolActionId, ToolActionOutcome,
     TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
@@ -140,6 +142,7 @@ impl ConversationRecord {
 
 pub(crate) struct ConversationManagerInner {
     pub(crate) conversations: BTreeMap<ConversationId, ConversationRecord>,
+    pub(crate) conditional_tickets: BTreeMap<ConditionalTurnTicketId, ConditionalTurnTicket>,
 }
 
 /// Bounded host conversation manager.
@@ -153,6 +156,7 @@ impl ConversationManager {
     pub(crate) fn new() -> Arc<Self> {
         let inner = Mutex::new(ConversationManagerInner {
             conversations: BTreeMap::new(),
+            conditional_tickets: BTreeMap::new(),
         });
         drop(inner.lock());
         Arc::new(Self { inner })
@@ -369,7 +373,11 @@ impl ConversationManager {
         conv.settled_history_rev = conv.settled_history_rev.saturating_add(1);
         conv.last_committed_target = Some(committed);
         conv.approved_next_recipient = None;
-        Ok(conv.settled_history_rev)
+        let settled = conv.settled_history_rev;
+        inner
+            .conditional_tickets
+            .retain(|_, t| t.turn_id != turn_id);
+        Ok(settled)
     }
 
     /// Explicitly confirms a blocked conversation checkpoint (after cancel, key rotation,
@@ -447,6 +455,7 @@ impl ConversationManager {
         target_route_rev: Option<u64>,
         context_policy: MigrationContextPolicy,
         explicit_data_consent: bool,
+        deadline_ms: Option<u64>,
     ) -> Result<MigrationProposal, NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let conv = inner
@@ -462,9 +471,111 @@ impl ConversationManager {
             target_route_rev,
             context_policy,
             explicit_data_consent,
+            deadline_ms,
         };
         conv.pending_proposal = Some(proposal.clone());
         Ok(proposal)
+    }
+
+    /// Mints a short-lived, single-use conditional-send ticket bound to the active turn's
+    /// exact target, versions, and member identity (`21-conversation-continuity.md` §2).
+    pub(crate) fn issue_conditional_ticket(
+        &self,
+        host_run_id: HostRunId,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<ConditionalTurnTicket, NexusError> {
+        if ttl_ms == 0 {
+            return Err(NexusError::InvalidArgument);
+        }
+        let deadline_ms = now_ms
+            .checked_add(ttl_ms)
+            .ok_or(NexusError::InvalidArgument)?;
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        // Prune expired tickets first before checking bounded capacity.
+        inner
+            .conditional_tickets
+            .retain(|_, t| now_ms < t.deadline_ms);
+        if inner.conditional_tickets.len() >= MAX_CONDITIONAL_TURN_TICKETS {
+            return Err(NexusError::CapacityExhausted);
+        }
+        let conv = inner
+            .conversations
+            .get(&conversation_id)
+            .ok_or(NexusError::NotFound)?;
+        if conv.turn_state != (TurnState::Active { turn_id }) {
+            return Err(NexusError::Forbidden);
+        }
+        let active = conv.active_turn.as_ref().ok_or(NexusError::Forbidden)?;
+        if active.binding.turn_id != turn_id || active.sealed_reason.is_some() {
+            return Err(NexusError::Forbidden);
+        }
+        let ticket_id = ConditionalTurnTicketId::from_bytes(random_id()?);
+        let ticket = ConditionalTurnTicket {
+            ticket_id,
+            host_run_id,
+            conversation_id,
+            turn_id,
+            profile_id: conv.profile_id.clone(),
+            setting_id: active.binding.setting_id,
+            model_entry_id: active.binding.model_entry_id,
+            provider_model_id: active.binding.provider_model_id.clone(),
+            slot_id: active.binding.slot_id,
+            binding_id: active.binding.binding_id,
+            destination: active.binding.destination.clone(),
+            operation: active.binding.operation,
+            expected_dispatch_rev: active.binding.dispatch_rev,
+            expected_credential_rev: active.binding.credential_rev,
+            route_group_id: active.binding.route_group_id,
+            route_member_use_id: active.binding.route_member_use_id,
+            deadline_ms,
+        };
+        inner.conditional_tickets.insert(ticket_id, ticket.clone());
+        Ok(ticket)
+    }
+
+    /// Atomically consumes a single-use conditional ticket and verifies the turn is still
+    /// active and unexpired (`now_ms < deadline_ms`).
+    pub(crate) fn consume_conditional_ticket(
+        &self,
+        ticket: &ConditionalTurnTicket,
+        now_ms: u64,
+    ) -> Result<ConditionalTurnTicket, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let stored = inner
+            .conditional_tickets
+            .remove(&ticket.ticket_id)
+            .ok_or(NexusError::Forbidden)?;
+        if stored != *ticket || now_ms >= stored.deadline_ms {
+            return Err(NexusError::Forbidden);
+        }
+        let conv = inner
+            .conversations
+            .get(&stored.conversation_id)
+            .ok_or(NexusError::Forbidden)?;
+        if conv.turn_state
+            != (TurnState::Active {
+                turn_id: stored.turn_id,
+            })
+        {
+            return Err(NexusError::Forbidden);
+        }
+        let active = conv.active_turn.as_ref().ok_or(NexusError::Forbidden)?;
+        if active.binding.turn_id != stored.turn_id
+            || active.sealed_reason.is_some()
+            || active.binding.setting_id != stored.setting_id
+            || active.binding.model_entry_id != stored.model_entry_id
+            || active.binding.slot_id != stored.slot_id
+            || active.binding.binding_id != stored.binding_id
+            || active.binding.operation != stored.operation
+            || active.binding.credential_rev != stored.expected_credential_rev
+            || active.binding.route_member_use_id != stored.route_member_use_id
+        {
+            return Err(NexusError::Forbidden);
+        }
+        Ok(stored)
     }
 
     /// Cancels a pending migration proposal without affecting the currently authorized target.
@@ -503,6 +614,9 @@ impl ConversationManager {
             return Err(NexusError::Busy);
         }
         inner.conversations.remove(&conversation_id);
+        inner
+            .conditional_tickets
+            .retain(|_, t| t.conversation_id != conversation_id);
         Ok(())
     }
 

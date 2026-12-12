@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "control")]
 use std::sync::{Mutex, TryLockError};
@@ -7,26 +8,32 @@ use keynexus_core::{
     AuthBuffer, BoundedPool, ControlAdmissionContext, HostSlotMetadata, Registration, RevealBuffer,
     RuntimeGate, SecretInput, SlotCore, VerifiedDestinationRef,
 };
-use keynexus_types::limits::{MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_SLOTS_PER_HOST};
+use keynexus_types::limits::{
+    MAX_CONCURRENT_PROJECTION_BUILDS, MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_RETIRED_PROJECTIONS,
+    MAX_SLOTS_PER_HOST,
+};
 use keynexus_types::{
-    AdmissionRecord, ApplicationId, AttemptId, AuthGeneration, CatalogCompleteness,
-    CatalogEvidence, CatalogIsolationKey, CatalogPageDraft, CatalogQueryScope, CatalogSnapshot,
-    CatalogSourceKind, CatalogSourceRef, CatalogTaskId, ControlRuntimeId, ConversationId,
-    ConversationLeaf, ConversationTargetMode, ConversationUiState, DisplayLabel, GrantId,
-    GrantSummary, HostResourceWatermarks, HostRunId, MigrationContextPolicy, MigrationProposal,
-    MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId, PreparedRouteProjection,
-    ProbeEvidence, ProbeKind, ProbeResultCode, ProbeTaskId, ProfileId, ProviderBinding,
-    ProviderModelId, RouteDraft, RouteEntryState, RouteGroupId, RouteGroupSnapshot, RouteId,
-    RouteInstallReceipt, RouteLeafTarget, RouteMemberUseId, RouteProjectionSnapshot,
-    RouteProjectionTicket, RouteTicketId, RuntimeLifecycleState, SelectedSource, SettingId,
-    SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy,
-    SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SwitchId, ToolActionId,
-    ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
-    UpstreamPageToken, UseAuthId, VersionLabel,
+    AdmissionRecord, ApplicationId, AttemptId, AuthGeneration, CanonicalDestination,
+    CatalogCompleteness, CatalogEvidence, CatalogIsolationKey, CatalogPageDraft, CatalogQueryScope,
+    CatalogSnapshot, CatalogSourceKind, CatalogSourceRef, CatalogTaskId, ConditionalTurnTicket,
+    ControlRuntimeId, ConversationId, ConversationLeaf, ConversationTargetMode,
+    ConversationUiState, DisplayLabel, EgressNetworkPolicy, GrantId, GrantSummary, HostAuditAction,
+    HostAuditActor, HostAuditEvent, HostAuditOutcome, HostResourceWatermarks, HostRunId,
+    MigrationContextPolicy, MigrationProposal, MigrationProposalId, ModelEntryId, NexusError,
+    OperationKind, OwnerId, PreparedRouteProjection, ProbeEvidence, ProbeKind, ProbeResultCode,
+    ProbeTaskId, ProfileId, ProviderBinding, ProviderModelId, RouteDraft, RouteEntryState,
+    RouteGroupId, RouteGroupSnapshot, RouteId, RouteInstallReceipt, RouteLeafTarget,
+    RouteMemberUseId, RouteProjectionSnapshot, RouteProjectionTicket, RouteTicketId,
+    RuntimeLifecycleState, SelectedSource, SettingId, SettingObjectAcl, SettingOwner,
+    SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec,
+    SlotStateKind, SourceIntentRecord, SwitchId, ToolActionId, ToolActionOutcome,
+    TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState, UpstreamPageToken, UseAuthId,
+    VersionLabel,
 };
 #[cfg(feature = "control")]
 use keynexus_types::{EpochId, InstanceId};
 
+use crate::audit::{BoundedHostAuditLog, HostAuditSink};
 use crate::builder::{LocalSettingSpec, RegisteredLocalSetting};
 use crate::catalog::{
     ActiveProbeState, CatalogManager, CatalogPageAttempt, CatalogRefreshTicket, ProbeAttempt,
@@ -39,12 +46,13 @@ use crate::conversation::{
 };
 use crate::directory::{
     ModelEntry, ModelSpec, ProfileDirectory, SelectionSnapshot, SelectionSpec, SettingEntry,
-    SettingSnapshot, resolve_current_selection_ref, resolve_leaf_in_profile,
-    resolve_leaf_ref_in_profile,
+    SettingProjectionBuildTicket, SettingProjectionLease, SettingSnapshot,
+    resolve_current_selection_ref, resolve_leaf_in_profile, resolve_leaf_ref_in_profile,
 };
 use crate::dispatch::{
-    AdmittedDispatch, DispatchedRoute, ExistingDispatchHandle, NoAuthDispatchHandle,
-    PreparedAttempt, PreparedControlAttempt, SourceSwitchHandle, VerifiedConnection,
+    AdmittedDispatch, DialedConnectionEvidence, DispatchedRoute, ExistingDispatchHandle,
+    NoAuthDispatchHandle, PreparedAttempt, PreparedControlAttempt, SourceSwitchHandle,
+    VerifiedConnection,
 };
 use crate::id_gen::{IssuedIdRegistry, next_attempt_bytes, random_id};
 use crate::plugin::{
@@ -70,7 +78,11 @@ pub struct LocalNexusRuntime {
     write_pool: Arc<BoundedPool>,
     view_pool: Arc<BoundedPool>,
     attempt_pool: Arc<BoundedPool>,
+    projection_build_pool: Arc<BoundedPool>,
+    retired_projection_pool: Arc<BoundedPool>,
+    next_projection_task_seq: AtomicU64,
     subscriptions: Arc<SubscriptionHub>,
+    audit_log: Arc<BoundedHostAuditLog>,
     issued_slot_ids: Arc<IssuedIdRegistry>,
     #[cfg(feature = "control")]
     issued_instance_ids: IssuedIdRegistry,
@@ -117,7 +129,11 @@ impl LocalNexusRuntime {
             write_pool,
             view_pool,
             attempt_pool,
+            projection_build_pool: BoundedPool::new(MAX_CONCURRENT_PROJECTION_BUILDS),
+            retired_projection_pool: BoundedPool::new(MAX_RETIRED_PROJECTIONS),
+            next_projection_task_seq: AtomicU64::new(1),
             subscriptions,
+            audit_log: BoundedHostAuditLog::new(),
             issued_slot_ids,
             #[cfg(feature = "control")]
             issued_instance_ids,
@@ -191,7 +207,141 @@ impl LocalNexusRuntime {
             catalog_cached_bytes,
             active_probes,
             active_catalog_refreshes,
+            projection_builds: self.projection_build_pool.watermark(),
+            retired_projections: self.retired_projection_pool.watermark(),
+            audit_dropped_events: self.audit_log.dropped_count(),
+            audit_sink_failures: self.audit_log.sink_failure_count(),
         })
+    }
+
+    /// Installs or clears an external non-secret [`HostAuditSink`] (`05-security.md` §4).
+    pub fn set_host_audit_sink(
+        &self,
+        sink: Option<Arc<dyn HostAuditSink>>,
+    ) -> Result<(), NexusError> {
+        self.audit_log.set_sink(sink)
+    }
+
+    /// Configures organization policy requiring a durable [`HostAuditSink`] for external `GetKey`.
+    ///
+    /// When enabled without a durable sink, external `GetKey` approval and commit fail closed
+    /// while local emergency revocation (`BlockAndDisarm`) remains unblocked (`05-security.md` §4).
+    pub fn set_require_durable_audit_for_get_key(&self, required: bool) {
+        self.audit_log.set_require_durable_for_get_key(required);
+    }
+
+    /// Drains buffered non-secret [`HostAuditEvent`] records in FIFO order.
+    pub fn drain_host_audit_events(&self) -> Result<Vec<HostAuditEvent>, NexusError> {
+        self.audit_log.drain()
+    }
+
+    /// Begins a two-stage setting projection rebuild (`15-visibility-getkey-sharing-hotreload.md` §通知与热更新).
+    ///
+    /// Atomically advances `dispatch_rev`, transitions the setting to `PendingApply` (immediately
+    /// blocking new dispatch on this setting while sibling settings remain live and `selection_rev`
+    /// stays unchanged), and reserves one slot from the bounded 4-build pool.
+    pub fn begin_setting_projection_update(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<SettingProjectionBuildTicket, NexusError> {
+        let registration = self.host_gate.register()?;
+        let profile = self.profile(profile_id)?;
+        let task_seq = self
+            .next_projection_task_seq
+            .fetch_add(1, Ordering::Relaxed);
+        let (expected_dispatch_rev, build_lease) = profile.begin_setting_projection_update(
+            &registration,
+            setting_id,
+            &self.projection_build_pool,
+            task_seq,
+        )?;
+        self.subscriptions.notify_change();
+        Ok(SettingProjectionBuildTicket {
+            host_run_id: self.host_run_id,
+            profile_id: profile_id.clone(),
+            setting_id,
+            expected_dispatch_rev,
+            task_seq,
+            _build_lease: build_lease,
+            _registration: registration,
+        })
+    }
+
+    /// Publishes a lock-outside built setting projection, retiring any reader-pinned old
+    /// projection into the bounded retired-projection pool (`MAX_RETIRED_PROJECTIONS = 8`, RT-04).
+    ///
+    /// Rejects stale/superseded tickets with [`NexusError::Conflict`] and full retired pools with
+    /// [`NexusError::Busy`] without reverting to the old projection or blocking `BlockAndDisarm`.
+    pub fn publish_setting_projection(
+        &self,
+        ticket: SettingProjectionBuildTicket,
+    ) -> Result<u64, NexusError> {
+        let started = std::time::Instant::now();
+        if ticket.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let profile = self.profile(&ticket.profile_id)?;
+        let applied_rev = profile.publish_setting_projection(
+            &ticket._registration,
+            ticket.setting_id,
+            ticket.expected_dispatch_rev,
+            ticket.task_seq,
+            &self.retired_projection_pool,
+        )?;
+        drop(ticket);
+        self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: None,
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::SettingProjectionPublish,
+            rev: Some(applied_rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
+        Ok(applied_rev)
+    }
+
+    /// Marks a setting as requiring restart (`NeedsRestart`) for non-hot-reloadable clients.
+    pub fn mark_setting_projection_needs_restart(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<u64, NexusError> {
+        let reg = self.host_gate.register()?;
+        let rev = self
+            .profile(profile_id)?
+            .mark_setting_projection_needs_restart(&reg, setting_id)?;
+        self.subscriptions.notify_change();
+        Ok(rev)
+    }
+
+    /// Marks a setting's apply state as `Unknown`, blocking managed hot-dispatch until reconciled.
+    pub fn mark_setting_projection_unknown(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<u64, NexusError> {
+        let reg = self.host_gate.register()?;
+        let rev = self
+            .profile(profile_id)?
+            .mark_setting_projection_unknown(&reg, setting_id)?;
+        self.subscriptions.notify_change();
+        Ok(rev)
+    }
+
+    /// Acquires a non-secret reader lease pinning the setting's current active projection (RT-04).
+    pub fn acquire_setting_projection_lease(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<SettingProjectionLease, NexusError> {
+        let _reg = self.host_gate.register()?;
+        self.profile(profile_id)?
+            .acquire_setting_projection_lease(setting_id)
     }
 
     /// Explicitly starts a new control epoch while this host runtime is `Serving` (`KF-10`).
@@ -238,6 +388,7 @@ impl LocalNexusRuntime {
             Arc::clone(&self.slots),
             Arc::clone(&self.profiles),
             Arc::clone(&self.subscriptions),
+            Arc::clone(&self.audit_log),
         )?;
         let previous = {
             let mut active = self
@@ -301,6 +452,7 @@ impl LocalNexusRuntime {
             write_pool: Arc::clone(&self.write_pool),
             view_pool: Arc::clone(&self.view_pool),
             subscriptions: Arc::clone(&self.subscriptions),
+            audit_log: Arc::clone(&self.audit_log),
             #[cfg(feature = "control")]
             active_control: Arc::clone(&self.active_control),
             #[cfg(feature = "control")]
@@ -1601,6 +1753,25 @@ impl LocalNexusRuntime {
         context_policy: MigrationContextPolicy,
         explicit_data_consent: bool,
     ) -> Result<MigrationProposal, NexusError> {
+        self.propose_conversation_switch_with_deadline(
+            conversation_id,
+            target_mode,
+            context_policy,
+            explicit_data_consent,
+            None,
+        )
+    }
+
+    /// Creates a pending switch/migration proposal with an optional monotonic expiry `deadline_ms`
+    /// (`21-conversation-continuity.md` §4, `07-validation.md` G19).
+    pub fn propose_conversation_switch_with_deadline(
+        &self,
+        conversation_id: ConversationId,
+        target_mode: ConversationTargetMode,
+        context_policy: MigrationContextPolicy,
+        explicit_data_consent: bool,
+        deadline_ms: Option<u64>,
+    ) -> Result<MigrationProposal, NexusError> {
         let state = self.conversations.conversation_state(conversation_id)?;
         let profile = self.profile(&state.profile_id)?;
         let target_route_rev = {
@@ -1627,6 +1798,7 @@ impl LocalNexusRuntime {
             target_route_rev,
             context_policy,
             explicit_data_consent,
+            deadline_ms,
         )
     }
 
@@ -1648,6 +1820,26 @@ impl LocalNexusRuntime {
         conversation_id: ConversationId,
         proposal_id: MigrationProposalId,
     ) -> Result<u64, NexusError> {
+        self.apply_conversation_switch_inner(conversation_id, proposal_id, None)
+    }
+
+    /// Applies a pending conversation switch proposal at monotonic timestamp `now_ms`, rejecting
+    /// and clearing expired proposals (`now_ms >= deadline_ms`) with [`NexusError::Forbidden`].
+    pub fn apply_conversation_switch_at(
+        &self,
+        conversation_id: ConversationId,
+        proposal_id: MigrationProposalId,
+        now_ms: u64,
+    ) -> Result<u64, NexusError> {
+        self.apply_conversation_switch_inner(conversation_id, proposal_id, Some(now_ms))
+    }
+
+    fn apply_conversation_switch_inner(
+        &self,
+        conversation_id: ConversationId,
+        proposal_id: MigrationProposalId,
+        now_ms: Option<u64>,
+    ) -> Result<u64, NexusError> {
         let _reg = self.host_gate.register()?;
         let mut conv_inner = self
             .conversations
@@ -1663,6 +1855,13 @@ impl LocalNexusRuntime {
             .clone()
             .filter(|p| p.proposal_id == proposal_id)
             .ok_or(NexusError::Forbidden)?;
+
+        if let (Some(now), Some(deadline)) = (now_ms, proposal.deadline_ms) {
+            if now >= deadline {
+                conv.pending_proposal = None;
+                return Err(NexusError::Forbidden);
+            }
+        }
 
         // Must be at a safe settled boundary: no active or draining turn, no unsettled tools!
         if conv.active_turn.is_some()
@@ -1737,6 +1936,125 @@ impl LocalNexusRuntime {
             ));
         }
         Ok(next_sel_rev)
+    }
+
+    /// Mints a short-lived, single-use conditional-send ticket bound to the active turn's
+    /// exact target, versions, and member identity (`21-conversation-continuity.md` §2).
+    pub fn issue_conditional_turn_ticket(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<ConditionalTurnTicket, NexusError> {
+        let _reg = self.host_gate.register()?;
+        self.conversations.issue_conditional_ticket(
+            self.host_run_id,
+            conversation_id,
+            turn_id,
+            now_ms,
+            ttl_ms,
+        )
+    }
+
+    /// Atomically consumes a single-use [`ConditionalTurnTicket`] at the real egress boundary,
+    /// verifies turn liveness, deadline, destination/TLS proof, current `dispatch_rev`,
+    /// `credential_rev`, `route_member_use_id`, and `use` authority, and admits the credential
+    /// into `out` (`21-conversation-continuity.md` §2).
+    pub fn admit_conditional_turn_ticket_into<const N: usize>(
+        &self,
+        ticket: &ConditionalTurnTicket,
+        dialed_destination: CanonicalDestination,
+        verified_tls_server_name: &str,
+        tls_chain_verified: bool,
+        now_ms: u64,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmittedDispatch, NexusError> {
+        let started = std::time::Instant::now();
+        out.clear();
+        if ticket.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let consumed = self
+            .conversations
+            .consume_conditional_ticket(ticket, now_ms)?;
+        let attempt = self.prepare_turn_step(consumed.conversation_id, consumed.turn_id)?;
+        if attempt.dispatch_rev != consumed.expected_dispatch_rev
+            || attempt.credential_rev != Some(consumed.expected_credential_rev)
+        {
+            return Err(NexusError::Conflict);
+        }
+        let verified_conn = VerifiedConnection::verify(
+            &attempt,
+            dialed_destination,
+            verified_tls_server_name,
+            tls_chain_verified,
+        )?;
+        let admitted = self.admit_prepared_auth_with_rev_into(
+            &attempt,
+            &verified_conn,
+            Some(consumed.expected_credential_rev),
+            out,
+        )?;
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(admitted.admission.slot_id),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::ConditionalTurnAdmit,
+            rev: None,
+            credential_rev: Some(admitted.admission.credential_rev),
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
+        Ok(admitted)
+    }
+
+    /// Consumes a single-use [`ConditionalTurnTicket`] while ALSO validating full egress IP
+    /// class (including IPv4-mapped IPv6), proxy/TLS boundary, redirect prohibition, and
+    /// connection-pool policy epoch (`16-provider-catalog.md` §认证绑定, `21` §2).
+    pub fn admit_conditional_turn_ticket_with_egress_into<const N: usize>(
+        &self,
+        ticket: &ConditionalTurnTicket,
+        evidence: &DialedConnectionEvidence,
+        policy: &EgressNetworkPolicy,
+        now_ms: u64,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmittedDispatch, NexusError> {
+        let started = std::time::Instant::now();
+        out.clear();
+        if ticket.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let consumed = self
+            .conversations
+            .consume_conditional_ticket(ticket, now_ms)?;
+        let attempt = self.prepare_turn_step(consumed.conversation_id, consumed.turn_id)?;
+        if attempt.dispatch_rev != consumed.expected_dispatch_rev
+            || attempt.credential_rev != Some(consumed.expected_credential_rev)
+        {
+            return Err(NexusError::Conflict);
+        }
+        let verified_conn =
+            VerifiedConnection::verify_with_egress_policy(&attempt, evidence, policy)?;
+        let admitted = self.admit_prepared_auth_with_rev_into(
+            &attempt,
+            &verified_conn,
+            Some(consumed.expected_credential_rev),
+            out,
+        )?;
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(admitted.admission.slot_id),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::ConditionalTurnAdmit,
+            rev: None,
+            credential_rev: Some(admitted.admission.credential_rev),
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
+        Ok(admitted)
     }
 
     #[allow(clippy::type_complexity)]
@@ -4505,6 +4823,7 @@ pub struct LocalSlotAdmin {
     write_pool: Arc<BoundedPool>,
     view_pool: Arc<BoundedPool>,
     subscriptions: Arc<SubscriptionHub>,
+    audit_log: Arc<BoundedHostAuditLog>,
     #[cfg(feature = "control")]
     active_control: Arc<Mutex<Option<Arc<ControlRuntimeInner>>>>,
     #[cfg(feature = "control")]
@@ -4526,34 +4845,83 @@ impl LocalSlotAdmin {
 
     /// Sets or replaces this slot's local baseline credential (`SetLocal`).
     pub fn set_local(&self, if_rev: u64, secret: SecretInput<'_>) -> Result<u64, NexusError> {
+        let started = std::time::Instant::now();
         let reg = self.host_gate.register()?;
         let prepared = self
             .slot
             .prepare_local_set(if_rev, secret, &self.write_pool)?;
         let rev = self.slot.set_local(&reg, prepared)?;
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(self.slot.slot_id()),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::SetLocal,
+            rev: Some(rev),
+            credential_rev: Some(rev),
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(rev)
     }
 
     /// Clears this slot's local baseline value or fences an already-blocked slot (`ClearLocal`).
     pub fn clear_local(&self, if_rev: u64) -> Result<u64, NexusError> {
+        let started = std::time::Instant::now();
         let reg = self.host_gate.register()?;
         let rev = self.slot.clear_local(&reg, if_rev)?;
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(self.slot.slot_id()),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::ClearLocal,
+            rev: Some(rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(rev)
     }
 
-    /// Emergency stop (`BlockAndDisarm`), bypassing ordinary registration, control queues, and clocks.
+    /// Emergency stop (`BlockAndDisarm`), bypassing ordinary registration, control queues, audit, and clocks.
     pub fn block_and_disarm(&self) -> Result<u64, NexusError> {
+        let started = std::time::Instant::now();
         let rev = self.slot.block_and_disarm()?;
         self.subscriptions.notify_change();
+        // Best-effort audit strictly after commit; sink/ring failure NEVER blocks emergency disarm.
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(self.slot.slot_id()),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::BlockAndDisarm,
+            rev: Some(rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(rev)
     }
 
     /// Permanently closes this slot (`CloseSlot`).
     pub fn close_slot(&self) -> Result<(), NexusError> {
+        let started = std::time::Instant::now();
         self.slot.close_slot()?;
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(self.slot.slot_id()),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::CloseSlot,
+            rev: None,
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(())
     }
 
@@ -4563,9 +4931,21 @@ impl LocalSlotAdmin {
         if_rev: u64,
         policy: SlotAccessPolicy,
     ) -> Result<u64, NexusError> {
+        let started = std::time::Instant::now();
         let reg = self.host_gate.register()?;
         let rev = self.slot.set_access_policy(&reg, if_rev, policy)?;
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(self.slot.slot_id()),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::SetAccessPolicy,
+            rev: Some(rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(rev)
     }
 
@@ -4579,9 +4959,21 @@ impl LocalSlotAdmin {
 
     /// Pauses temporary external credential writes without revoking grants (`PauseExternal`).
     pub fn pause_external(&self, if_rev: u64) -> Result<u64, NexusError> {
+        let started = std::time::Instant::now();
         let reg = self.host_gate.register()?;
         let rev = self.slot.pause_external(&reg, if_rev)?;
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(self.slot.slot_id()),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::PauseExternal,
+            rev: Some(rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(rev)
     }
 
@@ -4591,6 +4983,7 @@ impl LocalSlotAdmin {
     pub fn allow_external(&self, if_rev: u64) -> Result<u64, NexusError> {
         #[cfg(feature = "control")]
         {
+            let started = std::time::Instant::now();
             let host_reg = self.host_gate.register()?;
             let ctrl_inner = self
                 .active_control
@@ -4598,6 +4991,7 @@ impl LocalSlotAdmin {
                 .map_err(|_| NexusError::Unavailable)?
                 .clone()
                 .ok_or(NexusError::Unavailable)?;
+            let instance_id = ctrl_inner.control_runtime_id.instance_id;
             let ctrl = ControlRuntime { inner: ctrl_inner };
             let (control_runtime, control_reg, _clock_guard) = ctrl.register_control_op()?;
             let rev = self.slot.allow_external_with_control(
@@ -4608,6 +5002,17 @@ impl LocalSlotAdmin {
                 control_runtime,
             )?;
             self.subscriptions.notify_change();
+            self.audit_log.record_best_effort(HostAuditEvent {
+                host_run_id: self.host_run_id,
+                instance_id: Some(instance_id),
+                slot_id: Some(self.slot.slot_id()),
+                actor: HostAuditActor::Local,
+                action: HostAuditAction::AllowExternal,
+                rev: Some(rev),
+                credential_rev: None,
+                outcome: HostAuditOutcome::Ok,
+                elapsed_us: started.elapsed().as_micros() as u64,
+            });
             Ok(rev)
         }
         #[cfg(not(feature = "control"))]
@@ -4622,6 +5027,7 @@ impl LocalSlotAdmin {
     ///
     /// Also cleans up per-grant pagination cursors and object ACLs in the active control epoch.
     pub fn remove_grant(&self, expected_grant_id: GrantId) -> Result<(u64, bool), NexusError> {
+        let started = std::time::Instant::now();
         let (rev, removed) = self.slot.remove_grant(expected_grant_id)?;
         if removed {
             #[cfg(feature = "control")]
@@ -4634,6 +5040,17 @@ impl LocalSlotAdmin {
                 }
             }
             self.subscriptions.notify_change();
+            self.audit_log.record_best_effort(HostAuditEvent {
+                host_run_id: self.host_run_id,
+                instance_id: None,
+                slot_id: Some(self.slot.slot_id()),
+                actor: HostAuditActor::Local,
+                action: HostAuditAction::RemoveGrant,
+                rev: Some(rev),
+                credential_rev: None,
+                outcome: HostAuditOutcome::Ok,
+                elapsed_us: started.elapsed().as_micros() as u64,
+            });
         }
         Ok((rev, removed))
     }

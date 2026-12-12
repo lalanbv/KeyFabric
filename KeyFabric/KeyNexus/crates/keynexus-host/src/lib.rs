@@ -8,6 +8,7 @@
 //! discovery registries (`rust-sdk.md`). Optional control admission is started
 //! explicitly via [`LocalNexusRuntime::start_control`].
 
+pub mod audit;
 pub mod builder;
 pub mod catalog;
 #[cfg(feature = "control")]
@@ -25,6 +26,7 @@ pub mod subscription;
 #[cfg(feature = "control")]
 pub mod wire;
 
+pub use audit::HostAuditSink;
 pub use builder::{LocalSettingSpec, NexusBuilder, RegisteredLocalSetting, StartedLocalNexus};
 pub use catalog::{CatalogPageAttempt, CatalogRefreshTicket, ProbeAttempt, ProbeTicket};
 #[cfg(feature = "control")]
@@ -34,11 +36,11 @@ pub use control::{
 };
 pub use directory::{
     ModelEntrySnapshot, ModelSpec, SelectedTarget, SelectionSnapshot, SelectionSpec,
-    SettingSnapshot,
+    SettingProjectionBuildTicket, SettingProjectionLease, SettingSnapshot,
 };
 pub use dispatch::{
-    AdmittedDispatch, DispatchedRoute, ExistingDispatchHandle, NoAuthDispatchHandle,
-    PreparedAttempt, SourceSwitchHandle, VerifiedConnection,
+    AdmittedDispatch, DialedConnectionEvidence, DispatchedRoute, ExistingDispatchHandle,
+    NoAuthDispatchHandle, PreparedAttempt, SourceSwitchHandle, VerifiedConnection,
 };
 pub use persistence::{
     FaultInjectionConfig, InMemoryPersistenceBackend, LocalPersistenceManager,

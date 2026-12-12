@@ -111,4 +111,8 @@ pub struct HostResourceWatermarks {
     pub catalog_cached_bytes: usize,
     pub active_probes: usize,
     pub active_catalog_refreshes: usize,
+    pub projection_builds: PoolWatermarkSnapshot,
+    pub retired_projections: PoolWatermarkSnapshot,
+    pub audit_dropped_events: u64,
+    pub audit_sink_failures: u64,
 }

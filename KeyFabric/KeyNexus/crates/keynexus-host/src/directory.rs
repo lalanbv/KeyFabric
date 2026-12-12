@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use keynexus_core::Registration;
+use keynexus_core::{BoundedPool, PoolLease, Registration};
 use keynexus_types::limits::MAX_MEMBERS_PER_ROUTE_GROUP;
 #[cfg(feature = "control")]
 use keynexus_types::limits::{
@@ -11,9 +11,9 @@ use keynexus_types::limits::{
 use keynexus_types::{
     AllowedOperations, BindingId, BlockedConfirmationReason, CanonicalDestination, CatalogEvidence,
     ControlRuntimeId, ConversationLeaf, DisplayLabel, GrantId, HostRunId, ModelEntryId, NexusError,
-    OperationKind, OwnerId, ProfileId, ProviderBinding, ProviderModelId, RouteGroupId,
-    RouteGroupMember, RouteGroupSnapshot, RouteMemberUseId, SelectedSource, SettingId,
-    SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotId,
+    OperationKind, OwnerId, ProfileId, ProjectionApplyState, ProviderBinding, ProviderModelId,
+    RouteGroupId, RouteGroupMember, RouteGroupSnapshot, RouteMemberUseId, SelectedSource,
+    SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotId,
     SourceIntentRecord, SourceIntentState, SwitchId, UseAuthId,
 };
 #[cfg(feature = "control")]
@@ -75,8 +75,101 @@ pub struct SettingSnapshot {
     pub label: DisplayLabel,
     pub setting_rev: u64,
     pub dispatch_rev: u64,
+    pub projection_state: ProjectionApplyState,
     pub local_disabled: bool,
     pub models: Vec<ModelEntrySnapshot>,
+}
+
+/// Immutable non-secret active projection record for one setting (`Contracts/0/runtime-budgets.md`).
+///
+/// When superseded while active readers still hold a [`SettingProjectionLease`], a bounded
+/// retired-projection [`PoolLease`] is attached so the retired budget stays occupied until the
+/// last reader drops (RT-04).
+pub(crate) struct ActiveSettingProjection {
+    pub(crate) dispatch_rev: u64,
+    retired_lease: Mutex<Option<PoolLease>>,
+}
+
+impl ActiveSettingProjection {
+    pub(crate) fn new(dispatch_rev: u64) -> Arc<Self> {
+        Arc::new(Self {
+            dispatch_rev,
+            retired_lease: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn attach_retired_lease(&self, lease: PoolLease) {
+        if let Ok(mut slot) = self.retired_lease.lock() {
+            *slot = Some(lease);
+        }
+    }
+}
+
+/// Non-secret reader lease pinning one immutable setting projection version (`RT-04`).
+///
+/// Dropping the last lease for a superseded projection automatically returns its slot to
+/// the host's bounded retired-projection pool (`MAX_RETIRED_PROJECTIONS = 8`).
+#[derive(Clone)]
+pub struct SettingProjectionLease {
+    pub(crate) host_run_id: HostRunId,
+    pub(crate) setting_id: SettingId,
+    pub(crate) projection: Arc<ActiveSettingProjection>,
+}
+
+impl SettingProjectionLease {
+    #[must_use]
+    pub const fn host_run_id(&self) -> HostRunId {
+        self.host_run_id
+    }
+
+    #[must_use]
+    pub const fn setting_id(&self) -> SettingId {
+        self.setting_id
+    }
+
+    #[must_use]
+    pub fn dispatch_rev(&self) -> u64 {
+        self.projection.dispatch_rev
+    }
+}
+
+/// Single-use build ticket for lock-outside setting projection preparation
+/// (`15-visibility-getkey-sharing-hotreload.md` §通知与热更新).
+pub struct SettingProjectionBuildTicket {
+    pub(crate) host_run_id: HostRunId,
+    pub(crate) profile_id: ProfileId,
+    pub(crate) setting_id: SettingId,
+    pub(crate) expected_dispatch_rev: u64,
+    pub(crate) task_seq: u64,
+    pub(crate) _build_lease: PoolLease,
+    pub(crate) _registration: Registration,
+}
+
+impl SettingProjectionBuildTicket {
+    #[must_use]
+    pub const fn host_run_id(&self) -> HostRunId {
+        self.host_run_id
+    }
+
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        &self.profile_id
+    }
+
+    #[must_use]
+    pub const fn setting_id(&self) -> SettingId {
+        self.setting_id
+    }
+
+    #[must_use]
+    pub const fn expected_dispatch_rev(&self) -> u64 {
+        self.expected_dispatch_rev
+    }
+
+    #[must_use]
+    pub const fn task_seq(&self) -> u64 {
+        self.task_seq
+    }
 }
 
 /// Explicit host selection specification (`13-native-ai-onboarding.md` §7).
@@ -127,6 +220,8 @@ pub(crate) struct SettingEntry {
     pub(crate) label: DisplayLabel,
     pub(crate) setting_rev: u64,
     pub(crate) dispatch_rev: u64,
+    pub(crate) projection_state: ProjectionApplyState,
+    pub(crate) active_projection: Arc<ActiveSettingProjection>,
     pub(crate) models_visible_rev: u64,
     pub(crate) local_disabled: bool,
     pub(crate) storage_blocked: bool,
@@ -159,6 +254,8 @@ impl SettingEntry {
             label,
             setting_rev: 0,
             dispatch_rev: 0,
+            projection_state: ProjectionApplyState::Applied,
+            active_projection: ActiveSettingProjection::new(0),
             models_visible_rev: 0,
             local_disabled: false,
             storage_blocked: false,
@@ -546,6 +643,8 @@ impl ProfileInner {
             label,
             setting_rev: 0,
             dispatch_rev: 0,
+            projection_state: ProjectionApplyState::Applied,
+            active_projection: ActiveSettingProjection::new(0),
             models_visible_rev: 0,
             local_disabled: false,
             storage_blocked: false,
@@ -637,6 +736,8 @@ impl ProfileInner {
             label,
             setting_rev: 0,
             dispatch_rev: 0,
+            projection_state: ProjectionApplyState::Applied,
+            active_projection: ActiveSettingProjection::new(0),
             models_visible_rev: 0,
             local_disabled: false,
             storage_blocked: false,
@@ -812,6 +913,129 @@ impl ProfileDirectory {
     pub(crate) fn profile_label(&self) -> Result<DisplayLabel, NexusError> {
         let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         Ok(inner.label.clone())
+    }
+
+    /// Transitions a setting into `PendingApply` (advancing `dispatch_rev` and immediately
+    /// blocking new dispatch on this setting while sibling settings stay live) and reserves
+    /// one slot from `build_pool` (`MAX_CONCURRENT_PROJECTION_BUILDS = 4`).
+    pub(crate) fn begin_setting_projection_update(
+        &self,
+        reg: &Registration,
+        setting_id: SettingId,
+        build_pool: &Arc<BoundedPool>,
+        task_seq: u64,
+    ) -> Result<(u64, PoolLease), NexusError> {
+        let build_lease = build_pool.try_reserve().map_err(|_| NexusError::Busy)?;
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let entry = inner
+            .settings
+            .get_mut(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        let next_dispatch_rev = bump_rev(entry.dispatch_rev)?;
+        entry.dispatch_rev = next_dispatch_rev;
+        entry.projection_state = ProjectionApplyState::PendingApply {
+            expected_dispatch_rev: next_dispatch_rev,
+            task_seq,
+        };
+        Ok((next_dispatch_rev, build_lease))
+    }
+
+    /// Publishes a built setting projection if `(setting_id, expected_dispatch_rev, task_seq)`
+    /// still matches the setting's current `PendingApply` state.
+    ///
+    /// If active readers hold [`SettingProjectionLease`] references to the superseded projection,
+    /// reserves a slot from `retired_pool` (`MAX_RETIRED_PROJECTIONS = 8`) and attaches it so the
+    /// slot is returned when the last reader drops (RT-04). When `retired_pool` is full, returns
+    /// `NexusError::Busy` while leaving the setting safely blocked in `PendingApply`.
+    pub(crate) fn publish_setting_projection(
+        &self,
+        reg: &Registration,
+        setting_id: SettingId,
+        expected_dispatch_rev: u64,
+        task_seq: u64,
+        retired_pool: &Arc<BoundedPool>,
+    ) -> Result<u64, NexusError> {
+        let new_proj = ActiveSettingProjection::new(expected_dispatch_rev);
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let entry = inner
+            .settings
+            .get_mut(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        match entry.projection_state {
+            ProjectionApplyState::PendingApply {
+                expected_dispatch_rev: exp,
+                task_seq: seq,
+            } if exp == expected_dispatch_rev && seq == task_seq => {}
+            _ => return Err(NexusError::Conflict),
+        }
+        // Only consume retired-projection budget when external readers still pin the old Arc.
+        if Arc::strong_count(&entry.active_projection) > 1 {
+            let retired_lease = retired_pool.try_reserve().map_err(|_| NexusError::Busy)?;
+            entry.active_projection.attach_retired_lease(retired_lease);
+        }
+        let old_proj = core::mem::replace(&mut entry.active_projection, new_proj);
+        entry.projection_state = ProjectionApplyState::Applied;
+        drop(inner);
+        drop(old_proj);
+        Ok(expected_dispatch_rev)
+    }
+
+    /// Marks a setting as requiring host/client restart (`NeedsRestart`), advancing `dispatch_rev`
+    /// and blocking managed hot-dispatch without changing user selection (`15` §通知与热更新).
+    pub(crate) fn mark_setting_projection_needs_restart(
+        &self,
+        reg: &Registration,
+        setting_id: SettingId,
+    ) -> Result<u64, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let entry = inner
+            .settings
+            .get_mut(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        let next_dispatch_rev = bump_rev(entry.dispatch_rev)?;
+        entry.dispatch_rev = next_dispatch_rev;
+        entry.projection_state = ProjectionApplyState::NeedsRestart {
+            required_dispatch_rev: next_dispatch_rev,
+        };
+        Ok(next_dispatch_rev)
+    }
+
+    /// Marks a setting's apply state as `Unknown`, blocking managed hot-dispatch until reconciled.
+    pub(crate) fn mark_setting_projection_unknown(
+        &self,
+        reg: &Registration,
+        setting_id: SettingId,
+    ) -> Result<u64, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let entry = inner
+            .settings
+            .get_mut(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        let next_dispatch_rev = bump_rev(entry.dispatch_rev)?;
+        entry.dispatch_rev = next_dispatch_rev;
+        entry.projection_state = ProjectionApplyState::Unknown;
+        Ok(next_dispatch_rev)
+    }
+
+    /// Acquires a non-secret reader lease pinning the setting's current active projection (RT-04).
+    pub(crate) fn acquire_setting_projection_lease(
+        &self,
+        setting_id: SettingId,
+    ) -> Result<SettingProjectionLease, NexusError> {
+        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let entry = inner
+            .settings
+            .get(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        Ok(SettingProjectionLease {
+            host_run_id: self.host_run_id,
+            setting_id,
+            projection: Arc::clone(&entry.active_projection),
+        })
     }
 
     pub(crate) fn setting_snapshot(
@@ -1743,6 +1967,9 @@ pub(crate) fn resolve_leaf_ref_in_profile(
     if entry.local_disabled || entry.storage_blocked {
         return Err(NexusError::Forbidden);
     }
+    if !matches!(entry.projection_state, ProjectionApplyState::Applied) {
+        return Err(NexusError::Unavailable);
+    }
     let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
     let source_slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
     let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
@@ -1856,6 +2083,7 @@ fn snapshot_setting(
         label: entry.label.clone(),
         setting_rev: entry.setting_rev,
         dispatch_rev: entry.dispatch_rev,
+        projection_state: entry.projection_state,
         local_disabled: entry.local_disabled,
         models,
     }

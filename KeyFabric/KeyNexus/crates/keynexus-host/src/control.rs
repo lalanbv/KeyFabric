@@ -24,14 +24,16 @@ use keynexus_types::{
     CertFingerprint, ConfirmationTicketId, ControlResourceWatermarks, ControlRuntimeId,
     DirectedTarget, DisplayLabel, EpochId, ExternalModelProjection, ExternalSettingModelsPage,
     ExternalSettingProjection, ExternalSettingsPage, ExternalSlotSnapshot, GrantCapabilities,
-    GrantId, HostRunId, InstanceId, KeyReadApprovalToken, KeyReadAuditEvent, LeaseId, ModelEntryId,
-    NexusError, OfferId, OperationOutcome, OperationQueryResult, OwnerId, PairingApproval,
-    PairingOffer, ProfileId, ProviderBinding, ProviderId, ReadId, RegistryCandidate,
-    RuntimeLifecycleState, SettingChange, SettingId, SettingOwner, ShutdownDeadline,
-    SlotAccessPolicy, SlotId, SlotLabel, SlotSpec, TargetAddress, TlsBoundary,
-    VerifiedPeerIdentity, VersionLabel, validate_cursor_token, validate_page_limit,
+    GrantId, HostAuditAction, HostAuditActor, HostAuditEvent, HostAuditOutcome, HostRunId,
+    InstanceId, KeyReadApprovalToken, KeyReadAuditEvent, LeaseId, ModelEntryId, NexusError,
+    OfferId, OperationOutcome, OperationQueryResult, OwnerId, PairingApproval, PairingOffer,
+    ProfileId, ProviderBinding, ProviderId, ReadId, RegistryCandidate, RuntimeLifecycleState,
+    SettingChange, SettingId, SettingOwner, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel,
+    SlotSpec, TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+    validate_cursor_token, validate_page_limit,
 };
 
+use crate::audit::BoundedHostAuditLog;
 use crate::directory::{
     ModelEntry, ModelSpec, ProfileDirectory, ProfileInner, SettingEntry, external_model_projection,
 };
@@ -354,6 +356,7 @@ pub(crate) struct ControlRuntimeInner {
     pub(crate) slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
     pub(crate) profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     pub(crate) subscriptions: Arc<SubscriptionHub>,
+    pub(crate) audit_log: Arc<BoundedHostAuditLog>,
     coordinator: Mutex<PairingCoordinator>,
     cursors: Mutex<CursorTable>,
     next_conn_id: AtomicU64,
@@ -372,6 +375,7 @@ impl ControlRuntimeInner {
         slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
         profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
         subscriptions: Arc<SubscriptionHub>,
+        audit_log: Arc<BoundedHostAuditLog>,
     ) -> Result<Arc<Self>, NexusError> {
         if config.server_ca_der.is_empty() || config.server_ca_der.len() > MAX_CA_DER_BYTES {
             return Err(NexusError::InvalidArgument);
@@ -416,6 +420,7 @@ impl ControlRuntimeInner {
             slots,
             profiles,
             subscriptions,
+            audit_log,
             coordinator,
             cursors,
             next_conn_id: AtomicU64::new(1),
@@ -2374,6 +2379,8 @@ impl ControlRuntime {
         expected_credential_rev: u64,
     ) -> Result<KeyReadApprovalToken, NexusError> {
         self.inner.require_ready()?;
+        // `05-security.md` §4: fail closed if organization requires durable audit without a durable sink.
+        self.inner.audit_log.verify_external_get_key_policy()?;
         let slot = self.slot_in_profile(profile_id, slot_id)?;
         let host_reg = self.inner.host_gate.register()?;
         let control_reg = self.inner.control_gate.register()?;
@@ -2420,7 +2427,10 @@ impl ControlRuntime {
         read_id: ReadId,
         expected_credential_rev: u64,
     ) -> Result<PreparedExternalKeyRead, NexusError> {
+        let started = std::time::Instant::now();
         self.inner.require_ready()?;
+        // `05-security.md` §4: enforce durable audit policy before consuming approval.
+        self.inner.audit_log.verify_external_get_key_policy()?;
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
@@ -2430,25 +2440,46 @@ impl ControlRuntime {
         let read_lease = self.inner.external_key_read_pool.try_reserve().ok();
         let audit_lease = self.inner.audit_pool.try_reserve().ok();
 
-        let mut coord = self
-            .inner
-            .coordinator
-            .lock()
-            .map_err(|_| NexusError::Unavailable)?;
-        let peer = coord.bound_peer(conn_id, target, grant_id)?;
-        let (prepared, audit_event, audit_lease) = slot.commit_external_key_read(
-            host_reg,
-            control_reg,
-            &self.inner.clock_guard,
-            conn_id,
-            peer,
-            grant_id,
-            read_id,
-            expected_credential_rev,
-            read_lease,
-            audit_lease,
-        )?;
-        coord.record_audit_event(audit_event, audit_lease);
+        let (mut prepared, audit_cred_rev) = {
+            let mut coord = self
+                .inner
+                .coordinator
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            let peer = coord.bound_peer(conn_id, target, grant_id)?;
+            let (prepared, audit_event, audit_lease) = slot.commit_external_key_read(
+                host_reg,
+                control_reg,
+                &self.inner.clock_guard,
+                conn_id,
+                peer,
+                grant_id,
+                read_id,
+                expected_credential_rev,
+                read_lease,
+                audit_lease,
+            )?;
+            let cred_rev = audit_event.credential_rev;
+            coord.record_audit_event(audit_event, audit_lease);
+            (prepared, cred_rev)
+        };
+        // Forward non-secret host audit event outside all locks (zero readId, zero secret).
+        // If durable audit is required and sink persistence fails, zeroize prepared secret and fail closed.
+        let event = HostAuditEvent {
+            host_run_id: self.inner.host_run_id,
+            instance_id: Some(self.inner.control_runtime_id.instance_id),
+            slot_id: Some(target.slot_id),
+            actor: HostAuditActor::ControlGrant(grant_id),
+            action: HostAuditAction::GetKeyPermittedReturn,
+            rev: None,
+            credential_rev: Some(audit_cred_rev),
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        };
+        if let Err(err) = self.inner.audit_log.record_external_get_key_event(event) {
+            prepared.cancel_and_clear();
+            return Err(err);
+        }
         Ok(prepared)
     }
 
