@@ -3,8 +3,9 @@
 // B-side independent boundary cases for registration, pairing and binding.
 //
 // Expectations are derived only from the written text, never from another
-// fixture: Docs/27 §1 「登记、配对和绑定的决定点」, Docs/04 §1 and §7, and
-// Contracts/0/pairing.md 「关联与操作顺序」 and 「拒绝与分帧」. Each test names
+// fixture: Docs/27 §1 「登记、配对和绑定的决定点」, Docs/04 §1, §3 宿主本地动作
+// (`ApproveGrant` / `RemoveGrant`) and §7, and Contracts/0/pairing.md
+// 「关联与操作顺序」 and 「拒绝与分帧」. Each test names
 // its source. Where the text fixes an outcome but not a wire code, the test
 // asserts only the outcome the text guarantees (for example "not bound and
 // closed") and the comment marks the open point.
@@ -37,8 +38,12 @@ struct Offer {
     epoch: u32,
 }
 
+/// One local confirmation. `id` is the exact confirmation identity the trusted
+/// host hands out at import (27 §1: 按精确确认身份取消; 迟到的批准或取消只作用于原确认).
+/// Re-importing the same offer later yields a new identity.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
+    id: u32,
     offer: Offer,
     seen_rev: u64,
     deadline: u64,
@@ -65,6 +70,7 @@ enum Refusal {
     /// Local approval refusals (ApproveGrant is a trusted local interface).
     ControlUnavailable,
     NoMatchingConfirmation,
+    /// Import while a live confirmation holds the slot: local `BUSY`.
     ConfirmationPending,
     ConfirmationExpired,
     PairDisabled,
@@ -129,6 +135,7 @@ struct Host {
     used_offers: Vec<u32>,
     used_leaves: Vec<u32>,
     next_grant: u32,
+    next_confirmation: u32,
     conns: Vec<Conn>,
 }
 
@@ -158,6 +165,7 @@ impl Host {
             used_offers: Vec::new(),
             used_leaves: Vec::new(),
             next_grant: 1,
+            next_confirmation: 1,
             conns: Vec::new(),
         }
     }
@@ -215,7 +223,8 @@ impl Host {
 
     // --- confirmation and approval (27 §1 确认和批准; pairing.md 2–3) ---
 
-    fn import_offer(&mut self, slot: u8, offer: Offer) -> Result<(), Refusal> {
+    /// Imports an offer and returns the new confirmation's exact identity.
+    fn import_offer(&mut self, slot: u8, offer: Offer) -> Result<u32, Refusal> {
         if !self.ready() {
             return Err(Refusal::ControlUnavailable);
         }
@@ -228,21 +237,38 @@ impl Host {
                 return Err(Refusal::ConfirmationPending);
             }
         }
+        let id = self.next_confirmation;
+        self.next_confirmation += 1;
         self.pending[s] = Some(Pending {
+            id,
             offer,
             seen_rev: self.slot_rev[s],
             deadline: self.now + CONFIRM_WINDOW_MS,
         });
-        Ok(())
+        Ok(id)
     }
 
-    fn approve(&mut self, slot: u8, offer_id: u32, ttl_ms: u64) -> Result<u32, Refusal> {
+    /// The trusted host cancels the confirmation it names exactly
+    /// (27 §1; pairing.md 2: 用户可显式取消当前确认再导入). A late cancel
+    /// for a confirmation that is already gone touches nothing.
+    fn cancel(&mut self, slot: u8, confirmation: u32) -> Result<(), Refusal> {
+        let s = usize::from(slot);
+        match self.pending[s] {
+            Some(p) if p.id == confirmation => {
+                self.pending[s] = None;
+                Ok(())
+            }
+            _ => Err(Refusal::NoMatchingConfirmation),
+        }
+    }
+
+    fn approve(&mut self, slot: u8, confirmation: u32, ttl_ms: u64) -> Result<u32, Refusal> {
         if !self.ready() {
             return Err(Refusal::ControlUnavailable);
         }
         let s = usize::from(slot);
         let p = match self.pending[s] {
-            Some(p) if p.offer.id == offer_id => p,
+            Some(p) if p.id == confirmation => p,
             _ => return Err(Refusal::NoMatchingConfirmation),
         };
         // Exact synthetic clock: now >= deadline rejects (27 §2).
@@ -286,6 +312,8 @@ impl Host {
         self.used_offers.push(p.offer.id);
         self.used_leaves.push(p.offer.leaf);
         self.pending[s] = None;
+        // 04 §3 / pairing.md 3: 批准成功……并递增一次 rev。
+        self.slot_rev[s] += 1;
         Ok(id)
     }
 
@@ -311,10 +339,29 @@ impl Host {
         Ok(*m)
     }
 
+    /// `RemoveGrant(expectedGrantId)` on `slot` (04 §3; 27 §1 撤权). Only a
+    /// grant of this slot that is still in force is actually removed; then
+    /// `rev` advances once and the slot's pending confirmation is cleared.
+    /// Otherwise `rev` and the confirmation stay as they are.
+    fn remove_grant(&mut self, slot: u8, expected_grant: u32) -> bool {
+        let (epoch, s) = (self.epoch, usize::from(slot));
+        let Some(g) = self
+            .grants
+            .iter_mut()
+            .find(|g| g.id == expected_grant && g.target == target(epoch, slot) && !g.revoked)
+        else {
+            return false;
+        };
+        g.revoked = true;
+        self.slot_rev[s] += 1;
+        self.pending[s] = None;
+        true
+    }
+
+    /// Removes a grant through its own slot; the grant must be in force.
     fn revoke(&mut self, grant: u32) {
-        if let Some(g) = self.grants.iter_mut().find(|g| g.id == grant) {
-            g.revoked = true;
-        }
+        let slot = self.grant(grant).target.slot;
+        assert!(self.remove_grant(slot, grant), "grant {grant} in force");
     }
 
     fn grant(&self, id: u32) -> Grant {
@@ -434,8 +481,8 @@ impl Host {
 /// Imports and approves `id` on `slot`, returning the grant.
 fn pair(h: &mut Host, slot: u8, id: u32, ttl_ms: u64) -> u32 {
     let offer = h.offer(id);
-    h.import_offer(slot, offer).expect("import");
-    h.approve(slot, id, ttl_ms).expect("approve")
+    let confirmation = h.import_offer(slot, offer).expect("import");
+    h.approve(slot, confirmation, ttl_ms).expect("approve")
 }
 
 fn bind(h: &mut Host, slot: u8, grant: u32) -> (usize, Reply) {
@@ -489,12 +536,12 @@ fn stopping_refuses_new_pairing_and_retrieval() {
     let original = host.offer(1);
     pair(&mut host, 0, original.id, HOUR);
     let pending = host.offer(2);
-    host.import_offer(0, pending).unwrap();
+    let confirmation = host.import_offer(0, pending).unwrap();
     let new_offer = host.offer(3);
 
     host.stop_control();
 
-    assert!(host.approve(0, pending.id, HOUR).is_err());
+    assert!(host.approve(0, confirmation, HOUR).is_err());
     assert!(host.import_offer(1, new_offer).is_err());
     assert!(host.refetch(original, 0).is_err());
     assert!(host.pending.iter().all(Option::is_none));
@@ -547,11 +594,15 @@ fn offers_for_another_epoch_or_instance_get_no_confirmation() {
 fn one_pending_confirmation_per_slot() {
     let mut h = Host::new();
     let (a, b, c) = (h.offer(1), h.offer(2), h.offer(3));
-    h.import_offer(0, a).unwrap();
+    let first = h.import_offer(0, a).unwrap();
     assert_eq!(h.import_offer(0, b), Err(Refusal::ConfirmationPending));
-    h.import_offer(1, c).expect("other slot is independent");
-    assert_eq!(h.approve(0, 2, HOUR), Err(Refusal::NoMatchingConfirmation));
-    h.approve(0, 1, HOUR)
+    let other = h.import_offer(1, c).expect("other slot is independent");
+    assert_eq!(
+        h.approve(0, other, HOUR),
+        Err(Refusal::NoMatchingConfirmation),
+        "a confirmation is bound to its slot"
+    );
+    h.approve(0, first, HOUR)
         .expect("the pending offer is still approvable");
     h.import_offer(0, b).expect("slot free after approval");
 }
@@ -560,16 +611,16 @@ fn one_pending_confirmation_per_slot() {
 #[test]
 fn confirmation_window_ends_at_sixty_seconds() {
     let mut early = Host::new();
-    early.import_offer(0, early.offer(1)).unwrap();
+    let c = early.import_offer(0, early.offer(1)).unwrap();
     early.advance(CONFIRM_WINDOW_MS - 1);
     early
-        .approve(0, 1, HOUR)
+        .approve(0, c, HOUR)
         .expect("one millisecond before the end");
 
     let mut h = Host::new();
-    h.import_offer(0, h.offer(1)).unwrap();
+    let c = h.import_offer(0, h.offer(1)).unwrap();
     h.advance(CONFIRM_WINDOW_MS);
-    assert_eq!(h.approve(0, 1, HOUR), Err(Refusal::ConfirmationExpired));
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::ConfirmationExpired));
     assert!(h.pending[0].is_none(), "expired confirmation is cleared");
     assert!(h.grants.is_empty() && h.used_offers.is_empty());
     let b = h.offer(2);
@@ -581,9 +632,9 @@ fn confirmation_window_ends_at_sixty_seconds() {
 fn approval_rechecks_the_revision_the_user_saw() {
     let mut h = Host::new();
     let a = h.offer(1);
-    h.import_offer(0, a).unwrap();
+    let c = h.import_offer(0, a).unwrap();
     h.slot_rev[0] += 1;
-    assert_eq!(h.approve(0, 1, HOUR), Err(Refusal::RevisionChanged));
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::RevisionChanged));
     assert!(h.grants.is_empty() && h.materials.is_empty() && h.used_offers.is_empty());
     assert!(h.pending[0].is_none());
     pair(&mut h, 0, 2, HOUR);
@@ -607,6 +658,145 @@ fn approval_commits_grant_material_and_used_records_together() {
     assert!(h.pending[0].is_none(), "the local confirmation is consumed");
 }
 
+// 04 §3 / pairing.md 3: 批准成功……并递增一次 rev; 27 §1: 失败释放预约。
+#[test]
+fn only_a_successful_approval_advances_the_slot_rev_once() {
+    let mut h = Host::new();
+    let start = h.slot_rev;
+    pair(&mut h, 0, 1, HOUR);
+    assert_eq!(h.slot_rev, [start[0] + 1, start[1]], "once, this slot only");
+
+    // Refused approvals leave rev alone.
+    let before = h.slot_rev;
+    h.pair_enabled[0] = false;
+    let c = h.import_offer(0, h.offer(2)).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::PairDisabled));
+    assert_eq!(h.slot_rev, before, "pair off");
+    h.cancel(0, c).unwrap();
+    h.pair_enabled[0] = true;
+    let c = h.import_offer(0, h.offer(1)).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::AlreadyUsed));
+    assert_eq!(h.slot_rev, before, "already used");
+    h.cancel(0, c).unwrap();
+    let c = h.import_offer(0, h.offer(3)).unwrap();
+    assert_eq!(
+        h.approve(0, c + 1, HOUR),
+        Err(Refusal::NoMatchingConfirmation)
+    );
+    assert_eq!(h.slot_rev, before, "no matching confirmation");
+    h.advance(CONFIRM_WINDOW_MS);
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::ConfirmationExpired));
+    assert_eq!(h.slot_rev, before, "expired");
+}
+
+// 04 §3 RemoveGrant / 27 §1 撤权: 实际移除匹配 grant 时推进一次 rev 并清退该 slot 的待确认;
+// 找不到匹配授权时保持当前版本 (和待确认)。
+#[test]
+fn remove_grant_advances_rev_and_clears_the_confirmation_only_when_it_matches() {
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, HOUR);
+    let other = pair(&mut h, 1, 2, HOUR);
+    let on_0 = h.import_offer(0, h.offer(3)).unwrap();
+    let on_1 = h.import_offer(1, h.offer(4)).unwrap();
+    let before = h.slot_rev;
+
+    for (name, slot, grant) in [
+        ("grant of another slot", 1, g),
+        ("unknown grant", 0, 999),
+        ("other slot's grant named on this slot", 0, other),
+    ] {
+        assert!(!h.remove_grant(slot, grant), "{name}");
+        assert_eq!(h.slot_rev, before, "{name}: rev kept");
+        assert!(
+            h.pending[0].is_some() && h.pending[1].is_some(),
+            "{name}: confirmations kept"
+        );
+    }
+
+    assert!(h.remove_grant(0, g));
+    assert_eq!(
+        h.slot_rev,
+        [before[0] + 1, before[1]],
+        "once, this slot only"
+    );
+    assert!(
+        h.pending[0].is_none(),
+        "this slot's confirmation is cleared"
+    );
+    assert_eq!(
+        h.pending[1].map(|p| p.id),
+        Some(on_1),
+        "other slot untouched"
+    );
+    assert!(!h.valid(&h.grant(g)) && h.valid(&h.grant(other)));
+
+    let after = h.slot_rev;
+    assert!(!h.remove_grant(0, g), "already removed: nothing to remove");
+    assert_eq!(h.slot_rev, after);
+
+    assert_eq!(
+        h.approve(0, on_0, HOUR),
+        Err(Refusal::NoMatchingConfirmation),
+        "the cleared confirmation cannot be approved later"
+    );
+    h.approve(1, on_1, HOUR)
+        .expect("the other slot's confirmation still stands");
+    pair(&mut h, 0, 5, HOUR);
+}
+
+// 27 §1: 可信宿主可按精确确认身份取消; 迟到的批准或取消只作用于原确认。
+// pairing.md 2: 用户可显式取消当前确认再导入。
+#[test]
+fn cancel_names_the_exact_confirmation_and_late_actions_reach_only_the_original() {
+    let mut h = Host::new();
+    let first = h.import_offer(0, h.offer(1)).unwrap();
+    assert_eq!(h.cancel(0, first + 1), Err(Refusal::NoMatchingConfirmation));
+    assert_eq!(h.pending[0].map(|p| p.id), Some(first), "wrong identity");
+    assert_eq!(
+        h.cancel(1, first),
+        Err(Refusal::NoMatchingConfirmation),
+        "wrong slot"
+    );
+    let rev = h.slot_rev;
+    h.cancel(0, first).expect("exact identity");
+    assert!(h.pending[0].is_none());
+    assert_eq!(h.slot_rev, rev, "cancel changes no rev");
+
+    // A new confirmation after the cancel; late actions for the first one
+    // must neither consume nor clear it.
+    let second = h.import_offer(0, h.offer(2)).unwrap();
+    assert_eq!(h.cancel(0, first), Err(Refusal::NoMatchingConfirmation));
+    assert_eq!(
+        h.approve(0, first, HOUR),
+        Err(Refusal::NoMatchingConfirmation)
+    );
+    assert_eq!(h.pending[0].map(|p| p.id), Some(second));
+    assert!(h.grants.is_empty() && h.used_offers.is_empty());
+    h.approve(0, second, HOUR)
+        .expect("the current confirmation");
+}
+
+// 27 §1 / 04 §3: 到期即清退; re-importing the same offer later is a new
+// confirmation, and a late approval of the expired one must not consume it.
+#[test]
+fn a_reimported_offer_is_a_new_confirmation() {
+    let mut h = Host::new();
+    let offer = h.offer(1);
+    let old = h.import_offer(0, offer).unwrap();
+    h.advance(CONFIRM_WINDOW_MS);
+    let new = h
+        .import_offer(0, offer)
+        .expect("expired one is cleared at import");
+    assert_ne!(old, new);
+    assert_eq!(
+        h.approve(0, old, HOUR),
+        Err(Refusal::NoMatchingConfirmation)
+    );
+    assert_eq!(h.pending[0].map(|p| p.id), Some(new), "new one kept");
+    assert!(h.grants.is_empty());
+    h.approve(0, new, HOUR).expect("the new confirmation");
+}
+
 // 27 §1: 失败释放预约; 04 §7: 满额时保留现有授权并拒绝新批准。
 #[test]
 fn a_full_slot_refuses_without_leaving_partial_records() {
@@ -615,14 +805,14 @@ fn a_full_slot_refuses_without_leaving_partial_records() {
         pair(&mut h, 0, id, HOUR);
     }
     let extra = h.offer(100);
-    h.import_offer(0, extra).unwrap();
+    let c = h.import_offer(0, extra).unwrap();
     let before = (
         h.grants.len(),
         h.materials.len(),
         h.used_offers.len(),
         h.used_leaves.len(),
     );
-    assert_eq!(h.approve(0, 100, HOUR), Err(Refusal::GrantCapacityFull));
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::GrantCapacityFull));
     let after = (
         h.grants.len(),
         h.materials.len(),
@@ -644,8 +834,8 @@ fn used_offer_and_leaf_stay_used_after_revocation_and_expiry() {
     let g = pair(&mut h, 0, 1, HOUR);
     h.revoke(g);
     let again = h.offer(1);
-    h.import_offer(0, again).unwrap();
-    assert_eq!(h.approve(0, 1, HOUR), Err(Refusal::AlreadyUsed));
+    let c = h.import_offer(0, again).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::AlreadyUsed));
 
     // Same leaf under a fresh offer ID is also spent.
     let mut h = Host::new();
@@ -653,8 +843,8 @@ fn used_offer_and_leaf_stay_used_after_revocation_and_expiry() {
     h.advance(1_000);
     let mut reused_leaf = h.offer(2);
     reused_leaf.leaf = h.offer(1).leaf;
-    h.import_offer(0, reused_leaf).unwrap();
-    assert_eq!(h.approve(0, 2, HOUR), Err(Refusal::AlreadyUsed));
+    let c = h.import_offer(0, reused_leaf).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::AlreadyUsed));
 }
 
 // 27 §1 + 04 §7: 已用记录达到上限时停止新批准，保留有效 grant，不清表继续。
@@ -672,8 +862,8 @@ fn used_record_limit_stops_new_approvals_but_keeps_valid_grants() {
     }
     assert_eq!(h.valid_grants_on(0), 1);
     let next = h.offer(USED_CAP as u32 + 1);
-    h.import_offer(0, next).unwrap();
-    assert_eq!(h.approve(0, next.id, HOUR), Err(Refusal::UsedRecordsFull));
+    let c = h.import_offer(0, next).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::UsedRecordsFull));
     assert_eq!(h.used_offers.len(), USED_CAP, "records are not evicted");
     let (c, reply) = bind(&mut h, 0, kept);
     assert_eq!(reply, Reply::Bound);
@@ -726,8 +916,8 @@ fn turning_pair_off_blocks_only_new_approvals() {
     let g = pair(&mut h, 0, 1, HOUR);
     h.pair_enabled[0] = false;
     let next = h.offer(2);
-    h.import_offer(0, next).unwrap();
-    assert_eq!(h.approve(0, 2, HOUR), Err(Refusal::PairDisabled));
+    let c = h.import_offer(0, next).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::PairDisabled));
     let (c, reply) = bind(&mut h, 0, g);
     assert_eq!(reply, Reply::Bound);
     assert_eq!(h.request(c, target(h.epoch, 0)), Reply::Ok);
