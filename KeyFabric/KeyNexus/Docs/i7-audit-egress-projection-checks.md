@@ -1,0 +1,45 @@
+# I7 · 宿主安全审计、出站边界校验、两阶段设置投影与条件回合票据核对
+
+本页记录 A 线在 `KeyFabric/KeyNexus/` 独立工作区内完成的四项安全与运行时缺口收口：**`GetKey` 审计脱敏修复与宿主结构化审计环/持久化审计策略（`05-security.md` §4）、出站 IP 分类（含 IPv4-mapped IPv6）/代理/TLS/重定向/连接池策略纪元与 `NoAuth` 回环 HTTP 校验（`16-provider-catalog.md` §认证绑定）、两阶段设置投影与 RT-04 有界退役投影池（`15-visibility-getkey-sharing-hotreload.md`、`runtime-budgets.md`），以及对话迁移截止时间与单次条件发送回合票据（`21-conversation-continuity.md` §2 & §4）**，对应 [安全模型](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/05-security.md)、[Base URL 与认证绑定](16-provider-catalog.md)、[对话固定与热路由](21-conversation-continuity.md) 与 [逐池资源预算](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/runtime-budgets.md)。
+
+## 已实现范围
+
+- **宿主安全审计修复与持久化审计门禁（`05-security.md` §秘密生命周期与事件响应 #4）**
+  - 修复 `KeyReadAuditEvent` 字段缺陷：移除规范明令禁止记录的 `read_id`，改为无秘密的 `recorded_at_ms` 与 `grant_id` / `credential_rev` / `slot_id`。
+  - 在 `keynexus-types::audit` 新增无秘密结构化事件 `HostAuditEvent`（`HostAuditActor`、`HostAuditAction`、`HostAuditOutcome`、`elapsed_us`），严禁出现 `readId`、密钥原文或长度、认证头或原始错误。
+  - 在 `keynexus-host::audit` 新增 `HostAuditSink` trait 与固定上限 `BoundedHostAuditLog`（`MAX_HOST_AUDIT_EVENTS = 256`），所有审计记录严格发生在槽位锁之外，并在 `HostResourceWatermarks` 中报告 `audit_dropped_events` 与 `audit_sink_failures`。
+  - 新增 `LocalNexusRuntime::set_host_audit_sink`、`set_require_durable_audit_for_get_key` 与 `drain_host_audit_events`：当组织策略要求持久化审计时，外部 `GetKey` 在 `approve_key_read` 与 `commit_get_key` 两阶段均 fail-closed（无持久化 sink、非持久化 sink 或持久化写入失败均拒绝返回明文并立即清零缓冲，绝不静默降级）；本地紧急 `BlockAndDisarm` 绝不被审计槽或失效 sink 阻塞。
+- **出站 IP 分类、代理/TLS 边界、重定向禁止、连接池纪元与 `NoAuth` 回环 HTTP（`16-provider-catalog.md` §认证绑定）**
+  - 在 `keynexus-types::binding` 新增 `IpAddressClass`、`classify_ip_addr`（显式拆包 IPv4-mapped IPv6 `::ffff:a.b.c.d`，防止绕过回环/私网/链路本地/CGNAT 策略）、`EgressNetworkPolicy` 与 `NoAuthDestination`（独立类型，仅允许明确 `NoAuth` 本地源使用 `http://127.0.0.1` / `http://[::1]` / `http://localhost`，与受管 API Key 的 `CanonicalDestination` 强隔离）。
+  - 在 `keynexus-host::dispatch` 新增 `DialedConnectionEvidence`、`VerifiedConnection::verify_with_egress_policy` 与 `verify_route_with_egress_policy`，在发送准入前统一核对实际解析 IP 类别、批准的代理/TLS 终止边界、零重定向与连接池策略纪元一致性。
+- **两阶段设置投影与 RT-04 有界退役投影池（`15-visibility-getkey-sharing-hotreload.md`、`runtime-budgets.md`）**
+  - 在 `keynexus-types::settings` 新增 `ProjectionApplyState`（`Applied`、`PendingApply { expected_dispatch_rev, task_seq }`、`NeedsRestart { required_dispatch_rev }`、`Unknown`），并在 `SettingSnapshot` 中暴露；非 `Applied` 设置显式阻断受管发送（`NexusError::Unavailable`）而不改动 `selection_rev` 或影响同 Profile 的兄弟设置。
+  - 在 `LocalNexusRuntime` 新增 `begin_setting_projection_update`、`publish_setting_projection`、`mark_setting_projection_needs_restart`、`mark_setting_projection_unknown` 与 `acquire_setting_projection_lease`。
+  - 落实预算常量 `MAX_CONCURRENT_PROJECTION_BUILDS = 4` 与 `MAX_RETIRED_PROJECTIONS = 8`（RT-04）：过期/被覆盖的构建票据返回 `Conflict`；旧投影被读租约钉住占满 8 槽退役池时，新发布返回 `Busy` 且不阻塞 `BlockAndDisarm`，释放任一读租约后即可恢复发布，水位通过 `HostResourceWatermarks::{projection_builds, retired_projections}` 可观测。
+- **对话迁移提案截止时间与单次条件发送回合票据（`21-conversation-continuity.md` §2 & §4）**
+  - 为 `MigrationProposal` 新增可选单调截止时间 `deadline_ms`，新增 `propose_conversation_switch_with_deadline` 与 `apply_conversation_switch_at`：到期后自动拒绝并清理挂起提案。
+  - 新增 `ConditionalTurnTicketId`、`ConditionalTurnTicket`（无秘密、无上下文、有界 `MAX_CONDITIONAL_TURN_TICKETS = 64`）、`LocalNexusRuntime::issue_conditional_turn_ticket`、`admit_conditional_turn_ticket_into` 与 `admit_conditional_turn_ticket_with_egress_into`：单次消费、核对截止时间/回合活跃态/`dispatch_rev`/`credential_rev`/出站证据，重放、超时或回合内换钥均 fail-closed 且清空 `AuthBuffer`。
+
+## 复跑命令
+
+```bash
+# 在 KeyFabric/KeyNexus 目录执行（支持独立克隆）
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
+# 默认本地构建（不启用 control 特性）
+cargo test --locked -p keynexus-types
+cargo test --locked --test security_egress_projection_and_audit
+cargo test --locked
+# 启用 control 特性（含持久化 GetKey 审计门禁与 readId 脱敏验证）
+cargo test --locked --all-features --test durable_audit_policy
+cargo test --locked --all-features
+cargo test --locked --release --test zero_alloc_admission
+cargo test --locked --release --test zero_alloc_route_admission
+cargo run --locked --release --all-features --example perf_nexus_alloc -- --quick
+cargo run --locked --release --all-features --example perf_nexus_latency -- --quick
+```
+
+## 边界说明
+
+- 本页交付全部位于 A 线写域（`KeyFabric/KeyNexus/crates/{keynexus-types,keynexus-core,keynexus-host}` 与 `KeyFabric/KeyNexus/Docs/`），不引入外部依赖，不修改 B 线 `KeyScout`、传输/平台层或跨组件契约夹具；`admit_prepared_auth_record_into` 与 `admit_route_attempt_record_into` 热路径继续保持 Release 零堆分配。

@@ -105,6 +105,18 @@ pub const MAX_EXTERNAL_GET_KEY_CONCURRENT: usize = 12;
 /// Bounded audit event pool size for external `GetKey` (`Contracts/0/runtime-budgets.md`).
 pub const MAX_KEY_READ_AUDIT_EVENTS: usize = 128;
 
+/// Bounded in-memory host security audit ring capacity (`05-security.md` §4).
+pub const MAX_HOST_AUDIT_EVENTS: usize = 256;
+
+/// Maximum concurrent setting projection builds per host (`Contracts/0/runtime-budgets.md`).
+pub const MAX_CONCURRENT_PROJECTION_BUILDS: usize = 4;
+
+/// Maximum retired setting projections retained while active readers drain (`Contracts/0/runtime-budgets.md`).
+pub const MAX_RETIRED_PROJECTIONS: usize = 8;
+
+/// Maximum pending single-use conditional turn tickets per host (`21-conversation-continuity.md`).
+pub const MAX_CONDITIONAL_TURN_TICKETS: usize = 64;
+
 /// Maximum onboarding rows approved in one host review batch (`04-protocol.md` §7).
 pub const MAX_ONBOARDING_BATCH_ROWS: usize = 8;
 

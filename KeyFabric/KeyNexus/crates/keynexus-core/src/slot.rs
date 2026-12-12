@@ -2151,7 +2151,7 @@ impl SlotCore {
         let mut retired = RetiredGrants::new();
         let mut read_pool_lease = read_pool_lease;
         let mut audit_pool_lease = audit_pool_lease;
-        let (approval, buffer, read_lease, audit_lease) = {
+        let (approval, recorded_at_ms, buffer, read_lease, audit_lease) = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let (_h, _c) = acquire_dual_permits(&host_reg, &control_reg)?;
             if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
@@ -2204,6 +2204,7 @@ impl SlotCore {
 
             (
                 approval,
+                sample.earliest_ms(),
                 buffer,
                 read_pool_lease.take().expect("checked present"),
                 audit_pool_lease.take().expect("checked present"),
@@ -2233,10 +2234,10 @@ impl SlotCore {
                 slot_id: self.slot_id,
             },
             grant_id,
-            read_id,
             client_leaf_sha256: peer.client_leaf_sha256,
             policy_rev: approval.policy_rev,
             credential_rev: approval.credential_rev,
+            recorded_at_ms,
         };
         Ok((prepared, audit, audit_lease))
     }

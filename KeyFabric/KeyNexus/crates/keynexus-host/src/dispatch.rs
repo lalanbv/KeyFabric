@@ -1,12 +1,14 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use keynexus_core::{
     AttemptAdmission, ControlAdmissionContext, ControlClockGuard, PoolLease, Registration,
 };
 use keynexus_types::{
-    AdmissionRecord, AttemptId, BindingId, CanonicalDestination, ControlRuntimeId, ExistingTarget,
-    GrantId, HostRunId, ModelEntryId, NexusError, NoAuthTarget, OperationKind, ProfileId,
-    ProviderModelId, SettingId, SlotId, SwitchId, UseAuthId,
+    AdmissionRecord, AttemptId, BindingId, CanonicalDestination, ControlRuntimeId,
+    EgressNetworkPolicy, ExistingTarget, GrantId, HostRunId, ModelEntryId, NexusError,
+    NoAuthTarget, OperationKind, ProfileId, ProviderModelId, SettingId, SlotId, SwitchId,
+    TlsBoundary, UseAuthId,
 };
 
 use crate::catalog::{CatalogPageAttempt, ProbeAttempt};
@@ -202,7 +204,87 @@ pub struct VerifiedConnection {
     pub(crate) destination: CanonicalDestination,
 }
 
+/// Transport-layer proof for a dialed or pooled connection (`16-provider-catalog.md` §认证绑定,
+/// `07-validation.md` §实际连接不变性).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DialedConnectionEvidence {
+    pub dialed_destination: CanonicalDestination,
+    pub resolved_ip: IpAddr,
+    pub verified_tls_server_name: String,
+    pub tls_chain_verified: bool,
+    pub tls_boundary: TlsBoundary,
+    pub proxy_authority: Option<String>,
+    pub followed_redirect: bool,
+    pub reused_from_pool: bool,
+    pub pool_policy_epoch: u64,
+    pub current_policy_epoch: u64,
+}
+
 impl VerifiedConnection {
+    fn verify_egress(
+        host_run_id: HostRunId,
+        attempt_id: AttemptId,
+        expected_destination: &CanonicalDestination,
+        evidence: &DialedConnectionEvidence,
+        policy: &EgressNetworkPolicy,
+    ) -> Result<Self, NexusError> {
+        policy.validate()?;
+        if evidence.followed_redirect {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if evidence.reused_from_pool && evidence.pool_policy_epoch != evidence.current_policy_epoch
+        {
+            return Err(NexusError::DestinationMismatch);
+        }
+        if evidence.tls_boundary != policy.tls_boundary
+            || evidence.proxy_authority != policy.approved_proxy_authority
+        {
+            return Err(NexusError::DestinationMismatch);
+        }
+        policy.validate_resolved_ip(evidence.resolved_ip)?;
+        Self::verify_parts(
+            host_run_id,
+            attempt_id,
+            expected_destination,
+            evidence.dialed_destination.clone(),
+            &evidence.verified_tls_server_name,
+            evidence.tls_chain_verified,
+        )
+    }
+
+    /// Constructs a [`VerifiedConnection`] after validating resolved IP class (including
+    /// IPv4-mapped IPv6), TLS boundary/proxy authority, redirect prohibition, and connection-pool
+    /// policy epoch (`16-provider-catalog.md` §认证绑定).
+    pub fn verify_with_egress_policy(
+        attempt: &PreparedAttempt,
+        evidence: &DialedConnectionEvidence,
+        policy: &EgressNetworkPolicy,
+    ) -> Result<Self, NexusError> {
+        Self::verify_egress(
+            attempt.host_run_id,
+            attempt.attempt_id,
+            &attempt.destination,
+            evidence,
+            policy,
+        )
+    }
+
+    /// Constructs a [`VerifiedConnection`] for a route attempt after validating egress IP,
+    /// proxy/TLS boundary, redirect prohibition, and connection-pool policy epoch.
+    pub fn verify_route_with_egress_policy(
+        attempt: &PreparedRouteAttempt,
+        evidence: &DialedConnectionEvidence,
+        policy: &EgressNetworkPolicy,
+    ) -> Result<Self, NexusError> {
+        Self::verify_egress(
+            attempt.host_run_id,
+            attempt.attempt_id,
+            &attempt.destination,
+            evidence,
+            policy,
+        )
+    }
+
     fn verify_parts(
         host_run_id: HostRunId,
         attempt_id: AttemptId,

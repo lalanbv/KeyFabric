@@ -280,6 +280,11 @@ define_opaque_id!(
     RouteAdapterId
 );
 
+define_opaque_id!(
+    /// Single-use host-minted conditional-send turn ticket identifier (`21-conversation-continuity.md` §2).
+    ConditionalTurnTicketId
+);
+
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

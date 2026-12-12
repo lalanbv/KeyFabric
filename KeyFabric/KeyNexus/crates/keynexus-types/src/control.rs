@@ -482,14 +482,16 @@ pub struct KeyReadApprovalToken {
 }
 
 /// Bounded audit event recorded atomically at `GetKey` commit ("permitted return").
+///
+/// Intentionally omits `readId`, secret bytes, and secret length (`05-security.md` §4).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeyReadAuditEvent {
     pub target: TargetAddress,
     pub grant_id: GrantId,
-    pub read_id: ReadId,
     pub client_leaf_sha256: CertFingerprint,
     pub policy_rev: u64,
     pub credential_rev: u64,
+    pub recorded_at_ms: u64,
 }
 
 /// Non-secret per-pool resource watermark snapshot for an active control epoch

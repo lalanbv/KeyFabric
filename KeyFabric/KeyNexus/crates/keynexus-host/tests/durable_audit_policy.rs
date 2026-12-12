@@ -1,0 +1,288 @@
+#![forbid(unsafe_code)]
+
+//! Control-feature integration tests for `05-security.md` §秘密生命周期与事件响应 #4:
+//! - `KeyReadAuditEvent` and `HostAuditEvent` MUST NEVER contain `readId` or secret bytes.
+//! - Organization durable-audit policy (`set_require_durable_audit_for_get_key(true)`) MUST
+//!   fail closed on `approve_key_read` and `commit_get_key` when no durable sink is installed
+//!   OR when a durable sink fails to persist at commit time (without silently degrading!).
+//! - Local emergency `BlockAndDisarm` MUST NEVER fail or block even when durable audit is
+//!   required and the sink is missing or failing.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use keynexus_core::{ManualClock, RevealBuffer, SecretInput};
+use keynexus_host::{
+    BindingDisclosureSpec, ControlRuntime, ControlStartConfig, HostAuditSink, LocalNexusRuntime,
+    LocalSettingSpec, ModelSpec, NexusBuilder,
+};
+use keynexus_types::limits::MAX_API_KEY_LEN;
+use keynexus_types::{
+    AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
+    CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, HostAuditAction,
+    HostAuditActor, HostAuditEvent, NexusError, OfferId, OperationKind, OwnerId, PairingOffer,
+    ProfileId, ProviderBinding, ProviderId, ProviderModelId, ShutdownDeadline, SlotAccessPolicy,
+    SlotId, SlotLabel, SlotVisibility, TargetAddress, TlsBoundary, VerifiedPeerIdentity,
+    VersionLabel,
+};
+
+struct ConfigurableAuditSink {
+    durable: bool,
+    fail: AtomicBool,
+    recorded: Mutex<Vec<HostAuditEvent>>,
+}
+
+impl ConfigurableAuditSink {
+    fn new(durable: bool, fail: bool) -> Arc<Self> {
+        Arc::new(Self {
+            durable,
+            fail: AtomicBool::new(fail),
+            recorded: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn events(&self) -> Vec<HostAuditEvent> {
+        self.recorded.lock().unwrap().clone()
+    }
+}
+
+impl HostAuditSink for ConfigurableAuditSink {
+    fn is_durable(&self) -> bool {
+        self.durable
+    }
+
+    fn record(&self, event: &HostAuditEvent) -> Result<(), NexusError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(NexusError::Unavailable);
+        }
+        self.recorded.lock().unwrap().push(*event);
+        Ok(())
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn setup_get_key_env(
+    secret: &[u8],
+) -> (
+    LocalNexusRuntime,
+    ControlRuntime,
+    ProfileId,
+    SlotId,
+    TargetAddress,
+    GrantId,
+    u64,
+    u64,
+    u64,
+) {
+    let profile_id = ProfileId::new("audit-profile").unwrap();
+    let mut builder = NexusBuilder::new(ApplicationId::new("audit-host-app").unwrap())
+        .display_name(DisplayLabel::new("Audit Host").unwrap())
+        .application_version(VersionLabel::new("1.0.0").unwrap())
+        .keynexus_sdk_version(VersionLabel::new("0.1.0").unwrap());
+    builder
+        .register_profile(profile_id.clone(), DisplayLabel::new("Main").unwrap())
+        .unwrap();
+
+    let policy = SlotAccessPolicy {
+        visibility: SlotVisibility::Public,
+        discover: true,
+        pair: true,
+        inspect: true,
+        preview_config: false,
+        get_key: true,
+        write_credential: true,
+        write_config: false,
+    };
+    builder
+        .register_local_setting(
+            &profile_id,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Audit Setting").unwrap(),
+                slot_label: Some(SlotLabel::new("Audit Slot").unwrap()),
+                binding: ProviderBinding {
+                    binding_id: BindingId::from_bytes([0x44; 16]),
+                    provider_id: ProviderId::new("openai").unwrap(),
+                    endpoint_id: EndpointId::new("ep-audit").unwrap(),
+                    destination: CanonicalDestination::parse_https("https://audit.example.test/v1")
+                        .unwrap(),
+                    auth_mode: AuthMode::ApiKey,
+                    allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                },
+                access_policy: policy,
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("gpt-audit").unwrap(),
+                    label: DisplayLabel::new("GPT Audit").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+
+    let started = builder.start_local().unwrap();
+    let runtime = started.runtime;
+    let slot_id = started.registered_settings[0].slot_id;
+    let admin = runtime.local_admin(slot_id).unwrap();
+    let cred_rev = admin
+        .set_local(0, SecretInput::from_bytes(secret).unwrap())
+        .unwrap();
+    let policy_rev = admin.snapshot().unwrap().policy_rev;
+
+    let clock = ManualClock::new(20_000);
+    let control = runtime
+        .start_control(ControlStartConfig {
+            clock: Arc::clone(&clock) as Arc<dyn keynexus_core::MonotonicClock>,
+            server_ca_der: vec![0x30, 0x82, 0x01, 0x0a],
+            server_leaf_sha256: CertFingerprint::from_bytes([0xcc; 32]),
+            registry_label: Some(DisplayLabel::new("Audit Host").unwrap()),
+        })
+        .unwrap();
+    let ctrl_id = control.control_runtime_id();
+    control.mark_listener_ready(ctrl_id).unwrap();
+
+    let client_leaf = CertFingerprint::from_bytes([0x55; 32]);
+    let offer = PairingOffer {
+        offer_id: OfferId::from_bytes([0x66; 16]),
+        instance_id: ctrl_id.instance_id,
+        epoch: ctrl_id.epoch,
+        client_ca_der: vec![0x30, 0x45, 0x66],
+        client_leaf_sha256: client_leaf,
+    };
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        renew: true,
+        get_key: true,
+        preview_config: false,
+        edit_own_settings: false,
+    };
+    let disclosure = BindingDisclosureSpec {
+        audience: "audit.example.test".to_string(),
+        dialect: ProviderId::new("openai").unwrap(),
+        api_version: Some(VersionLabel::new("2026-01").unwrap()),
+        auth_scheme: AuthScheme::Bearer,
+        scope: Some("inference".to_string()),
+        tls_boundary: TlsBoundary::Direct,
+    };
+    let pending = control
+        .import_pairing_offer(&profile_id, slot_id, offer, caps, 60_000, Some(disclosure))
+        .unwrap();
+    let (_slot_rev, material) = control
+        .approve_grant_with_owner(&pending, Some(OwnerId::from_bytes([0x77; 16])))
+        .unwrap();
+    let grant_id = material.approval.grant_id;
+    let target = TargetAddress {
+        instance_id: ctrl_id.instance_id,
+        epoch: ctrl_id.epoch,
+        profile_id: profile_id.clone(),
+        slot_id,
+    };
+    let peer = VerifiedPeerIdentity {
+        instance_id: ctrl_id.instance_id,
+        epoch: ctrl_id.epoch,
+        client_leaf_sha256: client_leaf,
+    };
+    let conn_id = control.accept_connection().unwrap();
+    control
+        .bind_target(conn_id, Some(peer), target.clone(), grant_id)
+        .unwrap();
+
+    (
+        runtime, control, profile_id, slot_id, target, grant_id, conn_id, policy_rev, cred_rev,
+    )
+}
+
+#[test]
+fn durable_audit_policy_fails_closed_on_get_key_never_leaks_read_id_and_never_blocks_disarm() {
+    let secret = b"sk-DURABLE-AUDIT-SENTINEL-42";
+    let (runtime, control, profile_id, slot_id, target, grant_id, conn_id, policy_rev, cred_rev) =
+        setup_get_key_env(secret);
+
+    // 1. Require durable audit with NO sink installed -> approve_key_read fails closed (Forbidden).
+    runtime.set_require_durable_audit_for_get_key(true);
+    assert_eq!(
+        control.approve_key_read(&profile_id, slot_id, grant_id, policy_rev, cred_rev),
+        Err(NexusError::Forbidden)
+    );
+
+    // 2. Non-durable sink installed -> STILL fails closed (Forbidden).
+    let non_durable = ConfigurableAuditSink::new(false, false);
+    runtime.set_host_audit_sink(Some(non_durable)).unwrap();
+    assert_eq!(
+        control.approve_key_read(&profile_id, slot_id, grant_id, policy_rev, cred_rev),
+        Err(NexusError::Forbidden)
+    );
+
+    // 3. Durable sink installed, succeeds at approve_key_read, then FAILS during commit_get_key:
+    //    commit_get_key MUST fail closed (Unavailable) without returning plaintext, and approval
+    //    remains consumed (one-shot safety, never silent degradation!).
+    let durable = ConfigurableAuditSink::new(true, false);
+    runtime.set_host_audit_sink(Some(durable.clone())).unwrap();
+    let approval_1 = control
+        .approve_key_read(&profile_id, slot_id, grant_id, policy_rev, cred_rev)
+        .unwrap();
+    durable.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        control
+            .commit_get_key(conn_id, &target, grant_id, approval_1.read_id, cred_rev)
+            .err(),
+        Some(NexusError::Unavailable)
+    );
+    // Replaying the consumed read_id after recovering the sink MUST fail (Forbidden).
+    durable.fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        control
+            .commit_get_key(conn_id, &target, grant_id, approval_1.read_id, cred_rev)
+            .err(),
+        Some(NexusError::Forbidden)
+    );
+
+    // 4. With healthy durable sink, fresh approval + commit + handoff succeeds end-to-end!
+    let approval_2 = control
+        .approve_key_read(&profile_id, slot_id, grant_id, policy_rev, cred_rev)
+        .unwrap();
+    let read_id_2_b64 = approval_2.read_id.to_base64url();
+    let read_id_2_dbg = format!("{:?}", approval_2.read_id);
+    let mut prepared = control
+        .commit_get_key(conn_id, &target, grant_id, approval_2.read_id, cred_rev)
+        .unwrap();
+    let mut reveal = RevealBuffer::<MAX_API_KEY_LEN>::new();
+    let len = control
+        .handoff_get_key(&target, &mut prepared, &mut reveal)
+        .unwrap();
+    assert_eq!(&reveal.as_bytes()[..len], secret);
+    reveal.clear();
+    drop(prepared);
+
+    // 5. Verify BOTH KeyReadAuditEvent AND HostAuditEvent omit readId & secret bytes!
+    let key_read_audits = control.drain_key_read_audit_events().unwrap();
+    assert!(!key_read_audits.is_empty());
+    let key_read_dbg = format!("{key_read_audits:?}");
+    assert!(!key_read_dbg.contains("read_id"));
+    assert!(!key_read_dbg.contains(&read_id_2_b64));
+    assert!(!key_read_dbg.contains(&read_id_2_dbg));
+    assert!(!key_read_dbg.contains("DURABLE-AUDIT-SENTINEL"));
+
+    let durable_events = durable.events();
+    assert!(durable_events.iter().any(|e| {
+        e.action == HostAuditAction::GetKeyPermittedReturn
+            && e.actor == HostAuditActor::ControlGrant(grant_id)
+            && e.slot_id == Some(slot_id)
+            && e.credential_rev == Some(cred_rev)
+    }));
+    let host_audit_dbg = format!("{durable_events:?}");
+    assert!(!host_audit_dbg.contains(&read_id_2_b64));
+    assert!(!host_audit_dbg.contains(&read_id_2_dbg));
+    assert!(!host_audit_dbg.contains("DURABLE-AUDIT-SENTINEL"));
+
+    // 6. Break the durable sink again: local emergency BlockAndDisarm MUST STILL SUCCEED!
+    durable.fail.store(true, Ordering::SeqCst);
+    runtime
+        .local_admin(slot_id)
+        .unwrap()
+        .block_and_disarm()
+        .unwrap();
+
+    control.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

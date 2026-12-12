@@ -1,7 +1,7 @@
 use crate::{
-    BindingId, CanonicalDestination, ConversationId, HostRunId, MigrationProposalId, ModelEntryId,
-    OperationKind, ProfileId, ProviderModelId, RouteGroupId, RouteMemberUseId, SettingId, SlotId,
-    TurnId, UseAuthId,
+    BindingId, CanonicalDestination, ConditionalTurnTicketId, ConversationId, HostRunId,
+    MigrationProposalId, ModelEntryId, OperationKind, ProfileId, ProviderModelId, RouteGroupId,
+    RouteMemberUseId, SettingId, SlotId, TurnId, UseAuthId,
 };
 
 /// Concrete model leaf pinned by a conversation or referenced by a route group member.
@@ -132,6 +132,34 @@ pub struct MigrationProposal {
     pub target_route_rev: Option<u64>,
     pub context_policy: MigrationContextPolicy,
     pub explicit_data_consent: bool,
+    /// Optional monotonic expiry deadline (`now_ms >= deadline_ms` rejects the proposal).
+    pub deadline_ms: Option<u64>,
+}
+
+/// Short-lived, single-use conditional-send ticket minted by the trusted host for cooperative
+/// gateway/data-plane turn-pinned sends (`21-conversation-continuity.md` §2 "提出候选 → 有条件发送").
+///
+/// Contains zero secrets or conversation history. At the actual egress boundary, the ticket is
+/// consumed atomically only if the turn, member, versions, destination, and deadline still match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConditionalTurnTicket {
+    pub ticket_id: ConditionalTurnTicketId,
+    pub host_run_id: HostRunId,
+    pub conversation_id: ConversationId,
+    pub turn_id: TurnId,
+    pub profile_id: ProfileId,
+    pub setting_id: SettingId,
+    pub model_entry_id: ModelEntryId,
+    pub provider_model_id: ProviderModelId,
+    pub slot_id: SlotId,
+    pub binding_id: BindingId,
+    pub destination: CanonicalDestination,
+    pub operation: OperationKind,
+    pub expected_dispatch_rev: u64,
+    pub expected_credential_rev: u64,
+    pub route_group_id: Option<RouteGroupId>,
+    pub route_member_use_id: Option<RouteMemberUseId>,
+    pub deadline_ms: u64,
 }
 
 /// Non-secret UI / observability state separating conversation selection, actual turn binding,

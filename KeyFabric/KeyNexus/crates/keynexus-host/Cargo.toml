@@ -37,6 +37,10 @@ name = "control_overload_g18"
 required-features = ["control"]
 
 [[test]]
+name = "durable_audit_policy"
+required-features = ["control"]
+
+[[test]]
 name = "existing_and_managed_e2e"
 required-features = ["control"]
 
