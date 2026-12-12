@@ -1,0 +1,218 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use keynexus_core::{AuthBuffer, SecretInput};
+use keynexus_host::{
+    LocalSettingSpec, ModelSpec, NexusBuilder, VerifiedConnection, compile_route_projection,
+};
+use keynexus_types::limits::MAX_API_KEY_LEN;
+use keynexus_types::{
+    AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
+    EndpointId, IntegrationLevel, NexusError, OperationKind, ProfileId, ProviderBinding,
+    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
+    RouteGroupDef, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
+    RoutePolicyKind, ShutdownDeadline, SlotAccessPolicy, VersionLabel,
+};
+
+struct CountingAllocator;
+
+static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING_ENABLED.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if COUNTING_ENABLED.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if COUNTING_ENABLED.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+fn measure_allocs<F: FnOnce()>(f: F) -> usize {
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+    f();
+    COUNTING_ENABLED.store(false, Ordering::SeqCst);
+    ALLOC_COUNT.load(Ordering::SeqCst)
+}
+
+#[test]
+fn route_attempt_hot_path_admission_performs_zero_heap_allocations_on_64_member_group() {
+    let mut builder = NexusBuilder::new(ApplicationId::new("route-zero-alloc").unwrap());
+    let p1 = ProfileId::new("default").unwrap();
+    builder
+        .register_profile(p1.clone(), DisplayLabel::new("Default").unwrap())
+        .unwrap();
+
+    let binding = ProviderBinding {
+        binding_id: BindingId::from_bytes([0x77; 16]),
+        provider_id: ProviderId::new("openai").unwrap(),
+        endpoint_id: EndpointId::new("primary").unwrap(),
+        destination: CanonicalDestination::parse_https("https://route-perf.example.com/v1")
+            .unwrap(),
+        auth_mode: AuthMode::ApiKey,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+    };
+
+    let models: Vec<ModelSpec> = (0..64usize)
+        .map(|i| ModelSpec {
+            provider_model_id: ProviderModelId::new(format!("model-{i:02}")).unwrap(),
+            label: DisplayLabel::new(format!("Model {i:02}")).unwrap(),
+            operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+            enabled: true,
+        })
+        .collect();
+
+    let reg = builder
+        .register_local_setting(
+            &p1,
+            LocalSettingSpec {
+                label: DisplayLabel::new("64 Models").unwrap(),
+                slot_label: None,
+                binding: binding.clone(),
+                access_policy: SlotAccessPolicy::private(),
+                initial_models: models,
+            },
+        )
+        .unwrap();
+
+    let runtime = builder.start_local().unwrap().runtime;
+    let admin = runtime.local_admin(reg.slot_id).unwrap();
+    admin
+        .set_local(
+            0,
+            SecretInput::from_bytes(b"kf_synth_zero_alloc_route_key").unwrap(),
+        )
+        .unwrap();
+
+    let route_id = RouteId::from_bytes([0x88; 16]);
+    let adapter_id = RouteAdapterId::from_bytes([0x89; 16]);
+    let group_id = RouteGroupId::from_bytes([0x8a; 16]);
+    let leaves: Vec<RouteLeafTarget> = reg
+        .model_entry_ids
+        .iter()
+        .map(|&mid| RouteLeafTarget {
+            setting_id: reg.setting_id,
+            model_entry_id: mid,
+            binding_id: binding.binding_id,
+            operation: OperationKind::OpenAiResponses,
+            is_gateway_entry: false,
+            opaque_downstream_accepted: false,
+        })
+        .collect();
+
+    let draft = RouteDraft {
+        route_id,
+        profile_id: p1.clone(),
+        adapter_id,
+        source_version: VersionLabel::new("1.0.0").unwrap(),
+        mode: RouteMode::Group,
+        verification_level: IntegrationLevel::RouteEgress,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+        aliases: vec![RouteAliasDef {
+            wire_model_id: ProviderModelId::new("big-group").unwrap(),
+            target: RouteAliasTarget::Group(group_id),
+            is_explicit_default: false,
+            enabled: true,
+        }],
+        groups: vec![RouteGroupDef {
+            group_id,
+            public_alias: Some(ProviderModelId::new("big-group").unwrap()),
+            enabled: true,
+            policy_kind: RoutePolicyKind::Order,
+            members: leaves
+                .iter()
+                .copied()
+                .map(RouteGroupMemberRef::Leaf)
+                .collect(),
+        }],
+        uninterpreted_semantics: Vec::new(),
+        pure_preference_only: false,
+        estimated_projection_bytes: 8_192,
+    };
+
+    let ticket = runtime
+        .approve_route_draft(draft.clone(), 0, 0, 1_000, 10_000)
+        .unwrap();
+    let prep = compile_route_projection(&draft).unwrap();
+    runtime
+        .publish_route_projection(ticket, prep, 1_100)
+        .unwrap();
+
+    let alias = ProviderModelId::new("big-group").unwrap();
+    let chosen = leaves[42];
+
+    // Warm up and prepare attempts outside measurement window.
+    let attempt_ok = runtime
+        .prepare_route_attempt(&p1, route_id, Some(&alias), chosen)
+        .unwrap();
+    let conn_ok = VerifiedConnection::verify_route_attempt(
+        &attempt_ok,
+        binding.destination.clone(),
+        "route-perf.example.com",
+        true,
+    )
+    .unwrap();
+    let attempt_fail = runtime
+        .prepare_route_attempt(&p1, route_id, Some(&alias), chosen)
+        .unwrap();
+    let conn_fail = VerifiedConnection::verify_route_attempt(
+        &attempt_fail,
+        binding.destination,
+        "route-perf.example.com",
+        true,
+    )
+    .unwrap();
+    attempt_fail.cancel();
+
+    let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
+
+    // Success path: strictly 0 heap allocations.
+    let ok_allocs = measure_allocs(|| {
+        let rec = runtime
+            .admit_route_attempt_record_into(&attempt_ok, &conn_ok, &mut buf)
+            .unwrap();
+        assert_eq!(rec.credential_rev, 1);
+    });
+    assert_eq!(ok_allocs, 0, "route hot-path success allocated {ok_allocs}");
+    assert_eq!(buf.as_bytes(), b"kf_synth_zero_alloc_route_key");
+    buf.clear();
+
+    // Failure path (cancelled attempt): strictly 0 heap allocations.
+    let fail_allocs = measure_allocs(|| {
+        assert_eq!(
+            runtime.admit_route_attempt_record_into(&attempt_fail, &conn_fail, &mut buf),
+            Err(NexusError::Forbidden)
+        );
+    });
+    assert_eq!(
+        fail_allocs, 0,
+        "route hot-path failure allocated {fail_allocs}"
+    );
+    assert!(buf.is_empty());
+
+    attempt_ok.finish();
+    attempt_fail.finish();
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}

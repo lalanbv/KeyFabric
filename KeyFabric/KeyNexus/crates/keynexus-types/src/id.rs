@@ -265,6 +265,21 @@ define_opaque_id!(
     ProbeTaskId
 );
 
+define_opaque_id!(
+    /// Host-minted identifier for one native route entry (`11-routing.md` §2).
+    RouteId
+);
+
+define_opaque_id!(
+    /// Single-use ticket identifier binding a host-approved route draft to sender installation (`11-routing.md` §3).
+    RouteTicketId
+);
+
+define_opaque_id!(
+    /// Identifier for a trusted route/sender adapter (`11-routing.md` §2).
+    RouteAdapterId
+);
+
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -331,6 +346,44 @@ impl fmt::Display for CertFingerprint {
 impl fmt::Debug for CertFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "CertFingerprint({})", self)
+    }
+}
+
+/// Canonical 32-byte non-secret SHA-256 digest of an approved route draft/projection (`11-routing.md` §3).
+///
+/// Never derived from display names or secret key material.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ProjectionDigest([u8; 32]);
+
+impl ProjectionDigest {
+    /// Wraps a raw 32-byte SHA-256 digest.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the raw 32-byte SHA-256 digest.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Formats the digest as 64 lowercase hexadecimal characters.
+    #[must_use]
+    pub fn to_lower_hex(&self) -> String {
+        encode_lower_hex(&self.0)
+    }
+}
+
+impl fmt::Display for ProjectionDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_lower_hex())
+    }
+}
+
+impl fmt::Debug for ProjectionDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ProjectionDigest({})", self)
     }
 }
 

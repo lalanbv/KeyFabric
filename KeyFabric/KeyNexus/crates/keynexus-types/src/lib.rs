@@ -13,6 +13,7 @@ pub mod label;
 pub mod limits;
 pub mod persistence;
 pub mod policy;
+pub mod routing;
 pub mod settings;
 pub mod snapshot;
 pub mod source;
@@ -40,9 +41,9 @@ pub use error::NexusError;
 pub use id::{
     AttemptId, AutoRecoveryApprovalId, BindingId, CatalogTaskId, CertFingerprint,
     ConfirmationTicketId, ConversationId, EpochId, GrantId, HostRunId, InstanceId, LeaseId,
-    MigrationProposalId, ModelEntryId, OfferId, OwnerId, ProbeTaskId, ReadId, RouteGroupId,
-    RouteMemberUseId, SecretRefId, SettingId, SlotId, StorageTaskId, SwitchId, ToolActionId,
-    TurnId, UseAuthId,
+    MigrationProposalId, ModelEntryId, OfferId, OwnerId, ProbeTaskId, ProjectionDigest, ReadId,
+    RouteAdapterId, RouteGroupId, RouteId, RouteMemberUseId, RouteTicketId, SecretRefId, SettingId,
+    SlotId, StorageTaskId, SwitchId, ToolActionId, TurnId, UseAuthId,
 };
 pub use label::{
     ApplicationId, DisplayLabel, EndpointId, ExistingEntryId, ProfileId, ProviderId,
@@ -55,6 +56,12 @@ pub use persistence::{
     StorageError, VaultRecordMetadata,
 };
 pub use policy::{SlotAccessPolicy, SlotStateKind, SlotVisibility};
+pub use routing::{
+    IntegrationLevel, PreparedRouteProjection, RouteAliasDef, RouteAliasTarget, RouteDraft,
+    RouteEntryState, RouteGroupDef, RouteGroupMemberRef, RouteInstallReceipt, RouteLeafTarget,
+    RouteMode, RoutePolicyKind, RouteProjectionSnapshot, RouteProjectionTicket,
+    UninterpretedSemantic,
+};
 pub use settings::{
     CatalogEvidence, CredentialRelation, ExternalModelProjection, ExternalSettingModelsPage,
     ExternalSettingProjection, ExternalSettingsPage, OwnerRelation, SettingChange,

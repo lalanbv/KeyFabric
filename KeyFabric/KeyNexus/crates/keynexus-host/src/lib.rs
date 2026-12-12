@@ -16,6 +16,7 @@ pub mod directory;
 pub mod dispatch;
 pub mod id_gen;
 pub mod persistence;
+pub mod routing;
 pub mod runtime;
 mod shutdown;
 pub mod subscription;
@@ -37,6 +38,9 @@ pub use dispatch::{
 pub use persistence::{
     FaultInjectionConfig, InMemoryPersistenceBackend, LocalPersistenceManager,
     MetadataStoreBackend, SecretVaultBackend,
+};
+pub use routing::{
+    PreparedRouteAttempt, compile_route_projection, compute_route_projection_digest,
 };
 pub use runtime::{LocalNexusRuntime, LocalSlotAdmin};
 pub use subscription::Subscription;
