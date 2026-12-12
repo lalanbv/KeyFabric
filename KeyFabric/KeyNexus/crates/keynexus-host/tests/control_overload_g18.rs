@@ -1,0 +1,969 @@
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use keynexus_core::{AuthBuffer, ManualClock, RevealBuffer, SecretInput};
+use keynexus_host::{
+    BindingDisclosureSpec, ControlFairScheduler, ControlRuntime, ControlStartConfig,
+    LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
+    SelectionSpec, VerifiedConnection,
+};
+use keynexus_types::limits::{
+    MAX_API_KEY_LEN, MAX_BOUND_CONNECTIONS, MAX_KEY_READ_AUDIT_EVENTS, MAX_PREBIND_CONNECTIONS,
+    MAX_RECEIPTS_PER_GRANT,
+};
+use keynexus_types::{
+    AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
+    CanonicalDestination, CertFingerprint, ControlRuntimeId, DisplayLabel, EndpointId,
+    GrantCapabilities, GrantId, NexusError, OfferId, OperationKind, OperationOutcome,
+    OperationQueryResult, PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
+    ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotStateKind, SlotVisibility,
+    TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+};
+
+fn make_binding(id_byte: u8, url: &str) -> ProviderBinding {
+    ProviderBinding {
+        binding_id: BindingId::from_bytes([id_byte; 16]),
+        provider_id: ProviderId::new("openai").unwrap(),
+        endpoint_id: EndpointId::new("primary").unwrap(),
+        destination: CanonicalDestination::parse_https(url).unwrap(),
+        auth_mode: AuthMode::ApiKey,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+    }
+}
+
+fn make_disclosure(audience: &str) -> BindingDisclosureSpec {
+    BindingDisclosureSpec {
+        audience: audience.to_string(),
+        dialect: ProviderId::new("openai").unwrap(),
+        api_version: Some(VersionLabel::new("v1").unwrap()),
+        auth_scheme: AuthScheme::Bearer,
+        scope: Some("chat".to_string()),
+        tls_boundary: TlsBoundary::Direct,
+    }
+}
+
+fn make_offer(runtime: ControlRuntimeId, offer_byte: u8, leaf_byte: u8) -> PairingOffer {
+    PairingOffer {
+        offer_id: OfferId::from_bytes([offer_byte; 16]),
+        instance_id: runtime.instance_id,
+        epoch: runtime.epoch,
+        client_ca_der: vec![0x30, 0x82, 0x01, offer_byte.max(1)],
+        client_leaf_sha256: CertFingerprint::from_bytes([leaf_byte; 32]),
+    }
+}
+
+fn peer_from_offer(offer: &PairingOffer) -> VerifiedPeerIdentity {
+    VerifiedPeerIdentity {
+        instance_id: offer.instance_id,
+        epoch: offer.epoch,
+        client_leaf_sha256: offer.client_leaf_sha256,
+    }
+}
+
+fn target_for(ctrl: &ControlRuntime, profile_id: &ProfileId, slot_id: SlotId) -> TargetAddress {
+    let rt = ctrl.control_runtime_id();
+    TargetAddress {
+        instance_id: rt.instance_id,
+        epoch: rt.epoch,
+        profile_id: profile_id.clone(),
+        slot_id,
+    }
+}
+
+fn public_full_policy() -> SlotAccessPolicy {
+    SlotAccessPolicy {
+        visibility: SlotVisibility::Public,
+        discover: true,
+        pair: true,
+        inspect: true,
+        preview_config: true,
+        get_key: true,
+        write_credential: true,
+        write_config: true,
+    }
+}
+
+fn start_g18_host(
+    initial_ms: u64,
+) -> (
+    LocalNexusRuntime,
+    ControlRuntime,
+    Arc<ManualClock>,
+    ProfileId,
+    RegisteredLocalSetting,
+    RegisteredLocalSetting,
+    RegisteredLocalSetting,
+) {
+    let mut builder = NexusBuilder::new(ApplicationId::new("g18-host").unwrap())
+        .display_name(DisplayLabel::new("G18 Overload Host").unwrap())
+        .application_version(VersionLabel::new("0.3.0").unwrap())
+        .keynexus_sdk_version(VersionLabel::new("0.0.0-g18").unwrap());
+    let profile_id = builder
+        .register_profile(
+            ProfileId::new("main").unwrap(),
+            DisplayLabel::new("Main Profile").unwrap(),
+        )
+        .unwrap();
+
+    let managed_a = builder
+        .register_local_setting(
+            &profile_id,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Managed A").unwrap(),
+                slot_label: Some(SlotLabel::new("managed-a").unwrap()),
+                binding: make_binding(0x11, "https://api-a.example.test/v1"),
+                access_policy: public_full_policy(),
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("gpt-g18-a").unwrap(),
+                    label: DisplayLabel::new("Model A").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+
+    let managed_b = builder
+        .register_local_setting(
+            &profile_id,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Managed B").unwrap(),
+                slot_label: Some(SlotLabel::new("managed-b").unwrap()),
+                binding: make_binding(0x22, "https://api-b.example.test/v1"),
+                access_policy: public_full_policy(),
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("gpt-g18-b").unwrap(),
+                    label: DisplayLabel::new("Model B").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+
+    let local_only = builder
+        .register_local_setting(
+            &profile_id,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Independent Local").unwrap(),
+                slot_label: Some(SlotLabel::new("local-only").unwrap()),
+                binding: make_binding(0x33, "https://local.example.test/v1"),
+                access_policy: SlotAccessPolicy::private(),
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("local-g18").unwrap(),
+                    label: DisplayLabel::new("Local Model").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+
+    let started = builder.start_local().unwrap();
+    let clock = ManualClock::new(initial_ms);
+    let ctrl = started
+        .runtime
+        .start_control(ControlStartConfig {
+            clock: clock.clone(),
+            server_ca_der: vec![0x30, 0x82, 0x01, 0x05],
+            server_leaf_sha256: CertFingerprint::from_bytes([0xf1; 32]),
+            registry_label: Some(DisplayLabel::new("G18 Host").unwrap()),
+        })
+        .unwrap();
+    ctrl.mark_listener_ready(ctrl.control_runtime_id()).unwrap();
+    (
+        started.runtime,
+        ctrl,
+        clock,
+        profile_id,
+        managed_a,
+        managed_b,
+        local_only,
+    )
+}
+
+fn approve_grant(
+    ctrl: &ControlRuntime,
+    profile_id: &ProfileId,
+    slot_id: SlotId,
+    seed: u8,
+    caps: GrantCapabilities,
+) -> (GrantId, PairingOffer) {
+    let offer = make_offer(ctrl.control_runtime_id(), seed, seed);
+    let pending = ctrl
+        .import_pairing_offer(
+            profile_id,
+            slot_id,
+            offer.clone(),
+            caps,
+            600_000,
+            Some(make_disclosure("api.example.test")),
+        )
+        .unwrap();
+    let (_slot_rev, material) = ctrl.approve_grant(&pending).unwrap();
+    (material.approval.grant_id, offer)
+}
+
+fn bind_grant(
+    ctrl: &ControlRuntime,
+    profile_id: &ProfileId,
+    slot_id: SlotId,
+    grant_id: GrantId,
+    offer: &PairingOffer,
+) -> Result<u64, NexusError> {
+    let conn = ctrl.accept_connection()?;
+    let target = target_for(ctrl, profile_id, slot_id);
+    match ctrl.bind_target(conn, Some(peer_from_offer(offer)), target, grant_id) {
+        Ok(()) => Ok(conn),
+        Err(err) => Err(err),
+    }
+}
+
+#[test]
+fn g18_prebind_and_bound_pool_exhaustion_isolates_ready_grants_and_preserves_authority() {
+    let (runtime, ctrl, _clock, profile_id, managed_a, managed_b, _local_only) =
+        start_g18_host(1_000);
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        renew: true,
+        get_key: false,
+        preview_config: false,
+        edit_own_settings: false,
+    };
+
+    // Approve and bind 12 grants across two slots (6 each) to saturate MAX_BOUND_CONNECTIONS (12).
+    let mut bound = Vec::new();
+    for idx in 0..MAX_BOUND_CONNECTIONS {
+        let slot_id = if idx < 6 {
+            managed_a.slot_id
+        } else {
+            managed_b.slot_id
+        };
+        let seed = (idx as u8) + 1;
+        let (grant_id, offer) = approve_grant(&ctrl, &profile_id, slot_id, seed, caps);
+        let conn = bind_grant(&ctrl, &profile_id, slot_id, grant_id, &offer).unwrap();
+        bound.push((slot_id, grant_id, offer, conn));
+    }
+    assert_eq!(ctrl.bound_connection_count(), MAX_BOUND_CONNECTIONS);
+
+    // 13th grant is approved on managed_a (7th grant on slot <= MAX_GRANTS_PER_SLOT=8),
+    // but binding fails with Busy because the 12-slot bound pool is full.
+    let (extra_grant, extra_offer) = approve_grant(&ctrl, &profile_id, managed_a.slot_id, 50, caps);
+    let err = bind_grant(
+        &ctrl,
+        &profile_id,
+        managed_a.slot_id,
+        extra_grant,
+        &extra_offer,
+    )
+    .unwrap_err();
+    assert_eq!(err, NexusError::Busy);
+    // Grant is NOT revoked by bound pool saturation.
+    let grants_a = runtime
+        .local_admin(managed_a.slot_id)
+        .unwrap()
+        .list_grants()
+        .unwrap();
+    assert!(grants_a.iter().any(|g| g.grant_id == extra_grant));
+
+    // Duplicate connection attempt for an already-bound grant returns Busy without evicting it.
+    let (first_slot, first_grant, ref first_offer, first_conn) = bound[0];
+    assert_eq!(
+        bind_grant(&ctrl, &profile_id, first_slot, first_grant, first_offer).unwrap_err(),
+        NexusError::Busy
+    );
+    let target0 = target_for(&ctrl, &profile_id, first_slot);
+    assert!(ctrl.get_slot(first_conn, &target0, first_grant).is_ok());
+
+    // Saturate the 4-slot pre-binding pool completely.
+    let mut prebinds = Vec::new();
+    for _ in 0..MAX_PREBIND_CONNECTIONS {
+        prebinds.push(ctrl.accept_connection().unwrap());
+    }
+    assert_eq!(ctrl.prebind_connection_count(), MAX_PREBIND_CONNECTIONS);
+    assert_eq!(
+        ctrl.accept_connection().unwrap_err(),
+        NexusError::ConnectionClosed
+    );
+
+    // Pre-binding saturation MUST NOT block already-bound grants from querying or writing.
+    let admin_a = runtime.local_admin(managed_a.slot_id).unwrap();
+    let rev = admin_a.snapshot().unwrap().rev;
+    let rev = admin_a.allow_external(rev).unwrap();
+    for (slot_id, grant_id, _, conn) in &bound {
+        let target = target_for(&ctrl, &profile_id, *slot_id);
+        let snap = ctrl.get_slot(*conn, &target, *grant_id).unwrap();
+        assert_eq!(snap.slot_id, *slot_id);
+    }
+    let acq = ctrl
+        .acquire(
+            first_conn,
+            &target0,
+            first_grant,
+            1,
+            rev,
+            AcquireMode::Unleased,
+            60_000,
+            SecretInput::from_bytes(b"kf-g18-key-under-prebind-pressure").unwrap(),
+            Some(10_000),
+        )
+        .unwrap();
+    assert!(matches!(
+        acq,
+        OperationQueryResult::Complete {
+            outcome: OperationOutcome::Acquire { .. },
+            ..
+        }
+    ));
+
+    // Releasing one pre-binding and one bound connection lets the 13th grant bind immediately.
+    ctrl.disconnect(prebinds.pop().unwrap());
+    ctrl.disconnect(bound[11].3);
+    let extra_conn = bind_grant(
+        &ctrl,
+        &profile_id,
+        managed_a.slot_id,
+        extra_grant,
+        &extra_offer,
+    )
+    .unwrap();
+    assert!(ctrl.get_slot(extra_conn, &target0, extra_grant).is_ok());
+
+    runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+}
+
+#[test]
+fn g18_fair_round_robin_scheduler_prevents_starvation_under_noisy_polling_and_full_receipt_pool() {
+    let (runtime, ctrl, _clock, profile_id, managed_a, _managed_b, _local_only) =
+        start_g18_host(5_000);
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        renew: true,
+        get_key: false,
+        preview_config: false,
+        edit_own_settings: false,
+    };
+
+    let (grant_a, offer_a) = approve_grant(&ctrl, &profile_id, managed_a.slot_id, 1, caps);
+    let (grant_b, offer_b) = approve_grant(&ctrl, &profile_id, managed_a.slot_id, 2, caps);
+    let (grant_c, offer_c) = approve_grant(&ctrl, &profile_id, managed_a.slot_id, 3, caps);
+
+    let conn_a = bind_grant(&ctrl, &profile_id, managed_a.slot_id, grant_a, &offer_a).unwrap();
+    let conn_b = bind_grant(&ctrl, &profile_id, managed_a.slot_id, grant_b, &offer_b).unwrap();
+    let conn_c = bind_grant(&ctrl, &profile_id, managed_a.slot_id, grant_c, &offer_c).unwrap();
+    let target = target_for(&ctrl, &profile_id, managed_a.slot_id);
+
+    let admin_a = runtime.local_admin(managed_a.slot_id).unwrap();
+    let rev = admin_a.snapshot().unwrap().rev;
+    let mut rev = admin_a.allow_external(rev).unwrap();
+
+    // Fill grant A's 8-entry receipt pool completely using 1 Acquire + 7 Renews.
+    let res = ctrl
+        .acquire(
+            conn_a,
+            &target,
+            grant_a,
+            1,
+            rev,
+            AcquireMode::Unleased,
+            60_000,
+            SecretInput::from_bytes(b"kf-g18-grant-a-seed-key").unwrap(),
+            Some(20_000),
+        )
+        .unwrap();
+    let lease_a = match res {
+        OperationQueryResult::Complete {
+            outcome: OperationOutcome::Acquire { lease_id, rev: r },
+            ..
+        } => {
+            rev = r;
+            lease_id
+        }
+        other => panic!("unexpected acquire result: {other:?}"),
+    };
+    for seq in 2..=(MAX_RECEIPTS_PER_GRANT as u64) {
+        let renew = ctrl
+            .renew(
+                conn_a,
+                &target,
+                grant_a,
+                seq,
+                rev,
+                lease_a,
+                60_000 + (seq as u32) * 1_000,
+                Some(20_000),
+            )
+            .unwrap();
+        match renew {
+            OperationQueryResult::Complete {
+                outcome: OperationOutcome::Renew { rev: r, .. },
+                ..
+            } => rev = r,
+            other => panic!("unexpected renew result: {other:?}"),
+        }
+    }
+    // 9th write from grant A returns Busy and MUST NOT consume seq=9.
+    assert_eq!(
+        ctrl.renew(
+            conn_a,
+            &target,
+            grant_a,
+            (MAX_RECEIPTS_PER_GRANT as u64) + 1,
+            rev,
+            lease_a,
+            60_000,
+            Some(20_000),
+        )
+        .unwrap_err(),
+        NexusError::Busy
+    );
+    assert_eq!(
+        ctrl.get_operation(
+            conn_a,
+            &target,
+            grant_a,
+            (MAX_RECEIPTS_PER_GRANT as u64) + 1,
+        )
+        .unwrap(),
+        OperationQueryResult::NotSeen {
+            seq: (MAX_RECEIPTS_PER_GRANT as u64) + 1,
+        }
+    );
+
+    // Verify per-connection single in-flight request guard enforcement.
+    let guard_a = ctrl
+        .begin_bound_request(conn_a, target.clone(), grant_a, Some(20_000))
+        .unwrap();
+    assert_eq!(ctrl.in_flight_bound_request_count(), 1);
+    assert_eq!(
+        ctrl.begin_bound_request(conn_a, target.clone(), grant_a, Some(20_000))
+            .err(),
+        Some(NexusError::Busy)
+    );
+    // Another bound connection (B) is unaffected.
+    let guard_b = ctrl
+        .begin_bound_request(conn_b, target.clone(), grant_b, Some(20_000))
+        .unwrap();
+    assert_eq!(ctrl.in_flight_bound_request_count(), 2);
+    guard_a.finish();
+    guard_b.finish();
+    assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+
+    // Run ControlFairScheduler: A continuously re-enqueues noisy polls/busy writes immediately
+    // after each turn, while B and C perform queries and writes.
+    #[derive(Debug)]
+    enum Job {
+        PollA,
+        ReplaceB,
+        PollC,
+    }
+
+    let mut sched = ControlFairScheduler::new();
+    sched
+        .enqueue(
+            &ctrl,
+            conn_a,
+            target.clone(),
+            grant_a,
+            Some(20_000),
+            Job::PollA,
+        )
+        .unwrap();
+    // Duplicate enqueue for the same grant/connection while already queued is rejected with Busy.
+    assert_eq!(
+        sched
+            .enqueue(
+                &ctrl,
+                conn_a,
+                target.clone(),
+                grant_a,
+                Some(20_000),
+                Job::PollA
+            )
+            .unwrap_err(),
+        NexusError::Busy
+    );
+    sched
+        .enqueue(
+            &ctrl,
+            conn_b,
+            target.clone(),
+            grant_b,
+            Some(20_000),
+            Job::ReplaceB,
+        )
+        .unwrap();
+    sched
+        .enqueue(
+            &ctrl,
+            conn_c,
+            target.clone(),
+            grant_c,
+            Some(20_000),
+            Job::PollC,
+        )
+        .unwrap();
+
+    let mut order = Vec::new();
+    let mut b_seq = 1u64;
+    let mut b_lease = None;
+    for _ in 0..9 {
+        let (guard, job) = sched.dequeue_next(&ctrl).unwrap().expect("ready request");
+        match job {
+            Job::PollA => {
+                order.push('A');
+                let _ = ctrl
+                    .get_slot(guard.conn_id(), guard.target(), guard.grant_id())
+                    .unwrap();
+                guard.finish();
+                // Noisy grant A immediately re-enqueues after finishing.
+                sched
+                    .enqueue(
+                        &ctrl,
+                        conn_a,
+                        target.clone(),
+                        grant_a,
+                        Some(20_000),
+                        Job::PollA,
+                    )
+                    .unwrap();
+            }
+            Job::ReplaceB => {
+                order.push('B');
+                // Grant B succeeds in replacing A's lease, then rotating its own lease,
+                // despite A's full receipt pool and continuous polling.
+                let key = format!("kf-g18-grant-b-key-{b_seq}");
+                if let Some(active_lease) = b_lease {
+                    let out = ctrl
+                        .rotate(
+                            guard.conn_id(),
+                            guard.target(),
+                            guard.grant_id(),
+                            b_seq,
+                            rev,
+                            active_lease,
+                            SecretInput::from_bytes(key.as_bytes()).unwrap(),
+                            guard.processing_deadline_ms(),
+                        )
+                        .unwrap();
+                    match out {
+                        OperationQueryResult::Complete {
+                            outcome: OperationOutcome::Rotate { rev: r },
+                            ..
+                        } => rev = r,
+                        other => panic!("unexpected B rotate: {other:?}"),
+                    }
+                } else {
+                    let out = ctrl
+                        .acquire(
+                            guard.conn_id(),
+                            guard.target(),
+                            guard.grant_id(),
+                            b_seq,
+                            rev,
+                            AcquireMode::Replace,
+                            60_000,
+                            SecretInput::from_bytes(key.as_bytes()).unwrap(),
+                            guard.processing_deadline_ms(),
+                        )
+                        .unwrap();
+                    match out {
+                        OperationQueryResult::Complete {
+                            outcome: OperationOutcome::Acquire { lease_id, rev: r },
+                            ..
+                        } => {
+                            rev = r;
+                            b_lease = Some(lease_id);
+                        }
+                        other => panic!("unexpected B replace: {other:?}"),
+                    }
+                }
+                b_seq += 1;
+                guard.finish();
+                sched
+                    .enqueue(
+                        &ctrl,
+                        conn_b,
+                        target.clone(),
+                        grant_b,
+                        Some(20_000),
+                        Job::ReplaceB,
+                    )
+                    .unwrap();
+            }
+            Job::PollC => {
+                order.push('C');
+                let snap = ctrl
+                    .get_slot(guard.conn_id(), guard.target(), guard.grant_id())
+                    .unwrap();
+                assert_eq!(snap.rev, rev);
+                guard.finish();
+                sched
+                    .enqueue(
+                        &ctrl,
+                        conn_c,
+                        target.clone(),
+                        grant_c,
+                        Some(20_000),
+                        Job::PollC,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    // Strict per-grant round-robin guarantees exact A, B, C interleaving with zero starvation.
+    assert_eq!(order, vec!['A', 'B', 'C', 'A', 'B', 'C', 'A', 'B', 'C']);
+
+    // Disconnecting C drops its queued entry cleanly on rotation without blocking A/B.
+    ctrl.disconnect(conn_c);
+    let (g1, _) = sched.dequeue_next(&ctrl).unwrap().unwrap();
+    assert_eq!(g1.grant_id(), grant_a);
+    g1.finish();
+    let (g2, _) = sched.dequeue_next(&ctrl).unwrap().unwrap();
+    assert_eq!(g2.grant_id(), grant_b);
+    g2.finish();
+    assert!(sched.dequeue_next(&ctrl).unwrap().is_none());
+    assert_eq!(sched.disconnected_dropped_count(), 1);
+
+    runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+}
+
+#[test]
+fn g18_server_processing_deadline_preserves_seq_and_post_accept_lost_reply_recovers() {
+    let (runtime, ctrl, clock, profile_id, managed_a, _managed_b, _local_only) =
+        start_g18_host(10_000);
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        renew: true,
+        get_key: false,
+        preview_config: false,
+        edit_own_settings: false,
+    };
+
+    let (grant_id, offer) = approve_grant(&ctrl, &profile_id, managed_a.slot_id, 11, caps);
+    let conn1 = bind_grant(&ctrl, &profile_id, managed_a.slot_id, grant_id, &offer).unwrap();
+    let target = target_for(&ctrl, &profile_id, managed_a.slot_id);
+
+    let admin_a = runtime.local_admin(managed_a.slot_id).unwrap();
+    let rev = admin_a.snapshot().unwrap().rev;
+    let rev = admin_a.allow_external(rev).unwrap();
+
+    // Enqueue a write with server processing deadline = 10_500 ms.
+    let mut sched = ControlFairScheduler::new();
+    sched
+        .enqueue(
+            &ctrl,
+            conn1,
+            target.clone(),
+            grant_id,
+            Some(10_500),
+            "seq1-write",
+        )
+        .unwrap();
+
+    // Advance conservative clock upper bound to exactly 10_500 ms (deadline reached).
+    clock.set_interval(10_490, 10_500).unwrap();
+    assert!(sched.dequeue_next(&ctrl).unwrap().is_none());
+    assert_eq!(sched.expired_dropped_count(), 1);
+
+    // Direct call at exact deadline boundary also rejects with Busy and preserves seq=1.
+    assert_eq!(
+        ctrl.acquire(
+            conn1,
+            &target,
+            grant_id,
+            1,
+            rev,
+            AcquireMode::Unleased,
+            60_000,
+            SecretInput::from_bytes(b"kf-g18-expired-write-key").unwrap(),
+            Some(10_500),
+        )
+        .unwrap_err(),
+        NexusError::Busy
+    );
+    assert_eq!(
+        ctrl.get_operation(conn1, &target, grant_id, 1).unwrap(),
+        OperationQueryResult::NotSeen { seq: 1 }
+    );
+
+    // Because seq=1 was never accepted, retrying seq=1 with a fresh deadline and DIFFERENT key succeeds!
+    let acq = ctrl
+        .acquire(
+            conn1,
+            &target,
+            grant_id,
+            1,
+            rev,
+            AcquireMode::Unleased,
+            60_000,
+            SecretInput::from_bytes(b"kf-g18-fresh-seq1-key").unwrap(),
+            Some(12_000),
+        )
+        .unwrap();
+    let (lease_id, rev2) = match acq {
+        OperationQueryResult::Complete {
+            outcome: OperationOutcome::Acquire { lease_id, rev },
+            ..
+        } => (lease_id, rev),
+        other => panic!("expected Acquire outcome, got {other:?}"),
+    };
+
+    // Now accept seq=2 BEFORE deadline (latest = 10_500 < 12_000), then simulate lost reply + reconnect.
+    let accepted = ctrl
+        .rotate(
+            conn1,
+            &target,
+            grant_id,
+            2,
+            rev2,
+            lease_id,
+            SecretInput::from_bytes(b"kf-g18-rotated-seq2-key").unwrap(),
+            Some(12_000),
+        )
+        .unwrap();
+    assert!(matches!(
+        accepted,
+        OperationQueryResult::Complete {
+            outcome: OperationOutcome::Rotate { .. },
+            ..
+        }
+    ));
+    // Simulate transport drop before client received reply.
+    ctrl.disconnect(conn1);
+
+    // Reconnect and recover seq=2 via GetOperation; identical retry returns same receipt;
+    // mutated retry returns SeqReuse.
+    let conn2 = bind_grant(&ctrl, &profile_id, managed_a.slot_id, grant_id, &offer).unwrap();
+    let recovered = ctrl.get_operation(conn2, &target, grant_id, 2).unwrap();
+    assert_eq!(recovered, accepted);
+
+    let idempotent = ctrl
+        .rotate(
+            conn2,
+            &target,
+            grant_id,
+            2,
+            rev2,
+            lease_id,
+            SecretInput::from_bytes(b"kf-g18-rotated-seq2-key").unwrap(),
+            Some(12_000),
+        )
+        .unwrap();
+    assert_eq!(idempotent, accepted);
+
+    assert_eq!(
+        ctrl.rotate(
+            conn2,
+            &target,
+            grant_id,
+            2,
+            rev2,
+            lease_id,
+            SecretInput::from_bytes(b"kf-g18-mutated-seq2-key").unwrap(),
+            Some(12_000),
+        )
+        .unwrap_err(),
+        NexusError::SeqReuse
+    );
+
+    runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+}
+
+#[test]
+fn g18_local_emergency_block_and_disarm_and_independent_local_admission_succeed_under_control_overload()
+ {
+    let (runtime, ctrl, _clock, profile_id, managed_a, _managed_b, local_only) =
+        start_g18_host(20_000);
+    let caps = GrantCapabilities {
+        inspect: true,
+        write: true,
+        renew: true,
+        get_key: true,
+        preview_config: false,
+        edit_own_settings: false,
+    };
+
+    // Provision independent local slot key.
+    let local_admin = runtime.local_admin(local_only.slot_id).unwrap();
+    let local_rev = local_admin.snapshot().unwrap().rev;
+    local_admin
+        .set_local(
+            local_rev,
+            SecretInput::from_bytes(b"kf-g18-independent-local-key").unwrap(),
+        )
+        .unwrap();
+    let local_admitter = runtime.request_admitter(local_only.slot_id).unwrap();
+
+    // Provision managed slot with active external lease.
+    let managed_admin = runtime.local_admin(managed_a.slot_id).unwrap();
+    let (grant_id, offer) = approve_grant(&ctrl, &profile_id, managed_a.slot_id, 21, caps);
+    let conn = bind_grant(&ctrl, &profile_id, managed_a.slot_id, grant_id, &offer).unwrap();
+    let target = target_for(&ctrl, &profile_id, managed_a.slot_id);
+
+    let mrev = managed_admin.snapshot().unwrap().rev;
+    let mrev = managed_admin.allow_external(mrev).unwrap();
+    ctrl.acquire(
+        conn,
+        &target,
+        grant_id,
+        1,
+        mrev,
+        AcquireMode::Unleased,
+        60_000,
+        SecretInput::from_bytes(b"kf-g18-leased-secret-before-disarm").unwrap(),
+        Some(40_000),
+    )
+    .unwrap();
+
+    // Select managed_a so we can test dispatch admission before and after emergency disarm.
+    let sel_rev = runtime
+        .selection_snapshot(&profile_id)
+        .unwrap()
+        .selection_rev;
+    runtime
+        .confirm_selection(
+            sel_rev,
+            SelectionSpec {
+                profile_id: profile_id.clone(),
+                setting_id: managed_a.setting_id,
+                model_entry_id: Some(managed_a.model_entry_ids[0]),
+                operation: OperationKind::OpenAiChatCompletions,
+            },
+        )
+        .unwrap();
+
+    // Fill the 128-entry GetKey audit pool so external GetKey is saturated (Busy without consuming approval).
+    let snap_managed = managed_admin.snapshot().unwrap();
+    let cred_rev = snap_managed.credential_rev.unwrap();
+    for _ in 0..MAX_KEY_READ_AUDIT_EVENTS {
+        let token = ctrl
+            .approve_key_read(
+                &profile_id,
+                managed_a.slot_id,
+                grant_id,
+                snap_managed.policy_rev,
+                cred_rev,
+            )
+            .unwrap();
+        let mut prepared = ctrl
+            .commit_get_key(conn, &target, grant_id, token.read_id, cred_rev)
+            .unwrap();
+        let mut reveal = RevealBuffer::<MAX_API_KEY_LEN>::new();
+        ctrl.handoff_get_key(&target, &mut prepared, &mut reveal)
+            .unwrap();
+        reveal.clear();
+    }
+    let extra_token = ctrl
+        .approve_key_read(
+            &profile_id,
+            managed_a.slot_id,
+            grant_id,
+            snap_managed.policy_rev,
+            cred_rev,
+        )
+        .unwrap();
+    assert_eq!(
+        ctrl.commit_get_key(conn, &target, grant_id, extra_token.read_id, cred_rev)
+            .err(),
+        Some(NexusError::Busy)
+    );
+
+    // Saturate all 4 pre-binding slots to simulate handshake flood.
+    let mut prebinds = Vec::new();
+    for _ in 0..MAX_PREBIND_CONNECTIONS {
+        prebinds.push(ctrl.accept_connection().unwrap());
+    }
+
+    // Spawn 4 background threads hammering control GetSlot and accept_connection under overload.
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(5));
+    let poll_ops = Arc::new(AtomicUsize::new(0));
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let ctrl_c = ctrl.clone();
+        let target_c = target.clone();
+        let stop_c = Arc::clone(&stop_flag);
+        let barrier_c = Arc::clone(&start_barrier);
+        let ops_c = Arc::clone(&poll_ops);
+        workers.push(thread::spawn(move || {
+            barrier_c.wait();
+            while !stop_c.load(Ordering::Relaxed) {
+                let _ = ctrl_c.accept_connection();
+                let _ = ctrl_c.get_slot(conn, &target_c, grant_id);
+                ops_c.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    start_barrier.wait();
+
+    // While control is overloaded, independent local admission succeeds repeatedly.
+    let local_dest = keynexus_core::VerifiedDestinationRef {
+        host_run_id: runtime.host_run_id(),
+        slot_id: local_only.slot_id,
+        binding_id: local_admitter.binding_id(),
+    };
+    let mut auth_buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    for _ in 0..32 {
+        let rec = local_admitter
+            .admit_auth_into(local_dest, &mut auth_buf)
+            .unwrap();
+        assert_eq!(rec.len, b"kf-g18-independent-local-key".len());
+        assert_eq!(auth_buf.as_bytes(), b"kf-g18-independent-local-key");
+        auth_buf.clear();
+    }
+
+    // Prepare a managed dispatch right before emergency disarm, then submit BlockAndDisarm.
+    let prepared_before = runtime.prepare_selected_dispatch(&profile_id).unwrap();
+
+    // Emergency BlockAndDisarm commits immediately without waiting on control overload or audit pool.
+    let disarmed_rev = managed_admin.block_and_disarm().unwrap();
+    assert!(disarmed_rev > mrev);
+    let snap_after = managed_admin.snapshot().unwrap();
+    assert_eq!(snap_after.state, SlotStateKind::Blocked);
+    assert!(managed_admin.list_grants().unwrap().is_empty());
+
+    // Previously prepared attempt MUST fail admission after BlockAndDisarm and leave buffer empty.
+    let vconn = VerifiedConnection::verify(
+        &prepared_before,
+        CanonicalDestination::parse_https("https://api-a.example.test/v1").unwrap(),
+        "api-a.example.test",
+        true,
+    )
+    .unwrap();
+    let err = runtime
+        .admit_prepared_auth_into(&prepared_before, &vconn, &mut auth_buf)
+        .unwrap_err();
+    assert_eq!(err, NexusError::NoCurrentValue);
+    assert!(auth_buf.is_empty());
+    drop(prepared_before);
+
+    stop_flag.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.join().unwrap();
+    }
+    assert!(poll_ops.load(Ordering::Relaxed) > 0);
+    for c in prebinds {
+        ctrl.disconnect(c);
+    }
+
+    // Independent local slot remains operational even after managed slot disarm and control stop.
+    runtime
+        .stop_control(ShutdownDeadline::from_millis(2_000))
+        .unwrap();
+    let rec = local_admitter
+        .admit_auth_into(local_dest, &mut auth_buf)
+        .unwrap();
+    assert_eq!(rec.len, b"kf-g18-independent-local-key".len());
+    auth_buf.clear();
+
+    runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+}

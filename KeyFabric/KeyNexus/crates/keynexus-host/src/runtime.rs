@@ -36,7 +36,8 @@ use crate::conversation::{
 };
 use crate::directory::{
     ModelEntry, ModelSpec, ProfileDirectory, SelectionSnapshot, SelectionSpec, SettingEntry,
-    SettingSnapshot, resolve_current_selection, resolve_leaf_in_profile,
+    SettingSnapshot, resolve_current_selection_ref, resolve_leaf_in_profile,
+    resolve_leaf_ref_in_profile,
 };
 use crate::dispatch::{
     AdmittedDispatch, DispatchedRoute, ExistingDispatchHandle, NoAuthDispatchHandle,
@@ -1909,15 +1910,26 @@ impl LocalNexusRuntime {
         self.admit_prepared_auth_with_rev_into(attempt, verified_conn, None, out)
     }
 
-    /// Authoritative admission point with an optional `expected_credential_rev` fence for
-    /// same-key retries and stream reconnects (`14-existing-app-integration.md` §3).
-    pub fn admit_prepared_auth_with_rev_into<const N: usize>(
+    /// Zero-allocation authoritative admission returning only the `Copy` [`AdmissionRecord`].
+    ///
+    /// Both success and failure paths perform zero heap allocations in initialized builds.
+    pub fn admit_prepared_auth_record_into<const N: usize>(
+        &self,
+        attempt: &PreparedAttempt,
+        verified_conn: &VerifiedConnection,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
+        self.admit_prepared_auth_record_with_rev_into(attempt, verified_conn, None, out)
+    }
+
+    /// Zero-allocation authoritative admission with an optional `expected_credential_rev` fence.
+    pub fn admit_prepared_auth_record_with_rev_into<const N: usize>(
         &self,
         attempt: &PreparedAttempt,
         verified_conn: &VerifiedConnection,
         expected_credential_rev: Option<u64>,
         out: &mut AuthBuffer<N>,
-    ) -> Result<AdmittedDispatch, NexusError> {
+    ) -> Result<AdmissionRecord, NexusError> {
         out.clear();
         if attempt.is_cancelled() {
             return Err(NexusError::Forbidden);
@@ -1988,11 +2000,11 @@ impl LocalNexusRuntime {
                         return Err(NexusError::Forbidden);
                     }
                 }
-                let current = resolve_leaf_in_profile(&profile_inner, leaf)?;
+                let current = resolve_leaf_ref_in_profile(&profile_inner, leaf)?;
                 if current.dispatch_rev != attempt.dispatch_rev
                     || current.slot_id != attempt.slot_id
                     || current.binding_id != attempt.binding_id
-                    || current.destination != attempt.destination
+                    || current.destination != &attempt.destination
                     || current.use_authority.use_auth_id() != attempt.use_auth_id
                 {
                     return Err(NexusError::Conflict);
@@ -2024,14 +2036,7 @@ impl LocalNexusRuntime {
             match admission_res {
                 Ok(admission) => {
                     drop(conv_inner);
-                    return Ok(AdmittedDispatch {
-                        admission,
-                        setting_id: attempt.setting_id,
-                        model_entry_id: attempt.model_entry_id,
-                        provider_model_id: attempt.provider_model_id.clone(),
-                        operation: attempt.operation,
-                        destination: attempt.destination.clone(),
-                    });
+                    return Ok(admission);
                 }
                 Err(err) => {
                     if attempt.is_cancelled()
@@ -2053,7 +2058,7 @@ impl LocalNexusRuntime {
 
         // Strict lock order (`12-rust-sdk.md` §6): profile lock -> single slot lock -> short permit(s).
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let current = resolve_current_selection(&profile_inner)?;
+        let current = resolve_current_selection_ref(&profile_inner)?;
         if current.selection_rev != attempt.selection_rev
             || current.setting_id != attempt.setting_id
             || current.model_entry_id != attempt.model_entry_id
@@ -2061,7 +2066,7 @@ impl LocalNexusRuntime {
             || current.dispatch_rev != attempt.dispatch_rev
             || current.slot_id != attempt.slot_id
             || current.binding_id != attempt.binding_id
-            || current.destination != attempt.destination
+            || current.destination != &attempt.destination
             || current.use_authority.use_auth_id() != attempt.use_auth_id
         {
             return Err(NexusError::Conflict);
@@ -2082,6 +2087,24 @@ impl LocalNexusRuntime {
         )?;
         drop(profile_inner);
 
+        Ok(admission)
+    }
+
+    /// Authoritative admission point with an optional `expected_credential_rev` fence for
+    /// same-key retries and stream reconnects (`14-existing-app-integration.md` §3).
+    pub fn admit_prepared_auth_with_rev_into<const N: usize>(
+        &self,
+        attempt: &PreparedAttempt,
+        verified_conn: &VerifiedConnection,
+        expected_credential_rev: Option<u64>,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmittedDispatch, NexusError> {
+        let admission = self.admit_prepared_auth_record_with_rev_into(
+            attempt,
+            verified_conn,
+            expected_credential_rev,
+            out,
+        )?;
         Ok(AdmittedDispatch {
             admission,
             setting_id: attempt.setting_id,

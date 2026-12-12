@@ -1,0 +1,53 @@
+# I7 · KF-20 宿主过载调度、安全哨兵、多线程屏障与生产性能核对（G4 / G16 / G17 / G18）
+
+本页记录 A 线在 `KeyFabric/KeyNexus/` 独立工作区内完成的 **G18 过载公平调度、G4 全链路秘密哨兵审计、G16/G17 真实多线程屏障交错** 及 **KF-20 生产级 Release 零分配与分轮时延核对**，对应 [验证门禁](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md) 与 [两人开发计划](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/29-two-person-development-plan.md)。
+
+## 已实现与优化范围
+
+- **G18 控制面过载、单连接在途守卫与按 grant 公平轮转（`keynexus-host::control`）**
+  - 新增 `BoundRequestGuard` 与 `ControlRuntime::begin_bound_request` / `in_flight_bound_request_count`，严格执行每已绑定连接至多 1 项未完成请求（重入返回 `Busy` 且不关闭连接或撤权），并在占位前按保守区间时钟核对服务端处理截止（超期返回 `Busy` 且不消耗 `seq`），同时持有宿主与控制双运行期登记直至归还。
+  - 新增有界 `ControlFairScheduler<T>`（上限 `MAX_BOUND_CONNECTIONS = 12`，每 grant 1 槽），按 grant 严格轮转出队并自动清理断开或超期请求，保证单 grant 高频轮询或占满 8 槽回执池时其他就绪 grant 零饥饿。
+  - 新增 `tests/control_overload_g18.rs`，覆盖预绑定（4）/已绑定（12）分池饱和、重复连接拒绝、满池不撤权、公平轮转无饥饿、处理截止保序与丢应答恢复，以及满控制过载下独立本地准入与急停 `block_and_disarm` 即时提交。
+- **G4 全链路秘密哨兵审计与 G16/G17 真实多线程屏障交错**
+  - 新增 `tests/secret_sentinel_audit.rs`，使用高辨识度合成哨兵遍历本地自设、控制 `Acquire`/`GetKey`、快照、错误（`Debug`/`Display`）、目录、探测、路由投影、插件派发、订阅水位与持久化元数据/恢复报告，验证零哨兵泄露及短缓冲失败清零。
+  - 新增 `tests/runtime_barriers_g16_g17.rs`，以真实 `std::thread` + `Barrier` 覆盖 `GetKey` 双栅栏并发切私有/轮换/撤权/停控制、已交接长流释放控制资源后停控重开与宿主等待回调排空、8 线程并发准入与 `block_and_disarm` 竞态、空槽 `clear_local` 推进 `rev` 阻断迟到 `set_local`、共用槽 `use` 依赖撤权不改 `credentialRev` 与宿主局部模型阻断抗重建。
+- **热路径零分配与安全前缀清零优化（`keynexus-core` / `keynexus-host`）**
+  - 在 `keynexus-host` 新增零分配引用核验路径（`resolve_leaf_ref_in_profile` / `resolve_current_selection_ref`）与 `LocalNexusRuntime::admit_prepared_auth_record_into` / `admit_prepared_auth_record_with_rev_into`，消除 `admit_prepared_auth_into` 失败路径原有 4 次堆分配，使 `admit_prepared_auth_record_into` 成功/失败路径均达到严格 0 堆分配。
+  - 在 `keynexus-core` 的 `SecretBuffer` / `AuthBuffer` / `RevealBuffer` 上维持私有后备数组 `bytes[len..] == 0` 强不变量，`clear()` 对活动前缀 `..len` 执行 `zeroize()`（保留全缓冲区清零不变量），消除空缓冲与槽锁内无谓全容量 4096 B volatile 循环，单线程 256 B 生产准入 p99 从 ~6.83 μs 降至 0.12 μs。
+- **KF-20 生产级 Release 性能与零分配基准（替换 I0 `StandInSlot` 标定对象）**
+  - 新增 `examples/perf_nexus_alloc.rs` 与 `examples/perf_nexus_latency.rs`（均支持 `--quick` 纳入 CI 冒烟），对真实 `SlotCore`、`RequestAdmitter`、`LocalNexusRuntime`、G18 过载控制、本地急停及 64 路由 × 64 成员投影准入进行独立分轮实测。
+
+## 复跑命令
+
+```bash
+# 在 KeyFabric/KeyNexus 目录执行（支持独立克隆）
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked --test control_overload_g18
+cargo test --locked --test secret_sentinel_audit
+cargo test --locked --test runtime_barriers_g16_g17
+cargo test --locked --release --test zero_alloc_admission
+cargo test --locked --release --test zero_alloc_route_admission
+cargo run --locked --release --example perf_nexus_alloc
+cargo run --locked --release --example perf_nexus_latency
+```
+
+## 本机参考实测记录（2026-12-12）
+
+环境：`macos/aarch64`，18 逻辑核心，`rustc 1.100.1`，默认 Release 构建（未锁定 CPU 频率或隔离系统后台负载，仅作本机参考观测，不构成硬实时或全进程 0GC 承诺）。
+
+- **生产零分配（`perf_nexus_alloc` 全量模式）**：覆盖 `SlotCore`（空槽、256 B、4096 B、错绑定、版本冲突、短缓冲、8 线程竞争）、`RequestAdmitter`、64 路由 × 64 成员组成功与急停拒绝、`admit_prepared_auth_record_into` 宿主选择成功及 `admit_prepared_auth_into` 租约到期拒绝共 **590,000 次**操作，逐项 `alloc = 0`、`alloc_zeroed = 0`、`realloc = 0`；故意每操作分配 1 次对照 **100/100 检出**。
+- **生产分轮时延（`perf_nexus_latency` 5 轮全量模式，取各轮最差 p99）**：
+  - `SlotCore::admit_auth_into` 256 B 单线程成功：**0.12 μs**（候选门槛 ≤ 5.00 μs）
+  - `SlotCore::admit_auth_into` 4096 B 单线程成功：**0.21 μs**
+  - `SlotCore::admit_auth_into` 空槽拒绝：**0.08 μs**
+  - `SlotCore::admit_auth_into` 8 线程同槽竞争 256 B：**29.92 μs**（候选门槛 ≤ 30.00 μs）
+  - `SlotCore` 8 Grant 同时到期惰性结算：**1.29 μs**
+  - 宿主选择复核+准入（无控制 / 空闲控制 / G18 控制过载）：**0.17 μs / 0.17 μs / 0.38 μs**
+  - G18 过载下本地急停 `BlockAndDisarm`：**0.12 μs**（最大 0.25 μs）
+  - Route 准入（64 路由 × 1 成员 / 64 路由 × 64 成员）：**0.17 μs / 0.12 μs**，相对等价直连额外 p99 **0.00 μs**（候选门槛 ≤ 5.00 μs）
+
+## 边界说明
+
+- 本页核对 A 线持有的宿主权威状态、权限边界、过载保护与生产准入性能；不宣称已完成 Windows/Linux 实机挂起时钟、真实双进程 IPC/mTLS、KeyScout 实现、第三方真实上游试点或正式发行签名/SBOM/镜像推送（归 B 线 KF-11/KF-12/KF-14/KF-17/KF-18/KF-20 与发行维护者）。
