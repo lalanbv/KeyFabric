@@ -25,8 +25,8 @@ pub mod subscription;
 pub use builder::{LocalSettingSpec, NexusBuilder, RegisteredLocalSetting, StartedLocalNexus};
 pub use catalog::{CatalogPageAttempt, CatalogRefreshTicket, ProbeAttempt, ProbeTicket};
 pub use control::{
-    ApprovedConfigTargetRow, BindingDisclosureSpec, ConfigTargetRowSpec, ControlRuntime,
-    ControlStartConfig, PendingPairingConfirmation,
+    ApprovedConfigTargetRow, BindingDisclosureSpec, BoundRequestGuard, ConfigTargetRowSpec,
+    ControlFairScheduler, ControlRuntime, ControlStartConfig, PendingPairingConfirmation,
 };
 pub use directory::{
     ModelEntrySnapshot, ModelSpec, SelectedTarget, SelectionSnapshot, SelectionSpec,

@@ -1,0 +1,809 @@
+//! KF-20 production release allocation benchmark for KeyNexus (`07-validation.md` §性能预算).
+//!
+//! Replaces the I0 `StandInSlot` stand-in with real `SlotCore`, `RequestAdmitter`,
+//! `LocalNexusRuntime`, and 64-route x 64-member `route_compat` admission paths.
+//!
+//! Usage:
+//!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
+//!     --example perf_nexus_alloc -- [--quick]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::env;
+use std::hint::black_box;
+use std::process::ExitCode;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use keynexus_core::{
+    AuthBuffer, BoundedPool, ManualClock, RuntimeGate, SecretInput, SlotCore,
+    VerifiedDestinationRef,
+};
+use keynexus_host::{
+    BindingDisclosureSpec, ControlStartConfig, LocalSettingSpec, ModelSpec, NexusBuilder,
+    SelectionSpec, VerifiedConnection, compile_route_projection,
+};
+use keynexus_types::limits::{
+    MAX_API_KEY_LEN, MAX_MEMBERS_PER_ROUTE_GROUP, MAX_ROUTES_PER_PROFILE,
+};
+use keynexus_types::{
+    AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
+    CanonicalDestination, CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities,
+    IntegrationLevel, NexusError, OfferId, OperationKind, PairingOffer, ProfileId, ProviderBinding,
+    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
+    RouteGroupDef, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
+    RoutePolicyKind, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec,
+    SlotVisibility, TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+};
+
+struct CountingAlloc;
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+struct AllocCounts {
+    alloc: u64,
+    alloc_zeroed: u64,
+    realloc: u64,
+}
+
+impl AllocCounts {
+    const fn total(self) -> u64 {
+        self.alloc + self.alloc_zeroed + self.realloc
+    }
+}
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static ZEROED: Cell<u64> = const { Cell::new(0) };
+    static REALLOCS: Cell<u64> = const { Cell::new(0) };
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` while counting allocations on threads
+// that explicitly opt into a measurement window.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        COUNTING.with(|active| {
+            if active.get() {
+                ALLOCS.with(|c| c.set(c.get() + 1));
+            }
+        });
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        COUNTING.with(|active| {
+            if active.get() {
+                ZEROED.with(|c| c.set(c.get() + 1));
+            }
+        });
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        COUNTING.with(|active| {
+            if active.get() {
+                REALLOCS.with(|c| c.set(c.get() + 1));
+            }
+        });
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+fn count_window<R>(f: impl FnOnce() -> R) -> (R, AllocCounts) {
+    ALLOCS.with(|c| c.set(0));
+    ZEROED.with(|c| c.set(0));
+    REALLOCS.with(|c| c.set(0));
+    COUNTING.with(|active| active.set(true));
+    let out = f();
+    COUNTING.with(|active| active.set(false));
+    let counts = AllocCounts {
+        alloc: ALLOCS.with(Cell::get),
+        alloc_zeroed: ZEROED.with(Cell::get),
+        realloc: REALLOCS.with(Cell::get),
+    };
+    (out, counts)
+}
+
+fn synthetic_key(len: usize) -> Vec<u8> {
+    b"kf-prod-alloc-bench-key-"
+        .iter()
+        .copied()
+        .cycle()
+        .take(len)
+        .collect()
+}
+
+fn make_binding(seed: u8, url: &str) -> ProviderBinding {
+    ProviderBinding {
+        binding_id: BindingId::from_bytes([seed; 16]),
+        provider_id: ProviderId::new("openai").unwrap(),
+        endpoint_id: EndpointId::new("primary").unwrap(),
+        destination: CanonicalDestination::parse_https(url).unwrap(),
+        auth_mode: AuthMode::ApiKey,
+        allowed_operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+    }
+}
+
+fn record_row(name: &str, ops: u64, counts: AllocCounts, expect_zero: bool, failures: &mut usize) {
+    let status = if expect_zero {
+        if counts.total() == 0 {
+            "PASS (0 alloc)"
+        } else {
+            *failures += 1;
+            "FAIL (non-zero)"
+        }
+    } else if counts.total() == ops {
+        "PASS (control detected)"
+    } else {
+        *failures += 1;
+        "FAIL (control missed)"
+    };
+    println!(
+        "| {name} | {ops} | {} | {} | {} | {status} |",
+        counts.alloc, counts.alloc_zeroed, counts.realloc
+    );
+}
+
+fn main() -> ExitCode {
+    let quick = env::args().any(|a| a == "--quick");
+    let single_ops: u64 = if quick { 2_000 } else { 50_000 };
+    let contended_per_thread: u64 = if quick { 1_000 } else { 10_000 };
+    let warmup: u64 = if quick { 200 } else { 2_000 };
+    let threads: usize = 8;
+
+    println!("# KeyNexus 生产准入零分配实测（KF-20）");
+    println!(
+        "- 模式: {} · 单线程样本: {} · 8 线程每线程样本: {} · OS/Arch: {}/{}",
+        if quick { "quick" } else { "full" },
+        single_ops,
+        contended_per_thread,
+        env::consts::OS,
+        env::consts::ARCH
+    );
+    println!();
+    println!("| 生产路径场景 | 操作次数 | alloc | alloc_zeroed | realloc | 结果 |");
+    println!("|---|---:|---:|---:|---:|---|");
+
+    let mut failures = 0usize;
+
+    // 0. Control sentinel: intentional 1 allocation per op must be 100% detected.
+    let (_, ctrl_counts) = count_window(|| {
+        for _ in 0..100 {
+            let v = black_box(vec![1u8; 64]);
+            black_box(v.len());
+        }
+    });
+    record_row(
+        "对照：故意每操作分配 1 次",
+        100,
+        ctrl_counts,
+        false,
+        &mut failures,
+    );
+
+    // 1. SlotCore::admit_auth_into (256 B, 4096 B, empty, wrong binding, rev conflict, short buffer).
+    let gate = RuntimeGate::new(64);
+    let write_pool = BoundedPool::new(8);
+    let reg = gate.register().unwrap();
+    let host_run_id = keynexus_types::HostRunId::from_bytes([0x10; 16]);
+    let slot_id = SlotId::from_bytes([0x20; 16]);
+    let binding_id = BindingId::from_bytes([0x30; 16]);
+    let slot = Arc::new(
+        SlotCore::new(
+            host_run_id,
+            slot_id,
+            SlotSpec {
+                profile_id: ProfileId::new("bench").unwrap(),
+                binding_id,
+                provider_id: ProviderId::new("openai").unwrap(),
+                endpoint_id: EndpointId::new("primary").unwrap(),
+                slot_label: None,
+                auth_mode: AuthMode::ApiKey,
+                access_policy: SlotAccessPolicy::private(),
+            },
+            Arc::clone(&gate),
+        )
+        .unwrap(),
+    );
+    let dest = VerifiedDestinationRef {
+        host_run_id,
+        slot_id,
+        binding_id,
+    };
+    let wrong_dest = VerifiedDestinationRef {
+        host_run_id,
+        slot_id,
+        binding_id: BindingId::from_bytes([0x99; 16]),
+    };
+
+    // Empty slot failure path
+    let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    for _ in 0..warmup {
+        let _ = slot.admit_auth_into(&reg, dest, None, &mut out);
+    }
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let err = slot
+                .admit_auth_into(&reg, dest, None, &mut out)
+                .unwrap_err();
+            black_box(err);
+        }
+    });
+    record_row(
+        "SlotCore::admit_auth_into（空槽失败）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+
+    // 256 B success
+    let key256 = synthetic_key(256);
+    let prep = slot
+        .prepare_local_set(0, SecretInput::from_bytes(&key256).unwrap(), &write_pool)
+        .unwrap();
+    let rev = slot.set_local(&reg, prep).unwrap();
+    for _ in 0..warmup {
+        let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+        black_box(out.as_bytes());
+        black_box(rec);
+        out.clear();
+    }
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+            black_box(out.as_bytes());
+            black_box(rec);
+            out.clear();
+        }
+    });
+    record_row(
+        "SlotCore::admit_auth_into（256 B 成功）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+
+    // Wrong binding, rev conflict, short buffer failures
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let err = slot
+                .admit_auth_into(&reg, wrong_dest, None, &mut out)
+                .unwrap_err();
+            black_box(err);
+        }
+    });
+    record_row(
+        "SlotCore::admit_auth_into（错绑定拒绝）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let err = slot
+                .admit_auth_into(&reg, dest, Some(999_999), &mut out)
+                .unwrap_err();
+            black_box(err);
+        }
+    });
+    record_row(
+        "SlotCore::admit_auth_into（版本冲突拒绝）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+
+    let mut short_out = AuthBuffer::<32>::new();
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let err = slot
+                .admit_auth_into(&reg, dest, None, &mut short_out)
+                .unwrap_err();
+            black_box(err);
+        }
+    });
+    record_row(
+        "SlotCore::admit_auth_into（短缓冲拒绝）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+
+    // 4096 B success
+    let key4096 = synthetic_key(MAX_API_KEY_LEN);
+    let prep4096 = slot
+        .prepare_local_set(rev, SecretInput::from_bytes(&key4096).unwrap(), &write_pool)
+        .unwrap();
+    slot.set_local(&reg, prep4096).unwrap();
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+            black_box(out.as_bytes());
+            black_box(rec);
+            out.clear();
+        }
+    });
+    record_row(
+        "SlotCore::admit_auth_into（4096 B 成功）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+
+    // 8-thread same-slot contention (256 B)
+    let cur_rev = slot.snapshot().unwrap().rev;
+    let prep256 = slot
+        .prepare_local_set(
+            cur_rev,
+            SecretInput::from_bytes(&key256).unwrap(),
+            &write_pool,
+        )
+        .unwrap();
+    slot.set_local(&reg, prep256).unwrap();
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let s = Arc::clone(&slot);
+        let g = Arc::clone(&gate);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let r = g.register().unwrap();
+            let mut local_out = AuthBuffer::<MAX_API_KEY_LEN>::new();
+            for _ in 0..warmup {
+                let rec = s.admit_auth_into(&r, dest, None, &mut local_out).unwrap();
+                black_box(local_out.as_bytes());
+                black_box(rec);
+                local_out.clear();
+            }
+            b.wait();
+            let (_, counts) = count_window(|| {
+                for _ in 0..contended_per_thread {
+                    let rec = s.admit_auth_into(&r, dest, None, &mut local_out).unwrap();
+                    black_box(local_out.as_bytes());
+                    black_box(rec);
+                    local_out.clear();
+                }
+            });
+            counts
+        }));
+    }
+    let mut total_contended = AllocCounts::default();
+    for h in handles {
+        let c = h.join().unwrap();
+        total_contended.alloc += c.alloc;
+        total_contended.alloc_zeroed += c.alloc_zeroed;
+        total_contended.realloc += c.realloc;
+    }
+    record_row(
+        "SlotCore::admit_auth_into（8 线程同槽竞争 256 B）",
+        (threads as u64) * contended_per_thread,
+        total_contended,
+        true,
+        &mut failures,
+    );
+    drop(reg);
+
+    // 2. Host RequestAdmitter, LocalNexusRuntime::admit_prepared_auth_into, and 64x64 route admission.
+    let mut builder = NexusBuilder::new(ApplicationId::new("kf20-alloc-host").unwrap());
+    let profile_id = builder
+        .register_profile(
+            ProfileId::new("main").unwrap(),
+            DisplayLabel::new("Main").unwrap(),
+        )
+        .unwrap();
+    let mut registered = Vec::with_capacity(MAX_MEMBERS_PER_ROUTE_GROUP);
+    let mut bindings = Vec::with_capacity(MAX_MEMBERS_PER_ROUTE_GROUP);
+    for idx in 0..MAX_MEMBERS_PER_ROUTE_GROUP {
+        let b = make_binding((idx as u8) + 1, &format!("https://m{idx}.alloc.test/v1"));
+        let reg_s = builder
+            .register_local_setting(
+                &profile_id,
+                LocalSettingSpec {
+                    label: DisplayLabel::new(format!("Member {idx}")).unwrap(),
+                    slot_label: Some(SlotLabel::new(format!("slot-{idx}")).unwrap()),
+                    binding: b.clone(),
+                    access_policy: if idx == 0 {
+                        SlotAccessPolicy {
+                            visibility: SlotVisibility::Public,
+                            discover: true,
+                            pair: true,
+                            inspect: true,
+                            preview_config: true,
+                            get_key: false,
+                            write_credential: true,
+                            write_config: false,
+                        }
+                    } else {
+                        SlotAccessPolicy::private()
+                    },
+                    initial_models: vec![ModelSpec {
+                        provider_model_id: ProviderModelId::new(format!("model-{idx}")).unwrap(),
+                        label: DisplayLabel::new(format!("Model {idx}")).unwrap(),
+                        operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+                        enabled: true,
+                    }],
+                },
+            )
+            .unwrap();
+        bindings.push(b);
+        registered.push(reg_s);
+    }
+
+    let runtime = builder.start_local().unwrap().runtime;
+    for r in &registered {
+        runtime
+            .local_admin(r.slot_id)
+            .unwrap()
+            .set_local(0, SecretInput::from_bytes(&key256).unwrap())
+            .unwrap();
+    }
+
+    // RequestAdmitter success & failure
+    let admitter = runtime.request_admitter(registered[1].slot_id).unwrap();
+    let adm_dest = VerifiedDestinationRef {
+        host_run_id: runtime.host_run_id(),
+        slot_id: registered[1].slot_id,
+        binding_id: admitter.binding_id(),
+    };
+    for _ in 0..warmup {
+        let rec = admitter.admit_auth_into(adm_dest, &mut out).unwrap();
+        black_box(out.as_bytes());
+        black_box(rec);
+        out.clear();
+    }
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let rec = admitter.admit_auth_into(adm_dest, &mut out).unwrap();
+            black_box(out.as_bytes());
+            black_box(rec);
+            out.clear();
+        }
+    });
+    record_row(
+        "RequestAdmitter::admit_auth_into（256 B 成功）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+
+    // LocalNexusRuntime::admit_prepared_auth_into (Leased expired failure + Baseline success)
+    let clock = ManualClock::new(10_000);
+    let ctrl = runtime
+        .start_control(ControlStartConfig {
+            clock: clock.clone(),
+            server_ca_der: vec![0x30, 0x82, 0x01, 0x05],
+            server_leaf_sha256: CertFingerprint::from_bytes([0xe1; 32]),
+            registry_label: None,
+        })
+        .unwrap();
+    ctrl.mark_listener_ready(ctrl.control_runtime_id()).unwrap();
+    let offer = PairingOffer {
+        offer_id: OfferId::from_bytes([0x01; 16]),
+        instance_id: ctrl.control_runtime_id().instance_id,
+        epoch: ctrl.control_runtime_id().epoch,
+        client_ca_der: vec![0x30, 0x82, 0x01, 0x01],
+        client_leaf_sha256: CertFingerprint::from_bytes([0x01; 32]),
+    };
+    let pending = ctrl
+        .import_pairing_offer(
+            &profile_id,
+            registered[0].slot_id,
+            offer.clone(),
+            GrantCapabilities {
+                inspect: true,
+                write: true,
+                renew: true,
+                get_key: false,
+                preview_config: false,
+                edit_own_settings: false,
+            },
+            600_000,
+            Some(BindingDisclosureSpec {
+                audience: "m0.alloc.test".to_string(),
+                dialect: ProviderId::new("openai").unwrap(),
+                api_version: Some(VersionLabel::new("v1").unwrap()),
+                auth_scheme: AuthScheme::Bearer,
+                scope: None,
+                tls_boundary: TlsBoundary::Direct,
+            }),
+        )
+        .unwrap();
+    let (_r, mat) = ctrl.approve_grant(&pending).unwrap();
+    let conn = ctrl.accept_connection().unwrap();
+    let target = TargetAddress {
+        instance_id: ctrl.control_runtime_id().instance_id,
+        epoch: ctrl.control_runtime_id().epoch,
+        profile_id: profile_id.clone(),
+        slot_id: registered[0].slot_id,
+    };
+    ctrl.bind_target(
+        conn,
+        Some(VerifiedPeerIdentity {
+            instance_id: offer.instance_id,
+            epoch: offer.epoch,
+            client_leaf_sha256: offer.client_leaf_sha256,
+        }),
+        target.clone(),
+        mat.approval.grant_id,
+    )
+    .unwrap();
+    let admin0 = runtime.local_admin(registered[0].slot_id).unwrap();
+    let r0 = admin0.snapshot().unwrap().rev;
+    let r0 = admin0.allow_external(r0).unwrap();
+    ctrl.acquire(
+        conn,
+        &target,
+        mat.approval.grant_id,
+        1,
+        r0,
+        AcquireMode::Unleased,
+        60_000,
+        SecretInput::from_bytes(&key256).unwrap(),
+        Some(50_000),
+    )
+    .unwrap();
+
+    // Install 64 routes where each route has a 64-member group (per 07-validation.md perf budget).
+    let mut installed_route_id = RouteId::from_bytes([1; 16]);
+    for r_idx in 0..MAX_ROUTES_PER_PROFILE {
+        let rid = RouteId::from_bytes([(r_idx as u8) + 1; 16]);
+        if r_idx == MAX_ROUTES_PER_PROFILE - 1 {
+            installed_route_id = rid;
+        }
+        let gid = RouteGroupId::from_bytes([(r_idx as u8) + 1; 16]);
+        let members = (0..MAX_MEMBERS_PER_ROUTE_GROUP)
+            .map(|m_idx| {
+                RouteGroupMemberRef::Leaf(RouteLeafTarget {
+                    setting_id: registered[m_idx].setting_id,
+                    model_entry_id: registered[m_idx].model_entry_ids[0],
+                    binding_id: bindings[m_idx].binding_id,
+                    operation: OperationKind::OpenAiChatCompletions,
+                    is_gateway_entry: false,
+                    opaque_downstream_accepted: false,
+                })
+            })
+            .collect();
+        let draft = RouteDraft {
+            route_id: rid,
+            profile_id: profile_id.clone(),
+            adapter_id: RouteAdapterId::from_bytes([0xaa; 16]),
+            source_version: VersionLabel::new("1.0.0").unwrap(),
+            mode: RouteMode::Group,
+            verification_level: IntegrationLevel::RouteEgress,
+            allowed_operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+            aliases: vec![RouteAliasDef {
+                wire_model_id: ProviderModelId::new(format!("grp-{r_idx}")).unwrap(),
+                target: RouteAliasTarget::Group(gid),
+                is_explicit_default: false,
+                enabled: true,
+            }],
+            groups: vec![RouteGroupDef {
+                group_id: gid,
+                public_alias: Some(ProviderModelId::new(format!("grp-{r_idx}")).unwrap()),
+                enabled: true,
+                policy_kind: RoutePolicyKind::Order,
+                members,
+            }],
+            uninterpreted_semantics: Vec::new(),
+            pure_preference_only: false,
+            estimated_projection_bytes: 16 * 1024,
+        };
+        let ticket = runtime
+            .approve_route_draft(draft.clone(), 0, 0, 100, 60_000)
+            .unwrap();
+        let compiled = compile_route_projection(&draft).unwrap();
+        runtime
+            .publish_route_projection(ticket, compiled, 110)
+            .unwrap();
+    }
+
+    let route_ops = if quick { 1_000 } else { 5_000 };
+    let alias_63 = ProviderModelId::new("grp-63").unwrap();
+    let leaf_last = RouteLeafTarget {
+        setting_id: registered[63].setting_id,
+        model_entry_id: registered[63].model_entry_ids[0],
+        binding_id: bindings[63].binding_id,
+        operation: OperationKind::OpenAiChatCompletions,
+        is_gateway_entry: false,
+        opaque_downstream_accepted: false,
+    };
+    for _ in 0..20 {
+        let attempt = runtime
+            .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
+            .unwrap();
+        let vconn = VerifiedConnection::verify_route_attempt(
+            &attempt,
+            bindings[63].destination.clone(),
+            "m63.alloc.test",
+            true,
+        )
+        .unwrap();
+        let rec = runtime
+            .admit_route_attempt_record_into(&attempt, &vconn, &mut out)
+            .unwrap();
+        black_box(out.as_bytes());
+        black_box(rec);
+        out.clear();
+    }
+    let mut route_ok_counts = AllocCounts::default();
+    for _ in 0..route_ops {
+        let attempt = runtime
+            .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
+            .unwrap();
+        let vconn = VerifiedConnection::verify_route_attempt(
+            &attempt,
+            bindings[63].destination.clone(),
+            "m63.alloc.test",
+            true,
+        )
+        .unwrap();
+        let (_, c) = count_window(|| {
+            let rec = runtime
+                .admit_route_attempt_record_into(&attempt, &vconn, &mut out)
+                .unwrap();
+            black_box(out.as_bytes());
+            black_box(rec);
+            out.clear();
+        });
+        route_ok_counts.alloc += c.alloc;
+        route_ok_counts.alloc_zeroed += c.alloc_zeroed;
+        route_ok_counts.realloc += c.realloc;
+    }
+    record_row(
+        "Route 准入（64 路由 x 64 成员组成功）",
+        route_ops,
+        route_ok_counts,
+        true,
+        &mut failures,
+    );
+
+    // Emergency disarm leaf 63 -> failure path MUST also be zero-allocation!
+    let disarmed_attempt = runtime
+        .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
+        .unwrap();
+    let disarmed_vconn = VerifiedConnection::verify_route_attempt(
+        &disarmed_attempt,
+        bindings[63].destination.clone(),
+        "m63.alloc.test",
+        true,
+    )
+    .unwrap();
+    runtime
+        .local_admin(registered[63].slot_id)
+        .unwrap()
+        .block_and_disarm()
+        .unwrap();
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let err = runtime
+                .admit_route_attempt_record_into(&disarmed_attempt, &disarmed_vconn, &mut out)
+                .unwrap_err();
+            black_box(err);
+            assert!(out.is_empty());
+        }
+    });
+    record_row(
+        "Route 准入（64 路由 x 64 成员组急停拒绝）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+    drop(disarmed_attempt);
+
+    // LocalNexusRuntime::admit_prepared_auth_record_into (Baseline success) -> strictly 0 alloc!
+    let sel_rev = runtime
+        .selection_snapshot(&profile_id)
+        .unwrap()
+        .selection_rev;
+    runtime
+        .confirm_selection(
+            sel_rev,
+            SelectionSpec {
+                profile_id: profile_id.clone(),
+                setting_id: registered[1].setting_id,
+                model_entry_id: Some(registered[1].model_entry_ids[0]),
+                operation: OperationKind::OpenAiChatCompletions,
+            },
+        )
+        .unwrap();
+    let mut host_sel_counts = AllocCounts::default();
+    for _ in 0..route_ops {
+        let attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
+        let vconn = VerifiedConnection::verify(
+            &attempt,
+            bindings[1].destination.clone(),
+            "m1.alloc.test",
+            true,
+        )
+        .unwrap();
+        let (_, c) = count_window(|| {
+            let rec = runtime
+                .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
+                .unwrap();
+            black_box(out.as_bytes());
+            black_box(rec);
+            out.clear();
+        });
+        host_sel_counts.alloc += c.alloc;
+        host_sel_counts.alloc_zeroed += c.alloc_zeroed;
+        host_sel_counts.realloc += c.realloc;
+    }
+    record_row(
+        "LocalNexusRuntime::admit_prepared_auth_record_into（宿主选择成功）",
+        route_ops,
+        host_sel_counts,
+        true,
+        &mut failures,
+    );
+
+    // Leased slot expiry failure path on LocalNexusRuntime::admit_prepared_auth_into
+    let sel_rev = runtime
+        .selection_snapshot(&profile_id)
+        .unwrap()
+        .selection_rev;
+    runtime
+        .confirm_selection(
+            sel_rev,
+            SelectionSpec {
+                profile_id: profile_id.clone(),
+                setting_id: registered[0].setting_id,
+                model_entry_id: Some(registered[0].model_entry_ids[0]),
+                operation: OperationKind::OpenAiChatCompletions,
+            },
+        )
+        .unwrap();
+    let leased_attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
+    let leased_vconn = VerifiedConnection::verify(
+        &leased_attempt,
+        bindings[0].destination.clone(),
+        "m0.alloc.test",
+        true,
+    )
+    .unwrap();
+    // Advance clock past lease deadline (70_000 ms).
+    clock.set_exact(80_000);
+    let (_, c) = count_window(|| {
+        for _ in 0..single_ops {
+            let err = runtime
+                .admit_prepared_auth_into(&leased_attempt, &leased_vconn, &mut out)
+                .unwrap_err();
+            debug_assert_eq!(err, NexusError::NoCurrentValue);
+            black_box(err);
+        }
+    });
+    record_row(
+        "LocalNexusRuntime::admit_prepared_auth_into（租约到期拒绝）",
+        single_ops,
+        c,
+        true,
+        &mut failures,
+    );
+    drop(leased_attempt);
+
+    runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+
+    if failures == 0 {
+        println!("\n全部生产准入路径零分配验证通过（0 失败）。");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("\n生产准入零分配验证失败：{failures} 项未达标。");
+        ExitCode::FAILURE
+    }
+}

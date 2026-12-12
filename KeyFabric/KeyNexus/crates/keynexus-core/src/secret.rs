@@ -101,10 +101,14 @@ impl SecretBuffer {
         SecretInput::from_bytes(&self.bytes[..self.len])
     }
 
-    /// Zeroizes all bytes and resets active length to zero.
+    /// Zeroizes active secret bytes and resets active length to zero.
+    ///
+    /// Maintains the invariant that `self.bytes[self.len..]` is always all zeros.
     pub fn clear(&mut self) {
-        self.bytes.zeroize();
-        self.len = 0;
+        if self.len > 0 {
+            self.bytes[..self.len].zeroize();
+            self.len = 0;
+        }
     }
 
     #[cfg(test)]
@@ -162,10 +166,16 @@ impl<const N: usize> AuthBuffer<N> {
         &self.bytes[..self.len]
     }
 
-    /// Zeroizes the entire backing array and sets length to zero.
+    /// Zeroizes active credential bytes and sets length to zero.
+    ///
+    /// Because `bytes` is private and initialized to all zeros, `self.bytes[self.len..]`
+    /// is always all zeros; zeroizing `..self.len` guarantees the entire backing array is zeroed
+    /// while avoiding redundant full-capacity volatile wipes on empty or short-key hot paths.
     pub fn clear(&mut self) {
-        self.bytes.zeroize();
-        self.len = 0;
+        if self.len > 0 {
+            self.bytes[..self.len].zeroize();
+            self.len = 0;
+        }
     }
 
     pub(crate) fn write_from_secret(&mut self, secret: &SecretBuffer) -> Result<usize, NexusError> {
@@ -241,10 +251,16 @@ impl<const N: usize> RevealBuffer<N> {
         &self.bytes[..self.len]
     }
 
-    /// Zeroizes the entire backing array and sets length to zero.
+    /// Zeroizes active credential bytes and sets length to zero.
+    ///
+    /// Because `bytes` is private and initialized to all zeros, `self.bytes[self.len..]`
+    /// is always all zeros; zeroizing `..self.len` guarantees the entire backing array is zeroed
+    /// while avoiding redundant full-capacity volatile wipes on empty or short-key hot paths.
     pub fn clear(&mut self) {
-        self.bytes.zeroize();
-        self.len = 0;
+        if self.len > 0 {
+            self.bytes[..self.len].zeroize();
+            self.len = 0;
+        }
     }
 
     pub(crate) fn write_from_secret(&mut self, secret: &SecretBuffer) -> Result<usize, NexusError> {
@@ -275,5 +291,47 @@ impl<const N: usize> Default for RevealBuffer<N> {
 impl<const N: usize> Drop for RevealBuffer<N> {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AuthBuffer, RevealBuffer, SecretBuffer, SecretInput};
+
+    #[test]
+    fn active_prefix_zeroize_preserves_full_backing_zero_invariant() {
+        let long = SecretBuffer::from_input(SecretInput::from_bytes(&[b'A'; 512]).unwrap());
+        let short = SecretBuffer::from_input(SecretInput::from_bytes(&[b'B'; 16]).unwrap());
+
+        let mut sec = SecretBuffer::empty();
+        sec.copy_from_secret(&long);
+        assert_eq!(sec.len(), 512);
+        sec.copy_from_secret(&short);
+        assert_eq!(sec.len(), 16);
+        assert!(sec.raw_bytes_for_test()[16..].iter().all(|&b| b == 0));
+        sec.clear();
+        assert!(sec.raw_bytes_for_test().iter().all(|&b| b == 0));
+
+        let mut auth = AuthBuffer::<1024>::new();
+        auth.dirty_for_test(0x5a);
+        auth.clear();
+        assert!(auth.backing_for_test().iter().all(|&b| b == 0));
+        auth.write_from_secret(&long).unwrap();
+        assert_eq!(auth.len(), 512);
+        auth.write_from_secret(&short).unwrap();
+        assert_eq!(auth.len(), 16);
+        assert!(auth.backing_for_test()[16..].iter().all(|&b| b == 0));
+        auth.clear();
+        assert!(auth.backing_for_test().iter().all(|&b| b == 0));
+
+        let mut reveal = RevealBuffer::<1024>::new();
+        reveal.dirty_for_test(0xa5);
+        reveal.clear();
+        assert!(reveal.backing_for_test().iter().all(|&b| b == 0));
+        reveal.write_from_secret(&long).unwrap();
+        reveal.write_from_secret(&short).unwrap();
+        assert!(reveal.backing_for_test()[16..].iter().all(|&b| b == 0));
+        reveal.clear();
+        assert!(reveal.backing_for_test().iter().all(|&b| b == 0));
     }
 }

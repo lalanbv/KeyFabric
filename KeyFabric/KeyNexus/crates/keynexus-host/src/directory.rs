@@ -1684,6 +1684,96 @@ impl ProfileDirectory {
     }
 }
 
+pub(crate) struct ResolvedDispatchRef<'a> {
+    pub(crate) setting_id: SettingId,
+    pub(crate) model_entry_id: ModelEntryId,
+    pub(crate) slot_id: SlotId,
+    pub(crate) binding_id: BindingId,
+    pub(crate) destination: &'a CanonicalDestination,
+    pub(crate) operation: OperationKind,
+    pub(crate) selection_rev: u64,
+    pub(crate) dispatch_rev: u64,
+    pub(crate) use_authority: SettingUseAuthority,
+}
+
+fn is_model_host_blocked(
+    host_model_blocks: &HashSet<HostModelBlockKey>,
+    binding_id: BindingId,
+    provider_model_id: &ProviderModelId,
+    operation: OperationKind,
+) -> bool {
+    !host_model_blocks.is_empty()
+        && host_model_blocks.iter().any(|key| {
+            key.binding_id == binding_id
+                && key.operation == operation
+                && &key.provider_model_id == provider_model_id
+        })
+}
+
+pub(crate) fn resolve_leaf_ref_in_profile(
+    inner: &ProfileInner,
+    leaf: ConversationLeaf,
+) -> Result<ResolvedDispatchRef<'_>, NexusError> {
+    let entry = inner
+        .settings
+        .get(&leaf.setting_id)
+        .ok_or(NexusError::NotFound)?;
+    if entry.local_disabled {
+        return Err(NexusError::Forbidden);
+    }
+    let binding = entry.binding.as_ref().ok_or(NexusError::Forbidden)?;
+    let source_slot_id = entry.source_slot_id.ok_or(NexusError::Forbidden)?;
+    let use_authority = entry.use_authority.ok_or(NexusError::Forbidden)?;
+    if !binding.allowed_operations.contains(leaf.operation) {
+        return Err(NexusError::OperationNotAllowed);
+    }
+    let model = entry
+        .models
+        .get(&leaf.model_entry_id)
+        .ok_or(NexusError::NoModelSelected)?;
+    if !model.enabled {
+        return Err(NexusError::ModelDisabled);
+    }
+    if !model.operations.contains(leaf.operation) {
+        return Err(NexusError::OperationNotAllowed);
+    }
+    if is_model_host_blocked(
+        &inner.host_model_blocks,
+        binding.binding_id,
+        &model.provider_model_id,
+        leaf.operation,
+    ) {
+        return Err(NexusError::ModelDisabled);
+    }
+    Ok(ResolvedDispatchRef {
+        setting_id: entry.setting_id,
+        model_entry_id: model.model_entry_id,
+        slot_id: source_slot_id,
+        binding_id: binding.binding_id,
+        destination: &binding.destination,
+        operation: leaf.operation,
+        selection_rev: inner.selection_rev,
+        dispatch_rev: entry.dispatch_rev,
+        use_authority,
+    })
+}
+
+pub(crate) fn resolve_current_selection_ref(
+    inner: &ProfileInner,
+) -> Result<ResolvedDispatchRef<'_>, NexusError> {
+    let selected = inner
+        .selected_nexus_target()
+        .ok_or(NexusError::NoModelSelected)?;
+    resolve_leaf_ref_in_profile(
+        inner,
+        ConversationLeaf {
+            setting_id: selected.setting_id,
+            model_entry_id: selected.model_entry_id,
+            operation: selected.operation,
+        },
+    )
+}
+
 pub(crate) fn resolve_leaf_in_profile(
     inner: &ProfileInner,
     leaf: ConversationLeaf,
@@ -1711,12 +1801,12 @@ pub(crate) fn resolve_leaf_in_profile(
     if !model.operations.contains(leaf.operation) {
         return Err(NexusError::OperationNotAllowed);
     }
-    let block_key = HostModelBlockKey {
-        binding_id: binding.binding_id,
-        provider_model_id: model.provider_model_id.clone(),
-        operation: leaf.operation,
-    };
-    if inner.host_model_blocks.contains(&block_key) {
+    if is_model_host_blocked(
+        &inner.host_model_blocks,
+        binding.binding_id,
+        &model.provider_model_id,
+        leaf.operation,
+    ) {
         return Err(NexusError::ModelDisabled);
     }
     Ok(ResolvedDispatch {

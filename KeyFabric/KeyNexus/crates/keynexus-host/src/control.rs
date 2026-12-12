@@ -110,6 +110,7 @@ struct BoundEntry {
     target: TargetAddress,
     grant_id: GrantId,
     peer: VerifiedPeerIdentity,
+    in_flight_request: bool,
     _lease: PoolLease,
 }
 
@@ -1072,6 +1073,7 @@ impl ControlRuntime {
                 target,
                 grant_id,
                 peer,
+                in_flight_request: false,
                 _lease: bound_lease,
             },
         );
@@ -1085,6 +1087,77 @@ impl ControlRuntime {
             coord.prebind_connections.remove(&conn_id);
             coord.bound_connections.remove(&conn_id);
         }
+    }
+
+    /// Acquires the per-connection single in-flight request guard on a bound connection
+    /// (`04-protocol.md` §7, `07-validation.md` G18).
+    ///
+    /// Enforces:
+    /// - active serving control runtime and exact `(conn_id, target, grant_id)` binding,
+    /// - conservative server processing deadline check before taking the slot (`Busy` on expiry,
+    ///   without consuming any write `seq`),
+    /// - at most one in-flight request per bound connection (`Busy` when already busy),
+    /// - paired host and control runtime registrations held until [`BoundRequestGuard`] drops.
+    pub fn begin_bound_request(
+        &self,
+        conn_id: u64,
+        target: TargetAddress,
+        grant_id: GrantId,
+        processing_deadline_ms: Option<u64>,
+    ) -> Result<BoundRequestGuard, NexusError> {
+        self.inner.require_ready()?;
+        if let Some(deadline_ms) = processing_deadline_ms {
+            let sample = self.inner.clock_guard.sample_verified()?;
+            if !sample.is_before(deadline_ms) {
+                return Err(NexusError::Busy);
+            }
+        }
+        let host_reg = self.inner.host_gate.register()?;
+        let control_reg = self.inner.control_gate.register()?;
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let entry = coord
+            .bound_connections
+            .get_mut(&conn_id)
+            .ok_or(NexusError::Forbidden)?;
+        if entry.target != target || entry.grant_id != grant_id {
+            return Err(NexusError::Forbidden);
+        }
+        if entry.in_flight_request {
+            return Err(NexusError::Busy);
+        }
+        entry.in_flight_request = true;
+        let peer = entry.peer;
+        drop(coord);
+        Ok(BoundRequestGuard {
+            inner: Arc::clone(&self.inner),
+            conn_id,
+            target,
+            grant_id,
+            peer,
+            processing_deadline_ms,
+            _host_reg: host_reg,
+            _control_reg: control_reg,
+            released: false,
+        })
+    }
+
+    /// Returns the number of bound connections currently holding an active [`BoundRequestGuard`].
+    #[must_use]
+    pub fn in_flight_bound_request_count(&self) -> usize {
+        self.inner
+            .coordinator
+            .lock()
+            .map(|c| {
+                c.bound_connections
+                    .values()
+                    .filter(|entry| entry.in_flight_request)
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// Executes `GetSlot` on a bound connection (`Contracts/0/slot-snapshot.md`).
@@ -2725,4 +2798,252 @@ fn build_approved_material(
         approval,
         binding_confirmation,
     })
+}
+
+/// RAII guard enforcing at most one in-flight request per bound control connection
+/// (`04-protocol.md` §7, `07-validation.md` G18).
+///
+/// Holds both host and control runtime registrations for the duration of request handling
+/// and clears the connection's in-flight bit automatically upon drop.
+pub struct BoundRequestGuard {
+    inner: Arc<ControlRuntimeInner>,
+    conn_id: u64,
+    target: TargetAddress,
+    grant_id: GrantId,
+    peer: VerifiedPeerIdentity,
+    processing_deadline_ms: Option<u64>,
+    _control_reg: Registration,
+    _host_reg: Registration,
+    released: bool,
+}
+
+impl BoundRequestGuard {
+    #[must_use]
+    pub const fn conn_id(&self) -> u64 {
+        self.conn_id
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> &TargetAddress {
+        &self.target
+    }
+
+    #[must_use]
+    pub const fn grant_id(&self) -> GrantId {
+        self.grant_id
+    }
+
+    #[must_use]
+    pub const fn peer(&self) -> VerifiedPeerIdentity {
+        self.peer
+    }
+
+    #[must_use]
+    pub const fn processing_deadline_ms(&self) -> Option<u64> {
+        self.processing_deadline_ms
+    }
+
+    /// Checks conservatively whether this request's server processing deadline has elapsed.
+    pub fn is_deadline_exceeded(&self) -> Result<bool, NexusError> {
+        match self.processing_deadline_ms {
+            Some(deadline_ms) => {
+                let sample = self.inner.clock_guard.sample_verified()?;
+                Ok(!sample.is_before(deadline_ms))
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Explicitly completes the in-flight request and releases its registrations.
+    pub fn finish(mut self) {
+        self.release_slot();
+        drop(self);
+    }
+
+    fn release_slot(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(mut coord) = self.inner.coordinator.lock() {
+            if let Some(entry) = coord.bound_connections.get_mut(&self.conn_id) {
+                if entry.grant_id == self.grant_id {
+                    entry.in_flight_request = false;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BoundRequestGuard {
+    fn drop(&mut self) {
+        self.release_slot();
+    }
+}
+
+struct QueuedControlRequest<T> {
+    conn_id: u64,
+    target: TargetAddress,
+    grant_id: GrantId,
+    processing_deadline_ms: Option<u64>,
+    payload: T,
+}
+
+/// Bounded per-grant fair round-robin scheduler for ready bound control requests
+/// (`07-validation.md` G18).
+///
+/// Guarantees:
+/// - At most `MAX_BOUND_CONNECTIONS` queued entries (at most one ready request per bound grant).
+/// - Strict per-grant round-robin progression: a noisy grant polling continuously or holding a
+///   full 8-entry receipt pool cannot starve other bound grants.
+/// - Requests whose server processing deadline expires while queued are dropped cleanly without
+///   entering admission or consuming write sequence numbers.
+pub struct ControlFairScheduler<T> {
+    ring: VecDeque<GrantId>,
+    by_grant: BTreeMap<GrantId, QueuedControlRequest<T>>,
+    expired_dropped: u64,
+    disconnected_dropped: u64,
+}
+
+impl<T> Default for ControlFairScheduler<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ControlFairScheduler<T> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            ring: VecDeque::with_capacity(MAX_BOUND_CONNECTIONS),
+            by_grant: BTreeMap::new(),
+            expired_dropped: 0,
+            disconnected_dropped: 0,
+        }
+    }
+
+    /// Enqueues a ready request for a bound `(conn_id, target, grant_id)` at the tail of the
+    /// per-grant round-robin ring.
+    pub fn enqueue(
+        &mut self,
+        control: &ControlRuntime,
+        conn_id: u64,
+        target: TargetAddress,
+        grant_id: GrantId,
+        processing_deadline_ms: Option<u64>,
+        payload: T,
+    ) -> Result<(), NexusError> {
+        control.inner.require_ready()?;
+        control.verify_bound_connection(conn_id, &target, grant_id)?;
+        if let Some(deadline_ms) = processing_deadline_ms {
+            let sample = control.inner.clock_guard.sample_verified()?;
+            if !sample.is_before(deadline_ms) {
+                self.expired_dropped = self.expired_dropped.saturating_add(1);
+                return Err(NexusError::Busy);
+            }
+        }
+        if self.by_grant.contains_key(&grant_id) || self.by_grant.len() >= MAX_BOUND_CONNECTIONS {
+            return Err(NexusError::Busy);
+        }
+        self.by_grant.insert(
+            grant_id,
+            QueuedControlRequest {
+                conn_id,
+                target,
+                grant_id,
+                processing_deadline_ms,
+                payload,
+            },
+        );
+        self.ring.push_back(grant_id);
+        Ok(())
+    }
+
+    /// Dequeues the next ready request in strict per-grant round-robin order and acquires its
+    /// [`BoundRequestGuard`].
+    ///
+    /// Expired or disconnected entries encountered during rotation are dropped and counted without
+    /// starving subsequent ready grants.
+    pub fn dequeue_next(
+        &mut self,
+        control: &ControlRuntime,
+    ) -> Result<Option<(BoundRequestGuard, T)>, NexusError> {
+        control.inner.require_ready()?;
+        let attempts = self.ring.len();
+        for _ in 0..attempts {
+            let Some(grant_id) = self.ring.pop_front() else {
+                break;
+            };
+            let Some(req) = self.by_grant.remove(&grant_id) else {
+                continue;
+            };
+            if let Some(deadline_ms) = req.processing_deadline_ms {
+                let sample = control.inner.clock_guard.sample_verified()?;
+                if !sample.is_before(deadline_ms) {
+                    self.expired_dropped = self.expired_dropped.saturating_add(1);
+                    continue;
+                }
+            }
+            match control.begin_bound_request(
+                req.conn_id,
+                req.target.clone(),
+                req.grant_id,
+                req.processing_deadline_ms,
+            ) {
+                Ok(guard) => return Ok(Some((guard, req.payload))),
+                Err(NexusError::Forbidden | NexusError::ConnectionClosed) => {
+                    self.disconnected_dropped = self.disconnected_dropped.saturating_add(1);
+                }
+                Err(NexusError::Busy) => {
+                    // Either processing deadline elapsed right at the boundary, or the connection
+                    // still has an active guard; re-check deadline before deciding to drop vs defer.
+                    let expired = match req.processing_deadline_ms {
+                        Some(deadline_ms) => {
+                            let sample = control.inner.clock_guard.sample_verified()?;
+                            !sample.is_before(deadline_ms)
+                        }
+                        None => false,
+                    };
+                    if expired {
+                        self.expired_dropped = self.expired_dropped.saturating_add(1);
+                    } else {
+                        self.by_grant.insert(grant_id, req);
+                        self.ring.push_back(grant_id);
+                    }
+                }
+                Err(err) => {
+                    // Runtime stopping or clock fault: put entry back or stop immediately.
+                    return Err(err);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Cancels and returns any queued request associated with `conn_id` (e.g. on disconnect).
+    pub fn cancel_connection(&mut self, conn_id: u64) -> Option<T> {
+        let grant_id = self
+            .by_grant
+            .iter()
+            .find(|(_, req)| req.conn_id == conn_id)
+            .map(|(gid, _)| *gid)?;
+        let req = self.by_grant.remove(&grant_id)?;
+        self.ring.retain(|gid| *gid != grant_id);
+        Some(req.payload)
+    }
+
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.by_grant.len()
+    }
+
+    #[must_use]
+    pub const fn expired_dropped_count(&self) -> u64 {
+        self.expired_dropped
+    }
+
+    #[must_use]
+    pub const fn disconnected_dropped_count(&self) -> u64 {
+        self.disconnected_dropped
+    }
 }
