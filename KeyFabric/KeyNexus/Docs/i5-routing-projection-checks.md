@@ -15,6 +15,13 @@
     - **别名与急停边界（G14）**：严格区分大小写匹配具体 `wireModelId`；停用的具体别名返回 `ModelDisabled` 且绝不回落至显式默认；单 slot 急停（`block_and_disarm`）无需重编译路由即立即阻断该叶子，无关叶子继续服务。
     - **单逻辑视图零分配热路径**：`admit_route_attempt_record_into` 在 `RouteManager → ProfileDirectory → 单 SlotCore → CommitPermit(s)` 内对预索引排序叶子表做 `O(log N)` 二分核验，不扫描组结构且在 release 构建下实测成功与失败路径均为 0 次堆分配。
 
+## 路由审批与回收边界
+
+- 同一配置最多保留 64 条路由记录、128 个组。替换同一路由时只计算新投影的组数。纯偏好更新保留活动投影，两者共用组名额。即使两个组展开的成员完全相同，别名改指另一组也需要结构审批。
+- 宿主使用同一单调时基签发和安装票据，签发时刻可用，截止时刻失效。安装前核对票据全部字段、编译摘要与批准的字节估计。安装失败不消费原票据，没有待安装意图时取消返回冲突。普通审计回调同步等待本宿主停机时返回重入错误。
+- 新审批成功时，在同一把路由锁内撤销本配置其他路由的过期意图并推进意图代际。过期的纯偏好更新保留现有服务。过期的结构更新保持关闭，释放组名额，保留路由标识、历史代际和回执。审批失败不改动其他路由。
+- 组别名共享有序成员下标，字节估计包含全局去重叶子和各组的下标。编译、审批和外接审计后端可分配内存。未接外部后端时，专项测试分别统计首次安装、回执队列轮换、重复票据拒绝及发送准入成功与取消的堆分配次数，要求各为零。
+
 ## 复跑命令
 
 ```bash
@@ -24,6 +31,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked --test routing_projection
 cargo test --locked --release --test zero_alloc_route_admission
+cargo test --locked --manifest-path Tests/sdk-check/Cargo.toml
 ```
 
 ## 边界说明

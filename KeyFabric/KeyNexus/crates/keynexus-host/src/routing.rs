@@ -128,6 +128,9 @@ fn minimum_projection_bytes(draft: &RouteDraft) -> usize {
         bytes = bytes
             .saturating_add(64)
             .saturating_add(alias.wire_model_id.as_str().len());
+        if bytes > MAX_ROUTE_PROJECTION_BYTES {
+            return bytes;
+        }
     }
     for group in &draft.groups {
         bytes = bytes
@@ -142,39 +145,38 @@ fn minimum_projection_bytes(draft: &RouteDraft) -> usize {
 /// [`PreparedRouteProjection`] carrying its canonical non-secret [`ProjectionDigest`].
 pub fn compile_route_projection(draft: &RouteDraft) -> Result<PreparedRouteProjection, NexusError> {
     let plan = validate_and_compile_draft(draft)?;
-    let estimated_bytes = draft
-        .estimated_projection_bytes
-        .max(minimum_projection_bytes(draft));
     Ok(PreparedRouteProjection {
         route_id: draft.route_id,
         adapter_id: draft.adapter_id,
         source_version: draft.source_version.clone(),
         digest: plan.projection.digest,
-        estimated_bytes,
+        estimated_bytes: plan.estimated_bytes,
     })
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StructuralAliasScope {
-    pub(crate) enabled: bool,
-    pub(crate) is_explicit_default: bool,
-    pub(crate) is_group_target: bool,
-    pub(crate) leaves: BTreeSet<RouteLeafTarget>,
+/// Pre-indexed alias target stored in an [`ActiveRouteProjection`] for `O(log N)` lookup.
+/// <summary>按精确目标区分别名，避免成员相同的不同组在偏好更新中被互换。</summary>
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AliasProjection {
+    enabled: bool,
+    is_explicit_default: bool,
+    target: RouteAliasTarget,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StructuralGroupScope {
-    pub(crate) enabled: bool,
-    pub(crate) public_alias: Option<String>,
-    pub(crate) is_opaque_external: bool,
-    pub(crate) direct_members: BTreeSet<RouteGroupMemberRef>,
-    pub(crate) active_leaves: BTreeSet<RouteLeafTarget>,
+struct StructuralGroupScope {
+    enabled: bool,
+    public_alias: Option<String>,
+    is_opaque_external: bool,
+    direct_members: Box<[RouteGroupMemberRef]>,
+    /// 同组所有别名共享有序索引，索引值指向投影内唯一的活动叶子表。
+    active_indices: Box<[u16]>,
 }
 
 /// Canonical structural scope used to verify `pure_preference_only` updates (`11-routing.md` §3).
 ///
 /// Captures every non-preference structural dimension: adapter identity, mode, verification level,
-/// allowed operations, alias target kind (`Leaf` vs `Group`) and expanded leaf set, group
+/// allowed operations, exact alias target (`Leaf` vs `Group` and its ID) and expanded leaf set, group
 /// public alias, opaque-external status, direct member set (nested topology), and full active leaf set.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StructuralScope {
@@ -182,16 +184,10 @@ pub(crate) struct StructuralScope {
     pub(crate) mode: RouteMode,
     pub(crate) verification_level: IntegrationLevel,
     pub(crate) allowed_operations: AllowedOperations,
-    pub(crate) aliases: BTreeMap<String, StructuralAliasScope>,
-    pub(crate) groups: BTreeMap<RouteGroupId, StructuralGroupScope>,
-    pub(crate) all_leaves: BTreeSet<RouteLeafTarget>,
-}
-
-/// Pre-indexed alias target stored in an [`ActiveRouteProjection`] for `O(log N)` lookup.
-#[derive(Clone, Debug)]
-pub(crate) struct AliasProjection {
-    pub(crate) enabled: bool,
-    pub(crate) leaves: Box<[RouteLeafTarget]>,
+    aliases: BTreeMap<String, AliasProjection>,
+    groups: BTreeMap<RouteGroupId, StructuralGroupScope>,
+    /// Sorted unique authorized leaves across the entire route for zero-alloc binary search.
+    pub(crate) active_leaves: Box<[RouteLeafTarget]>,
 }
 
 /// Immutable verified leaf dependency snapshot captured at approval and re-verified at publish.
@@ -212,20 +208,61 @@ pub(crate) struct ApprovedLeafDependency {
 pub(crate) struct ActiveRouteProjection {
     pub(crate) digest: ProjectionDigest,
     pub(crate) structural_scope: StructuralScope,
-    pub(crate) aliases: BTreeMap<String, AliasProjection>,
-    pub(crate) explicit_default: Option<AliasProjection>,
-    pub(crate) group_count: usize,
-    /// Sorted unique authorized leaves across the entire route for zero-alloc binary search.
-    pub(crate) active_leaves: Box<[RouteLeafTarget]>,
+    explicit_default: Option<AliasProjection>,
+}
+
+impl ActiveRouteProjection {
+    /// <summary>活动和待安装投影均以实际组表长度计入配置名额。</summary>
+    pub(crate) fn group_count(&self) -> usize {
+        self.structural_scope.groups.len()
+    }
+
+    /// <summary>先按别名匹配，再验证精确目标。停用别名不能回退到默认项。</summary>
+    pub(crate) fn verify_target(
+        &self,
+        wire_model_id: Option<&ProviderModelId>,
+        leaf: &RouteLeafTarget,
+    ) -> Result<(), NexusError> {
+        let scope = &self.structural_scope;
+        let Some(name) = wire_model_id else {
+            return scope
+                .active_leaves
+                .binary_search(leaf)
+                .map(|_| ())
+                .map_err(|_| NexusError::Forbidden);
+        };
+        let alias = scope
+            .aliases
+            .get(name.as_str())
+            .or(self.explicit_default.as_ref())
+            .ok_or(NexusError::NotFound)?;
+        if !alias.enabled {
+            // Disabled concrete alias MUST NOT fall back to explicit default!
+            return Err(NexusError::ModelDisabled);
+        }
+        let allowed = match alias.target {
+            RouteAliasTarget::Leaf(target) => target == *leaf,
+            RouteAliasTarget::Group(id) => {
+                let group = scope.groups.get(&id).ok_or(NexusError::Forbidden)?;
+                // 下标只在构建投影时产生，组表与叶子表在同一提交点交换。
+                group
+                    .active_indices
+                    .binary_search_by(|&index| scope.active_leaves[usize::from(index)].cmp(leaf))
+                    .is_ok()
+            }
+        };
+        if !allowed {
+            return Err(NexusError::Forbidden);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct PendingRouteIntent {
     pub(crate) ticket: RouteProjectionTicket,
+    pub(crate) issued_at_ms: u64,
+    pub(crate) estimated_bytes: usize,
     pub(crate) candidate_projection: ActiveRouteProjection,
-    pub(crate) candidate_adapter_id: RouteAdapterId,
-    pub(crate) candidate_source_version: VersionLabel,
-    pub(crate) candidate_mode: RouteMode,
-    pub(crate) candidate_verification_level: IntegrationLevel,
     pub(crate) leaf_dependencies: Vec<ApprovedLeafDependency>,
 }
 
@@ -246,6 +283,19 @@ pub(crate) struct RouteRecord {
 }
 
 impl RouteRecord {
+    /// <summary>撤销待安装意图。偏好更新保留活动投影，结构更新保持关闭，旧对象交由锁外释放。</summary>
+    pub(crate) fn retire_intent(&mut self, next_gen: u64) -> Option<PendingRouteIntent> {
+        self.route_intent_gen = next_gen;
+        if self.active_projection.is_none() && self.state == RouteEntryState::PendingApply {
+            self.state = if self.active_route_rev == 0 {
+                RouteEntryState::Draft
+            } else {
+                RouteEntryState::Disabled
+            };
+        }
+        self.pending_intent.take()
+    }
+
     pub(crate) fn record_install_receipt(&mut self, receipt: RouteInstallReceipt) {
         if self.install_receipts.len() >= MAX_ROUTE_RECEIPTS_PER_ROUTE {
             let _ = self.install_receipts.pop_front();
@@ -265,7 +315,8 @@ impl RouteRecord {
         let Some(proj) = &self.active_projection else {
             return false;
         };
-        proj.active_leaves
+        proj.structural_scope
+            .active_leaves
             .iter()
             .any(|leaf| setting_ids.contains(&leaf.setting_id))
     }
@@ -273,9 +324,9 @@ impl RouteRecord {
     pub(crate) fn snapshot(&self, host_run_id: HostRunId) -> RouteProjectionSnapshot {
         let (alias_count, group_count, expanded_leaf_count) = match &self.active_projection {
             Some(proj) => (
-                proj.aliases.len() + usize::from(proj.explicit_default.is_some()),
-                proj.group_count,
-                proj.active_leaves.len(),
+                proj.structural_scope.aliases.len(),
+                proj.group_count(),
+                proj.structural_scope.active_leaves.len(),
             ),
             None => (0, 0, 0),
         };
@@ -304,7 +355,7 @@ impl RouteRecord {
 /// Validated non-secret graph compilation result produced before host approval commit.
 pub(crate) struct ValidatedRoutePlan {
     pub(crate) projection: ActiveRouteProjection,
-    pub(crate) unique_leaves: Vec<RouteLeafTarget>,
+    pub(crate) estimated_bytes: usize,
 }
 
 /// Validates all structural, cycle, depth, edge, leaf, alias, and gateway invariants on `draft`
@@ -318,11 +369,13 @@ pub(crate) fn validate_and_compile_draft(
     if draft.allowed_operations.is_empty() {
         return Err(NexusError::InvalidArgument);
     }
-    if draft
-        .estimated_projection_bytes
-        .max(minimum_projection_bytes(draft))
-        > MAX_ROUTE_PROJECTION_BYTES
+    if draft.groups.len() > MAX_ROUTE_GROUPS_PER_PROFILE
+        || draft.estimated_projection_bytes > MAX_ROUTE_PROJECTION_BYTES
     {
+        return Err(NexusError::LimitExceeded);
+    }
+    let mut minimum_bytes = minimum_projection_bytes(draft);
+    if minimum_bytes > MAX_ROUTE_PROJECTION_BYTES {
         return Err(NexusError::LimitExceeded);
     }
     if matches!(
@@ -337,9 +390,6 @@ pub(crate) fn validate_and_compile_draft(
         && draft.mode != RouteMode::GatewayEntry
     {
         return Err(NexusError::InvalidArgument);
-    }
-    if draft.groups.len() > MAX_ROUTE_GROUPS_PER_PROFILE {
-        return Err(NexusError::LimitExceeded);
     }
 
     // 1. Index groups, validate direct member limits, total edges, and duplicate members.
@@ -375,8 +425,8 @@ pub(crate) fn validate_and_compile_draft(
     // 2. DFS cycle detection, nesting depth <= 8 (accounting for memoized subtree height),
     //    expanded distinct leaf cap <= 256 per group, and disabled nested group isolation.
     let mut expanded_groups: BTreeMap<RouteGroupId, ExpandedGroup> = BTreeMap::new();
+    let mut visiting = BTreeSet::new();
     for &gid in group_map.keys() {
-        let mut visiting = BTreeSet::new();
         let expanded = expand_group_dfs(gid, 1, &group_map, &mut visiting, &mut expanded_groups)?;
         if group_map[&gid].enabled && expanded.active_leaves.is_empty() {
             return Err(NexusError::InvalidArgument);
@@ -387,7 +437,6 @@ pub(crate) fn validate_and_compile_draft(
     //    no missing group target, valid leaf operations & gateway opt-in).
     let mut aliases: BTreeMap<String, AliasProjection> = BTreeMap::new();
     let mut explicit_default: Option<AliasProjection> = None;
-    let mut scope_aliases: BTreeMap<String, StructuralAliasScope> = BTreeMap::new();
     let mut all_leaves: BTreeSet<RouteLeafTarget> = BTreeSet::new();
 
     if draft.aliases.is_empty() && draft.groups.is_empty() {
@@ -395,72 +444,69 @@ pub(crate) fn validate_and_compile_draft(
     }
 
     for alias in &draft.aliases {
-        let is_group_target = matches!(alias.target, RouteAliasTarget::Group(_));
-        let target_leaves: BTreeSet<RouteLeafTarget> = match alias.target {
+        match alias.target {
             RouteAliasTarget::Leaf(leaf) => {
                 validate_leaf_static(&leaf, draft.allowed_operations)?;
-                let mut set = BTreeSet::new();
-                set.insert(leaf);
-                set
+                if alias.enabled {
+                    all_leaves.insert(leaf);
+                }
             }
             RouteAliasTarget::Group(gid) => {
                 let group = group_map.get(&gid).ok_or(NexusError::NotFound)?;
                 if alias.enabled && !group.enabled {
                     return Err(NexusError::InvalidArgument);
                 }
-                expanded_groups
-                    .get(&gid)
-                    .map(|e| e.active_leaves.clone())
-                    .ok_or(NexusError::NotFound)?
             }
-        };
+        }
 
-        let key = alias.wire_model_id.as_str().to_owned();
-        if scope_aliases
-            .insert(
-                key.clone(),
-                StructuralAliasScope {
-                    enabled: alias.enabled,
-                    is_explicit_default: alias.is_explicit_default,
-                    is_group_target,
-                    leaves: target_leaves.clone(),
-                },
-            )
+        let proj = AliasProjection {
+            enabled: alias.enabled,
+            is_explicit_default: alias.is_explicit_default,
+            target: alias.target,
+        };
+        if aliases
+            .insert(alias.wire_model_id.as_str().to_owned(), proj)
             .is_some()
         {
             return Err(NexusError::AlreadyExists);
         }
-
-        let sorted_vec: Vec<RouteLeafTarget> = target_leaves.iter().copied().collect();
-        let proj = AliasProjection {
-            enabled: alias.enabled,
-            leaves: sorted_vec.into_boxed_slice(),
-        };
-
-        if alias.is_explicit_default {
-            if explicit_default.is_some() {
-                return Err(NexusError::AlreadyExists);
-            }
-            explicit_default = Some(proj);
-        } else {
-            aliases.insert(key, proj);
-        }
-
-        if alias.enabled {
-            all_leaves.extend(target_leaves);
+        if alias.is_explicit_default && explicit_default.replace(proj).is_some() {
+            return Err(NexusError::AlreadyExists);
         }
     }
 
+    // 每个组只汇总一次。别名数量不再放大展开叶子数，停用组的活动集合为空。
+    for expanded in expanded_groups.values() {
+        all_leaves.extend(expanded.active_leaves.iter().copied());
+        minimum_bytes =
+            minimum_bytes.saturating_add(expanded.active_leaves.len() * size_of::<u16>());
+    }
+    if all_leaves.is_empty() {
+        return Err(NexusError::InvalidArgument);
+    }
+    if draft.mode == RouteMode::GatewayEntry && all_leaves.iter().any(|leaf| !leaf.is_gateway_entry)
+    {
+        return Err(NexusError::InvalidArgument);
+    }
+    minimum_bytes = minimum_bytes.saturating_add(all_leaves.len() * size_of::<RouteLeafTarget>());
+    let estimated_bytes = draft.estimated_projection_bytes.max(minimum_bytes);
+    if estimated_bytes > MAX_ROUTE_PROJECTION_BYTES {
+        return Err(NexusError::LimitExceeded);
+    }
+    let active_leaves: Box<[_]> = all_leaves.into_iter().collect();
     let mut scope_groups: BTreeMap<RouteGroupId, StructuralGroupScope> = BTreeMap::new();
     for (&gid, group) in &group_map {
-        let expanded = expanded_groups.get(&gid);
-        let active = expanded
-            .map(|e| e.active_leaves.clone())
-            .unwrap_or_default();
-        if group.enabled {
-            all_leaves.extend(active.iter().copied());
+        let expanded = expanded_groups.get(&gid).ok_or(NexusError::NotFound)?;
+        let mut active_indices = Vec::with_capacity(expanded.active_leaves.len());
+        for leaf in &expanded.active_leaves {
+            let index = active_leaves
+                .binary_search(leaf)
+                .map_err(|_| NexusError::NotFound)?;
+            active_indices.push(u16::try_from(index).map_err(|_| NexusError::LimitExceeded)?);
         }
-        let direct_members: BTreeSet<RouteGroupMemberRef> = group.members.iter().copied().collect();
+        // 成员已校验唯一，排序消除纯偏好重排的影响，保留嵌套关系。
+        let mut direct_members = group.members.clone().into_boxed_slice();
+        direct_members.sort_unstable();
         scope_groups.insert(
             gid,
             StructuralGroupScope {
@@ -471,41 +517,29 @@ pub(crate) fn validate_and_compile_draft(
                     keynexus_types::RoutePolicyKind::OpaqueExternal
                 ),
                 direct_members,
-                active_leaves: active,
+                active_indices: active_indices.into_boxed_slice(),
             },
         );
     }
 
-    if all_leaves.is_empty() {
-        return Err(NexusError::InvalidArgument);
-    }
-    if draft.mode == RouteMode::GatewayEntry && all_leaves.iter().any(|leaf| !leaf.is_gateway_entry)
-    {
-        return Err(NexusError::InvalidArgument);
-    }
-
-    let unique_leaves: Vec<RouteLeafTarget> = all_leaves.iter().copied().collect();
     let digest = compute_route_projection_digest(draft);
     let structural_scope = StructuralScope {
         adapter_id: draft.adapter_id,
         mode: draft.mode,
         verification_level: draft.verification_level,
         allowed_operations: draft.allowed_operations,
-        aliases: scope_aliases,
+        aliases,
         groups: scope_groups,
-        all_leaves,
+        active_leaves,
     };
 
     Ok(ValidatedRoutePlan {
         projection: ActiveRouteProjection {
             digest,
             structural_scope,
-            aliases,
             explicit_default,
-            group_count: draft.groups.len(),
-            active_leaves: unique_leaves.clone().into_boxed_slice(),
         },
-        unique_leaves,
+        estimated_bytes,
     })
 }
 
@@ -522,35 +556,35 @@ fn validate_leaf_static(
     Ok(())
 }
 
-#[derive(Clone)]
 struct ExpandedGroup {
     height: usize,
     structural_leaves: BTreeSet<RouteLeafTarget>,
     active_leaves: BTreeSet<RouteLeafTarget>,
 }
 
-fn expand_group_dfs(
+/// <summary>每组只展开一次。借用缓存结果合并子树，复用时仍校验剩余深度。</summary>
+fn expand_group_dfs<'a>(
     group_id: RouteGroupId,
     depth: usize,
     group_map: &BTreeMap<RouteGroupId, &keynexus_types::RouteGroupDef>,
     visiting: &mut BTreeSet<RouteGroupId>,
-    memo: &mut BTreeMap<RouteGroupId, ExpandedGroup>,
-) -> Result<ExpandedGroup, NexusError> {
+    memo: &'a mut BTreeMap<RouteGroupId, ExpandedGroup>,
+) -> Result<&'a ExpandedGroup, NexusError> {
     if depth > MAX_ROUTE_GROUP_DEPTH {
         return Err(NexusError::LimitExceeded);
     }
-    if !visiting.insert(group_id) {
-        // Cycle detected!
-        return Err(NexusError::InvalidArgument);
-    }
-    if let Some(cached) = memo.get(&group_id) {
-        visiting.remove(&group_id);
+    if memo.contains_key(&group_id) {
+        let cached = &memo[&group_id];
         // Re-check combined depth even when hitting memoized subtrees so descending
         // RouteGroupId sort order can never bypass MAX_ROUTE_GROUP_DEPTH.
         if depth.saturating_add(cached.height).saturating_sub(1) > MAX_ROUTE_GROUP_DEPTH {
             return Err(NexusError::LimitExceeded);
         }
-        return Ok(cached.clone());
+        return Ok(cached);
+    }
+    if !visiting.insert(group_id) {
+        // Cycle detected!
+        return Err(NexusError::InvalidArgument);
     }
 
     let group = group_map.get(&group_id).ok_or(NexusError::NotFound)?;
@@ -572,10 +606,10 @@ fn expand_group_dfs(
                 };
                 let nested = expand_group_dfs(*nested_id, depth + 1, group_map, visiting, memo)?;
                 max_child_height = max_child_height.max(nested.height);
-                structural_leaves.extend(nested.structural_leaves);
+                structural_leaves.extend(nested.structural_leaves.iter().copied());
                 // Disabled nested groups never leak active leaves into an enabled parent.
                 if group.enabled && nested_group.enabled {
-                    active_leaves.extend(nested.active_leaves);
+                    active_leaves.extend(nested.active_leaves.iter().copied());
                 }
             }
         }
@@ -591,13 +625,56 @@ fn expand_group_dfs(
         structural_leaves,
         active_leaves,
     };
-    memo.insert(group_id, expanded.clone());
-    Ok(expanded)
+    Ok(memo.entry(group_id).or_insert(expanded))
 }
 
 pub(crate) struct RouteManagerInner {
     pub(crate) routes: BTreeMap<RouteId, RouteRecord>,
-    pub(crate) profile_route_counts: BTreeMap<ProfileId, usize>,
+}
+
+impl RouteManagerInner {
+    /// <summary>按替换后的状态一次核对路由与组限额，返回成功审批时需要撤销的过期意图。</summary>
+    pub(crate) fn check_route_capacity(
+        &self,
+        draft: &RouteDraft,
+        now_ms: u64,
+    ) -> Result<Vec<(RouteId, u64)>, NexusError> {
+        // Enforce profile-wide group cap (`MAX_ROUTE_GROUPS_PER_PROFILE = 128`) summed across
+        // ALL routes in `draft.profile_id` (`11-routing.md` §4).
+        // 保留历史路由标识和代际。活动投影与其纯偏好更新共用同一份组名额。
+        let mut route_count = 1;
+        let mut group_count = draft.groups.len();
+        let mut expired = Vec::new();
+        for record in self.routes.values() {
+            if record.route_id == draft.route_id || record.profile_id != draft.profile_id {
+                continue;
+            }
+            route_count += 1;
+            if route_count > MAX_ROUTES_PER_PROFILE {
+                return Err(NexusError::CapacityExhausted);
+            }
+            let mut reserved = record
+                .active_projection
+                .as_ref()
+                .map_or(0, ActiveRouteProjection::group_count);
+            if let Some(pending) = &record.pending_intent {
+                if now_ms >= pending.ticket.deadline_ms {
+                    let next_gen = record
+                        .route_intent_gen
+                        .checked_add(1)
+                        .ok_or(NexusError::Unavailable)?;
+                    expired.push((record.route_id, next_gen));
+                } else {
+                    reserved = reserved.max(pending.candidate_projection.group_count());
+                }
+            }
+            group_count += reserved;
+        }
+        if group_count > MAX_ROUTE_GROUPS_PER_PROFILE {
+            return Err(NexusError::LimitExceeded);
+        }
+        Ok(expired)
+    }
 }
 
 /// Authoritative host coordinator for route projection approvals, single-use installation
@@ -612,29 +689,9 @@ impl RouteManager {
     pub(crate) fn new() -> Arc<Self> {
         let inner = Mutex::new(RouteManagerInner {
             routes: BTreeMap::new(),
-            profile_route_counts: BTreeMap::new(),
         });
         drop(inner.lock());
         Arc::new(Self { inner })
-    }
-
-    pub(crate) fn enforce_profile_route_cap(
-        inner: &RouteManagerInner,
-        profile_id: &ProfileId,
-        route_id: RouteId,
-    ) -> Result<(), NexusError> {
-        if inner.routes.contains_key(&route_id) {
-            return Ok(());
-        }
-        let count = inner
-            .profile_route_counts
-            .get(profile_id)
-            .copied()
-            .unwrap_or(0);
-        if count >= MAX_ROUTES_PER_PROFILE {
-            return Err(NexusError::CapacityExhausted);
-        }
-        Ok(())
     }
 }
 

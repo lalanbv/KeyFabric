@@ -5,7 +5,7 @@ use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     LocalSettingSpec, ModelSpec, NexusBuilder, VerifiedConnection, compile_route_projection,
 };
-use keynexus_types::limits::MAX_API_KEY_LEN;
+use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_ROUTE_RECEIPTS_PER_ROUTE};
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
     EndpointId, IntegrationLevel, NexusError, OperationKind, ProfileId, ProviderBinding,
@@ -152,13 +152,39 @@ fn route_attempt_hot_path_admission_performs_zero_heap_allocations_on_64_member_
         estimated_projection_bytes: 8_192,
     };
 
-    let ticket = runtime
-        .approve_route_draft(draft.clone(), 0, 0, 1_000, 10_000)
-        .unwrap();
-    let prep = compile_route_projection(&draft).unwrap();
-    runtime
-        .publish_route_projection(ticket, prep, 1_100)
-        .unwrap();
+    // 预留回执队列后，首次安装、满队列轮换和拒绝重放都不应触发分配。
+    let mut draft = draft;
+    for rev in 0..=MAX_ROUTE_RECEIPTS_PER_ROUTE as u64 {
+        draft.pure_preference_only = rev > 0;
+        let now = 1_000 + rev;
+        let ticket = runtime
+            .approve_route_draft(draft.clone(), rev, rev, now, 10_000)
+            .unwrap();
+        let prep = compile_route_projection(&draft).unwrap();
+        let replay = (ticket.clone(), prep.clone());
+        let installed = measure_allocs(|| {
+            let receipt = runtime.publish_route_projection(ticket, prep, now).unwrap();
+            assert_eq!(receipt.installed_route_rev, rev + 1);
+        });
+        assert_eq!(installed, 0, "安装第 {} 版投影时产生分配", rev + 1);
+        let denied = measure_allocs(|| {
+            assert_eq!(
+                runtime.publish_route_projection(replay.0, replay.1, now),
+                Err(NexusError::Conflict)
+            );
+        });
+        assert_eq!(denied, 0, "拒绝重复票据时产生分配");
+    }
+    assert_eq!(
+        runtime.route_install_receipt(&p1, route_id, 1).unwrap(),
+        None
+    );
+    assert!(
+        runtime
+            .route_install_receipt(&p1, route_id, 2)
+            .unwrap()
+            .is_some()
+    );
 
     let alias = ProviderModelId::new("big-group").unwrap();
     let chosen = leaves[42];

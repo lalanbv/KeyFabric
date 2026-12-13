@@ -14,7 +14,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "control")]
 use keynexus_core::RuntimeGate;
 use keynexus_types::limits::MAX_HOST_AUDIT_EVENTS;
 use keynexus_types::{HostAuditEvent, NexusError};
@@ -30,6 +29,7 @@ pub trait HostAuditSink: Send + Sync {
 
 /// Bounded in-memory host audit ring with optional external sink and durable-audit policy.
 pub(crate) struct BoundedHostAuditLog {
+    host_gate: Arc<RuntimeGate>,
     events: Mutex<VecDeque<HostAuditEvent>>,
     sink: Mutex<Option<Arc<dyn HostAuditSink>>>,
     require_durable_for_get_key: AtomicBool,
@@ -38,12 +38,14 @@ pub(crate) struct BoundedHostAuditLog {
 }
 
 impl BoundedHostAuditLog {
-    pub(crate) fn new() -> Arc<Self> {
+    /// <summary>绑定宿主的回调作用域，防止审计后端在记录期间同步等待自己排空。</summary>
+    pub(crate) fn new(host_gate: Arc<RuntimeGate>) -> Arc<Self> {
         let events = Mutex::new(VecDeque::with_capacity(MAX_HOST_AUDIT_EVENTS));
         drop(events.lock());
         let sink = Mutex::new(None);
         drop(sink.lock());
         Arc::new(Self {
+            host_gate,
             events,
             sink,
             require_durable_for_get_key: AtomicBool::new(false),
@@ -154,7 +156,9 @@ impl BoundedHostAuditLog {
         self.push_event(event);
         let sink = self.sink.lock().ok().and_then(|g| g.clone());
         if let Some(sink) = sink {
-            self.forward_best_effort(sink, &event);
+            // 无后端时无需初始化回调栈。外接后端在锁外执行，析构同样受重入保护。
+            self.host_gate
+                .enter_callback_scope(|| self.forward_best_effort(sink, &event));
         }
     }
 
@@ -206,8 +210,8 @@ mod tests {
     /// <summary>回调可重入配置操作。卸载后仍强制持久审计时拒绝本次批准。</summary>
     #[test]
     fn durable_check_allows_reconfiguration_and_rejects_removed_sink() {
-        let log = BoundedHostAuditLog::new();
         let host = RuntimeGate::new(1);
+        let log = BoundedHostAuditLog::new(Arc::clone(&host));
         log.set_require_durable_for_get_key(true);
         log.set_sink(Some(Arc::new(ReconfiguringSink(Arc::downgrade(&log)))))
             .unwrap();

@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+
 use keynexus_core::{AuthBuffer, SecretInput};
+use keynexus_host::HostAuditSink;
 use keynexus_host::{
-    LocalSettingSpec, ModelSpec, NexusBuilder, VerifiedConnection, compile_route_projection,
+    LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, VerifiedConnection,
+    compile_route_projection,
 };
 use keynexus_types::limits::{
     MAX_API_KEY_LEN, MAX_ROUTE_GROUP_DIRECT_MEMBERS, MAX_ROUTE_PROJECTION_BYTES,
@@ -15,6 +20,7 @@ use keynexus_types::{
     RouteMode, RoutePolicyKind, ShutdownDeadline, SlotAccessPolicy, UninterpretedSemantic,
     VersionLabel,
 };
+use keynexus_types::{HostAuditAction, HostAuditEvent};
 
 fn test_binding(seed: u8, url: &str) -> ProviderBinding {
     ProviderBinding {
@@ -43,6 +49,343 @@ fn direct_leaf(
         is_gateway_entry: false,
         opaque_downstream_accepted: false,
     }
+}
+
+/// <summary>构建同一配置下指向相同叶子的不同组，便于独立核对组身份和名额。</summary>
+fn grouped_route(count: u8) -> (LocalNexusRuntime, RouteDraft) {
+    let mut builder = NexusBuilder::new(ApplicationId::new("route-limits").unwrap());
+    let profile_id = ProfileId::new("local").unwrap();
+    builder
+        .register_profile(profile_id.clone(), DisplayLabel::new("Local").unwrap())
+        .unwrap();
+    let binding = test_binding(1, "https://route.example.com/v1");
+    let binding_id = binding.binding_id;
+    let ops = AllowedOperations::single(OperationKind::OpenAiResponses);
+    let reg = builder
+        .register_local_setting(
+            &profile_id,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Local").unwrap(),
+                slot_label: None,
+                binding,
+                access_policy: SlotAccessPolicy::private(),
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("fast").unwrap(),
+                    label: DisplayLabel::new("Fast").unwrap(),
+                    operations: ops,
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+    let leaf = direct_leaf(reg.setting_id, reg.model_entry_ids[0], binding_id);
+    let groups = (0..count)
+        .map(|i| RouteGroupDef {
+            group_id: RouteGroupId::from_bytes([i; 16]),
+            public_alias: None,
+            enabled: true,
+            policy_kind: RoutePolicyKind::Order,
+            members: vec![RouteGroupMemberRef::Leaf(leaf)],
+        })
+        .collect();
+    let draft = RouteDraft {
+        route_id: RouteId::from_bytes([1; 16]),
+        profile_id,
+        adapter_id: RouteAdapterId::from_bytes([2; 16]),
+        source_version: VersionLabel::new("1.0").unwrap(),
+        mode: RouteMode::Group,
+        verification_level: IntegrationLevel::RouteEgress,
+        allowed_operations: ops,
+        aliases: vec![RouteAliasDef {
+            wire_model_id: ProviderModelId::new("fast").unwrap(),
+            target: RouteAliasTarget::Group(RouteGroupId::from_bytes([0; 16])),
+            is_explicit_default: false,
+            enabled: true,
+        }],
+        groups,
+        uninterpreted_semantics: Vec::new(),
+        pure_preference_only: false,
+        estimated_projection_bytes: 0,
+    };
+    (builder.start_local().unwrap().runtime, draft)
+}
+
+/// <summary>在安装回调中尝试停机，弱引用避免宿主与后端互相持有。</summary>
+struct RouteAuditSink {
+    runtime: Weak<LocalNexusRuntime>,
+    called: AtomicBool,
+}
+
+impl HostAuditSink for RouteAuditSink {
+    /// <summary>只测试普通审计回调，不声称具备持久性。</summary>
+    fn is_durable(&self) -> bool {
+        false
+    }
+
+    /// <summary>回调不能等待自身持有的登记排空。</summary>
+    fn record(&self, event: &HostAuditEvent) -> Result<(), NexusError> {
+        if event.action == HostAuditAction::RouteProjectionPublish {
+            let runtime = self.runtime.upgrade().unwrap();
+            assert_eq!(
+                runtime.stop(ShutdownDeadline::from_millis(0)),
+                Err(NexusError::CallbackReentrancy)
+            );
+            self.called.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+/// <summary>审计回调不能将正在提交的宿主切换至排空状态。</summary>
+#[test]
+fn route_audit_cannot_drain_its_own_host() {
+    let (runtime, draft) = grouped_route(1);
+    let runtime = Arc::new(runtime);
+    let sink = Arc::new(RouteAuditSink {
+        runtime: Arc::downgrade(&runtime),
+        called: AtomicBool::new(false),
+    });
+    runtime.set_host_audit_sink(Some(sink.clone())).unwrap();
+    let ticket = runtime
+        .approve_route_draft(draft.clone(), 0, 0, 100, 20)
+        .unwrap();
+    runtime
+        .publish_route_projection(ticket, compile_route_projection(&draft).unwrap(), 101)
+        .unwrap();
+    assert!(sink.called.load(Ordering::Acquire));
+    runtime.set_host_audit_sink(None).unwrap();
+    runtime.approve_route_draft(draft, 1, 1, 102, 20).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>安装必须核对原始期限、偏好标志与字节预算，拒绝时保留原票据。</summary>
+#[test]
+fn route_install_checks_approved_ticket_and_projection_budget_before_consumption() {
+    let (runtime, draft) = grouped_route(1);
+    let prepared = compile_route_projection(&draft).unwrap();
+    let ticket = runtime
+        .approve_route_draft(draft.clone(), 0, 0, 100, 20)
+        .unwrap();
+    let mut extended = ticket.clone();
+    assert_eq!(
+        runtime.publish_route_projection(ticket.clone(), prepared.clone(), 99),
+        Err(NexusError::Forbidden)
+    );
+    extended.deadline_ms = u64::MAX;
+    assert_eq!(
+        runtime.publish_route_projection(extended, prepared.clone(), 120),
+        Err(NexusError::Conflict)
+    );
+    let mut changed = ticket.clone();
+    changed.pure_preference_only = true;
+    assert_eq!(
+        runtime.publish_route_projection(changed, prepared.clone(), 110),
+        Err(NexusError::Conflict)
+    );
+    let mut oversized = prepared.clone();
+    oversized.estimated_bytes = usize::MAX;
+    assert_eq!(
+        runtime.publish_route_projection(ticket.clone(), oversized, 110),
+        Err(NexusError::LimitExceeded)
+    );
+    let mut understated = prepared.clone();
+    understated.estimated_bytes = 0;
+    assert_eq!(
+        runtime.publish_route_projection(ticket.clone(), understated, 110),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        runtime
+            .route_install_receipt(&draft.profile_id, draft.route_id, 1)
+            .unwrap(),
+        None
+    );
+    runtime
+        .publish_route_projection(ticket, prepared, 119)
+        .unwrap();
+    assert_eq!(
+        runtime.cancel_route_intent(&draft.profile_id, draft.route_id, 1),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        runtime
+            .route_projection_snapshot(&draft.profile_id, draft.route_id)
+            .unwrap()
+            .route_intent_gen,
+        1
+    );
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>同一批叶子可以属于不同的组，改指另一组必须按结构变更重新审批。</summary>
+#[test]
+fn route_alias_retarget_with_identical_leaves_is_structural() {
+    let (runtime, mut draft) = grouped_route(2);
+    let ticket = runtime
+        .approve_route_draft(draft.clone(), 0, 0, 100, 50)
+        .unwrap();
+    runtime
+        .publish_route_projection(ticket, compile_route_projection(&draft).unwrap(), 101)
+        .unwrap();
+    draft.aliases[0].target = RouteAliasTarget::Group(draft.groups[1].group_id);
+    draft.pure_preference_only = true;
+    assert_eq!(
+        runtime.approve_route_draft(draft.clone(), 1, 1, 102, 50),
+        Err(NexusError::Conflict)
+    );
+    draft.pure_preference_only = false;
+    let next = runtime
+        .approve_route_draft(draft.clone(), 1, 1, 103, 50)
+        .unwrap();
+    let snapshot = runtime
+        .route_projection_snapshot(&draft.profile_id, draft.route_id)
+        .unwrap();
+    assert_eq!(snapshot.state, RouteEntryState::PendingApply);
+    assert_eq!(snapshot.pending_target_rev, Some(next.target_route_rev));
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>路由条目满额后允许更新已有标识。拒绝新条目时保留其他票据和代际。</summary>
+#[test]
+fn route_limit_counts_each_id_once_and_preserves_pending_tickets() {
+    let (runtime, mut draft) = grouped_route(1);
+    for id in 1..=64 {
+        draft.route_id = RouteId::from_bytes([id; 16]);
+        runtime
+            .approve_route_draft(draft.clone(), 0, 0, 100, 50)
+            .unwrap();
+    }
+    draft.route_id = RouteId::from_bytes([65; 16]);
+    assert_eq!(
+        runtime.approve_route_draft(draft.clone(), 0, 0, 101, 50),
+        Err(NexusError::CapacityExhausted)
+    );
+    assert_eq!(
+        runtime.route_projection_snapshot(&draft.profile_id, draft.route_id),
+        Err(NexusError::NotFound)
+    );
+    draft.route_id = RouteId::from_bytes([1; 16]);
+    let replacement = runtime
+        .approve_route_draft(draft.clone(), 0, 1, 102, 50)
+        .unwrap();
+    let receipt = runtime
+        .publish_route_projection(replacement, compile_route_projection(&draft).unwrap(), 103)
+        .unwrap();
+    assert_eq!(receipt.installed_route_rev, 2);
+    let untouched = runtime
+        .route_projection_snapshot(&draft.profile_id, RouteId::from_bytes([64; 16]))
+        .unwrap();
+    assert_eq!(untouched.pending_target_rev, Some(1));
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>多个别名引用同一组时只增加别名的预算，叶子和组索引不能按别名重复计费。</summary>
+#[test]
+fn shared_group_aliases_preserve_the_projection_byte_boundary() {
+    let (runtime, mut draft) = grouped_route(1);
+    let initial = compile_route_projection(&draft).unwrap();
+    let alias = RouteAliasDef {
+        wire_model_id: ProviderModelId::new("slow").unwrap(),
+        ..draft.aliases[0].clone()
+    };
+    draft.aliases.push(alias);
+    let shared = compile_route_projection(&draft).unwrap();
+    assert_eq!(
+        shared.estimated_bytes - initial.estimated_bytes,
+        64 + "slow".len()
+    );
+    draft.estimated_projection_bytes = MAX_ROUTE_PROJECTION_BYTES;
+    let exact = compile_route_projection(&draft).unwrap();
+    assert_eq!(exact.estimated_bytes, MAX_ROUTE_PROJECTION_BYTES);
+    let ticket = runtime
+        .approve_route_draft(draft.clone(), 0, 0, 100, 50)
+        .unwrap();
+    assert_eq!(
+        runtime.publish_route_projection(ticket.clone(), shared, 101),
+        Err(NexusError::Conflict)
+    );
+    runtime
+        .publish_route_projection(ticket, exact, 102)
+        .unwrap();
+    draft.estimated_projection_bytes += 1;
+    assert_eq!(
+        compile_route_projection(&draft),
+        Err(NexusError::LimitExceeded)
+    );
+    assert_eq!(
+        runtime.approve_route_draft(draft, 1, 1, 103, 50),
+        Err(NexusError::LimitExceeded)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>同配置的活动组和待发布组共用限额，回收过期名额后旧票据不能再安装。</summary>
+#[test]
+fn route_group_capacity_reclaims_expired_intents_without_evicting_live_routes() {
+    let (runtime, mut draft) = grouped_route(127);
+    let profile = &draft.profile_id;
+    let active = runtime
+        .approve_route_draft(draft.clone(), 0, 0, 100, 50)
+        .unwrap();
+    runtime
+        .publish_route_projection(active, compile_route_projection(&draft).unwrap(), 101)
+        .unwrap();
+    let first = draft.route_id;
+    // 纯偏好与旧投影共用 127 个名额，过期后仍需保留活动投影。
+    let pref = RouteDraft {
+        pure_preference_only: true,
+        ..draft.clone()
+    };
+    runtime.approve_route_draft(pref, 1, 1, 102, 10).unwrap();
+    draft.groups.truncate(1);
+    draft.route_id = RouteId::from_bytes([2; 16]);
+    let second = draft.route_id;
+    let pending = runtime
+        .approve_route_draft(draft.clone(), 0, 0, 102, 10)
+        .unwrap();
+    let prepared = compile_route_projection(&draft).unwrap();
+    draft.route_id = RouteId::from_bytes([3; 16]);
+    assert_eq!(
+        runtime.approve_route_draft(draft.clone(), 0, 0, 111, 10),
+        Err(NexusError::LimitExceeded)
+    );
+    // 已达到截止时间，失败的审批也不能消耗其他意图或推进代际。
+    assert_eq!(
+        runtime.approve_route_draft(draft.clone(), 0, 1, 112, 10),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        runtime
+            .route_projection_snapshot(profile, second)
+            .unwrap()
+            .pending_target_rev,
+        Some(1)
+    );
+    let replacement = runtime
+        .approve_route_draft(draft.clone(), 0, 0, 112, 10)
+        .unwrap();
+    let expired = runtime.route_projection_snapshot(profile, second).unwrap();
+    assert_eq!(expired.state, RouteEntryState::Draft);
+    assert_eq!(expired.route_intent_gen, 2);
+    assert_eq!(expired.pending_target_rev, None);
+    assert_eq!(
+        runtime.publish_route_projection(pending, prepared, 111),
+        Err(NexusError::Conflict)
+    );
+    let live = runtime.route_projection_snapshot(profile, first).unwrap();
+    assert_eq!(live.group_count, 127);
+    assert_eq!(live.state, RouteEntryState::Applied);
+    assert_eq!(live.route_intent_gen, 3);
+    assert_eq!(live.pending_target_rev, None);
+    runtime
+        .cancel_route_intent(profile, draft.route_id, replacement.route_intent_gen)
+        .unwrap();
+    draft.route_id = second;
+    let next = runtime
+        .approve_route_draft(draft.clone(), 0, expired.route_intent_gen, 113, 10)
+        .unwrap();
+    assert_eq!(next.target_route_rev, 2);
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
 }
 
 #[test]

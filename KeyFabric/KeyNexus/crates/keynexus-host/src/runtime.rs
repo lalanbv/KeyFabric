@@ -130,6 +130,7 @@ impl LocalNexusRuntime {
         Self {
             host_run_id,
             host_meta,
+            audit_log: BoundedHostAuditLog::new(Arc::clone(&host_gate)),
             host_gate,
             write_pool,
             view_pool,
@@ -138,7 +139,6 @@ impl LocalNexusRuntime {
             retired_projection_pool: BoundedPool::new(MAX_RETIRED_PROJECTIONS),
             next_projection_task_seq: AtomicU64::new(1),
             subscriptions,
-            audit_log: BoundedHostAuditLog::new(),
             issued_slot_ids,
             issued_setting_ids,
             #[cfg(feature = "control")]
@@ -4445,6 +4445,7 @@ impl LocalNexusRuntime {
     /// Structural updates (`pure_preference_only == false`) immediately close the active projection
     /// before returning the ticket; pure preference updates keep the active projection serving
     /// until authoritative sender installation via [`Self::publish_route_projection`].
+    /// <summary>同配置的其他过期意图只在新审批成功时回收。调用方须提供同一单调时基的毫秒数。</summary>
     pub fn approve_route_draft(
         &self,
         draft: RouteDraft,
@@ -4463,6 +4464,9 @@ impl LocalNexusRuntime {
         let registration = self.host_gate.register()?;
         let profile = self.profile(&draft.profile_id)?;
         let validated = validate_and_compile_draft(&draft)?;
+        let ticket_id = RouteTicketId::from_bytes(random_id()?);
+        let mut deps =
+            Vec::with_capacity(validated.projection.structural_scope.active_leaves.len());
 
         // Strict lock order: RouteManager -> ProfileDirectory -> single SlotCore (per leaf) -> CommitPermit(s).
         let mut routes_inner = self
@@ -4470,29 +4474,6 @@ impl LocalNexusRuntime {
             .inner
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
-        RouteManager::enforce_profile_route_cap(&routes_inner, &draft.profile_id, draft.route_id)?;
-
-        // Enforce profile-wide group cap (`MAX_ROUTE_GROUPS_PER_PROFILE = 128`) summed across
-        // ALL routes in `draft.profile_id` (`11-routing.md` §4).
-        let other_routes_groups: usize = routes_inner
-            .routes
-            .iter()
-            .filter(|(rid, rec)| **rid != draft.route_id && rec.profile_id == draft.profile_id)
-            .map(|(_, rec)| {
-                let active_groups = rec.active_projection.as_ref().map_or(0, |p| p.group_count);
-                let pending_groups = rec
-                    .pending_intent
-                    .as_ref()
-                    .map_or(0, |p| p.candidate_projection.group_count);
-                active_groups.max(pending_groups)
-            })
-            .sum();
-        if other_routes_groups
-            .checked_add(draft.groups.len())
-            .is_none_or(|total| total > keynexus_types::limits::MAX_ROUTE_GROUPS_PER_PROFILE)
-        {
-            return Err(NexusError::LimitExceeded);
-        }
 
         if let Some(existing) = routes_inner.routes.get(&draft.route_id) {
             if existing.profile_id != draft.profile_id {
@@ -4519,12 +4500,13 @@ impl LocalNexusRuntime {
             }
         }
 
+        let expired = routes_inner.check_route_capacity(&draft, now_ms)?;
+
         // Verify all reachable leaves exist in the same profile, are enabled/unblocked, match
         // binding & operation, and capture their exact dependency snapshot.
         let leaf_dependencies = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            let mut deps = Vec::with_capacity(validated.unique_leaves.len());
-            for &leaf in &validated.unique_leaves {
+            for &leaf in &validated.projection.structural_scope.active_leaves {
                 let entry = profile_inner
                     .settings
                     .get(&leaf.setting_id)
@@ -4599,15 +4581,8 @@ impl LocalNexusRuntime {
                 (true, 0, 1, 1)
             };
 
-        let _permit = registration.try_permit()?;
-        let ticket_id = RouteTicketId::from_bytes(random_id()?);
-
-        if is_new {
-            *routes_inner
-                .profile_route_counts
-                .entry(draft.profile_id.clone())
-                .or_insert(0) += 1;
-        }
+        // 插入和预留回执的分配在提交许可前完成。路由锁隔离暂存记录，停机时原样撤回。
+        let mut retired = Vec::with_capacity(expired.len());
         let record = routes_inner
             .routes
             .entry(draft.route_id)
@@ -4624,21 +4599,10 @@ impl LocalNexusRuntime {
                 route_intent_gen: 0,
                 active_projection: None,
                 pending_intent: None,
-                install_receipts: VecDeque::new(),
+                install_receipts: VecDeque::with_capacity(
+                    keynexus_types::limits::MAX_ROUTE_RECEIPTS_PER_ROUTE,
+                ),
             });
-
-        record.route_intent_gen = next_intent_gen;
-        record.last_issued_target_rev = next_target_rev;
-
-        // Non-preference structural updates immediately close the active projection so stale
-        // paths cannot admit new requests while the new projection is being compiled/installed.
-        // Active metadata (adapter_id / source_version / mode / verification_level) is only
-        // updated once publish_route_projection commits so cancelled or expired intents never
-        // corrupt the currently serving route snapshot.
-        if !draft.pure_preference_only {
-            record.active_projection = None;
-            record.state = RouteEntryState::PendingApply;
-        }
 
         let ticket = RouteProjectionTicket {
             ticket_id,
@@ -4646,7 +4610,7 @@ impl LocalNexusRuntime {
             route_id: draft.route_id,
             profile_id: draft.profile_id,
             adapter_id: draft.adapter_id,
-            source_version: draft.source_version.clone(),
+            source_version: draft.source_version,
             base_route_rev: base_rev,
             route_intent_gen: next_intent_gen,
             target_route_rev: next_target_rev,
@@ -4655,16 +4619,49 @@ impl LocalNexusRuntime {
             deadline_ms,
         };
 
-        record.pending_intent = Some(PendingRouteIntent {
+        let pending = PendingRouteIntent {
             ticket: ticket.clone(),
+            issued_at_ms: now_ms,
+            estimated_bytes: validated.estimated_bytes,
             candidate_projection: validated.projection,
-            candidate_adapter_id: draft.adapter_id,
-            candidate_source_version: draft.source_version,
-            candidate_mode: draft.mode,
-            candidate_verification_level: draft.verification_level,
             leaf_dependencies,
-        });
+        };
+        let permit = match registration.try_permit() {
+            Ok(permit) => permit,
+            Err(err) => {
+                if is_new {
+                    routes_inner.routes.remove(&draft.route_id);
+                }
+                drop(routes_inner);
+                return Err(err);
+            }
+        };
+        record.route_intent_gen = next_intent_gen;
+        record.last_issued_target_rev = next_target_rev;
+
+        // Non-preference structural updates immediately close the active projection so stale
+        // paths cannot admit new requests while the new projection is being compiled/installed.
+        // Active metadata (adapter_id / source_version / mode / verification_level) is only
+        // updated once publish_route_projection commits so cancelled or expired intents never
+        // corrupt the currently serving route snapshot.
+        let old_projection = if draft.pure_preference_only {
+            None
+        } else {
+            record.state = RouteEntryState::PendingApply;
+            record.active_projection.take()
+        };
+        let old_pending = record.pending_intent.replace(pending);
+        // 同步撤销已释放名额的旧票据，即使回传更早的时间也无法再次安装。
+        for &(id, next_gen) in &expired {
+            if let Some(other) = routes_inner.routes.get_mut(&id) {
+                retired.push(other.retire_intent(next_gen));
+            }
+        }
+        drop(permit);
         drop(routes_inner);
+        drop(old_projection);
+        drop(old_pending);
+        drop(retired);
         self.subscriptions.notify_change();
         Ok(ticket)
     }
@@ -4673,6 +4670,7 @@ impl LocalNexusRuntime {
     ///
     /// Cancelling a newer intent (e.g. C) NEVER resurrects an older superseded intent (e.g. B)
     /// or re-opens a closed projection; rollback always requires a fresh approval.
+    /// <summary>没有待安装的意图或代际过时时返回冲突，不推进代际。</summary>
     pub fn cancel_route_intent(
         &self,
         profile_id: &ProfileId,
@@ -4692,24 +4690,18 @@ impl LocalNexusRuntime {
         if &record.profile_id != profile_id {
             return Err(NexusError::WrongTarget);
         }
-        if record.route_intent_gen != expected_intent_gen {
+        if record.route_intent_gen != expected_intent_gen || record.pending_intent.is_none() {
             return Err(NexusError::Conflict);
         }
-        let _permit = registration.try_permit()?;
-        record.route_intent_gen = record
+        let new_gen = record
             .route_intent_gen
             .checked_add(1)
             .ok_or(NexusError::Unavailable)?;
-        record.pending_intent = None;
-        if record.active_projection.is_none() && record.state == RouteEntryState::PendingApply {
-            record.state = if record.active_route_rev == 0 {
-                RouteEntryState::Draft
-            } else {
-                RouteEntryState::Disabled
-            };
-        }
-        let new_gen = record.route_intent_gen;
+        let permit = registration.try_permit()?;
+        let retired = record.retire_intent(new_gen);
+        drop(permit);
         drop(routes_inner);
+        drop(retired);
         self.subscriptions.notify_change();
         Ok(new_gen)
     }
@@ -4827,6 +4819,7 @@ impl LocalNexusRuntime {
     ///
     /// Rejects expired, replayed, superseded (out-of-order B after C), cancelled, mismatched-digest,
     /// shutdown-raced, or dependency-revoked tickets without mutating the active projection.
+    /// <summary>须传回完整原票据和同一草稿的编译结果，时间应在签发时刻至截止时刻之前。</summary>
     pub fn publish_route_projection(
         &self,
         ticket: RouteProjectionTicket,
@@ -4869,16 +4862,18 @@ impl LocalNexusRuntime {
         {
             return Err(NexusError::Conflict);
         }
-        let pending_matches = record.pending_intent.as_ref().is_some_and(|pending| {
-            pending.ticket.ticket_id == ticket.ticket_id
-                && pending.ticket.route_intent_gen == ticket.route_intent_gen
-                && pending.ticket.base_route_rev == ticket.base_route_rev
-                && pending.ticket.target_route_rev == ticket.target_route_rev
-                && pending.ticket.approved_projection_digest == ticket.approved_projection_digest
-                && pending.ticket.adapter_id == ticket.adapter_id
-                && pending.ticket.source_version == ticket.source_version
-        });
-        if !pending_matches {
+        // 票据字段对调用方公开。核对完整原件，防止外部改写截止时间、偏好标志等字段。
+        let pending = record.pending_intent.as_ref().ok_or(NexusError::Conflict)?;
+        if pending.ticket != ticket {
+            return Err(NexusError::Conflict);
+        }
+        if now_ms < pending.issued_at_ms {
+            return Err(NexusError::Forbidden);
+        }
+        if prepared.estimated_bytes > keynexus_types::limits::MAX_ROUTE_PROJECTION_BYTES {
+            return Err(NexusError::LimitExceeded);
+        }
+        if prepared.estimated_bytes != pending.estimated_bytes {
             return Err(NexusError::Conflict);
         }
 
@@ -4887,7 +4882,6 @@ impl LocalNexusRuntime {
         let (receipt, old_proj, old_source_version, old_deps) = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             {
-                let pending = record.pending_intent.as_ref().ok_or(NexusError::Conflict)?;
                 for dep in &pending.leaf_dependencies {
                     let entry = profile_inner
                         .settings
@@ -4935,11 +4929,15 @@ impl LocalNexusRuntime {
             let pending = record.pending_intent.take().ok_or(NexusError::Conflict)?;
             let installed_rev = pending.ticket.target_route_rev;
             let digest = pending.candidate_projection.digest;
-            record.adapter_id = pending.candidate_adapter_id;
+            // 直接使用已核准的票据和投影，避免维护第二份来源版本和模式。
+            record.adapter_id = pending.ticket.adapter_id;
             let old_source_version =
-                core::mem::replace(&mut record.source_version, pending.candidate_source_version);
-            record.mode = pending.candidate_mode;
-            record.verification_level = pending.candidate_verification_level;
+                core::mem::replace(&mut record.source_version, pending.ticket.source_version);
+            record.mode = pending.candidate_projection.structural_scope.mode;
+            record.verification_level = pending
+                .candidate_projection
+                .structural_scope
+                .verification_level;
             let old_proj = record
                 .active_projection
                 .replace(pending.candidate_projection);
@@ -5051,28 +5049,7 @@ impl LocalNexusRuntime {
                 .as_ref()
                 .ok_or(NexusError::Forbidden)?;
 
-            if let Some(alias_id) = wire_model_id {
-                if let Some(alias_proj) = proj.aliases.get(alias_id.as_str()) {
-                    if !alias_proj.enabled {
-                        // Disabled concrete alias MUST NOT fall back to explicit default!
-                        return Err(NexusError::ModelDisabled);
-                    }
-                    if alias_proj.leaves.binary_search(&chosen_leaf).is_err() {
-                        return Err(NexusError::Forbidden);
-                    }
-                } else if let Some(default_proj) = &proj.explicit_default {
-                    if !default_proj.enabled {
-                        return Err(NexusError::ModelDisabled);
-                    }
-                    if default_proj.leaves.binary_search(&chosen_leaf).is_err() {
-                        return Err(NexusError::Forbidden);
-                    }
-                } else {
-                    return Err(NexusError::NotFound);
-                }
-            } else if proj.active_leaves.binary_search(&chosen_leaf).is_err() {
-                return Err(NexusError::Forbidden);
-            }
+            proj.verify_target(wire_model_id, &chosen_leaf)?;
             let route_rev = record.active_route_rev;
 
             let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
@@ -5189,9 +5166,7 @@ impl LocalNexusRuntime {
             .active_projection
             .as_ref()
             .ok_or(NexusError::Forbidden)?;
-        if proj.active_leaves.binary_search(&attempt.leaf).is_err() {
-            return Err(NexusError::Forbidden);
-        }
+        proj.verify_target(None, &attempt.leaf)?;
 
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
         ensure_route_source_state_allows_managed(&profile_inner.source_state)?;
