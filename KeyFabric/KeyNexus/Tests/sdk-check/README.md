@@ -18,6 +18,7 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 |---|---|---|
 | `crypto_reference` | `keynexus_core::{sha256, hmac_sha256, constant_time_eq_32}` | 见下 |
 | `route_graph_limits` | `keynexus_host::compile_route_projection` | [11 号路由文档](../../Docs/11-routing.md) |
+| `route_fake_data_plane` | 路由审批与安装、`prepare_route_attempt`、`admit_route_attempt_into`；直接选择 `confirm_selection`、`prepare_selected_dispatch`、`admit_prepared_auth_into` | 11 号路由文档 §5“开工与验收” |
 | `route_admission_boundaries` | `LocalNexusRuntime` 的路由审批、安装、`prepare_route_attempt`、`admit_route_attempt_into`；`LocalSlotAdmin::block_and_disarm` | 同上 |
 
 `crypto_reference` 的预期来源：
@@ -64,3 +65,18 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 - **大小写变体与显式默认：** 有显式默认时，`Fast-A` 也不能放行 `fast-a` 的叶子（文档：显式默认不用于修补具体别名）。
 - **组别名：** 只放行组成员，不在组内的叶子须拒绝。
 - **组内急停：** 只在 slot 上急停组成员 A、不重新发布路由时，经组别名访问 A 须被拒，同组的 B 继续放行（文档：slot 急停独立于路由发布）。
+
+`route_fake_data_plane` 是 KF-17 的假数据面，按 11 号文档 §5 的验收要求编写：
+- **mock 发送端：** 只走 KeyNexus 的公开入口，依次准备尝试、核验连接、准入取 key，再把这次“请求”交给按目标地址区分的假上游。组的成员由发送端按外部顺序策略选定，KeyNexus 只复核所选叶子。
+- **假上游：** 记录每次收到的 `(routeRev, settingId, bindingId, operation, credentialRev, providerModelId)`、实际目标地址和交出的 key，并逐项对照预期。这些版本号只作测试侧的关联证据，不发给任何供应商。
+
+| 场景 | 核对 |
+|---|---|
+| 同产品两条连接 A、B 都有 `fast`；聚合别名 `fast-a`、`fast-b` 分别指向 A 与 B | 各绑一项；`fast-a` 不能放行 B；上游收到的模型名是 `fast` 而不是别名 |
+| 显式组 `pool` = {A, B}，嵌套组 `outer` = {pool, C} | 组内任一成员可放行，组外不放行；每个上游只收到自己那把 key |
+| 轮换 A 的 key | A 的下一次请求带新 key 与新凭证代际；B 经别名、经组、经直接选择的投递完全不变 |
+| 删除 A 的别名并重新安装 | `fast-a` 不再放行；`fast-b` 只多了新的 `routeRev`，另一条路由与直接选择不受影响 |
+| 在途请求 | 已准入的一次带走当时的 key，轮换后下一次才拿新 key |
+| 源版本变化 | `routeRev` 前进，快照显示新版本，之后的投递证据带新代际 |
+
+假数据面不解析任何真实产品（CC Switch、magpie）的配置格式，映射直接写成路由草稿。真实产品的非秘密映射按 29 号文档放在 `keynexus-host::route_compat` 的约定文件中，该路径尚待登记。
