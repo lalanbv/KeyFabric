@@ -57,6 +57,7 @@ static X509Certificate2 ImportServerCertificate(byte[] pfx)
     }
 }
 
+/// <summary>按指定撤销点执行一次回环交接，核对接收结果，并在释放作用域前排空任务。</summary>
 static async Task<string> Exercise(RevocationPoint point, X509Certificate2 root, X509Certificate2 leaf)
 {
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -83,20 +84,26 @@ static async Task<string> Exercise(RevocationPoint point, X509Certificate2 root,
             scope, transport, allowAdmission.Task, admission, allowHandoff.Task, stop);
 
         if (point == RevocationPoint.BeforeAdmission)
+        {
             scope.Revoke();
+        }
         allowAdmission.SetResult();
         bool admitted = await admission.Task.WaitAsync(stop);
         Check(admitted == (point != RevocationPoint.BeforeAdmission), "Unexpected admission");
 
         if (point == RevocationPoint.BeforeHandoff)
+        {
             scope.Revoke();
+        }
         allowHandoff.SetResult();
         Handoff actual = await attempt.WaitAsync(stop);
 
         // The observer is held before reading, so this revocation happens
         // after handing bytes to TLS and before observing them at the peer.
         if (point == RevocationPoint.AfterHandoff)
+        {
             scope.Revoke();
+        }
         Handoff expected = point switch
         {
             RevocationPoint.BeforeAdmission => Handoff.Rejected,
@@ -113,6 +120,14 @@ static async Task<string> Exercise(RevocationPoint point, X509Certificate2 root,
         }
 
         allowRead.SetResult();
+        if (point == RevocationPoint.AfterHandoff)
+        {
+            // 先收齐并验证响应。部分 TLS 实现收到关闭通知后无法再写应用数据。
+            byte[] response = new byte[TestScope.SampleResponse.Length];
+            int count = await ReadMessage(transport, response, stop);
+            Check(response.AsSpan(0, count).SequenceEqual(TestScope.SampleResponse),
+                "Missing or invalid loopback response");
+        }
         await transport.ShutdownAsync().WaitAsync(stop);
         Received observed = await upstream.WaitAsync(stop);
         Observation expectedObservation = point == RevocationPoint.AfterHandoff
@@ -136,6 +151,7 @@ static async Task<string> Exercise(RevocationPoint point, X509Certificate2 root,
     }
 }
 
+/// <summary>在两个受控屏障之间检查撤销状态，完成或取消时清零请求副本。</summary>
 static async Task<Handoff> RunAttempt(
     TestScope scope, SslStream transport, Task allowAdmission, TaskCompletionSource<bool> admission,
     Task allowHandoff, CancellationToken stop)
@@ -144,13 +160,17 @@ static async Task<Handoff> RunAttempt(
     byte[]? request = scope.Admit();
     admission.SetResult(request is not null);
     if (request is null)
+    {
         return Handoff.Rejected;
+    }
 
     try
     {
         await allowHandoff.WaitAsync(stop);
         if (scope.Revoked)
+        {
             return Handoff.CancelledBeforeTransport;
+        }
 
         await transport.WriteAsync(request, stop);
         return Handoff.HandedToTransport;
@@ -161,6 +181,23 @@ static async Task<Handoff> RunAttempt(
     }
 }
 
+/// <summary>在原有截止时间内读取固定长度的合成消息，允许分片，遇到流结束则返回实际长度。</summary>
+static async Task<int> ReadMessage(SslStream stream, Memory<byte> destination, CancellationToken stop)
+{
+    int total = 0;
+    while (total < destination.Length)
+    {
+        int read = await stream.ReadAsync(destination.Slice(total), stop);
+        if (read == 0)
+        {
+            break;
+        }
+        total += read;
+    }
+    return total;
+}
+
+/// <summary>核对合成请求并在关闭握手前应答，随后检查流结束以排除重复派发。</summary>
 static async Task<Received> Observe(
     TcpListener listener, X509Certificate2 leaf, Task allowRead, CancellationToken stop,
     bool rejectingHandshake = false)
@@ -177,20 +214,20 @@ static async Task<Received> Observe(
         string tls = stream.SslProtocol.ToString();
         await allowRead.WaitAsync(stop);
 
-        while (length < received.Length)
-        {
-            int read = await stream.ReadAsync(received.AsMemory(length), stop);
-            if (read == 0)
-                break;
-            length += read;
-        }
-
+        // 拒绝握手时只读一个字节。即使随后连接异常，也不能把部分请求误报成无请求。
+        int expectedBytes = rejectingHandshake ? 1 : TestScope.SampleRequest.Length;
+        length = await ReadMessage(stream, received.AsMemory(0, expectedBytes), stop);
         if (length == 0)
+        {
             return new Received(Observation.NoRequest, tls, 0, Authorization: false, Responded: false);
-        Check(received.AsSpan(0, length).SequenceEqual(TestScope.SampleRequest),
+        }
+        Check(!rejectingHandshake && received.AsSpan(0, length).SequenceEqual(TestScope.SampleRequest),
             "Unexpected request bytes at loopback upstream");
         bool authorization = received.AsSpan(0, length).IndexOf("\r\nAuthorization: "u8) >= 0;
-        await stream.WriteAsync("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"u8.ToArray(), stop);
+        await stream.WriteAsync(TestScope.SampleResponse.ToArray(), stop);
+        // 客户端收到 204 后才关闭写端。额外一个字节即可证明发生了多余派发。
+        int extra = await stream.ReadAsync(received.AsMemory(length, 1), stop);
+        Check(extra == 0, "Unexpected trailing request bytes at loopback upstream");
         return new Received(Observation.OneAuthenticatedRequest, tls, length, authorization, Responded: true);
     }
     catch (Exception exception) when (
@@ -217,7 +254,9 @@ static Task AuthenticateClient(
         DisableCertificateDownloads = true,
     };
     if (root is not null)
+    {
         chain.CustomTrustStore.Add(root);
+    }
     return transport.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
     {
         TargetHost = targetHost,
@@ -282,7 +321,9 @@ static string Describe(Received r) =>
 static void Check(bool condition, string message)
 {
     if (!condition)
+    {
         throw new InvalidOperationException(message);
+    }
 }
 
 enum RevocationPoint
@@ -310,6 +351,10 @@ sealed record Received(Observation Kind, string Tls, int Bytes, bool Authorizati
 
 sealed class TestScope : IDisposable
 {
+    /// <summary>回环测试唯一允许的完整无正文响应。</summary>
+    public static ReadOnlySpan<byte> SampleResponse =>
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"u8;
+
     public static ReadOnlySpan<byte> SampleRequest =>
         "POST /v1/test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer synthetic-rt-02\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8;
 
@@ -322,14 +367,18 @@ sealed class TestScope : IDisposable
         get
         {
             lock (gate)
+            {
                 return requestTemplate is null;
+            }
         }
     }
 
     public byte[]? Admit()
     {
         lock (gate)
+        {
             return requestTemplate?.ToArray();
+        }
     }
 
     public void Revoke()
@@ -341,7 +390,9 @@ sealed class TestScope : IDisposable
             requestTemplate = null;
         }
         if (revokedRequest is not null)
+        {
             CryptographicOperations.ZeroMemory(revokedRequest);
+        }
     }
 
     public void Dispose() => Revoke();

@@ -20,8 +20,9 @@ use keynexus_core::{
     VerifiedDestinationRef,
 };
 use keynexus_host::{
-    BindingDisclosureSpec, ControlStartConfig, LocalSettingSpec, ModelSpec, NexusBuilder,
-    SelectionSpec, VerifiedConnection, compile_route_projection,
+    BindingDisclosureSpec, ControlStartConfig, FrameReadAccumulator, LocalSettingSpec, ModelSpec,
+    NexusBuilder, SecretWireFrameBuffer, SelectionSpec, VerifiedConnection,
+    compile_route_projection, encode_frame_bytes,
 };
 use keynexus_types::limits::{
     MAX_API_KEY_LEN, MAX_MEMBERS_PER_ROUTE_GROUP, MAX_ROUTES_PER_PROFILE,
@@ -186,6 +187,34 @@ fn main() -> ExitCode {
         100,
         ctrl_counts,
         false,
+        &mut failures,
+    );
+
+    // 先分配连接和接收缓冲。计数窗口覆盖拆包、合包、两次取帧及清零。
+    let frame = encode_frame_bytes(br#"{"sample":1}"#).unwrap();
+    let mut reader = FrameReadAccumulator::new();
+    let mut received = SecretWireFrameBuffer::new();
+    let (_, counts) = count_window(|| {
+        for _ in 0..single_ops {
+            reader.push_bytes(&frame[..3]).unwrap();
+            assert_eq!(reader.try_pop_frame_into(&mut received).unwrap(), None);
+            reader.push_bytes(&frame[3..]).unwrap();
+            reader.push_bytes(&frame).unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    reader.try_pop_frame_into(&mut received).unwrap(),
+                    Some(frame.len())
+                );
+                assert_eq!(black_box(received.as_bytes()), frame);
+            }
+            received.clear();
+        }
+    });
+    record_row(
+        "FrameReadAccumulator（拆包、合包与清零）",
+        single_ops * 2,
+        counts,
+        true,
         &mut failures,
     );
 

@@ -110,11 +110,19 @@ struct PrebindEntry {
     _lease: PoolLease,
 }
 
+/// <summary>调度守卫只预留一次派发机会，在守卫释放前不能再次派发。</summary>
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RequestState {
+    Idle,
+    Reserved,
+    Dispatched,
+}
+
 struct BoundEntry {
     target: TargetAddress,
     grant_id: GrantId,
     peer: VerifiedPeerIdentity,
-    in_flight_request: bool,
+    request_state: RequestState,
     bound_max_deadline_ms: u64,
     idle_deadline_ms: u64,
     last_request_id: u64,
@@ -201,6 +209,29 @@ impl PairingCoordinator {
             return Err(NexusError::Forbidden);
         }
         Ok(entry.peer)
+    }
+
+    /// <summary>在连接状态锁内推进请求编号，两条路径返回拒绝或忙碌时仍消耗编号。</summary>
+    fn advance_wire_id(
+        &mut self,
+        conn_id: u64,
+        request_id: u64,
+    ) -> Result<&mut BoundEntry, NexusError> {
+        use std::collections::btree_map::Entry;
+
+        let Entry::Occupied(entry) = self.bound_connections.entry(conn_id) else {
+            return Err(NexusError::ConnectionClosed);
+        };
+        // Enforce strictly increasing positive wire request `id` per connection (`04-protocol.md` §2).
+        if request_id <= entry.get().last_request_id {
+            entry.remove();
+            return Err(NexusError::ConnectionClosed);
+        }
+        // Advance `last_request_id` as soon as a valid increasing id is observed on an open
+        // bound connection so a `FORBIDDEN` / `BUSY` reply cannot be followed by reusing `id`.
+        let entry = entry.into_mut();
+        entry.last_request_id = request_id;
+        Ok(entry)
     }
 }
 
@@ -620,7 +651,7 @@ impl ControlRuntime {
         let in_flight_bound_requests = coord
             .bound_connections
             .values()
-            .filter(|e| e.in_flight_request)
+            .filter(|e| e.request_state != RequestState::Idle)
             .count();
         let used_offers = coord.used_offers.len();
         let used_client_leaves = coord.used_client_leaves.len();
@@ -1209,6 +1240,18 @@ impl ControlRuntime {
         target: TargetAddress,
         grant_id: GrantId,
     ) -> Result<(), NexusError> {
+        self.bind_target_with_initial_id(conn_id, peer, target, grant_id, 0)
+    }
+
+    /// <summary>同时发布绑定和初始请求编号，直接调用绑定接口时用零表示未接收过线帧。</summary>
+    pub(crate) fn bind_target_with_initial_id(
+        &self,
+        conn_id: u64,
+        peer: Option<VerifiedPeerIdentity>,
+        target: TargetAddress,
+        grant_id: GrantId,
+        initial_id: u64,
+    ) -> Result<(), NexusError> {
         let mut coord = self
             .inner
             .coordinator
@@ -1217,12 +1260,11 @@ impl ControlRuntime {
         if let Ok(sample) = self.inner.clock_guard.sample_verified() {
             coord.reap_expired(sample);
         }
+        // Hold `prebind` until we finish or exit so any failure releases it immediately.
         let prebind = coord
             .prebind_connections
             .remove(&conn_id)
             .ok_or(NexusError::ConnectionClosed)?;
-        // Hold `prebind` until we finish or exit so any failure releases it immediately.
-        let _prebind_guard = prebind;
 
         self.inner.require_ready()?;
         let peer = peer.ok_or(NexusError::ConnectionClosed)?;
@@ -1249,6 +1291,12 @@ impl ControlRuntime {
 
         let sample = self.inner.clock_guard.sample_verified()?;
         coord.reap_expired(sample);
+
+        // This entry was removed before authorization and is no longer visible to reap_expired.
+        if !sample.is_before(prebind.prebind_deadline_ms) {
+            coord.prebind_timeouts_reaped = coord.prebind_timeouts_reaped.saturating_add(1);
+            return Err(NexusError::ConnectionClosed);
+        }
 
         // Enforce at most 1 bound connection per grant without evicting the existing one.
         if coord
@@ -1278,10 +1326,10 @@ impl ControlRuntime {
                 target,
                 grant_id,
                 peer,
-                in_flight_request: false,
+                request_state: RequestState::Idle,
                 bound_max_deadline_ms,
                 idle_deadline_ms,
-                last_request_id: 0,
+                last_request_id: initial_id,
                 _lease: bound_lease,
             },
         );
@@ -1313,8 +1361,22 @@ impl ControlRuntime {
         grant_id: GrantId,
         processing_deadline_ms: Option<u64>,
     ) -> Result<BoundRequestGuard, NexusError> {
+        self.reserve_bound_request(conn_id, target, grant_id, processing_deadline_ms, None)
+    }
+
+    /// <summary>统一预留单连接请求名额，调度路径在真正派发时核对编号。</summary>
+    /// Checks and advances the monotonic per-connection wire request `id` (`04-protocol.md` §2)
+    /// and enforces bound connection max/idle deadlines (`04-protocol.md` §7) while taking
+    /// the single in-flight request guard.
+    pub(crate) fn reserve_bound_request(
+        &self,
+        conn_id: u64,
+        target: TargetAddress,
+        grant_id: GrantId,
+        processing_deadline_ms: Option<u64>,
+        wire: Option<(u64, Option<VerifiedPeerIdentity>)>,
+    ) -> Result<BoundRequestGuard, NexusError> {
         self.inner.require_ready()?;
-        let sample = self.inner.clock_guard.sample_verified()?;
         let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let mut coord = self
@@ -1322,29 +1384,45 @@ impl ControlRuntime {
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
+
+        // Sample inside the lock to include time spent waiting for the coordinator.
+        let sample = self.inner.clock_guard.sample_verified()?;
+        // Reap expired connections first; if this connection timed out, close it cleanly.
         coord.reap_expired(sample);
-        let entry = coord
-            .bound_connections
-            .get_mut(&conn_id)
-            .ok_or(NexusError::Forbidden)?;
+        let entry = if let Some((id, peer)) = wire {
+            let entry = coord.advance_wire_id(conn_id, id)?;
+            // Verify peer identity & target/grant BEFORE checking processing deadline (Priority 2/4 -> 5).
+            if peer.is_some_and(|p| p != entry.peer) {
+                return Err(NexusError::Forbidden);
+            }
+            entry
+        } else {
+            coord
+                .bound_connections
+                .get_mut(&conn_id)
+                .ok_or(NexusError::Forbidden)?
+        };
         if entry.target != target || entry.grant_id != grant_id {
             return Err(NexusError::Forbidden);
         }
         // Check processing deadline AFTER verifying bound connection & target/grant (Priority 2/4 -> 5).
-        if let Some(deadline_ms) = processing_deadline_ms {
-            if !sample.is_before(deadline_ms) {
-                return Err(NexusError::Busy);
-            }
-        }
-        if entry.in_flight_request {
+        if processing_deadline_ms.is_some_and(|deadline| !sample.is_before(deadline))
+            || entry.request_state != RequestState::Idle
+        {
             return Err(NexusError::Busy);
         }
-        entry.in_flight_request = true;
+        // Slide idle deadline on activity with checked arithmetic, never exceeding 60s bound lifetime.
         entry.idle_deadline_ms = self
             .inner
             .clock_guard
             .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
             .min(entry.bound_max_deadline_ms);
+        // Publish the in-flight state only after all fallible operations have completed.
+        entry.request_state = if wire.is_some() {
+            RequestState::Dispatched
+        } else {
+            RequestState::Reserved
+        };
         let peer = entry.peer;
         drop(coord);
         Ok(BoundRequestGuard {
@@ -1369,7 +1447,7 @@ impl ControlRuntime {
             .map(|c| {
                 c.bound_connections
                     .values()
-                    .filter(|entry| entry.in_flight_request)
+                    .filter(|entry| entry.request_state != RequestState::Idle)
                     .count()
             })
             .unwrap_or(0)
@@ -2786,101 +2864,53 @@ impl ControlRuntime {
             .unwrap_or(false)
     }
 
-    /// Checks and advances the monotonic per-connection wire request `id` (`04-protocol.md` §2)
-    /// and enforces bound connection max/idle deadlines (`04-protocol.md` §7) while taking
-    /// the single in-flight request guard.
-    pub(crate) fn begin_wire_bound_request(
+    /// <summary>出队后复核运行期、目标和时限，在连接锁内消费本次派发机会。</summary>
+    pub(crate) fn claim_guarded_wire_request(
         &self,
-        conn_id: u64,
+        guard: &BoundRequestGuard,
         request_id: u64,
-        peer: Option<VerifiedPeerIdentity>,
-        target: TargetAddress,
+        target: &TargetAddress,
         grant_id: GrantId,
-        processing_deadline_ms: Option<u64>,
-    ) -> Result<BoundRequestGuard, NexusError> {
+    ) -> Result<(), NexusError> {
+        // Connection numbers are local to a control epoch. Never act on a foreign guard.
+        if !Arc::ptr_eq(&self.inner, &guard.inner) {
+            return Err(NexusError::ConnectionClosed);
+        }
         self.inner.require_ready()?;
-        let sample = self.inner.clock_guard.sample_verified()?;
-        let host_reg = self.inner.host_gate.register_control_linked()?;
-        let control_reg = self.inner.control_gate.register()?;
         let mut coord = self
             .inner
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
-
-        // Reap expired connections first; if this connection timed out, close it cleanly.
+        let sample = self.inner.clock_guard.sample_verified()?;
         coord.reap_expired(sample);
-
-        let entry = coord
-            .bound_connections
-            .get_mut(&conn_id)
-            .ok_or(NexusError::ConnectionClosed)?;
-
-        // Enforce strictly increasing positive wire request `id` per connection (`04-protocol.md` §2).
-        if request_id == 0 || request_id <= entry.last_request_id {
-            coord.bound_connections.remove(&conn_id);
-            return Err(NexusError::ConnectionClosed);
-        }
-
-        // Advance `last_request_id` as soon as a valid increasing id is observed on an open
-        // bound connection so a `FORBIDDEN` / `BUSY` reply cannot be followed by reusing `id`.
-        entry.last_request_id = request_id;
-
-        // Verify peer identity & target/grant BEFORE checking processing deadline (Priority 2/4 -> 5).
-        if let Some(p) = peer {
-            if p != entry.peer {
-                return Err(NexusError::Forbidden);
-            }
-        }
-        if entry.target != target || entry.grant_id != grant_id {
-            return Err(NexusError::Forbidden);
-        }
-        if let Some(deadline_ms) = processing_deadline_ms {
-            if !sample.is_before(deadline_ms) {
-                return Err(NexusError::Busy);
-            }
-        }
-        if entry.in_flight_request {
+        let entry = coord.advance_wire_id(guard.conn_id, request_id)?;
+        if entry.request_state != RequestState::Reserved {
             return Err(NexusError::Busy);
         }
-
-        entry.in_flight_request = true;
-        // Slide idle deadline on activity with checked arithmetic, never exceeding 60s bound lifetime.
-        entry.idle_deadline_ms = self
-            .inner
-            .clock_guard
-            .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
-            .min(entry.bound_max_deadline_ms);
-        let verified_peer = entry.peer;
-        drop(coord);
-        Ok(BoundRequestGuard {
-            inner: Arc::clone(&self.inner),
-            conn_id,
-            target,
-            grant_id,
-            peer: verified_peer,
-            processing_deadline_ms,
-            _host_reg: host_reg,
-            _control_reg: control_reg,
-            released: false,
-        })
-    }
-
-    pub(crate) fn record_initial_bind_request_id(&self, conn_id: u64, request_id: u64) {
-        if let Ok(mut coord) = self.inner.coordinator.lock() {
-            if let Some(entry) = coord.bound_connections.get_mut(&conn_id) {
-                entry.last_request_id = request_id;
-            }
+        entry.request_state = RequestState::Dispatched;
+        if guard.target != *target || guard.grant_id != grant_id {
+            return Err(NexusError::Forbidden);
         }
+        if guard
+            .processing_deadline_ms
+            .is_some_and(|deadline| !sample.is_before(deadline))
+        {
+            return Err(NexusError::Busy);
+        }
+        Ok(())
     }
 
     pub(crate) fn check_prebind_not_expired(&self, conn_id: u64) -> Result<(), NexusError> {
-        let sample = self.inner.clock_guard.sample_verified()?;
         let mut coord = self
             .inner
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
+        // A failed clock cannot drive a later timeout sweep. Release this prebind now.
+        let sample = self.inner.clock_guard.sample_verified().inspect_err(|_| {
+            coord.prebind_connections.remove(&conn_id);
+        })?;
         coord.reap_expired(sample);
         if coord.prebind_connections.contains_key(&conn_id) {
             Ok(())
@@ -3318,7 +3348,7 @@ impl BoundRequestGuard {
         if let Ok(mut coord) = self.inner.coordinator.lock() {
             if let Some(entry) = coord.bound_connections.get_mut(&self.conn_id) {
                 if entry.grant_id == self.grant_id {
-                    entry.in_flight_request = false;
+                    entry.request_state = RequestState::Idle;
                 }
             }
         }

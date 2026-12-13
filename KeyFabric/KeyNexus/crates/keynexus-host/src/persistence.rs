@@ -1664,7 +1664,7 @@ where
     /// (`18` §可选的本地自动恢复 #1).
     ///
     /// - Rejects unknown metadata schemas (never auto-applies).
-    /// - Verifies prior [`CleanExitMarker`] (`CleanExit && !restored_from_backup`).
+    /// - Verifies prior [`keynexus_types::CleanExitMarker`] (`CleanExit && !restored_from_backup`).
     /// - Atomically records `Running` for `runtime.host_run_id()` and durably revokes all old
     ///   approvals on unclean exit or backup restore BEFORE loading anything.
     /// - Auto-recovers ONLY entries whose exact approved local version passes all checks; holds

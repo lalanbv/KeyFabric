@@ -5,7 +5,7 @@
 
 use hmac::{Hmac, Mac};
 use keyfabric_interop_check::{
-    REQUEST_REVISION, REQUEST_VECTORS, load_vectors, name, request_frame, unhex,
+    REQUEST_REVISION, REQUEST_VECTORS, load_vectors, name, request_frame, take_vectors, unhex,
 };
 use keynexus_core::EpochMacKey;
 use keynexus_host::wire::{WireMethodRequest, WireRequest, decode_wire_request_frame};
@@ -146,29 +146,64 @@ fn every_request_vector_decodes_to_the_expected_method_or_error() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// <summary>按契约方法判定是否应校验写入，防止缺失预期字段时静默跳过。</summary>
+fn write_expectation(vector: &Value) -> Result<Option<(&str, &str)>, &'static str> {
+    let expect = &vector["expect"];
+    let write = matches!(
+        expected(vector),
+        Expected::Method(
+            "Acquire"
+                | "Rotate"
+                | "Renew"
+                | "Release"
+                | "CreateSetting"
+                | "CopySetting"
+                | "UpdateOwnSetting"
+        )
+    );
+    match (write, expect.get("canonicalHex"), expect.get("macHex")) {
+        (false, None, None) => Ok(None),
+        (true, Some(Value::String(canonical)), Some(Value::String(mac))) => {
+            Ok(Some((canonical, mac)))
+        }
+        _ => Err("仅成功写方法须同时提供规范字节和 MAC"),
+    }
+}
+
+/// <summary>成功写向量缺失对照值时必须报告夹具错误。</summary>
+#[test]
+fn incomplete_write_expectation_is_rejected() {
+    for text in [
+        r#"{"expect":{"method":"Renew"}}"#,
+        r#"{"expect":{"method":"Renew","canonicalHex":"00"}}"#,
+        r#"{"expect":{"method":"Renew","macHex":"00"}}"#,
+        r#"{"expect":{"method":"GetSlot","canonicalHex":"00","macHex":"00"}}"#,
+    ] {
+        let vector: Value = serde_json::from_str(text).unwrap();
+        assert!(write_expectation(&vector).is_err());
+    }
+}
+
 #[test]
 fn every_write_vector_macs_over_the_contract_canonical_bytes() {
-    let fixture_key = {
-        let root: Value = serde_json::from_str(REQUEST_VECTORS).expect("向量文件须为合法 JSON");
-        unhex(root["testMacKeyHex"].as_str().expect("须有 testMacKeyHex"))
-    };
+    let mut root: Value = serde_json::from_str(REQUEST_VECTORS).expect("向量文件须为合法 JSON");
+    let vectors = take_vectors(&mut root, REQUEST_REVISION);
+    let fixture_key = unhex(root["testMacKeyHex"].as_str().expect("须有 testMacKeyHex"));
     let key = EpochMacKey::from_bytes(COMPARISON_KEY);
-    let vectors = load_vectors(REQUEST_VECTORS, REQUEST_REVISION);
     let mut writes = 0usize;
     let mut failures = Vec::new();
     for vector in &vectors {
-        let (Some(canonical), Some(mac)) = (
-            vector["expect"]["canonicalHex"].as_str(),
-            vector["expect"]["macHex"].as_str(),
-        ) else {
+        let Some((canonical, mac)) =
+            write_expectation(vector).unwrap_or_else(|err| panic!("{}: {err}", name(vector)))
+        else {
             continue;
         };
         writes += 1;
         let canonical = unhex(canonical);
         // 先确认本对照读取向量的方式正确：契约 MAC = HMAC(测试密钥, 规范字节)。
-        assert_eq!(
-            reference_hmac(&fixture_key, &canonical).to_vec(),
-            unhex(mac),
+        // 失败时仅打印向量名称，不让比较断言展开两份 MAC。
+        assert!(
+            reference_hmac(&fixture_key, &canonical).as_slice() == unhex(mac),
             "{}: 向量自身的规范字节与 MAC 不一致",
             name(vector)
         );

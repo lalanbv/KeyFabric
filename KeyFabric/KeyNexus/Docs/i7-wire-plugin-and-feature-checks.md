@@ -24,6 +24,18 @@
   - `ControlRuntime` 跟踪 2 s 预绑定超时、30 s 滑动空闲超时、60 s 绝对连接上限与单连接严格递增请求 `id`（重放/倒退直接关闭，`u64::MAX` 应答后关闭），提供 `reap_expired_connections()` 回收连接名额而不撤销 grant 或 lease。
   - `BoundedPool` 无锁跟踪 `peak_in_use` 与 `rejections`；`LocalNexusRuntime::resource_watermarks()` 与 `ControlRuntime::resource_watermarks()` 返回无秘密的 `HostResourceWatermarks` 与 `ControlResourceWatermarks`。
 
+## 收帧与派发的生命周期
+
+每条连接创建一个 `FrameReadAccumulator` 和一个独立的 `SecretWireFrameBuffer` 接收缓冲。前者预留 32,776 字节，后者容纳一帧。
+
+1. 用 `push_bytes` 追加片段。累计超过两帧的容量上限时清空并拒绝。合包中后续帧的长度在其成为队首时检查。
+2. 用 `try_pop_frame_into` 取帧。收到完整帧时返回包含前缀的长度，数据不足返回 `Ok(None)` 并保留片段。每次调用先清空输出。环形缓冲只复制并清零当前帧，剩余帧保持原位。旧接口 `try_pop_frame` 仍返回单独分配的字节数组，由调用方负责清理。
+3. 处理完成即清零接收缓冲。发送缓冲独立使用，先交接当前应答再处理下一请求。分帧出错或读取到期时关闭连接并清理缓冲。
+
+绑定和首个请求编号在同一临界区发布。直接派发与调度队列共享连接编号记录。队列出队后在派发点复核守卫归属、目标、连接和处理时限。一个守卫只允许派发一次，结束时释放。到达处理截止时返回 `BUSY`，已检查的请求编号不再复用，写入序号保持不变。编号耗尽时普通应答通知发送后关闭，待交接的 `GetKey` 应答仍须通过发送准入。
+
+分配基准 `perf_nexus_alloc` 在缓冲初始化后计数，覆盖分片追加、合包、取帧和清零。该项不测通用请求解析、业务派发、响应构造或传输层。
+
 ## 复跑命令
 
 ```bash

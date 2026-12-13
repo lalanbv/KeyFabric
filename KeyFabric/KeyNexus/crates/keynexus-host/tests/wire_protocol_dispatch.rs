@@ -240,6 +240,54 @@ fn frame_accumulator_handles_split_coalesced_and_pre_body_oversize_rejection() {
     assert_eq!(acc.buffered_len(), 0);
 }
 
+/// <summary>在环形缓冲末端分别拆开前缀和正文，交替使用新旧取帧接口。</summary>
+#[test]
+fn reusable_frame_buffer_preserves_wrapped_frames_and_clears_on_failure() {
+    let mut acc = FrameReadAccumulator::new();
+    let mut out = SecretWireFrameBuffer::new();
+    let max = encode_frame_bytes(&[b'a'; MAX_FRAME_BODY_BYTES]).unwrap();
+    let next = encode_frame_bytes(br#"{"next":true}"#).unwrap();
+    for split in 1..next.len() {
+        // Fill exactly two frame slots, leaving the next frame split across the ring boundary.
+        let short = encode_frame_bytes(&max[4 + split..]).unwrap();
+        acc.push_bytes(&max).unwrap();
+        acc.push_bytes(&short).unwrap();
+        acc.push_bytes(&next[..split]).unwrap();
+        assert_eq!(acc.buffered_len(), 2 * max.len());
+        assert_eq!(acc.try_pop_frame_into(&mut out).unwrap(), Some(max.len()));
+        assert_eq!(out.as_bytes(), max);
+        assert_eq!(acc.try_pop_frame().unwrap(), Some(short));
+        assert_eq!(acc.try_pop_frame_into(&mut out).unwrap(), None);
+        assert!(out.is_empty());
+        assert_eq!(acc.buffered_len(), split);
+        acc.push_bytes(&next[split..]).unwrap();
+        assert_eq!(acc.try_pop_frame_into(&mut out).unwrap(), Some(next.len()));
+        assert_eq!(out.as_bytes(), next);
+        assert_eq!(acc.buffered_len(), 0);
+        acc = FrameReadAccumulator::new();
+    }
+
+    // A bad successor must not discard an earlier valid frame, or leave its output visible.
+    for (len, err) in [
+        (0u32, WireErrorCode::BadRequest),
+        (u32::MAX, WireErrorCode::LimitExceeded),
+    ] {
+        acc.push_bytes(&next).unwrap();
+        acc.push_bytes(&len.to_be_bytes()).unwrap();
+        assert_eq!(acc.try_pop_frame_into(&mut out).unwrap(), Some(next.len()));
+        assert_eq!(out.as_bytes(), next);
+        assert_eq!(acc.try_pop_frame_into(&mut out), Err(err));
+        assert!(out.is_empty());
+        assert_eq!(acc.buffered_len(), 0);
+    }
+    acc.push_bytes(&max).unwrap();
+    acc.push_bytes(&max).unwrap();
+    assert_eq!(acc.push_bytes(&[1]), Err(WireErrorCode::LimitExceeded));
+    assert_eq!(acc.buffered_len(), 0);
+    acc.push_bytes(&next).unwrap();
+    assert_eq!(acc.try_pop_frame().unwrap(), Some(next));
+}
+
 #[test]
 fn five_pairing_materials_codec_and_private_directed_target() {
     // Private slot: discovery_candidate is None, but directed_target is Some!
@@ -775,6 +823,104 @@ fn all_14_wire_methods_get_key_double_fence_and_sentinel_non_leakage() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>预绑定无法核对时限时立即归还连接名额。</summary>
+#[test]
+fn prebind_clock_failure_releases_connection() {
+    let (runtime, control, clock, _, _, _) = make_host_and_control(SlotAccessPolicy::private());
+    let conn = control.accept_connection().unwrap();
+    clock.set_faulted(true);
+    assert!(matches!(
+        control.dispatch_wire_frame(conn, None, &[]),
+        WireDispatchAction::CloseConnection
+    ));
+    assert_eq!(control.prebind_connection_count(), 0);
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>守卫与直接派发共享编号和终态，并在出队后复核时限。</summary>
+#[test]
+fn guarded_dispatch_observes_deadline_and_final_id() {
+    let policy = SlotAccessPolicy {
+        pair: true,
+        inspect: true,
+        write_credential: true,
+        preview_config: true,
+        write_config: true,
+        ..SlotAccessPolicy::private()
+    };
+    let (runtime, control, clock, profile_id, slot_id, target) = make_host_and_control(policy);
+    let (grant, peer, _) = approve_full_grant(&control, &profile_id, slot_id, 1, 2, 3, false);
+    let bind = build_request_frame(1, "BindTarget", &target, grant, "{}");
+    let request = |id| {
+        decode_wire_request_frame(&build_request_frame(id, "GetSlot", &target, grant, "{}"))
+            .unwrap()
+    };
+    let conn = control.accept_connection().unwrap();
+    assert!(matches!(
+        control.dispatch_wire_frame(conn, Some(peer), &bind),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let guard = control
+        .begin_bound_request(conn, target.clone(), grant, Some(10_001))
+        .unwrap();
+    clock.advance(1);
+    let WireDispatchAction::SendFrame(frame) =
+        control.dispatch_wire_request_with_guard(&guard, request(2))
+    else {
+        panic!("expected deadline rejection");
+    };
+    assert_eq!(
+        unwrap_frame_body(&frame),
+        r#"{"id":"2","error":{"code":"BUSY"}}"#
+    );
+    guard.finish();
+    // The failed request still consumed its id. A second reservation cannot reuse it.
+    let guard = control
+        .begin_bound_request(conn, target.clone(), grant, None)
+        .unwrap();
+    assert!(matches!(
+        control.dispatch_wire_request_with_guard(&guard, request(2)),
+        WireDispatchAction::CloseConnection
+    ));
+    guard.finish();
+    assert_eq!(control.bound_connection_count(), 0);
+
+    // A new connection can restart its sequence. Each reservation remains single-use.
+    let conn = control.accept_connection().unwrap();
+    assert!(matches!(
+        control.dispatch_wire_frame(conn, Some(peer), &bind),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let guard = control
+        .begin_bound_request(conn, target.clone(), grant, None)
+        .unwrap();
+    assert!(matches!(
+        control.dispatch_wire_request_with_guard(&guard, request(2)),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let WireDispatchAction::SendFrame(frame) =
+        control.dispatch_wire_request_with_guard(&guard, request(3))
+    else {
+        panic!("expected a single-use guard");
+    };
+    assert_eq!(
+        unwrap_frame_body(&frame),
+        r#"{"id":"3","error":{"code":"BUSY"}}"#
+    );
+    guard.finish();
+    let guard = control
+        .begin_bound_request(conn, target.clone(), grant, None)
+        .unwrap();
+    assert!(matches!(
+        control.dispatch_wire_request_with_guard(&guard, request(u64::MAX)),
+        WireDispatchAction::SendFrameAndClose(_)
+    ));
+    guard.finish();
+    assert_eq!(control.bound_connection_count(), 0);
+    assert_eq!(control.in_flight_bound_request_count(), 0);
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 #[test]
 fn connection_timeouts_monotonic_request_ids_and_fair_scheduler_wire_dispatch() {
     let policy = SlotAccessPolicy {
@@ -899,6 +1045,13 @@ fn connection_timeouts_monotonic_request_ids_and_fair_scheduler_wire_dispatch() 
     let action = control.dispatch_wire_request_with_guard(&guard, req);
     guard.finish();
     assert!(matches!(action, WireDispatchAction::SendFrame(_)));
+
+    // The scheduler already consumed id 2. Switching dispatch paths must not reset it.
+    assert!(matches!(
+        control.dispatch_wire_frame(conn5, Some(peer_a), &raw_req),
+        WireDispatchAction::CloseConnection
+    ));
+    assert_eq!(control.bound_connection_count(), 0);
 
     let cwm = control.resource_watermarks().unwrap();
     assert!(cwm.prebind_timeouts_reaped >= 1);

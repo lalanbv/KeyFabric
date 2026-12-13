@@ -194,7 +194,7 @@ pub enum RecoveryHoldReason {
     SchemaOrMetadataCorrupted,
 }
 
-/// Per-entry startup recovery result returned by [`crate::RecoveryReport`].
+/// Per-entry startup recovery result returned by [`crate::StartupRecoveryReport`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum EntryRecoveryOutcome {
     /// Entry met every G13 condition and its exact approved local version was loaded into runtime.

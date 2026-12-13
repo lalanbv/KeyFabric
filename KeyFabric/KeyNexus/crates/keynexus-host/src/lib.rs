@@ -6,7 +6,7 @@
 //!
 //! `start_local` does not open IPC listeners, control sockets, certificates, or
 //! discovery registries (`rust-sdk.md`). Optional control admission is started
-//! explicitly via [`LocalNexusRuntime::start_control`].
+//! explicitly via `LocalNexusRuntime::start_control` when the `control` feature is enabled.
 
 pub mod audit;
 pub mod builder;

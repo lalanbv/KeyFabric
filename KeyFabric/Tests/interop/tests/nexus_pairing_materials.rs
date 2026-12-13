@@ -75,9 +75,11 @@ fn documents(vector: &Value) -> Vec<(&'static str, Vec<u8>)> {
 fn single_document_vectors_decode_like_the_contract() {
     let vectors = load_vectors(PAIRING_VECTORS, PAIRING_REVISION);
     let (mut single, mut bundle_valid, mut bundle_only) = (0usize, 0usize, 0usize);
+    let mut bundles_passed = 0usize;
     let (mut single_failures, mut bundle_failures) = (Vec::new(), Vec::new());
     for vector in &vectors {
         let docs = documents(vector);
+        assert!(!docs.is_empty(), "{}: 配对向量缺少文档", name(vector));
         let valid = match vector["expect"]["kind"].as_str() {
             Some("valid") => true,
             Some("invalid") => false,
@@ -100,6 +102,7 @@ fn single_document_vectors_decode_like_the_contract() {
             }
         } else if valid {
             bundle_valid += 1;
+            let before = bundle_failures.len();
             for (kind, body) in &docs {
                 if let Err(got) = decode(kind, body, vector) {
                     bundle_failures.push(format!(
@@ -108,6 +111,10 @@ fn single_document_vectors_decode_like_the_contract() {
                     ));
                 }
             }
+            // 一个捆绑可产生多条文档诊断，成功数按整组统计，避免重复扣减和下溢。
+            if bundle_failures.len() == before {
+                bundles_passed += 1;
+            }
         } else {
             bundle_only += 1;
         }
@@ -115,7 +122,7 @@ fn single_document_vectors_decode_like_the_contract() {
     println!(
         "KeyNexus pairing decode: single-document {}/{single}, valid bundles {}/{bundle_valid}, bundle-only (outside decoder scope) {bundle_only}",
         single - single_failures.len(),
-        bundle_valid - bundle_failures.len(),
+        bundles_passed,
     );
     assert_eq!(single + bundle_valid + bundle_only, vectors.len());
     assert!(single > 0, "向量文件中没有单文档向量");

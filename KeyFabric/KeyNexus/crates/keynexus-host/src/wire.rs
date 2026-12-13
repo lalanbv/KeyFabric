@@ -14,7 +14,7 @@
 //!   into a caller-owned zeroizable [`SecretWireFrameBuffer`] after passing the second
 //!   send-admission fence (`Contracts/0/get-key.md` §4).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use keynexus_core::{PreparedExternalKeyRead, RevealBuffer, SecretBuffer, SecretInput};
 use keynexus_types::limits::{
@@ -106,8 +106,7 @@ pub fn encode_frame_bytes(body: &[u8]) -> Result<Vec<u8>, WireErrorCode> {
 /// Handles split reads and coalesced multi-frame chunks, checks declared length before
 /// reading the body, and zeroizes buffered bytes on [`Self::clear`] and [`Drop`].
 pub struct FrameReadAccumulator {
-    buf: Vec<u8>,
-    max_buffer_bytes: usize,
+    buf: VecDeque<u8>,
 }
 
 impl Default for FrameReadAccumulator {
@@ -117,16 +116,16 @@ impl Default for FrameReadAccumulator {
 }
 
 impl FrameReadAccumulator {
+    const MAX_BUFFER_BYTES: usize = MAX_WIRE_FRAME_BYTES * 2;
+
     /// Creates an empty accumulator capped at two maximum frames (`32776` B).
     ///
     /// Pre-allocates the full bounded capacity up front so incoming secret frames never
     /// trigger heap `realloc` copies of unzeroized bytes.
     #[must_use]
     pub fn new() -> Self {
-        let max_buffer_bytes = MAX_WIRE_FRAME_BYTES * 2;
         Self {
-            buf: Vec::with_capacity(max_buffer_bytes),
-            max_buffer_bytes,
+            buf: VecDeque::with_capacity(Self::MAX_BUFFER_BYTES),
         }
     }
 
@@ -134,24 +133,21 @@ impl FrameReadAccumulator {
     ///
     /// Rejects oversized frame prefixes immediately once 4 bytes are available.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), WireErrorCode> {
-        if self.buf.len().saturating_add(chunk.len()) > self.max_buffer_bytes {
+        if chunk.len() > Self::MAX_BUFFER_BYTES - self.buf.len() {
             self.clear();
             return Err(WireErrorCode::LimitExceeded);
         }
-        self.buf.extend_from_slice(chunk);
-        if self.buf.len() >= 4 {
-            let prefix = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
-            if let Err(err) = decode_frame_length(prefix) {
-                self.clear();
-                return Err(err);
-            }
-        }
+        // Validate the leading prefix before copying any more body bytes. A coalesced
+        // successor is checked only after delivering all preceding complete frames.
+        let prefix_bytes = 4usize.saturating_sub(self.buf.len()).min(chunk.len());
+        self.buf.extend(&chunk[..prefix_bytes]);
+        self.front_frame_len()?;
+        self.buf.extend(&chunk[prefix_bytes..]);
         Ok(())
     }
 
-    /// Pops the next complete length-prefixed frame (including its 4-byte prefix), or
-    /// returns `Ok(None)` if more bytes are needed.
-    pub fn try_pop_frame(&mut self) -> Result<Option<Vec<u8>>, WireErrorCode> {
+    /// <summary>验证队首帧长度，收齐后返回包含前缀的帧长。</summary>
+    fn front_frame_len(&mut self) -> Result<Option<usize>, WireErrorCode> {
         if self.buf.len() < 4 {
             return Ok(None);
         }
@@ -164,19 +160,51 @@ impl FrameReadAccumulator {
             }
         };
         let total = 4 + body_len;
-        if self.buf.len() < total {
+        Ok((self.buf.len() >= total).then_some(total))
+    }
+
+    /// <summary>按顺序复制完整帧，先擦除占用的两段数据再归还环形缓冲空间。</summary>
+    fn consume_frame(&mut self, out: &mut [u8]) {
+        let (front, back) = self.buf.as_mut_slices();
+        let (first, second) = out.split_at_mut(front.len().min(out.len()));
+        let front = &mut front[..first.len()];
+        let back = &mut back[..second.len()];
+        first.copy_from_slice(front);
+        second.copy_from_slice(back);
+        // Zeroize the vacated spans so coalesced secret frames never leave residue in spare capacity.
+        front.zeroize();
+        back.zeroize();
+        self.buf.drain(..out.len());
+    }
+
+    /// Pops the next complete length-prefixed frame (including its 4-byte prefix), or
+    /// returns `Ok(None)` if more bytes are needed. The caller owns and clears the returned
+    /// allocation. Prefer [`Self::try_pop_frame_into`] when reusing a receive buffer.
+    pub fn try_pop_frame(&mut self) -> Result<Option<Vec<u8>>, WireErrorCode> {
+        let Some(total) = self.front_frame_len()? else {
             return Ok(None);
-        }
-        let frame = self.buf[..total].to_vec();
-        let old_len = self.buf.len();
-        let new_len = old_len - total;
-        if new_len > 0 {
-            self.buf.copy_within(total..old_len, 0);
-        }
-        // Zeroize the vacated tail so coalesced secret frames never leave residue in spare capacity.
-        self.buf[new_len..old_len].zeroize();
-        self.buf.truncate(new_len);
+        };
+        let mut frame = vec![0; total];
+        self.consume_frame(&mut frame);
         Ok(Some(frame))
+    }
+
+    /// <summary>将下一完整帧连同四字节前缀写入可复用的接收缓冲，取帧期间无需堆分配。</summary>
+    ///
+    /// 返回帧长。数据不足时返回 `Ok(None)` 并保留已收片段。非法前缀清空接收队列。
+    /// 每次调用先清空 `out`，成功后由调用方在处理结束时清零或释放该缓冲。
+    /// 接收和发送使用独立缓冲，避免覆盖尚未交接的响应。
+    pub fn try_pop_frame_into(
+        &mut self,
+        out: &mut SecretWireFrameBuffer,
+    ) -> Result<Option<usize>, WireErrorCode> {
+        out.clear();
+        let Some(total) = self.front_frame_len()? else {
+            return Ok(None);
+        };
+        self.consume_frame(&mut out.bytes[..total]);
+        out.len = total;
+        Ok(Some(total))
     }
 
     /// Returns the number of currently buffered bytes.
@@ -187,7 +215,9 @@ impl FrameReadAccumulator {
 
     /// Zeroizes and clears all buffered bytes.
     pub fn clear(&mut self) {
-        self.buf.zeroize();
+        let (front, back) = self.buf.as_mut_slices();
+        front.zeroize();
+        back.zeroize();
         self.buf.clear();
     }
 }
@@ -199,7 +229,7 @@ impl Drop for FrameReadAccumulator {
 }
 
 /// Dedicated fixed-capacity zeroizable buffer for an encoded `GetKey` wire response frame
-/// (`04-protocol.md` §4, `Contracts/0/get-key.md`).
+/// (`04-protocol.md` §4, `Contracts/0/get-key.md`) or a single received frame.
 ///
 /// Holds the 4-byte length prefix plus UTF-8 JSON body (`<= 16388` B). Intentionally does
 /// not implement `Clone`, `Debug`, or `Display`, and zeroizes active bytes on [`Self::clear`]
@@ -225,7 +255,7 @@ impl SecretWireFrameBuffer {
         }
     }
 
-    /// Returns the encoded length-prefixed frame bytes for immediate TLS write handoff.
+    /// Returns the encoded length-prefixed bytes for immediate decoding or TLS write handoff.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
@@ -1539,6 +1569,9 @@ impl ControlRuntime {
         if !self.is_bound_connection(conn_id) {
             return WireDispatchAction::CloseConnection;
         }
+        // Compute conservative 2 s server processing deadline from receipt time with checked overflow.
+        // Parsing is part of the processing budget, even for a complete in-memory frame.
+        let received = self.inner.clock_guard.sample_verified();
         let req = match decode_wire_request_frame(frame) {
             Ok(req) => req,
             Err(_) => {
@@ -1548,79 +1581,70 @@ impl ControlRuntime {
             }
         };
         let request_id = req.id;
-        let close_after_send = request_id == u64::MAX;
-
-        // Compute conservative 2 s server processing deadline from receipt time with checked overflow.
-        let processing_deadline_ms =
-            match self.inner.clock_guard.sample_verified().and_then(|sample| {
-                self.inner
-                    .clock_guard
-                    .deadline_after(sample, CONTROL_PROCESSING_TIMEOUT_MS)
-            }) {
-                Ok(deadline) => Some(deadline),
-                Err(_) => {
-                    self.disconnect(conn_id);
-                    return match encode_error_response_frame(request_id, WireErrorCode::Unavailable)
-                    {
-                        Ok(f) => WireDispatchAction::SendFrameAndClose(f),
-                        Err(_) => WireDispatchAction::CloseConnection,
-                    };
-                }
-            };
-
-        let guard = match self.begin_wire_bound_request(
-            conn_id,
-            request_id,
-            peer,
-            req.target.clone(),
-            req.grant_id,
-            processing_deadline_ms,
-        ) {
+        let deadline = received.and_then(|sample| {
+            self.inner
+                .clock_guard
+                .deadline_after(sample, CONTROL_PROCESSING_TIMEOUT_MS)
+        });
+        let guard = match deadline.and_then(|deadline| {
+            self.reserve_bound_request(
+                conn_id,
+                req.target.clone(),
+                req.grant_id,
+                Some(deadline),
+                Some((request_id, peer)),
+            )
+        }) {
             Ok(guard) => guard,
-            Err(NexusError::ConnectionClosed) => return WireDispatchAction::CloseConnection,
-            Err(err) => {
-                let code = map_error_for_method(err, &req.method);
-                return match encode_error_response_frame(request_id, code) {
-                    Ok(f) => {
-                        if close_after_send {
-                            self.disconnect(conn_id);
-                            WireDispatchAction::SendFrameAndClose(f)
-                        } else {
-                            WireDispatchAction::SendFrame(f)
-                        }
-                    }
-                    Err(_) => {
-                        self.disconnect(conn_id);
-                        WireDispatchAction::CloseConnection
-                    }
-                };
-            }
+            Err(err) => return self.wire_admission_error(conn_id, &req, err),
         };
+        // Keep the reservation until the terminal transition is complete.
+        let action = self.dispatch_accepted_wire_request(&guard, req);
+        self.finish_wire_action(conn_id, request_id == u64::MAX, action)
+    }
 
-        let action = self.dispatch_wire_request_with_guard(&guard, req);
-        guard.finish();
-        if close_after_send {
-            match action {
-                WireDispatchAction::SendFrame(f) => {
-                    self.disconnect(conn_id);
-                    WireDispatchAction::SendFrameAndClose(f)
-                }
-                WireDispatchAction::PreparedGetKey {
-                    request_id,
-                    target,
-                    prepared,
-                    ..
-                } => WireDispatchAction::PreparedGetKey {
-                    request_id,
-                    target,
-                    prepared,
-                    close_after_send: true,
-                },
-                other => other,
-            }
-        } else {
-            action
+    /// <summary>直接派发和排队请求共用错误映射与编号耗尽处理。</summary>
+    fn wire_admission_error(
+        &self,
+        conn_id: u64,
+        req: &WireRequest,
+        err: NexusError,
+    ) -> WireDispatchAction {
+        if err == NexusError::ConnectionClosed {
+            return WireDispatchAction::CloseConnection;
         }
+        let action = encode_error_or_close(req.id, map_error_for_method(err, &req.method));
+        self.finish_wire_action(
+            conn_id,
+            req.id == u64::MAX || err == NexusError::ClockFault,
+            action,
+        )
+    }
+
+    /// <summary>立即回收已关闭连接，等待发送复核的读取由传输层发完再关闭。</summary>
+    fn finish_wire_action(
+        &self,
+        conn_id: u64,
+        close: bool,
+        mut action: WireDispatchAction,
+    ) -> WireDispatchAction {
+        match action {
+            WireDispatchAction::SendFrame(frame) if close => {
+                self.disconnect(conn_id);
+                return WireDispatchAction::SendFrameAndClose(frame);
+            }
+            WireDispatchAction::CloseConnection | WireDispatchAction::SendFrameAndClose(_) => {
+                self.disconnect(conn_id);
+            }
+            WireDispatchAction::PreparedGetKey {
+                ref mut close_after_send,
+                ..
+            } => {
+                *close_after_send = close;
+            }
+            WireDispatchAction::SendFrame(_) => {}
+        }
+        action
     }
 
     fn dispatch_prebind_wire_frame(
@@ -1644,39 +1668,43 @@ impl ControlRuntime {
             return WireDispatchAction::CloseConnection;
         }
         let request_id = req.id;
-        match self.bind_target(conn_id, peer, req.target, req.grant_id) {
-            Ok(()) => {
-                self.record_initial_bind_request_id(conn_id, request_id);
-                match encode_bind_target_response_frame(request_id) {
-                    Ok(f) => {
-                        if request_id == u64::MAX {
-                            self.disconnect(conn_id);
-                            WireDispatchAction::SendFrameAndClose(f)
-                        } else {
-                            WireDispatchAction::SendFrame(f)
-                        }
-                    }
-                    Err(_) => {
-                        self.disconnect(conn_id);
-                        WireDispatchAction::CloseConnection
-                    }
-                }
-            }
+        match self.bind_target_with_initial_id(conn_id, peer, req.target, req.grant_id, request_id)
+        {
+            Ok(()) => self.finish_wire_action(
+                conn_id,
+                request_id == u64::MAX,
+                encode_or_close(encode_bind_target_response_frame(request_id)),
+            ),
             Err(NexusError::ConnectionClosed) => WireDispatchAction::CloseConnection,
             Err(err) => {
-                self.disconnect(conn_id);
                 let code = map_error_for_method(err, &WireMethodRequest::BindTarget);
-                match encode_error_response_frame(request_id, code) {
-                    Ok(f) => WireDispatchAction::SendFrameAndClose(f),
-                    Err(_) => WireDispatchAction::CloseConnection,
-                }
+                self.finish_wire_action(conn_id, true, encode_error_or_close(request_id, code))
             }
         }
     }
 
     /// Dispatches a decoded bound [`WireRequest`] under an already-acquired [`BoundRequestGuard`]
     /// (for example after dequeuing from [`crate::ControlFairScheduler`]).
+    /// A guard permits a single dispatch on its original runtime. An expired request
+    /// consumes its id and returns `BUSY`. Drop the guard when handling completes.
     pub fn dispatch_wire_request_with_guard(
+        &self,
+        guard: &BoundRequestGuard,
+        req: WireRequest,
+    ) -> WireDispatchAction {
+        let conn_id = guard.conn_id();
+        let request_id = req.id;
+        if let Err(err) =
+            self.claim_guarded_wire_request(guard, request_id, &req.target, req.grant_id)
+        {
+            return self.wire_admission_error(conn_id, &req, err);
+        }
+        let action = self.dispatch_accepted_wire_request(guard, req);
+        self.finish_wire_action(conn_id, request_id == u64::MAX, action)
+    }
+
+    /// <summary>仅在取得连接名额且已消费一次请求编号后执行方法。</summary>
+    fn dispatch_accepted_wire_request(
         &self,
         guard: &BoundRequestGuard,
         req: WireRequest,

@@ -21,19 +21,30 @@ pub const PAIRING_REVISION: &str = "pairing-materials-1";
 ///
 /// # Panics
 ///
-/// 文件不是合法 JSON、修订号不符或缺少 `vectors` 时失败。
+/// 文件不是合法 JSON、修订号不符、缺少 `vectors` 或向量集为空时失败。
 #[must_use]
 pub fn load_vectors(text: &str, revision: &str) -> Vec<Value> {
-    let root: Value = serde_json::from_str(text).expect("向量文件须为合法 JSON");
+    let mut root: Value = serde_json::from_str(text).expect("向量文件须为合法 JSON");
+    take_vectors(&mut root, revision)
+}
+
+/// <summary>校验修订号后移出非空向量数组，保留顶层元数据，避免深拷贝整份文档。</summary>
+///
+/// # Panics
+///
+/// 修订号不匹配或 `vectors` 不是非空数组时失败。
+#[must_use]
+pub fn take_vectors(root: &mut Value, revision: &str) -> Vec<Value> {
     assert_eq!(
         root["revision"].as_str(),
         Some(revision),
         "向量修订号与本对照依据的契约修订号不符"
     );
-    root["vectors"]
-        .as_array()
-        .expect("向量文件须有 vectors 数组")
-        .clone()
+    let Value::Array(vectors) = std::mem::take(&mut root["vectors"]) else {
+        panic!("向量文件须有 vectors 数组");
+    };
+    assert!(!vectors.is_empty(), "向量文件不可为空");
+    vectors
 }
 
 /// 向量名称（只用于报告）。
