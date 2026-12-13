@@ -192,6 +192,131 @@ fn setup_get_key_env(
     )
 }
 
+/// <summary>模拟后端从持久性检查及记录回调中尝试等待当前控制期排空。</summary>
+struct StoppingSink(ControlRuntime);
+
+impl HostAuditSink for StoppingSink {
+    /// <summary>同步等待必须立即拒绝，且不改变运行状态。</summary>
+    fn is_durable(&self) -> bool {
+        assert_eq!(
+            self.0.stop(ShutdownDeadline::from_millis(0)),
+            Err(NexusError::CallbackReentrancy)
+        );
+        true
+    }
+
+    /// <summary>返回事件写入时仍由取钥对象持有登记。</summary>
+    fn record(&self, _: &HostAuditEvent) -> Result<(), NexusError> {
+        assert_eq!(
+            self.0.stop(ShutdownDeadline::from_millis(0)),
+            Err(NexusError::CallbackReentrancy)
+        );
+        Ok(())
+    }
+}
+
+/// <summary>回调内不能等待自身，返回后取钥和正常停机都应可用。</summary>
+#[test]
+fn audit_callbacks_cannot_drain_their_own_control_epoch() {
+    let (runtime, control, profile, slot, target, grant, conn, policy, rev) =
+        setup_get_key_env(b"synthetic-callback");
+    runtime
+        .set_host_audit_sink(Some(Arc::new(StoppingSink(control.clone()))))
+        .unwrap();
+    runtime.set_require_durable_audit_for_get_key(true);
+    let token = control
+        .approve_key_read(&profile, slot, grant, policy, rev)
+        .unwrap();
+    let prepared = control
+        .commit_get_key(conn, &target, grant, token.read_id, rev)
+        .unwrap();
+    drop(prepared);
+    runtime.set_host_audit_sink(None).unwrap();
+    control.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>部分排出只归还实际移出的名额，保留前缀并与一次性排空共享队列。</summary>
+#[test]
+fn audit_batch_preserves_order_and_only_releases_copied_events() {
+    let (runtime, control, profile, slot, target, grant, conn, policy, first) =
+        setup_get_key_env(b"synthetic-first");
+    let admin = runtime.local_admin(slot).unwrap();
+    let commit = |rev| {
+        let token = control
+            .approve_key_read(&profile, slot, grant, policy, rev)
+            .unwrap();
+        drop(
+            control
+                .commit_get_key(conn, &target, grant, token.read_id, rev)
+                .unwrap(),
+        );
+    };
+    let write = |key: &[u8]| {
+        admin
+            .set_local(
+                admin.snapshot().unwrap().rev,
+                SecretInput::from_bytes(key).unwrap(),
+            )
+            .unwrap()
+    };
+    let used = || {
+        control
+            .resource_watermarks()
+            .unwrap()
+            .key_read_audit_events
+            .in_use
+    };
+    let mut batch = Vec::with_capacity(2);
+    commit(first);
+    assert_eq!(
+        control
+            .drain_key_read_audit_events_into(&mut batch)
+            .unwrap(),
+        1
+    );
+    let second = write(b"synthetic-second");
+    commit(second);
+    let third = write(b"synthetic-third");
+    commit(third);
+    assert_eq!(used(), 2);
+    assert_eq!(
+        control
+            .drain_key_read_audit_events_into(&mut Vec::new())
+            .unwrap(),
+        0
+    );
+    assert_eq!(used(), 2);
+    assert_eq!(
+        control
+            .drain_key_read_audit_events_into(&mut batch)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        control
+            .drain_key_read_audit_events_into(&mut batch)
+            .unwrap(),
+        0
+    );
+    assert_eq!(used(), 1);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].credential_rev, first);
+    assert_eq!(batch[1].credential_rev, second);
+    let rest = control.drain_key_read_audit_events().unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].credential_rev, third);
+    assert_eq!(used(), 0);
+    batch.clear();
+    assert_eq!(
+        control
+            .drain_key_read_audit_events_into(&mut batch)
+            .unwrap(),
+        0
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 #[test]
 fn durable_audit_policy_fails_closed_on_get_key_never_leaks_read_id_and_never_blocks_disarm() {
     let secret = b"sk-DURABLE-AUDIT-SENTINEL-42";

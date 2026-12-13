@@ -633,14 +633,85 @@ fn main() -> ExitCode {
         handoff_counts.realloc += counts.realloc;
     }
     assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+    // 用同一个小缓冲分批排出满队列，计数覆盖移交、归还额度和复用时的清理。
+    let mut batch = Vec::with_capacity(8);
+    let (drained, counts) = count_window(|| {
+        let mut drained = 0;
+        loop {
+            let n = ctrl.drain_key_read_audit_events_into(&mut batch).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert_eq!(n, batch.len());
+            black_box(&batch);
+            drained += n;
+            batch.clear();
+        }
+        drained
+    });
+    assert_eq!(drained, MAX_KEY_READ_AUDIT_EVENTS);
     assert_eq!(
-        ctrl.drain_key_read_audit_events().unwrap().len(),
-        MAX_KEY_READ_AUDIT_EVENTS
+        ctrl.resource_watermarks()
+            .unwrap()
+            .key_read_audit_events
+            .in_use,
+        0
+    );
+    record_row(
+        "GetKey 审计分批排出与额度归还",
+        drained as u64,
+        counts,
+        true,
+        &mut failures,
     );
     record_row(
         "GetKey 发送复核、编码与清理",
         MAX_KEY_READ_AUDIT_EVENTS as u64,
         handoff_counts,
+        true,
+        &mut failures,
+    );
+
+    // 类型化取钥无需装箱，另测从消费批准到取消、审计排出及全部额度归还。
+    let mut typed_counts = AllocCounts::default();
+    for _ in 0..MAX_KEY_READ_AUDIT_EVENTS {
+        let token = ctrl
+            .approve_key_read(
+                &profile_id,
+                target.slot_id,
+                grant_id,
+                snap.policy_rev,
+                snap.credential_rev.unwrap(),
+            )
+            .unwrap();
+        let (_, counts) = count_window(|| {
+            let mut read = ctrl
+                .commit_get_key(
+                    conn,
+                    &target,
+                    grant_id,
+                    token.read_id,
+                    token.expected_credential_rev,
+                )
+                .unwrap();
+            read.cancel_and_clear();
+            drop(read);
+            assert_eq!(
+                ctrl.drain_key_read_audit_events_into(&mut batch).unwrap(),
+                1
+            );
+            black_box(&batch);
+            batch.clear();
+        });
+        typed_counts.alloc += counts.alloc;
+        typed_counts.alloc_zeroed += counts.alloc_zeroed;
+        typed_counts.realloc += counts.realloc;
+    }
+    assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+    record_row(
+        "GetKey 类型化提交、取消与审计排出",
+        MAX_KEY_READ_AUDIT_EVENTS as u64,
+        typed_counts,
         true,
         &mut failures,
     );

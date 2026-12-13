@@ -44,16 +44,19 @@ fn validate_utf8_text(input: &str, max_bytes: usize, allow_empty: bool) -> Resul
 
 macro_rules! define_ascii_label {
     ($(#[$meta:meta])* $name:ident, allow_plus = $plus:expr) => {
+        define_ascii_label!($(#[$meta])* $name, allow_plus = $plus, storage = String);
+    };
+    ($(#[$meta:meta])* $name:ident, allow_plus = $plus:expr, storage = $storage:ty) => {
         $(#[$meta])*
         #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-        pub struct $name(String);
+        pub struct $name($storage);
 
         impl $name {
             /// Validates and constructs this ASCII label.
             pub fn new(value: impl Into<String>) -> Result<Self, NexusError> {
                 let value = value.into();
                 validate_ascii_label(&value, $plus)?;
-                Ok(Self(value))
+                Ok(Self(<$storage>::from(value)))
             }
 
             /// Returns the validated string slice.
@@ -85,8 +88,9 @@ define_ascii_label!(
 
 define_ascii_label!(
     /// Restricted ASCII profile identifier (`1..=64` bytes).
+    /// <summary>配置标识在绑定目标、分页和审计记录间共享不可变文本，克隆时只增加引用计数。</summary>
     ProfileId,
-    allow_plus = false
+    allow_plus = false, storage = std::sync::Arc<str>
 );
 
 define_ascii_label!(
@@ -211,6 +215,19 @@ impl fmt::Debug for ProviderModelId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// <summary>共享存储不影响独立构造的标识之间的值比较、排序及文本输出。</summary>
+    #[test]
+    fn profile_id_shares_immutable_text_and_preserves_value_semantics() {
+        let id = ProfileId::new("work-1").unwrap();
+        let copy = id.clone();
+        assert!(std::sync::Arc::ptr_eq(&id.0, &copy.0));
+        drop(id);
+        assert_eq!(copy, ProfileId::new(String::from("work-1")).unwrap());
+        assert!(copy < ProfileId::new("work-2").unwrap());
+        assert_eq!(copy.to_string(), "work-1");
+        assert_eq!(format!("{copy:?}"), "ProfileId(\"work-1\")");
+    }
 
     #[test]
     fn ascii_and_version_labels_enforce_allowed_sets() {

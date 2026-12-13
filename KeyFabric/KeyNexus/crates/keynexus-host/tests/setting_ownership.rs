@@ -967,6 +967,14 @@ fn pagination_cursors_enforce_scope_visibility_isolation_ttl_chain_cap_and_12kib
         control.list_settings(conn_a, &target_a, grant_a, Some(&cursor2), 1),
         Err(NexusError::CursorStale)
     );
+    assert_eq!(
+        control.resource_watermarks().unwrap().active_cursor_chains,
+        0
+    );
+    assert_eq!(
+        control.list_settings(conn_a, &target_a, grant_a, Some(&cursor2), 1),
+        Err(NexusError::Forbidden)
+    );
 
     // Max 2 active cursor chains per grant: opening a 3rd chain rejects the new chain with Busy
     // while keeping active chains #1 and #2 intact (`04-protocol.md` §7, `runtime-budgets.md`).
@@ -1020,6 +1028,10 @@ fn pagination_cursors_enforce_scope_visibility_isolation_ttl_chain_cap_and_12kib
     assert_eq!(
         control.list_settings(conn_a, &target_a, grant_a, Some(&c_before_edit), 1),
         Err(NexusError::CursorStale)
+    );
+    assert_eq!(
+        control.resource_watermarks().unwrap().active_cursor_chains,
+        0
     );
 
     // 12 KiB wire JSON budget test: add 25 max-size models to created_a[0] via local host,
@@ -1090,6 +1102,107 @@ fn pagination_cursors_enforce_scope_visibility_isolation_ttl_chain_cap_and_12kib
         observed_budget_split,
         "25 max-size models must split below limit=16 to satisfy 12 KiB page budget"
     );
+    assert_eq!(
+        control.resource_watermarks().unwrap().active_cursor_chains,
+        0
+    );
+}
+
+/// <summary>两种分页共用额度，未重试的失效链也不能占住新链。有效的另一条链仍能续页。</summary>
+#[test]
+fn stale_chains_release_shared_capacity_without_evicting_live_pages() {
+    let (runtime, control, _, profile, _, slot, _) = start_runtime_with_control(1_000);
+    let (conn, target, grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x49,
+        Some(OwnerId::from_bytes([0x49; 16])),
+        full_settings_caps(),
+        100_000,
+    );
+    let rev = runtime.local_admin(slot).unwrap().snapshot().unwrap().rev;
+    let create = |seq| {
+        let result = control
+            .create_setting(
+                conn,
+                &target,
+                grant,
+                seq,
+                rev,
+                DisplayLabel::new(format!("page-{seq}")).unwrap(),
+                None,
+            )
+            .unwrap();
+        let OperationQueryResult::Complete {
+            outcome: OperationOutcome::CreateSetting { setting_id, .. },
+            ..
+        } = result
+        else {
+            panic!("创建分页测试设置失败");
+        };
+        setting_id
+    };
+    let setting = create(1);
+    create(2);
+    let add_model = |version| {
+        runtime
+            .add_model(
+                &profile,
+                setting,
+                version,
+                ModelSpec {
+                    provider_model_id: ProviderModelId::new(format!("model-{version}")).unwrap(),
+                    label: DisplayLabel::new("Model").unwrap(),
+                    operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                    enabled: true,
+                },
+            )
+            .unwrap()
+            .1
+    };
+    let version = add_model(add_model(0));
+    let settings = || control.list_settings(conn, &target, grant, None, 1);
+    let models = || control.list_setting_models(conn, &target, grant, setting, None, 1);
+    let chains = || control.resource_watermarks().unwrap().active_cursor_chains;
+    settings().unwrap().next_cursor.unwrap();
+    let live = models().unwrap().next_cursor.unwrap();
+    assert_eq!(settings(), Err(NexusError::Busy));
+
+    // 仅设置目录发生变化，模型游标仍然有效。创建新链前须自行清理旧目录链。
+    create(3);
+    let fresh = settings().unwrap().next_cursor.unwrap();
+    assert_eq!(chains(), 2);
+    assert_eq!(models(), Err(NexusError::Busy));
+    assert!(
+        control
+            .list_setting_models(conn, &target, grant, setting, Some(&live), 16)
+            .unwrap()
+            .next_cursor
+            .is_none()
+    );
+    assert!(
+        control
+            .list_settings(conn, &target, grant, Some(&fresh), 16)
+            .unwrap()
+            .next_cursor
+            .is_none()
+    );
+    assert_eq!(chains(), 0);
+
+    // 模型更新后，一条链由续页发现失效，另一条由新建目录链时回收。
+    let stale = models().unwrap().next_cursor.unwrap();
+    models().unwrap().next_cursor.unwrap();
+    add_model(version);
+    assert_eq!(
+        control.list_setting_models(conn, &target, grant, setting, Some(&stale), 1),
+        Err(NexusError::CursorStale)
+    );
+    assert_eq!(chains(), 1);
+    settings().unwrap().next_cursor.unwrap();
+    assert_eq!(chains(), 1);
+    control.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(chains(), 0);
 }
 
 #[test]

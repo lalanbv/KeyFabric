@@ -17,6 +17,12 @@
   - `CopySetting` 仅复制安全字段与模型定义，不复制密钥、slot/binding 引用、ACL 或 `use`，并将模型 `catalogEvidence` 重置为 `unverified`。
   - `LocalNexusRuntime` 实现 `approve_setting_binding_and_use`、`revoke_setting_use`、`set_setting_object_acl`、`delete_setting`、`close_canonical_slot`、`set_model_catalog_evidence`；`LocalSlotAdmin::remove_grant` 同步清理对应 grant 的游标与对象 ACL。
 
+### 分页额度与续页
+
+设置目录和模型列表共用每份授权的两个游标名额。续页先确认范围与对象权限，错用其他授权或方法的游标不会消费原链。识别出到期或可见代际变化时，宿主返回 `CURSOR_STALE`（游标已失效）并立即回收该链。再次提交已清理的令牌返回 `FORBIDDEN`（拒绝访问）。新链准入前会清理同一授权下已失效的链，仍有效的另一类查询可以继续。
+
+宿主从有序索引的前页末项之后开始扫描，每次最多复制请求条数加一项。额外一项用于判定是否还有下一页。按字节预算裁剪时，游标记录最后一条实际返回的标识，下一页会重新读取被裁掉的项目。分页结果仍会分配存储空间。
+
 ## 复跑命令
 
 ```bash

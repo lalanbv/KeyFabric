@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
-use keynexus_core::control::KeyReadConnection;
+use keynexus_core::control::{ExternalSettingGrantContext, KeyReadConnection};
 use keynexus_core::{
     BoundedPool, ConfirmationMatch, ControlClockGuard, EpochMacKey, ExternalWriteCommand,
     HostSlotMetadata, MonotonicClock, OperationReceipt, PendingConfirmationInfo, PoolLease,
@@ -265,6 +266,37 @@ struct CursorScope {
     query: CursorQueryScope,
 }
 
+impl CursorScope {
+    /// <summary>在配置锁内按本链的查询范围读取可见代际，不可见的模型目录没有可续用的版本。</summary>
+    fn visible_rev(
+        &self,
+        profile: &ProfileInner,
+        runtime: ControlRuntimeId,
+        owner: Option<OwnerId>,
+    ) -> Option<u64> {
+        let slot = self.target.slot_id;
+        match self.query {
+            CursorQueryScope::ListSettings => {
+                Some(profile.list_visible_rev(slot, runtime, self.grant_id, owner))
+            }
+            CursorQueryScope::ListSettingModels(id) => {
+                let item = profile.settings.get(&id)?;
+                profile.setting_visibility_for(slot, runtime, self.grant_id, owner, item)?;
+                Some(item.models_visible_rev)
+            }
+        }
+    }
+}
+
+/// <summary>页快照只保留前驱令牌和链号。续页不会更新首次签发时的截止时间。</summary>
+struct PageCursor<'a> {
+    scope: CursorScope,
+    visible_rev: u64,
+    previous: Option<(&'a str, u64)>,
+    after_id: Option<[u8; 16]>,
+    deadline_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 struct CursorChainEntry {
     chain_id: u64,
@@ -296,61 +328,83 @@ impl CursorTable {
             .retain(|_, entry| entry.scope.grant_id != grant_id);
     }
 
-    fn lookup(&self, token: &str) -> Option<CursorChainEntry> {
-        self.by_token.get(token).cloned()
-    }
-
-    fn remove_token(&mut self, token: &str) -> bool {
-        self.by_token.remove(token).is_some()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn commit_next_cursor(
+    /// <summary>在同一配置快照下复核权限与时限，并原子完成续页、尾页回收或新链准入。</summary>
+    fn finish_page(
         &mut self,
-        prev_token: Option<&str>,
-        prev_chain_id: Option<u64>,
-        scope: CursorScope,
-        visible_rev: u64,
-        after_id: [u8; 16],
-        deadline_ms: u64,
-        sample: keynexus_core::ClockSample,
-        token: String,
-    ) -> Result<String, NexusError> {
+        page: PageCursor<'_>,
+        profile: &ProfileInner,
+        runtime: ControlRuntimeId,
+        grant: ExternalSettingGrantContext,
+        next: Option<(String, [u8; 16])>,
+    ) -> Result<Option<String>, NexusError> {
+        let PageCursor {
+            scope,
+            visible_rev,
+            previous,
+            deadline_ms,
+            ..
+        } = page;
+        if let Some((old, id)) = previous {
+            if !self
+                .by_token
+                .get(old)
+                .is_some_and(|entry| entry.chain_id == id)
+            {
+                return Err(NexusError::CursorStale);
+            }
+        }
+        let current = scope.visible_rev(profile, runtime, grant.owner_id);
+        if current != Some(visible_rev) || !grant.sample.is_before(deadline_ms) {
+            if let Some((old, _)) = previous {
+                self.by_token.remove(old);
+            }
+            // `Contracts/0/credential-responses.md`: `CURSOR_STALE` is allowed ONLY on continuation pages.
+            return Err(if current.is_none() {
+                NexusError::Forbidden
+            } else if previous.is_some() {
+                NexusError::CursorStale
+            } else {
+                NexusError::Busy
+            });
+        }
+        let Some((token, after_id)) = next else {
+            if let Some((old, _)) = previous {
+                self.by_token.remove(old);
+            }
+            return Ok(None);
+        };
         if self.by_token.contains_key(&token) {
             return Err(NexusError::Unavailable);
         }
         // Atomically consume previous token when continuing a chain so concurrent
         // requests with the same cursor cannot fork one chain into two active tokens.
-        if let Some(old) = prev_token {
-            if self.by_token.remove(old).is_none() {
-                return Err(NexusError::CursorStale);
-            }
-        }
-        let chain_id = if let Some(id) = prev_chain_id {
+        let chain_id = if let Some((old, id)) = previous {
+            self.by_token.remove(old);
             id
         } else {
+            // Prune expired chains for this grant first.
+            // 同一授权最多两条链。仅在新开链时检查这两条链的当前权限和代际。
+            let mut count = 0;
+            self.by_token.retain(|_, entry| {
+                if entry.scope.grant_id != scope.grant_id {
+                    return true;
+                }
+                let valid = grant.sample.is_before(entry.deadline_ms)
+                    && entry.scope.visible_rev(profile, runtime, grant.owner_id)
+                        == Some(entry.visible_rev);
+                count += usize::from(valid);
+                valid
+            });
+            // Enforce at most `MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT` (2) active chains per grant:
+            // reject a new chain when full rather than evicting an active chain (`04-protocol.md` §7,
+            // `Contracts/0/runtime-budgets.md`).
+            if count >= MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT {
+                return Err(NexusError::Busy);
+            }
             let id = self.next_chain_id;
             self.next_chain_id = id.checked_add(1).ok_or(NexusError::LimitExceeded)?;
             id
         };
-
-        // Prune expired chains for this grant first.
-        let grant_id = scope.grant_id;
-        self.by_token.retain(|_, entry| {
-            entry.scope.grant_id != grant_id || sample.is_before(entry.deadline_ms)
-        });
-
-        // Enforce at most `MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT` (2) active chains per grant:
-        // reject a new chain when full rather than evicting an active chain (`04-protocol.md` §7,
-        // `Contracts/0/runtime-budgets.md`).
-        let count = self
-            .by_token
-            .values()
-            .filter(|e| e.scope.grant_id == grant_id)
-            .count();
-        if count >= MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT {
-            return Err(NexusError::Busy);
-        }
 
         self.by_token.insert(
             token.clone(),
@@ -362,7 +416,7 @@ impl CursorTable {
                 deadline_ms,
             },
         );
-        Ok(token)
+        Ok(Some(token))
     }
 }
 
@@ -1792,6 +1846,50 @@ impl ControlRuntime {
         )
     }
 
+    /// <summary>授权及对象可见性检查后才能识别游标。错用范围不能删除他人的链。</summary>
+    fn page_cursor<'a>(
+        &self,
+        scope: CursorScope,
+        token: Option<&'a str>,
+        visible_rev: u64,
+        grant: ExternalSettingGrantContext,
+    ) -> Result<PageCursor<'a>, NexusError> {
+        let Some(token) = token else {
+            let deadline_ms = self
+                .inner
+                .clock_guard
+                .deadline_after(grant.sample, CURSOR_TTL_MS)?
+                .min(grant.grant_deadline_ms);
+            return Ok(PageCursor {
+                scope,
+                visible_rev,
+                previous: None,
+                after_id: None,
+                deadline_ms,
+            });
+        };
+        let mut table = self
+            .inner
+            .cursors
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let entry = table.by_token.get(token).ok_or(NexusError::Forbidden)?;
+        if entry.scope != scope {
+            return Err(NexusError::Forbidden);
+        }
+        if !grant.sample.is_before(entry.deadline_ms) || entry.visible_rev != visible_rev {
+            table.by_token.remove(token);
+            return Err(NexusError::CursorStale);
+        }
+        Ok(PageCursor {
+            scope,
+            visible_rev,
+            previous: Some((token, entry.chain_id)),
+            after_id: Some(entry.after_id),
+            deadline_ms: entry.deadline_ms,
+        })
+    }
+
     /// Executes `ListSettings` on a bound connection with bounded opaque cursors and exact
     /// 12 KiB wire JSON result budget (`Contracts/0/settings.md`).
     pub fn list_settings(
@@ -1817,8 +1915,14 @@ impl ControlRuntime {
         let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
+        let scope = CursorScope {
+            target: target.clone(),
+            grant_id,
+            query: CursorQueryScope::ListSettings,
+        };
+
         // Phase 1: authorize under `profile lock -> slot lock` and capture bounded snapshot.
-        let (grant_ctx, visible_rev, mut all_visible) = {
+        let (page, snapshot) = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let grant_ctx = slot.authorize_external_setting_read(
                 &host_reg,
@@ -1833,79 +1937,51 @@ impl ControlRuntime {
                 grant_id,
                 grant_ctx.owner_id,
             );
-            let visible: Vec<ExternalSettingProjection> = profile_inner
-                .settings
-                .values()
-                .filter_map(|entry| {
-                    let relation = profile_inner.setting_visibility_for(
-                        target.slot_id,
-                        self.inner.control_runtime_id,
-                        grant_id,
-                        grant_ctx.owner_id,
-                        entry,
-                    )?;
-                    Some(entry.external_projection(target.slot_id, relation))
-                })
-                .collect();
-            (grant_ctx, visible_rev, visible)
-        };
-
-        let scope = CursorScope {
-            target: target.clone(),
-            grant_id,
-            query: CursorQueryScope::ListSettings,
-        };
-
-        // Phase 2: validate incoming cursor (after scope/object auth) and resolve chain deadline.
-        let (after_id, chain_deadline_ms, prev_chain_id) = match cursor {
-            Some(token) => {
-                let entry = {
-                    let table = self
-                        .inner
-                        .cursors
-                        .lock()
-                        .map_err(|_| NexusError::Unavailable)?;
-                    table.lookup(token).ok_or(NexusError::Forbidden)?
-                };
-                if entry.scope != scope {
-                    return Err(NexusError::Forbidden);
+            // Phase 2: validate incoming cursor (after scope/object auth) and resolve chain deadline.
+            let page = self.page_cursor(scope, cursor, visible_rev, grant_ctx)?;
+            // 有序索引以原始 16 字节标识排序。跳过前页末项，最多复制请求条数并探测一项。
+            let start = page
+                .after_id
+                .map_or(Unbounded, |id| Excluded(SettingId::from_bytes(id)));
+            let mut snapshot = Vec::with_capacity(max_items + 1);
+            for (_, item) in profile_inner.settings.range((start, Unbounded)) {
+                if let Some(relation) = profile_inner.setting_visibility_for(
+                    target.slot_id,
+                    self.inner.control_runtime_id,
+                    grant_id,
+                    grant_ctx.owner_id,
+                    item,
+                ) {
+                    snapshot.push(item.external_projection(target.slot_id, relation));
+                    if snapshot.len() > max_items {
+                        break;
+                    }
                 }
-                if !grant_ctx.sample.is_before(entry.deadline_ms)
-                    || entry.visible_rev != visible_rev
-                {
-                    return Err(NexusError::CursorStale);
-                }
-                (
-                    Some(entry.after_id),
-                    entry.deadline_ms,
-                    Some(entry.chain_id),
-                )
             }
-            None => {
-                let deadline = self
-                    .inner
-                    .clock_guard
-                    .deadline_after(grant_ctx.sample, CURSOR_TTL_MS)?
-                    .min(grant_ctx.grant_deadline_ms);
-                (None, deadline, None)
-            }
+            (page, snapshot)
         };
 
         // Phase 3: lock-outside pagination in strict ascending 16-byte ID order within 12 KiB budget.
-        all_visible.sort_by(|a, b| a.setting_id.as_bytes().cmp(b.setting_id.as_bytes()));
-        let remaining: Vec<ExternalSettingProjection> = all_visible
-            .into_iter()
-            .filter(|item| after_id.is_none_or(|prev| item.setting_id.as_bytes() > &prev))
-            .collect();
-
-        let (items, has_more) = fit_settings_page(remaining, max_items)?;
-        let next_token = has_more
-            .then(|| random_id().map(|id| SettingId::from_bytes(id).to_base64url()))
-            .transpose()?;
+        let (items, has_more) = fit_settings_page(snapshot, max_items)?;
+        let next = if has_more {
+            let last = items.last().expect("non-final page has at least one item");
+            Some((
+                SettingId::from_bytes(random_id()?).to_base64url(),
+                *last.setting_id.as_bytes(),
+            ))
+        } else {
+            None
+        };
 
         // Phase 4: pre-send re-verification of authorization and visible generation (`settings.md`).
-        let final_sample = {
+        let next_cursor = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            // 先取配置锁，再取游标锁，最终取时包含等待两把锁的时间。
+            let mut table = self
+                .inner
+                .cursors
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
             let recheck = slot.authorize_external_setting_read(
                 &host_reg,
                 &control_reg,
@@ -1913,53 +1989,13 @@ impl ControlRuntime {
                 peer,
                 grant_id,
             )?;
-            let current_visible_rev = profile_inner.list_visible_rev(
-                target.slot_id,
+            table.finish_page(
+                page,
+                &profile_inner,
                 self.inner.control_runtime_id,
-                grant_id,
-                recheck.owner_id,
-            );
-            if current_visible_rev != visible_rev || !recheck.sample.is_before(chain_deadline_ms) {
-                // `Contracts/0/credential-responses.md`: `CURSOR_STALE` is allowed ONLY on continuation pages.
-                return Err(if cursor.is_some() {
-                    NexusError::CursorStale
-                } else {
-                    NexusError::Busy
-                });
-            }
-            recheck.sample
-        };
-
-        let next_cursor = {
-            let mut table = self
-                .inner
-                .cursors
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?;
-            if let Some(token) = next_token {
-                let last_id = *items
-                    .last()
-                    .expect("non-final page has at least one item")
-                    .setting_id
-                    .as_bytes();
-                Some(table.commit_next_cursor(
-                    cursor,
-                    prev_chain_id,
-                    scope,
-                    visible_rev,
-                    last_id,
-                    chain_deadline_ms,
-                    final_sample,
-                    token,
-                )?)
-            } else {
-                if let Some(old) = cursor {
-                    if !table.remove_token(old) {
-                        return Err(NexusError::CursorStale);
-                    }
-                }
-                None
-            }
+                recheck,
+                next,
+            )?
         };
 
         Ok(ExternalSettingsPage { items, next_cursor })
@@ -2037,8 +2073,14 @@ impl ControlRuntime {
         let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
+        let scope = CursorScope {
+            target: target.clone(),
+            grant_id,
+            query: CursorQueryScope::ListSettingModels(setting_id),
+        };
+
         // Phase 1: authorize scope & exact object visibility under `profile lock -> slot lock`.
-        let (grant_ctx, visible_rev, mut all_models) = {
+        let (page, snapshot) = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let grant_ctx = slot.authorize_external_setting_read(
                 &host_reg,
@@ -2063,70 +2105,40 @@ impl ControlRuntime {
             {
                 return Err(NexusError::Forbidden);
             }
-            let models: Vec<ExternalModelProjection> = entry
-                .models
-                .values()
-                .map(external_model_projection)
-                .collect();
-            (grant_ctx, entry.models_visible_rev, models)
-        };
-
-        let scope = CursorScope {
-            target: target.clone(),
-            grant_id,
-            query: CursorQueryScope::ListSettingModels(setting_id),
-        };
-
-        // Phase 2: validate incoming cursor after object visibility check.
-        let (after_id, chain_deadline_ms, prev_chain_id) = match cursor {
-            Some(token) => {
-                let entry = {
-                    let table = self
-                        .inner
-                        .cursors
-                        .lock()
-                        .map_err(|_| NexusError::Unavailable)?;
-                    table.lookup(token).ok_or(NexusError::Forbidden)?
-                };
-                if entry.scope != scope {
-                    return Err(NexusError::Forbidden);
-                }
-                if !grant_ctx.sample.is_before(entry.deadline_ms)
-                    || entry.visible_rev != visible_rev
-                {
-                    return Err(NexusError::CursorStale);
-                }
-                (
-                    Some(entry.after_id),
-                    entry.deadline_ms,
-                    Some(entry.chain_id),
-                )
+            // Phase 2: validate incoming cursor after object visibility check.
+            let page = self.page_cursor(scope, cursor, entry.models_visible_rev, grant_ctx)?;
+            // 有序索引以原始 16 字节标识排序。跳过前页末项，最多复制请求条数并探测一项。
+            let start = page
+                .after_id
+                .map_or(Unbounded, |id| Excluded(ModelEntryId::from_bytes(id)));
+            let mut snapshot = Vec::with_capacity(max_items + 1);
+            for (_, model) in entry.models.range((start, Unbounded)).take(max_items + 1) {
+                snapshot.push(external_model_projection(model));
             }
-            None => {
-                let deadline = self
-                    .inner
-                    .clock_guard
-                    .deadline_after(grant_ctx.sample, CURSOR_TTL_MS)?
-                    .min(grant_ctx.grant_deadline_ms);
-                (None, deadline, None)
-            }
+            (page, snapshot)
         };
 
         // Phase 3: lock-outside pagination in strict ascending 16-byte ID order within 12 KiB budget.
-        all_models.sort_by(|a, b| a.model_entry_id.as_bytes().cmp(b.model_entry_id.as_bytes()));
-        let remaining: Vec<ExternalModelProjection> = all_models
-            .into_iter()
-            .filter(|item| after_id.is_none_or(|prev| item.model_entry_id.as_bytes() > &prev))
-            .collect();
-
-        let (items, has_more) = fit_models_page(setting_id, remaining, max_items)?;
-        let next_token = has_more
-            .then(|| random_id().map(|id| SettingId::from_bytes(id).to_base64url()))
-            .transpose()?;
+        let (items, has_more) = fit_models_page(setting_id, snapshot, max_items)?;
+        let next = if has_more {
+            let last = items.last().expect("non-final page has at least one item");
+            Some((
+                SettingId::from_bytes(random_id()?).to_base64url(),
+                *last.model_entry_id.as_bytes(),
+            ))
+        } else {
+            None
+        };
 
         // Phase 4: pre-send re-verification of authorization, object visibility, and model rev.
-        let final_sample = {
+        let next_cursor = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            // 先取配置锁，再取游标锁，最终取时包含等待两把锁的时间。
+            let mut table = self
+                .inner
+                .cursors
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
             let recheck = slot.authorize_external_setting_read(
                 &host_reg,
                 &control_reg,
@@ -2134,65 +2146,13 @@ impl ControlRuntime {
                 peer,
                 grant_id,
             )?;
-            let entry = profile_inner
-                .settings
-                .get(&setting_id)
-                .ok_or(NexusError::Forbidden)?;
-            if profile_inner
-                .setting_visibility_for(
-                    target.slot_id,
-                    self.inner.control_runtime_id,
-                    grant_id,
-                    recheck.owner_id,
-                    entry,
-                )
-                .is_none()
-            {
-                return Err(NexusError::Forbidden);
-            }
-            if entry.models_visible_rev != visible_rev
-                || !recheck.sample.is_before(chain_deadline_ms)
-            {
-                // `Contracts/0/credential-responses.md`: `CURSOR_STALE` is allowed ONLY on continuation pages.
-                return Err(if cursor.is_some() {
-                    NexusError::CursorStale
-                } else {
-                    NexusError::Busy
-                });
-            }
-            recheck.sample
-        };
-
-        let next_cursor = {
-            let mut table = self
-                .inner
-                .cursors
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?;
-            if let Some(token) = next_token {
-                let last_id = *items
-                    .last()
-                    .expect("non-final page has at least one item")
-                    .model_entry_id
-                    .as_bytes();
-                Some(table.commit_next_cursor(
-                    cursor,
-                    prev_chain_id,
-                    scope,
-                    visible_rev,
-                    last_id,
-                    chain_deadline_ms,
-                    final_sample,
-                    token,
-                )?)
-            } else {
-                if let Some(old) = cursor {
-                    if !table.remove_token(old) {
-                        return Err(NexusError::CursorStale);
-                    }
-                }
-                None
-            }
+            table.finish_page(
+                page,
+                &profile_inner,
+                self.inner.control_runtime_id,
+                recheck,
+                next,
+            )?
         };
 
         Ok(ExternalSettingModelsPage {
@@ -2615,11 +2575,14 @@ impl ControlRuntime {
         expected_credential_rev: u64,
     ) -> Result<KeyReadApprovalToken, NexusError> {
         self.inner.require_ready()?;
-        // `05-security.md` §4: fail closed if organization requires durable audit without a durable sink.
-        self.inner.audit_log.verify_external_get_key_policy()?;
         let slot = self.slot_in_profile(profile_id, slot_id)?;
         let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
+        // `05-security.md` §4: fail closed if organization requires durable audit without a durable sink.
+        // 回调受两级登记覆盖，宿主与控制期的同步停机都会检查宿主回调作用域。
+        self.inner
+            .audit_log
+            .verify_external_get_key_policy(&self.inner.host_gate)?;
         slot.approve_external_key_read_with(
             &host_reg,
             &control_reg,
@@ -2711,13 +2674,15 @@ impl ControlRuntime {
     ) -> Result<PreparedExternalKeyRead, NexusError> {
         let started = std::time::Instant::now();
         self.inner.require_ready()?;
-        // `05-security.md` §4: enforce durable audit policy before consuming approval.
-        self.inner.audit_log.verify_external_get_key_policy()?;
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
         let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
+        // `05-security.md` §4: enforce durable audit policy before consuming approval.
+        self.inner
+            .audit_log
+            .verify_external_get_key_policy(&self.inner.host_gate)?;
 
         let read_lease = self.inner.external_key_read_pool.try_reserve().ok();
         let audit_lease = self.inner.audit_pool.try_reserve().ok();
@@ -2787,7 +2752,11 @@ impl ControlRuntime {
             outcome: HostAuditOutcome::Ok,
             elapsed_us: started.elapsed().as_micros() as u64,
         };
-        if let Err(err) = self.inner.audit_log.record_external_get_key_event(event) {
+        if let Err(err) = self
+            .inner
+            .audit_log
+            .record_external_get_key_event(&self.inner.host_gate, event)
+        {
             prepared.cancel_and_clear();
             return Err(err);
         }
@@ -2846,6 +2815,27 @@ impl ControlRuntime {
             .drain(..)
             .map(|(event, _lease)| event)
             .collect())
+    }
+
+    /// <summary>按先入先出顺序将取钥审计事件追加到已有缓冲，返回本次移出的条数。</summary>
+    ///
+    /// 仅使用剩余容量，不扩容、不覆盖旧内容。未移出的事件保留原顺序及额度。
+    /// 缓冲已满或队列为空返回零。协调锁不可用时返回错误，两侧内容均不变。
+    pub fn drain_key_read_audit_events_into(
+        &self,
+        out: &mut Vec<KeyReadAuditEvent>,
+    ) -> Result<usize, NexusError> {
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let count = (out.capacity() - out.len()).min(coord.audit_events.len());
+        // 先将事件交给接收缓冲，再逐个归还对应的预留名额。
+        for (event, _lease) in coord.audit_events.drain(..count) {
+            out.push(event);
+        }
+        Ok(count)
     }
 
     /// Returns the number of currently active bound connections (for observability/tests).
@@ -3192,23 +3182,24 @@ fn model_projection_json_bytes(item: &ExternalModelProjection) -> usize {
     base_keys + model_id + provider_model_id + label + ops_bytes + enabled + evidence
 }
 
+/// <summary>复用有序快照作为结果，在条数或编码预算边界处截断，下一页从最后保留项继续。</summary>
 fn fit_page<T>(
-    remaining: Vec<T>,
+    mut remaining: Vec<T>,
     max_items: usize,
     wrapper_null: usize,
     wrapper_cursor: usize,
     item_json_bytes: impl Fn(&T) -> usize,
 ) -> Result<(Vec<T>, bool), NexusError> {
     let total = remaining.len();
-    let mut items = Vec::new();
     let mut items_bytes = 0usize;
 
-    for (idx, item) in remaining.into_iter().enumerate() {
-        if items.len() >= max_items {
-            return Ok((items, true));
+    for (idx, item) in remaining.iter().enumerate() {
+        if idx >= max_items {
+            remaining.truncate(idx);
+            return Ok((remaining, true));
         }
-        let item_bytes = item_json_bytes(&item);
-        let sep = usize::from(!items.is_empty());
+        let item_bytes = item_json_bytes(item);
+        let sep = usize::from(idx != 0);
         let has_following = idx + 1 < total;
         let wrapper = if has_following {
             wrapper_cursor
@@ -3216,15 +3207,15 @@ fn fit_page<T>(
             wrapper_null
         };
         if wrapper + items_bytes + sep + item_bytes > MAX_PAGE_RESULT_BYTES {
-            if items.is_empty() {
+            if idx == 0 {
                 return Err(NexusError::LimitExceeded);
             }
-            return Ok((items, true));
+            remaining.truncate(idx);
+            return Ok((remaining, true));
         }
         items_bytes += sep + item_bytes;
-        items.push(item);
     }
-    Ok((items, false))
+    Ok((remaining, false))
 }
 
 fn fit_settings_page(

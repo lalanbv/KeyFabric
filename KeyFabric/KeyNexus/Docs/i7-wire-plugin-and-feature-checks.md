@@ -42,7 +42,13 @@
 2. 发送前调用 `handoff_get_key_wire_frame`，传回原请求编号和目标。后续忙碌应答不能替换原编号。编号为零、与原线请求不符或发送复核失败时，清空输出并关闭原控制期内的对应连接，已消费的批准不恢复。类型化入口没有线请求编号，使用该入口的适配器负责关联应答。
 3. 第二次准入在槽锁内重新采样，截止取原批准与原连接时限中的最早值。成功后仅向原连接交接一次，随后清零输出，再释放读取对象。未发送时可调用 `cancel_and_clear` 或直接丢弃读取对象。取消后重复释放不会影响后续请求。
 
-分配基准 `perf_nexus_alloc` 分别计量两段操作。收帧从缓冲初始化后开始，覆盖分片追加、合包、取帧和清零。取钥从准备完成后开始，覆盖发送复核、帧编码、清零和名额归还。连接创建、批准、通用解析、派发、准备对象装箱与传输层均在计数范围外。
+### 审计回调与分配计量
+
+取钥批准和提交期间，持久性检查在配置锁外执行。回调返回后宿主复核后端实例，检查期间卸载或替换后端会使本次检查失败。取钥审计回调可以请求停止，在回调内同步等待本次排空会返回 `CallbackReentrancy`（回调重入）。回调退出后再由外层等待。
+
+启用控制特性时，原有的 `drain_key_read_audit_events` 仍一次性取走所有事件。需要复用缓冲的宿主可以调用新增的 `ControlRuntime::drain_key_read_audit_events_into`，按顺序向预留容量的数组追加事件，返回本次移出的数量。数组已满时返回零，未移出的事件继续占用额度。处理完一批后清空数组再复用。该接口只影响宿主侧 Rust 调用，不改变线协议。
+
+分配基准 `perf_nexus_alloc` 从缓冲初始化后计量收帧的分片追加、合包、取帧和清零。线协议取钥从准备完成后计量发送复核、帧编码、清零和名额归还。基准还单独计量满队列分批排出，以及无外接后端时类型化取钥从提交到取消、清零和排出审计事件的过程。配置标识创建后共享只读文本。标识构造、连接创建、批准、通用解析、派发、准备对象装箱、外部后端与传输层均在计数范围外。
 
 ## 复跑命令
 
@@ -57,6 +63,7 @@ cargo test --locked --test local_only_build
 # 启用 control 特性完整构建（含 keyfabric/0 线协议与配对材料）
 cargo test --locked --all-features
 cargo test --locked --all-features --test wire_protocol_dispatch
+cargo test --locked --all-features --test durable_audit_policy --test setting_ownership
 cargo test --locked --release --test zero_alloc_admission
 cargo test --locked --release --test zero_alloc_route_admission
 cargo run --locked --release --all-features --example perf_nexus_alloc -- --quick
