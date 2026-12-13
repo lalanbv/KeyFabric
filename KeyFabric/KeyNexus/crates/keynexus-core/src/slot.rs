@@ -63,6 +63,22 @@ pub struct CatalogCommitGuard<'a> {
     _retired: RetiredGrants,
 }
 
+/// <summary>持有槽锁和本次决定需要的短许可，只公开已核验的凭证版本。</summary>
+/// <remarks>限定在提交回合状态的临界区使用。持有期间禁止等待、分配、回调和再次进入槽位。</remarks>
+#[must_use = "回合状态提交后才能释放守卫"]
+pub struct TurnCommitGuard<'a> {
+    _guard: CatalogCommitGuard<'a>,
+    credential_rev: u64,
+}
+
+impl TurnCommitGuard<'_> {
+    /// <summary>返回同一次授权和租约结算后仍有效的源凭证版本。</summary>
+    #[must_use]
+    pub const fn credential_rev(&self) -> u64 {
+        self.credential_rev
+    }
+}
+
 /// Single-use admission fence for one host-prepared dispatch attempt.
 #[derive(Default)]
 pub struct AttemptAdmission {
@@ -2797,8 +2813,28 @@ impl SlotCore {
         control_ctx: Option<ControlAdmissionContext<'_>>,
         verified: VerifiedDestinationRef,
     ) -> Result<u64, NexusError> {
+        Ok(self
+            .lock_for_turn_commit(registration, control_ctx, verified)?
+            .credential_rev())
+    }
+
+    /// <summary>在同一槽锁内核验有效凭证和依赖授权，直到宿主完成开轮、同意或工具登记。</summary>
+    /// <remarks>不复制凭证或更新准入观测。依赖授权或外部租约时必须传入原控制期的上下文。</remarks>
+    pub fn lock_for_turn_commit<'a>(
+        &'a self,
+        registration: &'a Registration,
+        control_ctx: Option<ControlAdmissionContext<'a>>,
+        verified: VerifiedDestinationRef,
+    ) -> Result<TurnCommitGuard<'a>, NexusError> {
         let guard = self.lock_observation(registration, control_ctx, verified, true)?;
-        guard.inner.credential_rev.ok_or(NexusError::NoCurrentValue)
+        let credential_rev = guard
+            .inner
+            .credential_rev
+            .ok_or(NexusError::NoCurrentValue)?;
+        Ok(TurnCommitGuard {
+            _guard: guard,
+            credential_rev,
+        })
     }
 
     /// <summary>为目录或探测的最终发布核对槽身份、组织策略、授权及原凭证代际。</summary>

@@ -7,7 +7,7 @@ use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
     SelectionSpec, VerifiedConnection,
 };
-use keynexus_types::limits::MAX_API_KEY_LEN;
+use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_TOOL_ACTIONS_PER_TURN};
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, ConversationLeaf,
     ConversationTargetMode, DisplayLabel, EndpointId, MigrationContextPolicy, NexusError,
@@ -150,6 +150,507 @@ fn setup_two_model_runtime() -> (
         operation: OperationKind::AnthropicMessages,
     };
     (runtime, profile, reg_a, reg_b, leaf_a, leaf_b)
+}
+
+/// <summary>先结清 A 的一轮，后续跨接收方时需要单独取得同意。</summary>
+fn complete_first_turn(runtime: &LocalNexusRuntime, id: keynexus_types::ConversationId) {
+    let turn = runtime.open_conversation_turn(id).unwrap();
+    assert_eq!(runtime.complete_conversation_turn(id, turn.turn_id), Ok(1));
+}
+
+/// <summary>组首选成员的同意不能跨越凭证、派发或成员代际，重新确认后才允许打开下一轮。</summary>
+#[test]
+fn recipient_consent_is_bound_to_the_exact_candidate_at_approval() {
+    for change in 0..3 {
+        let (runtime, profile, _, b, leaf_a, leaf_b) = setup_two_model_runtime();
+        let group = runtime
+            .register_route_group(&profile, vec![leaf_a, leaf_b])
+            .unwrap();
+        let gid = group.group_id;
+        let a_id = group.members[0].member_use_id;
+        let b_id = group.members[1].member_use_id;
+        let conv = runtime
+            .create_conversation(
+                &profile,
+                ConversationTargetMode::FollowRouteGroup { group_id: gid },
+            )
+            .unwrap();
+        complete_first_turn(&runtime, conv);
+        runtime
+            .reorder_route_group_preferences(&profile, gid, &[b_id, a_id])
+            .unwrap();
+        let approve = || {
+            runtime.approve_next_turn_recipient_consent(
+                conv,
+                leaf_b.setting_id,
+                leaf_b.model_entry_id,
+                BindingId::from_bytes([0xb2; 16]),
+                leaf_b.operation,
+            )
+        };
+        approve().unwrap();
+        match change {
+            0 => {
+                runtime
+                    .local_admin(b.slot_id)
+                    .unwrap()
+                    .set_local(1, SecretInput::from_bytes(b"synthetic-key-b-v2").unwrap())
+                    .unwrap();
+            }
+            1 => {
+                runtime
+                    .set_setting_disabled(&profile, b.setting_id, true)
+                    .unwrap();
+                runtime
+                    .set_setting_disabled(&profile, b.setting_id, false)
+                    .unwrap();
+            }
+            _ => {
+                runtime
+                    .remove_route_group_member(&profile, gid, b_id)
+                    .unwrap();
+                let (fresh, _) = runtime
+                    .add_route_group_member(&profile, gid, leaf_b, 0)
+                    .unwrap();
+                assert_ne!(b_id, fresh);
+                runtime
+                    .reorder_route_group_preferences(&profile, gid, &[fresh, a_id])
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            runtime.open_conversation_turn(conv),
+            Err(NexusError::Forbidden)
+        );
+        let blocked = runtime.conversation_state(conv).unwrap();
+        assert_eq!(
+            blocked.turn_state,
+            TurnState::Blocked {
+                reason: TurnBlockedReason::MigrationPendingConfirmation
+            }
+        );
+        assert_eq!(blocked.settled_history_rev, 1);
+        assert!(blocked.active_turn.is_none());
+        approve().unwrap();
+        let next = runtime.open_conversation_turn(conv).unwrap();
+        assert_eq!(next.setting_id, leaf_b.setting_id);
+        assert_eq!(next.credential_rev, if change == 0 { 2 } else { 1 });
+    }
+}
+
+/// <summary>提议到应用、应用到开轮分别检查目标。两段中任一发生换钥都不能沿用旧批准。</summary>
+#[test]
+fn summary_migration_rechecks_the_destination_before_apply_and_before_open() {
+    for rotate_before_apply in [true, false] {
+        let (runtime, profile, _, b, leaf_a, leaf_b) = setup_two_model_runtime();
+        let conv = runtime
+            .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+            .unwrap();
+        complete_first_turn(&runtime, conv);
+        let proposal = runtime
+            .propose_conversation_switch(
+                conv,
+                ConversationTargetMode::FixedLeaf(leaf_b),
+                MigrationContextPolicy::ApprovedLocalSummary {
+                    approved_categories: vec!["summary".to_owned()],
+                },
+                true,
+            )
+            .unwrap();
+        let apply = || runtime.apply_conversation_switch(conv, proposal.proposal_id);
+        if !rotate_before_apply {
+            assert_eq!(apply(), Ok(1));
+        }
+        runtime
+            .local_admin(b.slot_id)
+            .unwrap()
+            .set_local(1, SecretInput::from_bytes(b"synthetic-key-b-v2").unwrap())
+            .unwrap();
+        if rotate_before_apply {
+            assert_eq!(apply(), Err(NexusError::Conflict));
+            let state = runtime.conversation_state(conv).unwrap();
+            assert_eq!(state.selection_rev, 0);
+            assert_eq!(state.target_mode, ConversationTargetMode::FixedLeaf(leaf_a));
+            assert!(state.pending_proposal.is_none());
+            assert_eq!(apply(), Err(NexusError::Forbidden));
+        } else {
+            assert_eq!(
+                runtime.open_conversation_turn(conv),
+                Err(NexusError::Forbidden)
+            );
+        }
+    }
+}
+
+/// <summary>候选以外、活动中或提议待决时均不得提前批准。替换、撤销、过期不恢复旧同意。</summary>
+#[test]
+fn replacing_or_expiring_a_switch_does_not_restore_recipient_consent() {
+    let (runtime, profile, _, _, leaf_a, leaf_b) = setup_two_model_runtime();
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let mode = ConversationTargetMode::FollowRouteGroup {
+        group_id: group.group_id,
+    };
+    let conv = runtime.create_conversation(&profile, mode).unwrap();
+    let approve_b = || {
+        runtime.approve_next_turn_recipient_consent(
+            conv,
+            leaf_b.setting_id,
+            leaf_b.model_entry_id,
+            BindingId::from_bytes([0xb2; 16]),
+            leaf_b.operation,
+        )
+    };
+    assert_eq!(approve_b(), Err(NexusError::DestinationMismatch));
+    let turn = runtime.open_conversation_turn(conv).unwrap();
+    runtime
+        .reorder_route_group_preferences(
+            &profile,
+            group.group_id,
+            &[
+                group.members[1].member_use_id,
+                group.members[0].member_use_id,
+            ],
+        )
+        .unwrap();
+    assert_eq!(approve_b(), Err(NexusError::Busy));
+    assert_eq!(
+        runtime.complete_conversation_turn(conv, turn.turn_id),
+        Ok(1)
+    );
+    approve_b().unwrap();
+
+    let propose = || {
+        runtime
+            .propose_conversation_switch_with_deadline(
+                conv,
+                ConversationTargetMode::FixedLeaf(leaf_b),
+                MigrationContextPolicy::EmptyContext,
+                false,
+                Some(100),
+            )
+            .unwrap()
+            .proposal_id
+    };
+    let original = propose();
+    let replacement = propose();
+    assert_ne!(original, replacement);
+    assert_eq!(approve_b(), Err(NexusError::Busy));
+    assert_eq!(
+        runtime.cancel_conversation_switch(conv, original),
+        Ok(false)
+    );
+    assert_eq!(
+        runtime.apply_conversation_switch_at(conv, original, 99),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        runtime.cancel_conversation_switch(conv, replacement),
+        Ok(true)
+    );
+    assert_eq!(
+        runtime.apply_conversation_switch_at(conv, replacement, 99),
+        Err(NexusError::Forbidden)
+    );
+    let expired = propose();
+    assert_eq!(
+        runtime.apply_conversation_switch_at(conv, expired, 100),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        runtime.apply_conversation_switch_at(conv, expired, 99),
+        Err(NexusError::Forbidden)
+    );
+    let state = runtime.conversation_state(conv).unwrap();
+    assert!(state.pending_proposal.is_none());
+    assert_eq!(state.target_mode, mode);
+    assert_eq!(state.selection_rev, 0);
+    assert_eq!(
+        runtime.open_conversation_turn(conv),
+        Err(NexusError::Forbidden)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>目标在应用前被停用时清除旧提议，原对话仍可继续，恢复目标也不能复用提议。</summary>
+#[test]
+fn rejected_switch_releases_the_original_conversation() {
+    let (runtime, profile, _, b, leaf_a, leaf_b) = setup_two_model_runtime();
+    let original = ConversationTargetMode::FixedLeaf(leaf_a);
+    let conv = runtime.create_conversation(&profile, original).unwrap();
+    complete_first_turn(&runtime, conv);
+    let proposal = runtime
+        .propose_conversation_switch(
+            conv,
+            ConversationTargetMode::FixedLeaf(leaf_b),
+            MigrationContextPolicy::EmptyContext,
+            false,
+        )
+        .unwrap();
+    runtime
+        .set_setting_disabled(&profile, b.setting_id, true)
+        .unwrap();
+    assert_eq!(
+        runtime.apply_conversation_switch(conv, proposal.proposal_id),
+        Err(NexusError::Forbidden)
+    );
+    let state = runtime.conversation_state(conv).unwrap();
+    assert!(state.pending_proposal.is_none());
+    assert_eq!(state.target_mode, original);
+    assert_eq!(state.settled_history_rev, 1);
+    runtime
+        .set_setting_disabled(&profile, b.setting_id, false)
+        .unwrap();
+    assert_eq!(
+        runtime.apply_conversation_switch(conv, proposal.proposal_id),
+        Err(NexusError::Forbidden)
+    );
+    let turn = runtime.open_conversation_turn(conv).unwrap();
+    assert_eq!(turn.setting_id, leaf_a.setting_id);
+    assert_eq!(
+        runtime.complete_conversation_turn(conv, turn.turn_id),
+        Ok(2)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>额度按一轮累计登记数计算。满额后错误、重复和跨轮回报不能提前归还其他登记。</summary>
+#[test]
+fn tool_capacity_is_per_turn_and_drain_needs_every_original_action() {
+    let (runtime, profile, _, _, leaf_a, _) = setup_two_model_runtime();
+    let conv = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conv).unwrap().turn_id;
+    let mut actions = Vec::new();
+    for _ in 0..MAX_TOOL_ACTIONS_PER_TURN {
+        let id = runtime.register_turn_tool_action(conv, turn).unwrap();
+        assert!(!actions.contains(&id));
+        actions.push(id);
+    }
+    assert_eq!(
+        runtime.register_turn_tool_action(conv, turn),
+        Err(NexusError::LimitExceeded)
+    );
+    let first = actions.pop().unwrap();
+    let settle = |id, outcome| runtime.settle_turn_tool_action(conv, turn, id, outcome);
+    assert_eq!(
+        settle(first, ToolActionOutcome::InFlight),
+        Err(NexusError::InvalidArgument)
+    );
+    settle(first, ToolActionOutcome::Succeeded).unwrap();
+    assert_eq!(
+        settle(first, ToolActionOutcome::Succeeded),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        runtime.register_turn_tool_action(conv, turn),
+        Err(NexusError::LimitExceeded)
+    );
+    for action in actions {
+        settle(action, ToolActionOutcome::NotExecuted).unwrap();
+    }
+    assert_eq!(runtime.complete_conversation_turn(conv, turn), Ok(1));
+    let next = runtime.open_conversation_turn(conv).unwrap().turn_id;
+    let last = runtime.register_turn_tool_action(conv, next).unwrap();
+    assert_eq!(
+        settle(last, ToolActionOutcome::Succeeded),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        runtime.settle_turn_tool_action(conv, next, first, ToolActionOutcome::Succeeded),
+        Err(NexusError::NotFound)
+    );
+    assert_eq!(
+        runtime.stop(ShutdownDeadline::from_millis(1)),
+        Err(NexusError::ShutdownTimeout)
+    );
+    runtime
+        .settle_turn_tool_action(conv, next, last, ToolActionOutcome::NotExecuted)
+        .unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>工具先于下一次模型调用发现换钥或成员失效时，只允许之前已登记的动作结算。</summary>
+#[test]
+fn tool_registration_rechecks_the_pinned_member_and_key_before_dispatch() {
+    for rotate in [true, false] {
+        let (runtime, profile, a, _, leaf_a, leaf_b) = setup_two_model_runtime();
+        let group = runtime
+            .register_route_group(&profile, vec![leaf_a, leaf_b])
+            .unwrap();
+        let gid = group.group_id;
+        let aid = group.members[0].member_use_id;
+        let bid = group.members[1].member_use_id;
+        let conv = runtime
+            .create_conversation(
+                &profile,
+                ConversationTargetMode::FollowRouteGroup { group_id: gid },
+            )
+            .unwrap();
+        let turn = runtime.open_conversation_turn(conv).unwrap().turn_id;
+        runtime
+            .reorder_route_group_preferences(&profile, gid, &[bid, aid])
+            .unwrap();
+        let existing = runtime.register_turn_tool_action(conv, turn).unwrap();
+        let (error, reason) = if rotate {
+            runtime
+                .local_admin(a.slot_id)
+                .unwrap()
+                .set_local(1, SecretInput::from_bytes(b"synthetic-key-a-v2").unwrap())
+                .unwrap();
+            (NexusError::Conflict, TurnBlockedReason::KeyRotated)
+        } else {
+            runtime
+                .remove_route_group_member(&profile, gid, aid)
+                .unwrap();
+            let (fresh, _) = runtime
+                .add_route_group_member(&profile, gid, leaf_a, 0)
+                .unwrap();
+            assert_ne!(fresh, aid);
+            (NexusError::Forbidden, TurnBlockedReason::AuthorityRevoked)
+        };
+        assert_eq!(runtime.register_turn_tool_action(conv, turn), Err(error));
+        assert_eq!(
+            runtime.conversation_state(conv).unwrap().turn_state,
+            TurnState::Draining { turn_id: turn }
+        );
+        assert_eq!(
+            runtime.prepare_turn_step(conv, turn).err(),
+            Some(NexusError::Forbidden)
+        );
+        assert_eq!(
+            runtime.settle_turn_tool_action(conv, turn, existing, ToolActionOutcome::Succeeded),
+            Ok(TurnState::Blocked { reason })
+        );
+        assert_eq!(
+            runtime
+                .conversation_state(conv)
+                .unwrap()
+                .settled_history_rev,
+            0
+        );
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>组织策略禁止目标后拒绝旧提议和新工具。原有动作仍能结算，其他目标继续服务。</summary>
+#[test]
+fn policy_denial_fences_migration_and_new_tools_without_blocking_settlement() {
+    let (runtime, profile, _, b, leaf_a, leaf_b) = setup_two_model_runtime();
+    let mode = ConversationTargetMode::FixedLeaf(leaf_b);
+    let source = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let target = runtime.create_conversation(&profile, mode).unwrap();
+    let turn = runtime.open_conversation_turn(target).unwrap().turn_id;
+    let tool = runtime.register_turn_tool_action(target, turn).unwrap();
+    let propose = || {
+        runtime.propose_conversation_switch(
+            source,
+            mode,
+            MigrationContextPolicy::EmptyContext,
+            false,
+        )
+    };
+    let proposal = propose().unwrap();
+    runtime
+        .local_admin(b.slot_id)
+        .unwrap()
+        .set_organization_allows(false)
+        .unwrap();
+    assert_eq!(
+        runtime.apply_conversation_switch(source, proposal.proposal_id),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(propose().err(), Some(NexusError::Forbidden));
+    assert_eq!(
+        runtime.register_turn_tool_action(target, turn),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        runtime.settle_turn_tool_action(target, turn, tool, ToolActionOutcome::NotExecuted),
+        Ok(TurnState::Blocked {
+            reason: TurnBlockedReason::AuthorityRevoked
+        })
+    );
+    complete_first_turn(&runtime, source);
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>同一接收方的旧同意不能把换钥降级成可用普通迁移确认解除的阻断。</summary>
+#[test]
+fn same_recipient_rotation_takes_precedence_over_a_stale_approval() {
+    let (runtime, profile, a, _, leaf, _) = setup_two_model_runtime();
+    let conv = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+        .unwrap();
+    complete_first_turn(&runtime, conv);
+    let approve = || {
+        runtime.approve_next_turn_recipient_consent(
+            conv,
+            leaf.setting_id,
+            leaf.model_entry_id,
+            BindingId::from_bytes([0xa1; 16]),
+            leaf.operation,
+        )
+    };
+    approve().unwrap();
+    runtime
+        .local_admin(a.slot_id)
+        .unwrap()
+        .set_local(1, SecretInput::from_bytes(b"synthetic-key-a-v2").unwrap())
+        .unwrap();
+    assert_eq!(
+        runtime.open_conversation_turn(conv),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        runtime.conversation_state(conv).unwrap().turn_state,
+        TurnState::Blocked {
+            reason: TurnBlockedReason::KeyRotated
+        }
+    );
+    assert_eq!(approve(), Err(NexusError::Forbidden));
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>停机后已登记工具仍可按原回合结算。未结清时不能报告停止完成。</summary>
+#[test]
+fn shutdown_drains_registered_tools_and_preserves_unknown_outcome() {
+    let (runtime, profile, _, _, leaf_a, _) = setup_two_model_runtime();
+    let conv = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conv).unwrap().turn_id;
+    let first = runtime.register_turn_tool_action(conv, turn).unwrap();
+    let last = runtime.register_turn_tool_action(conv, turn).unwrap();
+    let timeout = ShutdownDeadline::from_millis(1);
+    assert_eq!(runtime.stop(timeout), Err(NexusError::ShutdownTimeout));
+    assert_eq!(
+        runtime.conversation_state(conv).unwrap().turn_state,
+        TurnState::Draining { turn_id: turn }
+    );
+    assert_eq!(
+        runtime.register_turn_tool_action(conv, turn),
+        Err(NexusError::RuntimeStopping)
+    );
+    runtime
+        .settle_turn_tool_action(conv, turn, first, ToolActionOutcome::Unknown)
+        .unwrap();
+    assert_eq!(
+        runtime.settle_turn_tool_action(conv, turn, first, ToolActionOutcome::Succeeded),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(runtime.stop(timeout), Err(NexusError::ShutdownTimeout));
+    assert_eq!(
+        runtime.settle_turn_tool_action(conv, turn, last, ToolActionOutcome::NotExecuted),
+        Ok(TurnState::Blocked {
+            reason: TurnBlockedReason::DeliveryUnknown
+        })
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
 #[test]

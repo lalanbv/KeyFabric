@@ -458,6 +458,19 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
         required_use_grant: Some(grant_id),
         ..ctx
     };
+    // 回合核验复用槽内授权。租约和依赖授权在状态提交前持续占用两级许可。
+    for control in [ctx, ctx_with_use] {
+        let (guard, counts) =
+            count_window(|| slot.lock_for_turn_commit(&host_reg, Some(control), verified));
+        let guard = guard.unwrap();
+        assert_eq!(guard.credential_rev(), 4);
+        assert_eq!(counts.total(), 0);
+        assert_eq!(host_gate.active_permits(), 1);
+        assert_eq!(control_gate.active_permits(), 1);
+        drop(guard);
+        assert_eq!(host_gate.active_permits(), 0);
+        assert_eq!(control_gate.active_permits(), 0);
+    }
     // 租约与共享使用权都需要双许可，独立无钥查询即使面对租约槽也只依赖宿主。
     use keynexus_types::AuthGeneration::{NexusCredentialRev, Unauthenticated};
     for (generation, control, expected_control) in [
@@ -496,6 +509,12 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
         required_use_grant: Some(GrantId::from_bytes([0xcc; 16])),
         ..ctx
     };
+    let (guard, counts) =
+        count_window(|| slot.lock_for_turn_commit(&host_reg, Some(ctx_missing_use), verified));
+    assert_eq!(guard.err(), Some(NexusError::Forbidden));
+    assert_eq!(counts.total(), 0);
+    assert_eq!(host_gate.active_permits(), 0);
+    assert_eq!(control_gate.active_permits(), 0);
     let (res, counts) = count_window(|| {
         slot.admit_auth_into_with_control(
             &host_reg,

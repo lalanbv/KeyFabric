@@ -57,6 +57,29 @@ fn set_value(
     rev
 }
 
+/// <summary>开轮决定持有槽锁与宿主许可，归还后没有新增发送记录，停机也不能再次取许可。</summary>
+#[test]
+fn turn_commit_guard_covers_publication_without_recording_admission() {
+    let gate = RuntimeGate::new(8);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 1, 1, &gate);
+    let lock = || slot.lock_for_turn_commit(&reg, None, verified_for(&slot));
+    assert_eq!(lock().err(), Some(NexusError::NoCurrentValue));
+    assert_eq!(gate.active_permits(), 0);
+    let rev = set_value(&slot, &reg, &BoundedPool::new(1), KEY_A);
+    let before = slot.snapshot().unwrap();
+    let guard = lock().unwrap();
+    assert_eq!(guard.credential_rev(), rev);
+    assert!(slot.locked_for_test());
+    assert_eq!(gate.active_permits(), 1);
+    gate.request_stop();
+    drop(guard);
+    assert!(!slot.locked_for_test());
+    assert_eq!(gate.active_permits(), 0);
+    assert_eq!(slot.snapshot().unwrap(), before);
+    assert_eq!(lock().err(), Some(NexusError::RuntimeStopping));
+}
+
 /// <summary>从最终复核到发布结束始终占有同一槽锁和许可，停止后不能再发布。</summary>
 #[test]
 fn catalog_commit_guard_holds_the_slot_and_stop_permit_until_publication() {

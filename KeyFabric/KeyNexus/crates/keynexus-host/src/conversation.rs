@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use keynexus_core::Registration;
 use keynexus_types::limits::{
     MAX_ACTIVE_TURNS_PER_HOST, MAX_CONDITIONAL_TURN_TICKETS, MAX_CONVERSATIONS_PER_HOST,
-    MAX_TOOL_ACTIONS_PER_TURN,
 };
 use keynexus_types::{
     BindingId, ConditionalTurnTicket, ConditionalTurnTicketId, ConversationId,
-    ConversationTargetMode, ConversationUiState, HostRunId, MigrationContextPolicy,
-    MigrationProposal, MigrationProposalId, ModelEntryId, NexusError, OperationKind, ProfileId,
-    RouteGroupId, RouteMemberUseId, SettingId, SlotId, ToolActionId, ToolActionOutcome,
-    TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
+    ConversationTargetMode, ConversationUiState, HostRunId, MigrationProposal, MigrationProposalId,
+    ModelEntryId, NexusError, OperationKind, ProfileId, RouteGroupId, RouteMemberUseId, SettingId,
+    SlotId, ToolActionId, ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId,
+    TurnState, UseAuthId,
 };
 
 use crate::id_gen::random_id;
@@ -38,25 +38,49 @@ impl CommittedTargetIdentity {
     }
 }
 
+/// <summary>一次迁移同意对应的确切接收方。仅保留版本，不保留模型正文或认证数据。</summary>
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TurnRecipient {
+    pub(crate) identity: CommittedTargetIdentity,
+    pub(crate) dispatch_rev: u64,
+    pub(crate) use_auth_id: UseAuthId,
+    pub(crate) route_group_id: Option<RouteGroupId>,
+    pub(crate) route_rev: Option<u64>,
+    pub(crate) member_use_id: Option<RouteMemberUseId>,
+}
+
+/// <summary>对外仍返回原提议，实际应用时还须核对宿主在提议时捕获的接收方。</summary>
+pub(crate) struct PendingSwitch {
+    pub(crate) proposal: MigrationProposal,
+    pub(crate) recipient: TurnRecipient,
+}
+
+/// <summary>工具登记覆盖外部动作的整个生命周期。结算后只保留结果以拒绝重复回报。</summary>
+pub(crate) struct TurnTool {
+    pub(crate) id: ToolActionId,
+    pub(crate) outcome: ToolActionOutcome,
+    pub(crate) registration: Option<Registration>,
+}
+
 /// Active turn state stored inside one [`ConversationRecord`].
 pub(crate) struct ActiveTurnState {
     pub(crate) binding: TurnBindingSnapshot,
     pub(crate) in_flight_steps: usize,
-    pub(crate) tool_actions: BTreeMap<ToolActionId, ToolActionOutcome>,
+    pub(crate) tool_actions: Vec<TurnTool>,
     pub(crate) sealed_reason: Option<TurnBlockedReason>,
 }
 
 impl ActiveTurnState {
     pub(crate) fn has_in_flight_tools(&self) -> bool {
         self.tool_actions
-            .values()
-            .any(|outcome| !outcome.is_terminal())
+            .iter()
+            .any(|tool| !tool.outcome.is_terminal())
     }
 
     pub(crate) fn has_unknown_tools(&self) -> bool {
         self.tool_actions
-            .values()
-            .any(|outcome| matches!(outcome, ToolActionOutcome::Unknown))
+            .iter()
+            .any(|tool| tool.outcome == ToolActionOutcome::Unknown)
     }
 
     pub(crate) fn is_settled(&self) -> bool {
@@ -73,10 +97,10 @@ pub(crate) struct ConversationRecord {
     pub(crate) target_mode: ConversationTargetMode,
     pub(crate) turn_state: TurnState,
     pub(crate) active_turn: Option<ActiveTurnState>,
-    pub(crate) pending_proposal: Option<MigrationProposal>,
+    pub(crate) pending_proposal: Option<PendingSwitch>,
     pub(crate) last_committed_target: Option<CommittedTargetIdentity>,
     /// Explicit host consent allowing the NEXT turn to send prior history to this exact recipient.
-    pub(crate) approved_next_recipient: Option<(SettingId, ModelEntryId, BindingId, OperationKind)>,
+    pub(crate) approved_next_recipient: Option<TurnRecipient>,
 }
 
 impl ConversationRecord {
@@ -89,7 +113,10 @@ impl ConversationRecord {
             target_mode: self.target_mode,
             turn_state: self.turn_state,
             active_turn: self.active_turn.as_ref().map(|t| t.binding.clone()),
-            pending_proposal: self.pending_proposal.clone(),
+            pending_proposal: self
+                .pending_proposal
+                .as_ref()
+                .map(|pending| pending.proposal.clone()),
         }
     }
 
@@ -233,32 +260,7 @@ impl ConversationManager {
         }
     }
 
-    pub(crate) fn register_tool_in_locked(
-        inner: &mut ConversationManagerInner,
-        conversation_id: ConversationId,
-        turn_id: TurnId,
-    ) -> Result<ToolActionId, NexusError> {
-        let conv = inner
-            .conversations
-            .get_mut(&conversation_id)
-            .ok_or(NexusError::NotFound)?;
-        if conv.turn_state != (TurnState::Active { turn_id }) {
-            return Err(NexusError::Forbidden);
-        }
-        let active = conv.active_turn.as_mut().ok_or(NexusError::Forbidden)?;
-        if active.binding.turn_id != turn_id || active.sealed_reason.is_some() {
-            return Err(NexusError::Forbidden);
-        }
-        if active.tool_actions.len() >= MAX_TOOL_ACTIONS_PER_TURN {
-            return Err(NexusError::LimitExceeded);
-        }
-        let action_id = ToolActionId::from_bytes(random_id()?);
-        active
-            .tool_actions
-            .insert(action_id, ToolActionOutcome::InFlight);
-        Ok(action_id)
-    }
-
+    /// <summary>仅接受原回合已登记的工具结果，失败或重复回报均不释放其他登记。</summary>
     pub(crate) fn settle_tool_action(
         &self,
         conversation_id: ConversationId,
@@ -278,24 +280,31 @@ impl ConversationManager {
         if active.binding.turn_id != turn_id {
             return Err(NexusError::Forbidden);
         }
-        let slot = active
+        let tool = active
             .tool_actions
-            .get_mut(&action_id)
+            .iter_mut()
+            .find(|tool| tool.id == action_id)
             .ok_or(NexusError::NotFound)?;
-        if slot.is_terminal() {
+        if tool.outcome.is_terminal() {
             // Prevent duplicate settlement or re-execution of an already-settled tool action.
             return Err(NexusError::Conflict);
         }
-        *slot = outcome;
-        if outcome == ToolActionOutcome::Unknown {
+        // 先提交真实结算结果和排空状态，再在对话锁外唤醒关停等待者。
+        tool.outcome = outcome;
+        let registration = tool.registration.take();
+        let state = if outcome == ToolActionOutcome::Unknown {
             let state = conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown);
             inner
                 .conditional_tickets
                 .retain(|_, t| t.turn_id != turn_id);
-            return Ok(state);
-        }
-        conv.maybe_finish_drain();
-        Ok(conv.turn_state)
+            state
+        } else {
+            conv.maybe_finish_drain();
+            conv.turn_state
+        };
+        drop(inner);
+        drop(registration);
+        Ok(state)
     }
 
     pub(crate) fn cancel_turn(
@@ -441,67 +450,28 @@ impl ConversationManager {
 
     /// Explicitly approves sending prior conversation history to a specific next recipient
     /// (e.g. when a `FollowRouteGroup` group reorders from A to B for the next user turn).
+    /// <summary>在对话、配置与槽锁内保存核验后的接收方。仅解除迁移确认阻断。</summary>
     pub(crate) fn approve_next_turn_recipient_consent(
-        &self,
-        reg: &keynexus_core::Registration,
-        conversation_id: ConversationId,
-        setting_id: SettingId,
-        model_entry_id: ModelEntryId,
-        binding_id: BindingId,
-        operation: OperationKind,
-    ) -> Result<(), NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
-        let conv = inner
-            .conversations
-            .get_mut(&conversation_id)
-            .ok_or(NexusError::NotFound)?;
-        conv.approved_next_recipient = Some((setting_id, model_entry_id, binding_id, operation));
-        if matches!(
-            conv.turn_state,
-            TurnState::Blocked {
-                reason: TurnBlockedReason::MigrationPendingConfirmation
-            }
-        ) {
-            conv.turn_state = TurnState::Idle;
-        }
-        Ok(())
+        conv: &mut ConversationRecord,
+        recipient: TurnRecipient,
+    ) {
+        conv.approved_next_recipient = Some(recipient);
+        conv.turn_state = TurnState::Idle;
     }
 
     /// Opens a single pending switch/migration proposal bound to this conversation's current
     /// `selection_rev` and `settled_history_rev` (replaces any earlier pending proposal).
-    #[allow(clippy::too_many_arguments)]
+    /// <summary>只交换已备好的提议。旧提议和类别文本在短许可外释放。</summary>
     pub(crate) fn propose_switch(
-        &self,
-        reg: &keynexus_core::Registration,
-        conversation_id: ConversationId,
-        target_mode: ConversationTargetMode,
-        target_route_rev: Option<u64>,
-        context_policy: MigrationContextPolicy,
-        explicit_data_consent: bool,
-        deadline_ms: Option<u64>,
-    ) -> Result<MigrationProposal, NexusError> {
-        context_policy.validate()?;
-        let proposal_id = MigrationProposalId::from_bytes(random_id()?);
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
-        let conv = inner
-            .conversations
-            .get_mut(&conversation_id)
-            .ok_or(NexusError::NotFound)?;
-        let proposal = MigrationProposal {
-            proposal_id,
-            conversation_id,
-            expected_selection_rev: conv.selection_rev,
-            settled_history_rev: conv.settled_history_rev,
-            target_mode,
-            target_route_rev,
-            context_policy,
-            explicit_data_consent,
-            deadline_ms,
-        };
-        conv.pending_proposal = Some(proposal.clone());
-        Ok(proposal)
+        conv: &mut ConversationRecord,
+        proposal: MigrationProposal,
+        recipient: TurnRecipient,
+    ) -> Option<PendingSwitch> {
+        conv.approved_next_recipient = None;
+        conv.pending_proposal.replace(PendingSwitch {
+            proposal,
+            recipient,
+        })
     }
 
     /// Mints a short-lived, single-use conditional-send ticket bound to the active turn's
@@ -637,7 +607,7 @@ impl ConversationManager {
         if conv
             .pending_proposal
             .as_ref()
-            .is_some_and(|p| p.proposal_id == proposal_id)
+            .is_some_and(|p| p.proposal.proposal_id == proposal_id)
         {
             conv.pending_proposal = None;
             return Ok(true);
