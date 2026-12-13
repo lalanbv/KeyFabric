@@ -31,10 +31,10 @@ pub use catalog::{
 };
 pub use control::{
     AcquireMode, ApprovedGrantMaterial, AuthScheme, BindingConfirmation, ControlResourceWatermarks,
-    ControlRuntimeId, DirectedTarget, ExternalSlotSnapshot, GrantCapabilities, GrantSummary,
-    KeyReadApprovalToken, KeyReadAuditEvent, LeaseProjection, OperationOutcome,
-    OperationQueryResult, PairingApproval, PairingOffer, RegistryCandidate, TargetAddress,
-    TlsBoundary, VerifiedPeerIdentity,
+    ControlRuntimeId, DirectedTarget, ExternalSlotSnapshot, GrantCapabilities, GrantPolicyImpact,
+    GrantSummary, KeyReadApprovalToken, KeyReadAuditEvent, LeaseProjection, OperationOutcome,
+    OperationQueryResult, PairingApproval, PairingOffer, PolicyChangeImpact, RegistryCandidate,
+    TargetAddress, TlsBoundary, VerifiedPeerIdentity,
 };
 pub use conversation::{
     ConditionalTurnTicket, ConversationLeaf, ConversationTargetMode, ConversationUiState,

@@ -906,3 +906,192 @@ fn connection_timeouts_monotonic_request_ids_and_fair_scheduler_wire_dispatch() 
 
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+#[test]
+fn policy_change_impact_preview_and_wire_response_budget_guards() {
+    use keynexus_host::{
+        encode_get_slot_response_frame, encode_setting_models_page_response_frame,
+        encode_settings_page_response_frame,
+    };
+    use keynexus_types::limits::MAX_LEASE_TTL_MS;
+    use keynexus_types::{
+        CatalogEvidence, CredentialRelation, ExternalModelProjection, ExternalSettingModelsPage,
+        ExternalSettingProjection, ExternalSlotSnapshot, LeaseId, LeaseProjection, ModelEntryId,
+        OwnerRelation, SettingId, SlotStateKind,
+    };
+
+    let full_public = SlotAccessPolicy {
+        visibility: SlotVisibility::Public,
+        discover: true,
+        pair: true,
+        inspect: true,
+        preview_config: true,
+        get_key: true,
+        write_credential: true,
+        write_config: true,
+    };
+    let (runtime, control, _clock, profile_id, slot_id, _target) =
+        make_host_and_control(full_public);
+    let admin = runtime.local_admin(slot_id).unwrap();
+    let rev = admin
+        .set_local(0, SecretInput::from_bytes(b"sk-policy-preview").unwrap())
+        .unwrap();
+
+    // Approve two grants: grant_a WITH get_key, grant_b WITHOUT get_key.
+    let (grant_a, _peer_a, _) =
+        approve_full_grant(&control, &profile_id, slot_id, 0x71, 0x81, 0x91, true);
+    let (grant_b, _peer_b, _) =
+        approve_full_grant(&control, &profile_id, slot_id, 0x72, 0x82, 0x92, false);
+    admin
+        .set_grant_host_display_name(grant_a, Some("Scout Alpha".to_string()))
+        .unwrap();
+    let rev = admin.allow_external(rev + 2).unwrap();
+
+    // 1. Preview switching Public -> Private (inspect=true, write_credential=false, get_key=false):
+    //    MUST flag will_pause_external_writes and exact revoked capabilities per live grant!
+    let private_readonly = SlotAccessPolicy {
+        visibility: SlotVisibility::Private,
+        discover: false,
+        pair: false,
+        inspect: true,
+        preview_config: true,
+        get_key: false,
+        write_credential: false,
+        write_config: false,
+    };
+    let tighten_impact = admin
+        .preview_policy_change_impact(private_readonly)
+        .unwrap();
+    assert!(tighten_impact.will_pause_external_writes);
+    assert!(tighten_impact.external_writes_stay_paused);
+    assert_eq!(tighten_impact.affected_grants.len(), 2);
+    let a_tighten = tighten_impact
+        .affected_grants
+        .iter()
+        .find(|g| g.grant_id == grant_a)
+        .unwrap();
+    assert_eq!(a_tighten.host_display_name.as_deref(), Some("Scout Alpha"));
+    assert!(a_tighten.revoked_capabilities.write);
+    assert!(a_tighten.revoked_capabilities.renew);
+    assert!(a_tighten.revoked_capabilities.get_key);
+    assert!(a_tighten.revoked_capabilities.edit_own_settings);
+    assert!(!a_tighten.regains_get_key_eligibility);
+    let b_tighten = tighten_impact
+        .affected_grants
+        .iter()
+        .find(|g| g.grant_id == grant_b)
+        .unwrap();
+    assert!(b_tighten.revoked_capabilities.write);
+    assert!(!b_tighten.revoked_capabilities.get_key);
+
+    // Apply tightening policy -> external writes are now paused!
+    let _rev = admin.set_access_policy(rev, private_readonly).unwrap();
+    assert!(!admin.snapshot().unwrap().external_writes_allowed);
+
+    // 2. Preview reopening full Public policy:
+    //    MUST report external_writes_stay_paused == true AND show which grants regain write/get_key!
+    let reopen_impact = admin.preview_policy_change_impact(full_public).unwrap();
+    assert!(!reopen_impact.will_pause_external_writes);
+    assert!(reopen_impact.external_writes_stay_paused);
+    assert_eq!(reopen_impact.affected_grants.len(), 2);
+    let a_reopen = reopen_impact
+        .affected_grants
+        .iter()
+        .find(|g| g.grant_id == grant_a)
+        .unwrap();
+    assert!(a_reopen.regained_capabilities.write);
+    assert!(a_reopen.regained_capabilities.get_key);
+    assert!(a_reopen.regains_get_key_eligibility);
+    let b_reopen = reopen_impact
+        .affected_grants
+        .iter()
+        .find(|g| g.grant_id == grant_b)
+        .unwrap();
+    assert!(b_reopen.regained_capabilities.write);
+    assert!(!b_reopen.regained_capabilities.get_key);
+    assert!(!b_reopen.regains_get_key_eligibility);
+
+    // 3. Wire response budget guards (`response-schema.json`):
+    //    (a) GetSlot remainingMs > 900_000 MUST be rejected (BadRequest).
+    let ctrl_id = control.control_runtime_id();
+    let bad_slot = ExternalSlotSnapshot {
+        instance_id: ctrl_id.instance_id,
+        epoch: ctrl_id.epoch,
+        profile_id: profile_id.clone(),
+        slot_id,
+        application_id: ApplicationId::new("wire-host-app").unwrap(),
+        display_name: None,
+        application_version: None,
+        keynexus_sdk_version: None,
+        slot_label: None,
+        provider_id: ProviderId::new("openai").unwrap(),
+        endpoint_id: EndpointId::new("primary").unwrap(),
+        auth_mode: AuthMode::ApiKey,
+        state: SlotStateKind::Leased,
+        rev: 1,
+        policy_rev: 0,
+        credential_rev: Some(1),
+        last_admitted_credential_rev: None,
+        capabilities: GrantCapabilities {
+            inspect: true,
+            write: false,
+            renew: false,
+            get_key: false,
+            preview_config: false,
+            edit_own_settings: false,
+        },
+        external_writes_allowed: false,
+        lease: Some(LeaseProjection::SelfLease {
+            lease_id: LeaseId::from_bytes([1; 16]),
+            remaining_ms: MAX_LEASE_TTL_MS + 1,
+        }),
+    };
+    assert_eq!(
+        encode_get_slot_response_frame(1, &bad_slot),
+        Err(WireErrorCode::BadRequest)
+    );
+
+    //    (b) Settings / models page result exceeding 12,288 bytes MUST be rejected (LimitExceeded).
+    let long_label = DisplayLabel::new("a".repeat(64)).unwrap();
+    let oversized_settings = keynexus_types::ExternalSettingsPage {
+        items: (0u8..80)
+            .map(|i| ExternalSettingProjection {
+                setting_id: SettingId::from_bytes([i; 16]),
+                setting_rev: 1,
+                owner_relation: OwnerRelation::SelfOwned,
+                binding_id: Some(BindingId::from_bytes([i; 16])),
+                credential_relation: CredentialRelation::Target,
+                label: long_label.clone(),
+                provider_id: Some(ProviderId::new("openai").unwrap()),
+                endpoint_id: Some(EndpointId::new("primary").unwrap()),
+            })
+            .collect(),
+        next_cursor: None,
+    };
+    assert_eq!(
+        encode_settings_page_response_frame(2, &oversized_settings),
+        Err(WireErrorCode::LimitExceeded)
+    );
+
+    let long_model_id = ProviderModelId::new("m".repeat(250)).unwrap();
+    let oversized_models = ExternalSettingModelsPage {
+        setting_id: SettingId::from_bytes([0xaa; 16]),
+        items: (0u8..50)
+            .map(|i| ExternalModelProjection {
+                model_entry_id: ModelEntryId::from_bytes([i; 16]),
+                provider_model_id: long_model_id.clone(),
+                label: long_label.clone(),
+                operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                enabled: true,
+                catalog_evidence: CatalogEvidence::Unverified,
+            })
+            .collect(),
+        next_cursor: None,
+    };
+    assert_eq!(
+        encode_setting_models_page_response_frame(3, &oversized_models),
+        Err(WireErrorCode::LimitExceeded)
+    );
+
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

@@ -1889,14 +1889,29 @@ impl ProfileDirectory {
         state: SourceIntentState,
         selection_rev: u64,
     ) -> Result<SourceIntentRecord, NexusError> {
+        if selection_rev == u64::MAX {
+            return Err(NexusError::InvalidArgument);
+        }
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let _permit = reg.try_permit()?;
         if inner.in_flight_dispatches > 0 {
             return Err(NexusError::Busy);
         }
+        // Never blindly resume an Active source that no longer validates against this startup's
+        // registered entries/bindings/operations; fail closed into BlockedPendingConfirmation.
+        let effective_state = match state {
+            SourceIntentState::Active(src) => match inner.validate_source(&src) {
+                Ok(()) => SourceIntentState::Active(src),
+                Err(_) => SourceIntentState::BlockedPendingConfirmation {
+                    reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+                    last_intended: Some(src),
+                },
+            },
+            other => other,
+        };
         inner.previous_before_switch = None;
         inner.selection_rev = inner.selection_rev.max(selection_rev);
-        inner.source_state = state;
+        inner.source_state = effective_state;
         Ok(SourceIntentRecord {
             profile_id: self.profile_id.clone(),
             selection_rev: inner.selection_rev,

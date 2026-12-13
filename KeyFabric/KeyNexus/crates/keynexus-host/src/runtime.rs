@@ -18,17 +18,17 @@ use keynexus_types::{
     CatalogPageDraft, CatalogQueryScope, CatalogSnapshot, CatalogSourceKind, CatalogSourceRef,
     CatalogTaskId, ConditionalTurnTicket, ControlRuntimeId, ConversationId, ConversationLeaf,
     ConversationTargetMode, ConversationUiState, DisplayLabel, EgressNetworkPolicy, GrantId,
-    GrantSummary, HostAuditAction, HostAuditActor, HostAuditEvent, HostAuditOutcome,
-    HostResourceWatermarks, HostRunId, MigrationContextPolicy, MigrationProposal,
-    MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId, PreparedRouteProjection,
-    ProbeEvidence, ProbeKind, ProbeResultCode, ProbeTaskId, ProfileId, ProjectionApplyState,
-    ProviderBinding, ProviderModelId, RouteDraft, RouteEntryState, RouteGroupId,
-    RouteGroupSnapshot, RouteId, RouteInstallReceipt, RouteLeafTarget, RouteMemberUseId,
-    RouteProjectionSnapshot, RouteProjectionTicket, RouteTicketId, RuntimeLifecycleState,
-    SelectedSource, SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority,
-    ShutdownDeadline, SlotAccessPolicy, SlotDependencySummary, SlotId, SlotSnapshot, SlotSpec,
-    SlotStateKind, SourceIntentRecord, SourceIntentState, SwitchId, ToolActionId,
-    ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
+    GrantPolicyImpact, GrantSummary, HostAuditAction, HostAuditActor, HostAuditEvent,
+    HostAuditOutcome, HostResourceWatermarks, HostRunId, MigrationContextPolicy, MigrationProposal,
+    MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId, PolicyChangeImpact,
+    PreparedRouteProjection, ProbeEvidence, ProbeKind, ProbeResultCode, ProbeTaskId, ProfileId,
+    ProjectionApplyState, ProviderBinding, ProviderModelId, RouteDraft, RouteEntryState,
+    RouteGroupId, RouteGroupSnapshot, RouteId, RouteInstallReceipt, RouteLeafTarget,
+    RouteMemberUseId, RouteProjectionSnapshot, RouteProjectionTicket, RouteTicketId,
+    RuntimeLifecycleState, SelectedSource, SettingId, SettingObjectAcl, SettingOwner,
+    SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy, SlotDependencySummary, SlotId,
+    SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SourceIntentState, SwitchId,
+    ToolActionId, ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
     UpstreamPageToken, UseAuthId, VersionLabel,
 };
 #[cfg(feature = "control")]
@@ -804,6 +804,18 @@ impl LocalNexusRuntime {
                 SourceIntentState::Active(SelectedSource::Nexus { setting_id, .. }) => {
                     referencing.contains(setting_id)
                 }
+                SourceIntentState::PendingSwitch { target, .. } => {
+                    let target_hits = matches!(
+                        target,
+                        SelectedSource::Nexus { setting_id, .. } if referencing.contains(setting_id)
+                    );
+                    let previous_hits = matches!(
+                        &profile_inner.previous_before_switch,
+                        Some(SourceIntentState::Active(SelectedSource::Nexus { setting_id, .. }))
+                            if referencing.contains(setting_id)
+                    );
+                    target_hits || previous_hits
+                }
                 _ => false,
             };
             let affected_routes: Vec<RouteId> = routes_inner
@@ -825,8 +837,8 @@ impl LocalNexusRuntime {
                 let ctrl = self.active_control.lock().ok().and_then(|g| g.clone());
                 match ctrl {
                     Some(ctrl) => slot
-                        .list_grants(ctrl.control_runtime_id, &ctrl.clock_guard)
-                        .map(|g| g.len())
+                        .active_grant_count(ctrl.control_runtime_id, &ctrl.clock_guard)
+                        .or_else(|_| slot.retained_grant_count(ctrl.control_runtime_id))
                         .unwrap_or(0),
                     None => 0,
                 }
@@ -2502,7 +2514,7 @@ impl LocalNexusRuntime {
                 slot_id: attempt.slot_id,
                 binding_id: attempt.binding_id,
             };
-            let admission_res = slot.admit_attempt_auth_into(
+            let admission_res = slot.admit_attempt_auth_with_observation_into(
                 &attempt.registration,
                 attempt.control_admission_context(),
                 verified_ref,
@@ -2512,8 +2524,11 @@ impl LocalNexusRuntime {
             );
             drop(profile_inner);
             match admission_res {
-                Ok(admission) => {
+                Ok((admission, observation_changed)) => {
                     drop(conv_inner);
+                    if observation_changed {
+                        self.subscriptions.notify_change();
+                    }
                     return Ok(admission);
                 }
                 Err(err) => {
@@ -2560,7 +2575,7 @@ impl LocalNexusRuntime {
             slot_id: attempt.slot_id,
             binding_id: attempt.binding_id,
         };
-        let admission = slot.admit_attempt_auth_into(
+        let (admission, observation_changed) = slot.admit_attempt_auth_with_observation_into(
             &attempt.registration,
             attempt.control_admission_context(),
             verified_ref,
@@ -2569,6 +2584,9 @@ impl LocalNexusRuntime {
             out,
         )?;
         drop(profile_inner);
+        if observation_changed {
+            self.subscriptions.notify_change();
+        }
 
         Ok(admission)
     }
@@ -4317,37 +4335,7 @@ impl LocalNexusRuntime {
         profile_id: &ProfileId,
         route_id: RouteId,
     ) -> Result<u64, NexusError> {
-        let registration = self.host_gate.register()?;
-        let mut routes_inner = self
-            .routes
-            .inner
-            .lock()
-            .map_err(|_| NexusError::Unavailable)?;
-        let record = routes_inner
-            .routes
-            .get_mut(&route_id)
-            .ok_or(NexusError::NotFound)?;
-        if &record.profile_id != profile_id {
-            return Err(NexusError::WrongTarget);
-        }
-        let _permit = registration.try_permit()?;
-        record.route_intent_gen = record
-            .route_intent_gen
-            .checked_add(1)
-            .ok_or(NexusError::Unavailable)?;
-        record.active_route_rev = record
-            .active_route_rev
-            .max(record.last_issued_target_rev)
-            .checked_add(1)
-            .ok_or(NexusError::Unavailable)?;
-        record.last_issued_target_rev = record.active_route_rev;
-        record.active_projection = None;
-        record.pending_intent = None;
-        record.state = RouteEntryState::Disabled;
-        let rev = record.active_route_rev;
-        drop(routes_inner);
-        self.subscriptions.notify_change();
-        Ok(rev)
+        self.transition_route_blocked_state(profile_id, route_id, RouteEntryState::Disabled)
     }
 
     /// Marks a route entry as `RestartRequired` (for non-hot-reloadable adapters), immediately
@@ -4390,24 +4378,28 @@ impl LocalNexusRuntime {
         if &record.profile_id != profile_id {
             return Err(NexusError::WrongTarget);
         }
-        let _permit = registration.try_permit()?;
-        record.route_intent_gen = record
+        let permit = registration.try_permit()?;
+        let next_intent_gen = record
             .route_intent_gen
             .checked_add(1)
             .ok_or(NexusError::Unavailable)?;
-        record.active_route_rev = record
+        let next_route_rev = record
             .active_route_rev
             .max(record.last_issued_target_rev)
             .checked_add(1)
             .ok_or(NexusError::Unavailable)?;
-        record.last_issued_target_rev = record.active_route_rev;
-        record.active_projection = None;
-        record.pending_intent = None;
+        record.route_intent_gen = next_intent_gen;
+        record.active_route_rev = next_route_rev;
+        record.last_issued_target_rev = next_route_rev;
+        let old_proj = record.active_projection.take();
+        let old_pending = record.pending_intent.take();
         record.state = target_state;
-        let rev = record.active_route_rev;
+        drop(permit);
         drop(routes_inner);
+        drop(old_proj);
+        drop(old_pending);
         self.subscriptions.notify_change();
-        Ok(rev)
+        Ok(next_route_rev)
     }
 
     /// Queries the authoritative sender domain for the retained [`RouteInstallReceipt`] of a
@@ -4496,7 +4488,7 @@ impl LocalNexusRuntime {
 
         // Re-verify all approved leaf dependencies and atomically swap while holding
         // RouteManager -> ProfileDirectory -> (single SlotCore) -> CommitPermit.
-        let receipt = {
+        let (receipt, old_proj, old_source_version, old_deps) = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             {
                 let pending = record.pending_intent.as_ref().ok_or(NexusError::Conflict)?;
@@ -4543,15 +4535,18 @@ impl LocalNexusRuntime {
                 }
             }
 
-            let _permit = registration.try_permit()?;
+            let permit = registration.try_permit()?;
             let pending = record.pending_intent.take().ok_or(NexusError::Conflict)?;
             let installed_rev = pending.ticket.target_route_rev;
             let digest = pending.candidate_projection.digest;
             record.adapter_id = pending.candidate_adapter_id;
-            record.source_version = pending.candidate_source_version;
+            let old_source_version =
+                core::mem::replace(&mut record.source_version, pending.candidate_source_version);
             record.mode = pending.candidate_mode;
             record.verification_level = pending.candidate_verification_level;
-            record.active_projection = Some(pending.candidate_projection);
+            let old_proj = record
+                .active_projection
+                .replace(pending.candidate_projection);
             record.active_route_rev = installed_rev;
             record.state = RouteEntryState::Applied;
             let receipt = RouteInstallReceipt {
@@ -4564,9 +4559,19 @@ impl LocalNexusRuntime {
                 installed_at_ms: now_ms,
             };
             record.record_install_receipt(receipt.clone());
-            receipt
+            drop(permit);
+            drop(profile_inner);
+            (
+                receipt,
+                old_proj,
+                old_source_version,
+                pending.leaf_dependencies,
+            )
         };
         drop(routes_inner);
+        drop(old_proj);
+        drop(old_source_version);
+        drop(old_deps);
         self.subscriptions.notify_change();
         self.audit_log.record_best_effort(HostAuditEvent {
             host_run_id: self.host_run_id,
@@ -4832,14 +4837,20 @@ impl LocalNexusRuntime {
             slot_id: attempt.slot_id,
             binding_id: attempt.leaf.binding_id,
         };
-        slot.admit_attempt_auth_into(
+        let (admission, observation_changed) = slot.admit_attempt_auth_with_observation_into(
             &attempt.registration,
             attempt.control_admission_context(),
             verified_ref,
             attempt.credential_rev,
             &attempt.admission,
             out,
-        )
+        )?;
+        drop(profile_inner);
+        drop(routes_inner);
+        if observation_changed {
+            self.subscriptions.notify_change();
+        }
+        Ok(admission)
     }
 
     /// Ergonomic wrapper around [`Self::admit_route_attempt_record_into`] returning full
@@ -5135,6 +5146,50 @@ impl LocalSlotAdmin {
             elapsed_us: started.elapsed().as_micros() as u64,
         });
         Ok(())
+    }
+
+    /// Previews which unexpired grants will regain or lose effective capabilities — and whether
+    /// external credential writes will pause or remain paused — before committing a proposed
+    /// [`SlotAccessPolicy`] (`15-visibility-getkey-sharing-hotreload.md` §公有、私有及操作开关).
+    pub fn preview_policy_change_impact(
+        &self,
+        proposed: SlotAccessPolicy,
+    ) -> Result<PolicyChangeImpact, NexusError> {
+        proposed.validate()?;
+        let snap = self.snapshot()?;
+        let current = snap.access_policy;
+        let will_pause_external_writes =
+            snap.external_writes_allowed && !proposed.allows_external_credential_write();
+        let external_writes_stay_paused =
+            !snap.external_writes_allowed || will_pause_external_writes;
+
+        let grants = self.list_grants()?;
+        let mut affected_grants = Vec::new();
+        for grant in grants {
+            let before = grant.capabilities.effective_under(current);
+            let after = grant.capabilities.effective_under(proposed);
+            let regained = after.difference(before);
+            let revoked = before.difference(after);
+            if !regained.is_empty() || !revoked.is_empty() {
+                affected_grants.push(GrantPolicyImpact {
+                    grant_id: grant.grant_id,
+                    host_display_name: grant.host_display_name,
+                    holds_active_lease: grant.holds_active_lease,
+                    regains_get_key_eligibility: regained.get_key,
+                    regained_capabilities: regained,
+                    revoked_capabilities: revoked,
+                });
+            }
+        }
+
+        Ok(PolicyChangeImpact {
+            slot_id: self.slot.slot_id(),
+            current_policy: current,
+            proposed_policy: proposed,
+            will_pause_external_writes,
+            external_writes_stay_paused,
+            affected_grants,
+        })
     }
 
     /// Atomically updates this slot's access policy (`SetAccessPolicy`).
