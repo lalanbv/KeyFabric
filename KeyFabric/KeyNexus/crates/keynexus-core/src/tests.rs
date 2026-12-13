@@ -57,6 +57,46 @@ fn set_value(
     rev
 }
 
+/// <summary>从最终复核到发布结束始终占有同一槽锁和许可，停止后不能再发布。</summary>
+#[test]
+fn catalog_commit_guard_holds_the_slot_and_stop_permit_until_publication() {
+    use keynexus_types::AuthGeneration::{
+        NexusCredentialRev, Unauthenticated, UnverifiableExisting,
+    };
+    let gate = RuntimeGate::new(8);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 1, 1, &gate);
+    let pool = BoundedPool::new(MAX_LOCAL_WRITE_PREPARATIONS);
+    let rev = set_value(&slot, &reg, &pool, KEY_A);
+    let lock =
+        |generation| slot.lock_for_catalog_commit(&reg, None, verified_for(&slot), generation);
+
+    assert_eq!(
+        lock(UnverifiableExisting).err(),
+        Some(NexusError::WrongTarget)
+    );
+    assert_eq!(
+        lock(NexusCredentialRev(rev + 1)).err(),
+        Some(NexusError::Conflict)
+    );
+    assert_eq!(gate.active_permits(), 0);
+    assert!(!slot.locked_for_test());
+
+    let guard = lock(NexusCredentialRev(rev)).unwrap();
+    assert!(slot.locked_for_test());
+    assert_eq!(gate.active_permits(), 1);
+    gate.request_stop();
+    assert!(!gate.is_sealed());
+    drop(guard);
+    assert!(!slot.locked_for_test());
+    assert!(gate.is_sealed());
+    assert_eq!(
+        lock(Unauthenticated).err(),
+        Some(NexusError::RuntimeStopping)
+    );
+    assert_eq!(slot.snapshot().unwrap().last_admitted_credential_rev, None);
+}
+
 #[test]
 fn clear_and_disarm_fence_prepared_writes_even_while_blocked() {
     for is_clear in [true, false] {

@@ -57,6 +57,57 @@ fn measure_allocs<F: FnOnce()>(f: F) -> usize {
     ALLOC_COUNT.load(Ordering::SeqCst)
 }
 
+/// <summary>与路由用例串行复用进程分配计数器，分别核对首次提交、并存票据与满额轮换。</summary>
+fn check_probe_commits(
+    runtime: &keynexus_host::LocalNexusRuntime,
+    setting: &keynexus_host::RegisteredLocalSetting,
+) {
+    use keynexus_types::limits::MAX_PROBE_EVIDENCES_PER_SETTING;
+    use keynexus_types::{ProbeKind, ProbeResultCode};
+
+    let profile = &setting.profile_id;
+    let id = setting.setting_id;
+    let begin = || {
+        runtime
+            .begin_probe(
+                profile,
+                id,
+                ProbeKind::TestInference,
+                Some(OperationKind::OpenAiResponses),
+                Some(setting.model_entry_ids[0]),
+                true,
+            )
+            .unwrap()
+    };
+    // 计数覆盖整个提交入口。申请票据、读取历史和构造模型均在计数区外。
+    let mut last = None;
+    for pair in 0..=MAX_PROBE_EVIDENCES_PER_SETTING / 2 {
+        let first = begin();
+        let second = begin();
+        for (index, ticket) in [second, first].into_iter().enumerate() {
+            let elapsed = (2 * pair + index) as u64;
+            let count = measure_allocs(|| {
+                last = Some(
+                    runtime
+                        .commit_probe_evidence(ticket, ProbeResultCode::Verified, elapsed)
+                        .unwrap(),
+                );
+            });
+            assert_eq!(count, 0, "提交第 {} 份探测证据时发生分配", elapsed + 1);
+        }
+    }
+    let history = runtime.probe_evidences(profile, id).unwrap();
+    assert_eq!(history.len(), MAX_PROBE_EVIDENCES_PER_SETTING);
+    assert_eq!(history.last(), last.as_ref());
+    for (index, item) in history.iter().enumerate() {
+        assert_eq!(item.duration_ms, (index + 2) as u64);
+        assert_eq!(
+            item.provider_model_id.as_ref().unwrap().as_str(),
+            "model-00"
+        );
+    }
+}
+
 #[test]
 fn route_attempt_hot_path_admission_performs_zero_heap_allocations_on_64_member_group() {
     let mut builder = NexusBuilder::new(ApplicationId::new("route-zero-alloc").unwrap());
@@ -105,6 +156,8 @@ fn route_attempt_hot_path_admission_performs_zero_heap_allocations_on_64_member_
             SecretInput::from_bytes(b"kf_synth_zero_alloc_route_key").unwrap(),
         )
         .unwrap();
+
+    check_probe_commits(&runtime, &reg);
 
     let route_id = RouteId::from_bytes([0x88; 16]);
     let adapter_id = RouteAdapterId::from_bytes([0x89; 16]);

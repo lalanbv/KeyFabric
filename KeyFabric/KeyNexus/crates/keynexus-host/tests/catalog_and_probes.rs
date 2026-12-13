@@ -424,10 +424,24 @@ fn catalog_isolation_key_stale_late_page_and_grant_revocation_fences() {
     )
     .unwrap();
 
+    let stale_probe = runtime
+        .begin_probe(
+            &p1,
+            reg_a.setting_id,
+            ProbeKind::TestAuthentication,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
     let rev_after_rotate = admin_a
         .set_local(1, SecretInput::from_bytes(b"kf_synth_key_a_v2").unwrap())
         .unwrap();
     assert_eq!(rev_after_rotate, 2);
+    assert_eq!(
+        runtime.commit_probe_evidence(stale_probe, ProbeResultCode::Verified, 16),
+        Err(NexusError::Conflict)
+    );
 
     let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
     assert_eq!(
@@ -604,6 +618,24 @@ fn catalog_isolation_key_stale_late_page_and_grant_revocation_fences() {
         )
         .unwrap();
 
+    // 公开探测不需要活动凭证，但共享配置仍依赖这份授权。
+    let public_probe = || {
+        runtime
+            .begin_probe(
+                &p1,
+                shared_setting_id,
+                ProbeKind::TestBaseUrl,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+    };
+    let prior = runtime
+        .commit_probe_evidence(public_probe(), ProbeResultCode::Verified, 10)
+        .unwrap();
+    let pending_public = public_probe();
+
     // Remove the grant WITHOUT changing Setting A's credentialRev!
     let (_new_rev, removed) = admin_a.remove_grant(grant_id).unwrap();
     assert!(removed);
@@ -625,6 +657,14 @@ fn catalog_isolation_key_stale_late_page_and_grant_revocation_fences() {
         Err(NexusError::Forbidden)
     );
     shared_t2.cancel();
+    assert_eq!(
+        runtime.commit_probe_evidence(pending_public, ProbeResultCode::Verified, 11),
+        Err(NexusError::Forbidden)
+    );
+    let history = runtime.probe_evidences(&p1, shared_setting_id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].probe_task_id, prior.probe_task_id);
+    assert!(history[0].is_stale);
 
     let shared_snap = runtime
         .catalog_snapshot(&p1, shared_setting_id)

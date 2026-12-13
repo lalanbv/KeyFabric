@@ -347,6 +347,95 @@ fn cancelled_attempt_rejects_late_success_even_when_the_ticket_is_held() {
     );
 }
 
+/// <summary>公开目录和无钥探测允许空槽，但组织明确拒绝时不能再申请或准备。</summary>
+#[test]
+fn keyless_tasks_observe_policy_before_registration_and_page_preparation() {
+    let (runtime, setting) = fixture();
+    let admin = runtime.local_admin(setting.slot_id).unwrap();
+    admin.block_and_disarm().unwrap();
+    let begin = || {
+        runtime.begin_catalog_refresh(
+            &setting.profile_id,
+            setting.setting_id,
+            CatalogQueryScope::public_reference(None),
+        )
+    };
+    let ticket = begin().unwrap();
+    admin.set_organization_allows(false).unwrap();
+    assert_eq!(
+        runtime.prepare_catalog_page_attempt(&ticket, None).err(),
+        Some(NexusError::Forbidden)
+    );
+    ticket.cancel();
+    assert_eq!(begin().err(), Some(NexusError::Forbidden));
+    assert_eq!(
+        runtime
+            .begin_probe(
+                &setting.profile_id,
+                setting.setting_id,
+                ProbeKind::TestBaseUrl,
+                None,
+                None,
+                false,
+            )
+            .err(),
+        Some(NexusError::Forbidden)
+    );
+    assert_eq!(
+        runtime.catalog_active_operation_counts(&setting.profile_id),
+        Ok((0, 0))
+    );
+}
+
+/// <summary>关闭组织策略后，旧证据只能作为历史，迟到结果不得替换它们。</summary>
+#[test]
+fn keyless_history_becomes_stale_and_rejects_late_results_on_policy_denial() {
+    let (runtime, setting) = fixture();
+    let profile = &setting.profile_id;
+    let id = setting.setting_id;
+    let begin_page = || {
+        runtime
+            .begin_catalog_refresh(profile, id, CatalogQueryScope::public_reference(None))
+            .unwrap()
+    };
+    let begin_probe = || {
+        runtime
+            .begin_probe(profile, id, ProbeKind::TestBaseUrl, None, None, false)
+            .unwrap()
+    };
+    let old = runtime
+        .commit_catalog_refresh_page(&mut begin_page(), page(0, None), true)
+        .unwrap();
+    let first = runtime
+        .commit_probe_evidence(begin_probe(), ProbeResultCode::Verified, 1)
+        .unwrap();
+    let mut pending = begin_page();
+    let probe = begin_probe();
+    runtime
+        .local_admin(setting.slot_id)
+        .unwrap()
+        .set_organization_allows(false)
+        .unwrap();
+    assert_eq!(
+        runtime.commit_catalog_refresh_page(&mut pending, page(0, None), true),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        runtime.commit_probe_evidence(probe, ProbeResultCode::Verified, 2),
+        Err(NexusError::Forbidden)
+    );
+    pending.cancel();
+    let cached = runtime.catalog_snapshot(profile, id).unwrap().unwrap();
+    assert_eq!(cached.task_id, old.task_id);
+    assert_eq!(cached.completeness, CatalogCompleteness::Stale);
+    assert!(cached.is_stale);
+    let history = runtime.probe_evidences(profile, id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].probe_task_id, first.probe_task_id);
+    assert!(history[0].is_stale);
+    assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+}
+
 /// <summary>测试入口可以缩小缓存，不能绕过宿主发布预算。</summary>
 #[test]
 fn test_cache_limit_cannot_increase_the_host_ceiling() {

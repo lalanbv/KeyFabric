@@ -3277,14 +3277,12 @@ impl LocalNexusRuntime {
             let required_use_grant = required_use_grant_of(use_authority);
 
             let (auth_generation, source_kind) = if query_scope.public_reference_only {
-                if let Some((expected_runtime, grant_id)) = required_use_grant {
-                    self.verify_dependent_grant_live(
-                        &slot,
-                        &registration,
-                        expected_runtime,
-                        grant_id,
-                    )?;
-                }
+                self.verify_keyless_source(
+                    &slot,
+                    &registration,
+                    binding.binding_id,
+                    required_use_grant,
+                )?;
                 (
                     AuthGeneration::Unauthenticated,
                     CatalogSourceKind::PublicReference,
@@ -3417,14 +3415,12 @@ impl LocalNexusRuntime {
                     .ok_or(NexusError::CapacityExhausted)?;
                 Some(expected)
             } else {
-                if let Some((expected_runtime, grant_id)) = required_use_grant {
-                    self.verify_dependent_grant_live(
-                        &slot,
-                        &registration,
-                        expected_runtime,
-                        grant_id,
-                    )?;
-                }
+                self.verify_keyless_source(
+                    &slot,
+                    &registration,
+                    binding.binding_id,
+                    required_use_grant,
+                )?;
                 None
             };
             let profile_dispatch = if requires_auth {
@@ -3584,6 +3580,17 @@ impl LocalNexusRuntime {
                 page_draft,
                 is_final,
             )?;
+            // 先按任务捕获的依赖预约资源，拿到配置锁后再比较当前使用权。
+            let required_use_grant = catalogs_inner
+                .active_refreshes
+                .get(&ticket.task_id)
+                .ok_or(NexusError::Conflict)?
+                .required_use_grant;
+            let control = self.prepare_catalog_control(
+                &slot,
+                ticket.isolation_key.auth_generation,
+                required_use_grant,
+            )?;
 
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let entry = profile_inner
@@ -3597,38 +3604,24 @@ impl LocalNexusRuntime {
                 || binding.binding_id != ticket.isolation_key.binding_id
                 || entry.dispatch_rev != ticket.isolation_key.dispatch_rev
                 || Some(use_authority.use_auth_id()) != ticket.isolation_key.use_auth_id
+                || required_use_grant_of(use_authority) != required_use_grant
             {
                 return Err(NexusError::Conflict);
             }
-            let required_use_grant = required_use_grant_of(use_authority);
-
-            match ticket.isolation_key.auth_generation {
-                AuthGeneration::NexusCredentialRev(expected_rev) => {
-                    let live_rev = self.verify_setting_credential_live(
-                        &slot,
-                        ticket_registration,
-                        binding.binding_id,
-                        required_use_grant,
-                    )?;
-                    if live_rev != expected_rev {
-                        return Err(NexusError::Conflict);
-                    }
-                }
-                AuthGeneration::Unauthenticated => {
-                    if let Some((expected_runtime, grant_id)) = required_use_grant {
-                        self.verify_dependent_grant_live(
-                            &slot,
-                            ticket_registration,
-                            expected_runtime,
-                            grant_id,
-                        )?;
-                    }
-                }
-                _ => {}
-            }
-
             let retired = {
-                let _permit = ticket_registration.try_permit()?;
+                // 直到快照引用替换完成才归还短许可，换钥、撤权和急停都与发布在同一槽锁下排序。
+                let _guard = slot.lock_for_catalog_commit(
+                    ticket_registration,
+                    control
+                        .as_ref()
+                        .map(PreparedControlAttempt::as_admission_context),
+                    VerifiedDestinationRef {
+                        host_run_id: self.host_run_id,
+                        slot_id,
+                        binding_id: binding.binding_id,
+                    },
+                    ticket.isolation_key.auth_generation,
+                )?;
                 CatalogManager::publish_page_locked(&mut catalogs_inner, &mut page)?
             };
             drop(profile_inner);
@@ -3780,14 +3773,12 @@ impl LocalNexusRuntime {
             let required_use_grant = required_use_grant_of(use_authority);
 
             let auth_generation = if probe_kind.is_keyless() {
-                if let Some((expected_runtime, grant_id)) = required_use_grant {
-                    self.verify_dependent_grant_live(
-                        &slot,
-                        &registration,
-                        expected_runtime,
-                        grant_id,
-                    )?;
-                }
+                self.verify_keyless_source(
+                    &slot,
+                    &registration,
+                    binding.binding_id,
+                    required_use_grant,
+                )?;
                 AuthGeneration::Unauthenticated
             } else {
                 let cred_rev = self.verify_setting_credential_live(
@@ -3819,7 +3810,7 @@ impl LocalNexusRuntime {
                 attempt: None,
                 profile_id: profile_id.clone(),
                 setting_id,
-                source_id: CatalogSourceRef::NexusSlot(slot_id),
+                slot_id,
                 binding_id,
                 dispatch_rev,
                 auth_generation,
@@ -4068,18 +4059,19 @@ impl LocalNexusRuntime {
         let slot = self.slot(slot_id)?;
 
         // Single lock window: CatalogManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s).
-        let evidence = {
+        let (evidence, retired) = {
             let mut catalogs_inner = self
                 .catalogs
                 .inner
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?;
-            if !catalogs_inner
+            let required_use_grant = catalogs_inner
                 .active_probes
-                .contains_key(&ticket.probe_task_id)
-            {
-                return Err(NexusError::Conflict);
-            }
+                .get(&ticket.probe_task_id)
+                .ok_or(NexusError::Conflict)?
+                .required_use_grant;
+            let control =
+                self.prepare_catalog_control(&slot, ticket.auth_generation, required_use_grant)?;
 
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let entry = profile_inner
@@ -4093,6 +4085,7 @@ impl LocalNexusRuntime {
                 || binding.binding_id != ticket.binding_id
                 || entry.dispatch_rev != ticket.dispatch_rev
                 || Some(use_authority.use_auth_id()) != ticket.use_auth_id
+                || required_use_grant_of(use_authority) != required_use_grant
             {
                 return Err(NexusError::Conflict);
             }
@@ -4111,41 +4104,33 @@ impl LocalNexusRuntime {
                     }
                 }
             }
-            let required_use_grant = required_use_grant_of(use_authority);
-            match ticket.auth_generation {
-                AuthGeneration::NexusCredentialRev(expected_rev) => {
-                    let live_rev = self.verify_setting_credential_live(
-                        &slot,
-                        &ticket.registration,
-                        binding.binding_id,
-                        required_use_grant,
-                    )?;
-                    if live_rev != expected_rev {
-                        return Err(NexusError::Conflict);
-                    }
-                }
-                AuthGeneration::Unauthenticated => {
-                    if let Some((expected_runtime, grant_id)) = required_use_grant {
-                        self.verify_dependent_grant_live(
-                            &slot,
-                            &ticket.registration,
-                            expected_runtime,
-                            grant_id,
-                        )?;
-                    }
-                }
-                _ => {}
-            }
-
-            let _permit = ticket.registration.try_permit()?;
-            CatalogManager::commit_probe_evidence_locked(
-                &mut catalogs_inner,
-                ticket.probe_task_id,
-                self.host_run_id,
-                result_code,
-                duration_ms,
-            )?
+            let result = {
+                let _guard = slot.lock_for_catalog_commit(
+                    &ticket.registration,
+                    control
+                        .as_ref()
+                        .map(PreparedControlAttempt::as_admission_context),
+                    VerifiedDestinationRef {
+                        host_run_id: self.host_run_id,
+                        slot_id,
+                        binding_id: binding.binding_id,
+                    },
+                    ticket.auth_generation,
+                )?;
+                CatalogManager::commit_probe_evidence_locked(
+                    &mut catalogs_inner,
+                    ticket.probe_task_id,
+                    self.host_run_id,
+                    result_code,
+                    duration_ms,
+                    &mut ticket.provider_model_id,
+                )?
+            };
+            drop(profile_inner);
+            CatalogManager::finish_probe_locked(&mut catalogs_inner, ticket.probe_task_id);
+            result
         };
+        drop(retired);
         ticket.released = true;
         self.subscriptions.notify_change();
         Ok(evidence)
@@ -4215,7 +4200,7 @@ impl LocalNexusRuntime {
         self.catalogs.set_max_cache_bytes(max_bytes)
     }
 
-    #[cfg(feature = "control")]
+    /// <summary>设置和路由核对仅依赖授权的使用权，允许源槽暂时没有活动值。</summary>
     fn verify_dependent_grant_live(
         &self,
         slot: &SlotCore,
@@ -4223,36 +4208,58 @@ impl LocalNexusRuntime {
         expected_runtime: ControlRuntimeId,
         grant_id: GrantId,
     ) -> Result<(), NexusError> {
-        let ctrl = self.active_control().ok_or(NexusError::Forbidden)?;
-        if ctrl.control_runtime_id() != expected_runtime {
-            return Err(NexusError::Forbidden);
-        }
-        let (control_runtime, control_reg, _lease, clock_guard) =
-            ctrl.reserve_dispatch_control().map_err(|err| {
-                if matches!(err, NexusError::Unavailable) {
-                    NexusError::Forbidden
-                } else {
-                    err
-                }
-            })?;
-        let ctrl_ctx = ControlAdmissionContext {
-            control_runtime,
-            control_registration: &control_reg,
-            clock: &clock_guard,
-            required_use_grant: Some(grant_id),
-        };
-        slot.verify_grant_active(registration, ctrl_ctx)
+        self.verify_keyless_source(
+            slot,
+            registration,
+            slot.spec().binding_id,
+            Some((expected_runtime, grant_id)),
+        )
     }
 
-    #[cfg(not(feature = "control"))]
-    fn verify_dependent_grant_live(
+    /// <summary>公开查询不依赖槽内的值或租约，但仍受组织策略及共享授权约束。</summary>
+    fn verify_keyless_source(
         &self,
-        _slot: &SlotCore,
-        _registration: &Registration,
-        _expected_runtime: ControlRuntimeId,
-        _grant_id: GrantId,
+        slot: &SlotCore,
+        registration: &Registration,
+        binding_id: keynexus_types::BindingId,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
     ) -> Result<(), NexusError> {
-        Err(NexusError::Forbidden)
+        let control = self.prepare_catalog_control(
+            slot,
+            AuthGeneration::Unauthenticated,
+            required_use_grant,
+        )?;
+        let _guard = slot.lock_for_catalog_commit(
+            registration,
+            control
+                .as_ref()
+                .map(PreparedControlAttempt::as_admission_context),
+            VerifiedDestinationRef {
+                host_run_id: self.host_run_id,
+                slot_id: slot.slot_id(),
+                binding_id,
+            },
+            AuthGeneration::Unauthenticated,
+        )?;
+        Ok(())
+    }
+
+    /// <summary>只为认证租约或共享授权预约控制资源。最终决定仍由槽锁内的实时状态作出。</summary>
+    fn prepare_catalog_control(
+        &self,
+        slot: &SlotCore,
+        generation: AuthGeneration,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+    ) -> Result<Option<PreparedControlAttempt>, NexusError> {
+        match generation {
+            AuthGeneration::NexusCredentialRev(_) => {
+                self.prepare_optional_control_for_slot(slot, required_use_grant)
+            }
+            AuthGeneration::Unauthenticated => {
+                self.prepare_dispatch_control(false, required_use_grant)
+            }
+            _ => Err(NexusError::WrongTarget),
+        }
     }
 
     #[cfg(feature = "control")]
@@ -4359,7 +4366,16 @@ impl LocalNexusRuntime {
         slot_state: SlotStateKind,
         required_use_grant: Option<(ControlRuntimeId, GrantId)>,
     ) -> Result<Option<PreparedControlAttempt>, NexusError> {
-        if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
+        self.prepare_dispatch_control(slot_state == SlotStateKind::Leased, required_use_grant)
+    }
+
+    /// <summary>调用方根据操作是否使用租约指定依赖，显式授权始终独立复核。</summary>
+    fn prepare_dispatch_control(
+        &self,
+        uses_lease: bool,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+    ) -> Result<Option<PreparedControlAttempt>, NexusError> {
+        if uses_lease || required_use_grant.is_some() {
             let (control_runtime, control_registration, control_attempt_lease, clock_guard) =
                 self.reserve_control_for_grant(required_use_grant)?;
             Ok(Some(PreparedControlAttempt {
@@ -4404,10 +4420,8 @@ impl LocalNexusRuntime {
         let Some(slot_id) = entry.source_slot_id else {
             return false;
         };
-        if let CatalogSourceRef::NexusSlot(expected_slot) = source_id {
-            if *expected_slot != slot_id {
-                return false;
-            }
+        if *source_id != CatalogSourceRef::NexusSlot(slot_id) {
+            return false;
         }
         let Some(use_authority) = entry.use_authority else {
             return false;
@@ -4415,6 +4429,7 @@ impl LocalNexusRuntime {
         if binding.binding_id != binding_id
             || entry.dispatch_rev != dispatch_rev
             || Some(use_authority.use_auth_id()) != use_auth_id
+            || required_use_grant_of(use_authority) != required_use_grant
         {
             return false;
         }
@@ -4430,20 +4445,10 @@ impl LocalNexusRuntime {
                     required_use_grant,
                 ) == Ok(expected_rev)
             }
-            AuthGeneration::Unauthenticated => {
-                if let Some((expected_runtime, grant_id)) = required_use_grant {
-                    self.verify_dependent_grant_live(
-                        &slot,
-                        &registration,
-                        expected_runtime,
-                        grant_id,
-                    )
-                    .is_ok()
-                } else {
-                    true
-                }
-            }
-            _ => true,
+            AuthGeneration::Unauthenticated => self
+                .verify_keyless_source(&slot, &registration, binding_id, required_use_grant)
+                .is_ok(),
+            _ => false,
         }
     }
 

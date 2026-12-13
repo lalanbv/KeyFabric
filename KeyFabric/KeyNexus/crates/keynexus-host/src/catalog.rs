@@ -96,7 +96,7 @@ pub(crate) struct ActiveProbeState {
     pub(crate) attempt: Option<Arc<AttemptAdmission>>,
     pub(crate) profile_id: ProfileId,
     pub(crate) setting_id: SettingId,
-    pub(crate) source_id: CatalogSourceRef,
+    pub(crate) slot_id: SlotId,
     pub(crate) binding_id: BindingId,
     pub(crate) dispatch_rev: u64,
     pub(crate) auth_generation: AuthGeneration,
@@ -311,6 +311,7 @@ impl CatalogManager {
         }
     }
 
+    /// <summary>在探测登记时预留历史容量，失败不占用宿主或配置名额。</summary>
     pub(crate) fn reserve_probe_slot(
         &self,
         probe_task_id: ProbeTaskId,
@@ -329,6 +330,22 @@ impl CatalogManager {
             return Err(NexusError::Busy);
         }
 
+        // 同一设置的票据可逆序提交。为每张在途票据留位，满额后复用最旧的位置。
+        let pending = inner
+            .active_probes
+            .values()
+            .filter(|task| task.setting_id == state.setting_id)
+            .count()
+            + 1;
+        let list = inner.probe_evidences.entry(state.setting_id).or_default();
+        let additional = pending.min(MAX_PROBE_EVIDENCES_PER_SETTING.saturating_sub(list.len()));
+        if list.try_reserve(additional).is_err() {
+            // 并存票据已有预留，只有首次建表时才能清掉空队列。
+            if pending == 1 && list.is_empty() {
+                inner.probe_evidences.remove(&state.setting_id);
+            }
+            return Err(NexusError::CapacityExhausted);
+        }
         inner.host_active_ops += 1;
         *inner
             .profile_active_ops
@@ -340,12 +357,29 @@ impl CatalogManager {
 
     pub(crate) fn release_probe(&self, probe_task_id: ProbeTaskId) {
         if let Ok(mut inner) = self.inner.lock() {
-            if let Some(state) = inner.active_probes.remove(&probe_task_id) {
-                if let Some(attempt) = state.attempt {
-                    attempt.cancel();
-                }
-                decrement_op_counts(&mut inner, &state.profile_id);
-            }
+            Self::finish_probe_locked(&mut inner, probe_task_id);
+        }
+    }
+
+    /// <summary>短许可外回收任务与计数。最后一张票据未留下证据时归还空队列。</summary>
+    pub(crate) fn finish_probe_locked(inner: &mut CatalogManagerInner, id: ProbeTaskId) {
+        let Some(state) = inner.active_probes.remove(&id) else {
+            return;
+        };
+        if let Some(attempt) = state.attempt {
+            attempt.cancel();
+        }
+        decrement_op_counts(inner, &state.profile_id);
+        if inner
+            .probe_evidences
+            .get(&state.setting_id)
+            .is_some_and(VecDeque::is_empty)
+            && !inner
+                .active_probes
+                .values()
+                .any(|other| other.setting_id == state.setting_id)
+        {
+            inner.probe_evidences.remove(&state.setting_id);
         }
     }
 
@@ -578,32 +612,40 @@ impl CatalogManager {
         snapshot
     }
 
+    /// <summary>在槽锁和短许可内封闭尝试，移交两份已备好的模型名。旧记录在锁外释放。</summary>
     pub(crate) fn commit_probe_evidence_locked(
         inner: &mut CatalogManagerInner,
         probe_task_id: ProbeTaskId,
         host_run_id: HostRunId,
         result_code: ProbeResultCode,
         duration_ms: u64,
-    ) -> Result<ProbeEvidence, NexusError> {
-        let entry = match inner.active_probes.entry(probe_task_id) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry,
-            std::collections::btree_map::Entry::Vacant(_) => return Err(NexusError::Conflict),
-        };
+        return_model: &mut Option<ProviderModelId>,
+    ) -> Result<(ProbeEvidence, Option<StoredProbeEvidence>), NexusError> {
+        let state = inner
+            .active_probes
+            .get_mut(&probe_task_id)
+            .ok_or(NexusError::Conflict)?;
+        let list = inner
+            .probe_evidences
+            .get_mut(&state.setting_id)
+            .ok_or(NexusError::Conflict)?;
+        if list.len() < MAX_PROBE_EVIDENCES_PER_SETTING && list.len() == list.capacity() {
+            return Err(NexusError::CapacityExhausted);
+        }
         // 取消先于提交时，只能记录已取消，不能将迟到的成功解释为当前探测证据。
-        if let Some(attempt) = &entry.get().attempt {
+        if let Some(attempt) = &state.attempt {
             if !attempt.try_close() && result_code != ProbeResultCode::Cancelled {
                 return Err(NexusError::Conflict);
             }
         }
-        let state = entry.remove();
-        decrement_op_counts(inner, &state.profile_id);
 
-        let evidence = ProbeEvidence {
+        // 本入口只接受 NexusSlot。配置标识共享不可变文本，模型名分别来自任务和票据。
+        let evidence = |provider_model_id| ProbeEvidence {
             probe_task_id,
             host_run_id,
-            profile_id: state.profile_id,
+            profile_id: state.profile_id.clone(),
             setting_id: state.setting_id,
-            source_id: state.source_id,
+            source_id: CatalogSourceRef::NexusSlot(state.slot_id),
             binding_id: state.binding_id,
             dispatch_rev: state.dispatch_rev,
             auth_generation: state.auth_generation,
@@ -611,21 +653,21 @@ impl CatalogManager {
             probe_kind: state.probe_kind,
             operation: state.operation,
             model_entry_id: state.model_entry_id,
-            provider_model_id: state.provider_model_id,
+            provider_model_id,
             result_code,
             duration_ms,
             is_stale: false,
         };
-
-        let list = inner.probe_evidences.entry(state.setting_id).or_default();
-        if list.len() >= MAX_PROBE_EVIDENCES_PER_SETTING {
-            list.pop_front();
-        }
+        let retired = if list.len() >= MAX_PROBE_EVIDENCES_PER_SETTING {
+            list.pop_front()
+        } else {
+            None
+        };
         list.push_back(StoredProbeEvidence {
-            evidence: evidence.clone(),
+            evidence: evidence(state.provider_model_id.take()),
             required_use_grant: state.required_use_grant,
         });
-        Ok(evidence)
+        Ok((evidence(return_model.take()), retired))
     }
 
     pub(crate) fn active_operation_counts(

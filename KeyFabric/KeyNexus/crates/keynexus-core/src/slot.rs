@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use keynexus_types::limits::{
@@ -8,9 +8,9 @@ use keynexus_types::limits::{
     OPERATION_RETENTION_MS,
 };
 use keynexus_types::{
-    AcquireMode, AdmissionRecord, ApplicationId, ApprovedGrantMaterial, AutoRecoveryApprovalId,
-    BindingId, CertFingerprint, ConfirmationTicketId, ControlRuntimeId, DisplayLabel,
-    ExternalSlotSnapshot, GrantCapabilities, GrantId, GrantSummary, HostRunId,
+    AcquireMode, AdmissionRecord, ApplicationId, ApprovedGrantMaterial, AuthGeneration,
+    AutoRecoveryApprovalId, BindingId, CertFingerprint, ConfirmationTicketId, ControlRuntimeId,
+    DisplayLabel, ExternalSlotSnapshot, GrantCapabilities, GrantId, GrantSummary, HostRunId,
     KeyReadApprovalToken, KeyReadAuditEvent, LeaseId, LeaseProjection, NexusError, OfferId,
     OperationOutcome, OperationQueryResult, OwnerId, ReadId, SecretRefId, SettingId,
     SlotAccessPolicy, SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SlotVisibility, TargetAddress,
@@ -26,7 +26,7 @@ use crate::control::{
     method_permitted_ignoring_pause, validate_lease_ttl_ms,
 };
 use crate::crypto::{WriteMethodKind, constant_time_eq_32};
-use crate::gate::{Registration, RuntimeGate, acquire_dual_permits};
+use crate::gate::{CommitPermit, Registration, RuntimeGate, acquire_dual_permits};
 use crate::pool::{BoundedPool, PoolLease};
 use crate::secret::{AuthBuffer, RevealBuffer, SecretBuffer, SecretInput};
 
@@ -50,6 +50,17 @@ pub struct ControlAdmissionContext<'a> {
     /// When `Some`, admission additionally verifies that this exact grant exists on this slot
     /// in `control_runtime` and has not expired (`15` §使用权在发送时单独检查).
     pub required_use_grant: Option<GrantId>,
+}
+
+/// <summary>在宿主替换目录或探测记录期间保留同一把槽锁和本次决定所需的短许可。</summary>
+/// <remarks>只允许有界内存提交。不得等待、分配、执行回调或再次进入槽位。
+/// 字段按声明顺序释放，先归还许可、再解锁，最后销毁本次结算的过期授权。</remarks>
+#[must_use = "完成发布后才能释放槽锁和短许可"]
+pub struct CatalogCommitGuard<'a> {
+    _control: Option<CommitPermit<'a>>,
+    _host: CommitPermit<'a>,
+    inner: MutexGuard<'a, SlotInner>,
+    _retired: RetiredGrants,
 }
 
 /// Single-use admission fence for one host-prepared dispatch attempt.
@@ -2786,10 +2797,45 @@ impl SlotCore {
         control_ctx: Option<ControlAdmissionContext<'_>>,
         verified: VerifiedDestinationRef,
     ) -> Result<u64, NexusError> {
-        if !registration.belongs_to(&self.host_gate) {
-            return Err(NexusError::WrongTarget);
+        let guard = self.lock_observation(registration, control_ctx, verified, true)?;
+        guard.inner.credential_rev.ok_or(NexusError::NoCurrentValue)
+    }
+
+    /// <summary>为目录或探测的最终发布核对槽身份、组织策略、授权及原凭证代际。</summary>
+    /// <remarks>只接受本槽凭证或无钥查询。共享设置的调用者须提供精确的依赖授权。
+    /// 返回的守卫必须覆盖实际写入，失败时不产生准入观测，也不复制凭证。</remarks>
+    pub fn lock_for_catalog_commit<'a>(
+        &'a self,
+        registration: &'a Registration,
+        control_ctx: Option<ControlAdmissionContext<'a>>,
+        verified: VerifiedDestinationRef,
+        generation: AuthGeneration,
+    ) -> Result<CatalogCommitGuard<'a>, NexusError> {
+        let expected = match generation {
+            AuthGeneration::NexusCredentialRev(rev) => Some(rev),
+            AuthGeneration::Unauthenticated => None,
+            _ => return Err(NexusError::WrongTarget),
+        };
+        let guard =
+            self.lock_observation(registration, control_ctx, verified, expected.is_some())?;
+        if expected.is_some() && guard.inner.credential_rev != expected {
+            return Err(NexusError::Conflict);
         }
-        if verified.host_run_id != self.host_run_id || verified.slot_id != self.slot_id {
+        Ok(guard)
+    }
+
+    /// <summary>无钥查询仅在依赖授权时取控制许可，认证查询还需结算当前租约。</summary>
+    fn lock_observation<'a>(
+        &'a self,
+        registration: &'a Registration,
+        control_ctx: Option<ControlAdmissionContext<'a>>,
+        verified: VerifiedDestinationRef,
+        requires_credential: bool,
+    ) -> Result<CatalogCommitGuard<'a>, NexusError> {
+        if !registration.belongs_to(&self.host_gate)
+            || verified.host_run_id != self.host_run_id
+            || verified.slot_id != self.slot_id
+        {
             return Err(NexusError::WrongTarget);
         }
         if verified.binding_id != self.spec.binding_id {
@@ -2798,75 +2844,54 @@ impl SlotCore {
 
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
-            return Err(NexusError::Closed);
-        }
-        if let Some(ctx) = control_ctx {
-            if let Some(req_grant_id) = ctx.required_use_grant {
-                let (_h, _c) = acquire_dual_permits(registration, ctx.control_registration)?;
-                let sample = ctx.clock.sample_verified()?;
-                inner.settle_expired(sample, &mut retired)?;
-                if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
-                    return Err(NexusError::Closed);
-                }
-                let grant_valid = inner
+        inner.require_open()?;
+        let required_grant = control_ctx.and_then(|ctx| ctx.required_use_grant);
+        let leased = requires_credential && inner.state == SlotStateKind::Leased;
+        let (host, control) = if required_grant.is_some() || leased {
+            let ctx = control_ctx.ok_or(NexusError::Unavailable)?;
+            let (host, control) = acquire_dual_permits(registration, ctx.control_registration)?;
+            // 授权与租约在同一时钟样本上结算。过期授权的析构留到许可和槽锁释放后。
+            let sample = ctx.clock.sample_verified()?;
+            inner.settle_expired(sample, &mut retired)?;
+            if let Some(id) = required_grant {
+                let live = inner
                     .control
-                    .find_grant_index(ctx.control_runtime, req_grant_id)
-                    .and_then(|idx| inner.control.grants[idx].as_ref())
+                    .find_grant_index(ctx.control_runtime, id)
+                    .and_then(|index| inner.control.grants[index].as_ref())
                     .is_some_and(|grant| sample.is_before(grant.deadline_ms));
-                if !grant_valid || !inner.organization_allows {
+                if !live || !inner.organization_allows {
                     return Err(NexusError::Forbidden);
                 }
-                return match inner.state {
-                    SlotStateKind::Baseline => {
-                        inner.credential_rev.ok_or(NexusError::NoCurrentValue)
-                    }
-                    SlotStateKind::Leased => match inner.control.active_lease {
-                        Some(active) if active.control_runtime == ctx.control_runtime => {
-                            inner.credential_rev.ok_or(NexusError::NoCurrentValue)
-                        }
-                        Some(_) => Err(NexusError::WrongTarget),
-                        None => Err(NexusError::NoCurrentValue),
-                    },
-                    SlotStateKind::Blocked => Err(NexusError::NoCurrentValue),
-                    SlotStateKind::Closed => Err(NexusError::Closed),
-                };
+            }
+            (host, Some(control))
+        } else {
+            (registration.try_permit()?, None)
+        };
+
+        if requires_credential && inner.state == SlotStateKind::Blocked {
+            return Err(NexusError::NoCurrentValue);
+        }
+        if !inner.organization_allows {
+            return Err(NexusError::Forbidden);
+        }
+        if leased {
+            let lease = inner
+                .control
+                .active_lease
+                .ok_or(NexusError::NoCurrentValue)?;
+            if Some(lease.control_runtime) != control_ctx.map(|ctx| ctx.control_runtime) {
+                return Err(NexusError::WrongTarget);
             }
         }
-        match inner.state {
-            SlotStateKind::Baseline => {
-                let _permit = registration.try_permit()?;
-                if !inner.organization_allows {
-                    Err(NexusError::Forbidden)
-                } else {
-                    inner.credential_rev.ok_or(NexusError::NoCurrentValue)
-                }
-            }
-            SlotStateKind::Leased => {
-                let ctx = control_ctx.ok_or(NexusError::Unavailable)?;
-                let (_h, _c) = acquire_dual_permits(registration, ctx.control_registration)?;
-                let sample = ctx.clock.sample_verified()?;
-                inner.settle_expired(sample, &mut retired)?;
-                if inner.state != SlotStateKind::Leased {
-                    Err(NexusError::NoCurrentValue)
-                } else if !inner.organization_allows {
-                    Err(NexusError::Forbidden)
-                } else {
-                    match inner.control.active_lease {
-                        Some(active) if active.control_runtime == ctx.control_runtime => {
-                            inner.credential_rev.ok_or(NexusError::NoCurrentValue)
-                        }
-                        Some(_) => Err(NexusError::WrongTarget),
-                        None => Err(NexusError::NoCurrentValue),
-                    }
-                }
-            }
-            SlotStateKind::Blocked => {
-                let _permit = registration.try_permit()?;
-                Err(NexusError::NoCurrentValue)
-            }
-            SlotStateKind::Closed => Err(NexusError::Closed),
+        if requires_credential && inner.credential_rev.is_none() {
+            return Err(NexusError::NoCurrentValue);
         }
+        Ok(CatalogCommitGuard {
+            _control: control,
+            _host: host,
+            inner,
+            _retired: retired,
+        })
     }
 
     /// Non-secret verification that a required `use`-dependent control grant is still live and
@@ -2879,33 +2904,16 @@ impl SlotCore {
         if !registration.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
         }
-        let req_grant_id = control_ctx
-            .required_use_grant
-            .ok_or(NexusError::InvalidArgument)?;
-        let mut retired = RetiredGrants::new();
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
-            return Err(NexusError::Closed);
+        if control_ctx.required_use_grant.is_none() {
+            return Err(NexusError::InvalidArgument);
         }
-        let (_h, _c) = acquire_dual_permits(registration, control_ctx.control_registration)?;
-        let sample = control_ctx.clock.sample_verified()?;
-        inner.settle_expired(sample, &mut retired)?;
-        if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
-            return Err(NexusError::Closed);
-        }
-        if !inner.organization_allows {
-            return Err(NexusError::Forbidden);
-        }
-        let grant_valid = inner
-            .control
-            .find_grant_index(control_ctx.control_runtime, req_grant_id)
-            .and_then(|idx| inner.control.grants[idx].as_ref())
-            .is_some_and(|grant| sample.is_before(grant.deadline_ms));
-        if grant_valid {
-            Ok(())
-        } else {
-            Err(NexusError::Forbidden)
-        }
+        let verified = VerifiedDestinationRef {
+            host_run_id: self.host_run_id,
+            slot_id: self.slot_id,
+            binding_id: self.spec.binding_id,
+        };
+        let _guard = self.lock_observation(registration, Some(control_ctx), verified, false)?;
+        Ok(())
     }
 
     /// Hot-path credential admission into a caller-owned [`AuthBuffer`] for local `Baseline` slots.
@@ -3173,6 +3181,15 @@ impl SlotCore {
             access_policy: inner.access_policy,
             change_seq: inner.change_seq,
         })
+    }
+
+    /// <summary>测试时非阻塞检查提交守卫是否仍持有槽锁，不需要延迟或安排线程竞争。</summary>
+    #[cfg(test)]
+    pub(crate) fn locked_for_test(&self) -> bool {
+        matches!(
+            self.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     /// Test-only helper to verify the `u64::MAX` revision ceiling transition without

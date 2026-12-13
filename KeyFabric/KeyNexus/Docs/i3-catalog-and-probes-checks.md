@@ -31,6 +31,21 @@
 
 宿主为已接受的续页令牌保留至多八个位置，可信适配器直接提交类型化页时也检查页码、循环和期限。直接交页不能证明实际网络请求已发送。准备候选目录时，任务和缓存共享上一页的不可变快照。宿主在取得配置锁和提交许可之前准备模型列表和表容量，在短许可内复核时间、封闭旧尝试并替换缓存引用。调用者收到独立的快照副本。缓存被逐出后，在途任务仍可保留有界前缀继续刷新。测试用缓存限额只能在 8 MiB 以内调整。
 
+## 发布与撤权的先后顺序
+
+宿主按任务捕获的授权预约控制资源，再取得配置锁，逐项比对来源、绑定、派发版本、使用权和依赖授权。核心层新增 `SlotCore::lock_for_catalog_commit`（取得目录提交守卫）。守卫将槽锁和所需短许可保留到目录引用替换或探测证据写入完成。提交期间不读取密钥，不更新首次发送观测。此改动保留原有宿主调用签名，公共线协议和 C 接口不变。
+
+| 先发生的操作 | 对本次发布和历史读取的影响 |
+|---|---|
+| 更换活动凭证 | 原认证页和探测不能提交为当前结果。已发布的旧凭证记录标为过期。 |
+| 撤销共享设置依赖的授权 | 即使凭证版本未变，该设置的认证和无钥结果也不能按原授权发布。独立设置继续使用自己的权限。 |
+| 关闭槽位的组织策略 | 新探测、刷新、公开页准备和结果提交都被拒绝。读取旧记录时标为过期。仅清空或急停槽位时，只要组织策略和使用权仍允许，就可进行无钥查询。 |
+| 在有效权限下先完成发布 | 随后换钥或撤权时，读取端按当前状态重新判断有效性。提交返回值只反映发布时点。 |
+
+租约认证和依赖授权的操作需要宿主与控制双许可。独立的无钥操作只取宿主许可，即使源槽有租约也不采样控制时钟。关停封闭等待已取得的短许可归还。守卫持有期间不可等待其他锁、调用用户代码或分配内存。
+
+每个设置保留最近 64 份探测证据，按成功提交顺序排列。登记时预留所有并存票据所需的队列容量。取消或拒绝不挤掉旧记录，满额成功提交才替换最早一份。返回值和历史分别接收票据与任务已持有的模型名，旧记录在锁外释放。
+
 ## 复跑命令
 
 ```bash
@@ -40,10 +55,14 @@ cargo clippy --manifest-path Cargo.toml --locked --workspace --all-targets --all
 cargo test --manifest-path Cargo.toml --locked --all-features
 cargo test --manifest-path Cargo.toml --locked --test catalog_lifecycle
 cargo test --manifest-path Cargo.toml --locked --all-features --test catalog_and_probes
+cargo test --manifest-path Cargo.toml --locked -p keynexus-core catalog_commit_guard
 cargo test --manifest-path Cargo.toml --locked --release --test zero_alloc_admission
+cargo test --manifest-path Cargo.toml --locked --release --test zero_alloc_route_admission
 ```
 
 `catalog_lifecycle`（目录生命周期）在默认和全特性构建下均可运行。宿主单元测试用指定时刻核对截止边界、续页预算和旧轮次清退，核心单元测试核对到期时的缓冲清理与首次准入观测。分配测试覆盖既有准入路径，目录准备、模型复制和缓存驱逐另行计量。
+
+`zero_alloc_admission`（准入分配核对）还检查租约和共享授权的提交守卫在释放前后持有的许可数。`zero_alloc_route_admission`（路由与探测分配核对）串行复用进程计数器，在本地设置上分 33 组逆序提交两张带模型的探测票据。每次完整调用 `commit_probe_evidence`（提交探测证据）要求零次堆分配，最后核对保留的 64 条记录及模型名。计数不含申请票据、网络、历史查询或目录构建。
 
 ## 边界说明
 
