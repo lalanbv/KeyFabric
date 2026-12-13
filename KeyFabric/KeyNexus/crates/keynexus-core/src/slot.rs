@@ -1039,6 +1039,48 @@ impl SlotCore {
         Ok(list)
     }
 
+    /// Zero-allocation count of currently live, unexpired grants for `control_runtime`.
+    pub fn active_grant_count(
+        &self,
+        control_runtime: ControlRuntimeId,
+        clock: &ControlClockGuard,
+    ) -> Result<usize, NexusError> {
+        let mut retired = RetiredGrants::new();
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        inner.require_open()?;
+        let sample = clock.sample_verified()?;
+        inner.settle_expired(sample, &mut retired)?;
+        let count = inner
+            .control
+            .grants
+            .iter()
+            .flatten()
+            .filter(|g| g.control_runtime == control_runtime && sample.is_before(g.deadline_ms))
+            .count();
+        drop(inner);
+        drop(retired);
+        Ok(count)
+    }
+
+    /// Zero-allocation conservative count of retained grants for `control_runtime` without
+    /// consulting the monotonic clock (fallback for UI impact summaries when the clock is faulted).
+    pub fn retained_grant_count(
+        &self,
+        control_runtime: ControlRuntimeId,
+    ) -> Result<usize, NexusError> {
+        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+            return Ok(0);
+        }
+        Ok(inner
+            .control
+            .grants
+            .iter()
+            .flatten()
+            .filter(|g| g.control_runtime == control_runtime)
+            .count())
+    }
+
     /// Opens a bounded 60-second local pairing confirmation window on this slot (`Contracts/0/pairing.md`).
     ///
     /// Rejects with [`NexusError::Busy`] while an unexpired confirmation occupies this slot.
@@ -2543,14 +2585,15 @@ impl SlotCore {
         expected_credential_rev: Option<u64>,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmissionRecord, NexusError> {
-        self.admit_auth_inner(
+        let (record, _observation_changed) = self.admit_auth_inner(
             registration,
             control_ctx,
             verified,
             expected_credential_rev,
             None,
             out,
-        )
+        )?;
+        Ok(record)
     }
 
     /// Admits exactly one successful copy for this attempt and orders cancellation at the slot fence.
@@ -2564,6 +2607,28 @@ impl SlotCore {
         attempt: &AttemptAdmission,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmissionRecord, NexusError> {
+        let (record, _observation_changed) = self.admit_attempt_auth_with_observation_into(
+            registration,
+            control_ctx,
+            verified,
+            expected_credential_rev,
+            attempt,
+            out,
+        )?;
+        Ok(record)
+    }
+
+    /// Same as [`Self::admit_attempt_auth_into`], additionally returning `observation_changed = true`
+    /// ONLY when `last_admitted_credential_rev` actually transitioned (`15-visibility-getkey-sharing-hotreload.md`).
+    pub fn admit_attempt_auth_with_observation_into<const N: usize>(
+        &self,
+        registration: &Registration,
+        control_ctx: Option<ControlAdmissionContext<'_>>,
+        verified: VerifiedDestinationRef,
+        expected_credential_rev: Option<u64>,
+        attempt: &AttemptAdmission,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<(AdmissionRecord, bool), NexusError> {
         self.admit_auth_inner(
             registration,
             control_ctx,
@@ -2582,7 +2647,7 @@ impl SlotCore {
         expected_credential_rev: Option<u64>,
         attempt: Option<&AttemptAdmission>,
         out: &mut AuthBuffer<N>,
-    ) -> Result<AdmissionRecord, NexusError> {
+    ) -> Result<(AdmissionRecord, bool), NexusError> {
         out.clear();
         if !registration.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
@@ -2676,7 +2741,7 @@ impl SlotCore {
         expected_credential_rev: Option<u64>,
         attempt: Option<&AttemptAdmission>,
         out: &mut AuthBuffer<N>,
-    ) -> Result<AdmissionRecord, NexusError> {
+    ) -> Result<(AdmissionRecord, bool), NexusError> {
         let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
         if expected_credential_rev.is_some_and(|expected| expected != current) {
             return Err(NexusError::Conflict);
@@ -2691,16 +2756,20 @@ impl SlotCore {
             attempt.commit(current)?;
         }
         let len = out.write_from_secret(&inner.secret)?;
-        if inner.last_admitted_credential_rev != Some(current) {
+        let observation_changed = inner.last_admitted_credential_rev != Some(current);
+        if observation_changed {
             inner.last_admitted_credential_rev = Some(current);
             inner.change_seq = inner.change_seq.saturating_add(1);
         }
-        Ok(AdmissionRecord {
-            host_run_id: self.host_run_id,
-            slot_id: self.slot_id,
-            credential_rev: current,
-            len,
-        })
+        Ok((
+            AdmissionRecord {
+                host_run_id: self.host_run_id,
+                slot_id: self.slot_id,
+                credential_rev: current,
+                len,
+            },
+            observation_changed,
+        ))
     }
 
     /// Returns the slot's current `(state, credential_rev)` without cloning snapshot metadata.

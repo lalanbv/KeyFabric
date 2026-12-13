@@ -2158,7 +2158,9 @@ where
         });
 
         let saved_opt = match self.metadata.get_source_intent(profile_id) {
-            Ok(Some(rec)) if rec.profile_id == *profile_id => Some(rec),
+            Ok(Some(rec)) if rec.profile_id == *profile_id && rec.selection_rev < u64::MAX => {
+                Some(rec)
+            }
             Ok(Some(_)) | Ok(None) | Err(_) => None,
         };
         let Some(saved) = saved_opt else {

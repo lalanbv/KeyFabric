@@ -775,3 +775,117 @@ fn non_applied_projection_blocks_catalog_probe_and_routes_and_cancelled_turn_pru
 
     rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+#[test]
+fn admission_observation_notifies_only_on_credential_rev_transition_and_local_policy_preview() {
+    use std::time::Duration;
+
+    let (rt, profile, reg_a, _reg_b) = setup_two_settings(b"sk-obs-v1", b"sk-obs-other");
+    rt.confirm_selection(
+        0,
+        SelectionSpec {
+            profile_id: profile.clone(),
+            setting_id: reg_a.setting_id,
+            model_entry_id: Some(reg_a.model_entry_ids[0]),
+            operation: OperationKind::OpenAiResponses,
+        },
+    )
+    .unwrap();
+
+    let mut sub = rt.subscribe().unwrap();
+    // Drain any prior seq; no pending change before first admission.
+    assert_eq!(sub.wait_change(Duration::from_millis(5)), Ok(None));
+
+    let dest = CanonicalDestination::parse_https("https://a.example.test/v1").unwrap();
+    let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+
+    // 1. First admission of credential_rev=1 transitions last_admitted_credential_rev (None -> Some(1))
+    //    and MUST wake subscribers (`15-visibility-getkey-sharing-hotreload.md` §通知与热更新)!
+    let att1 = rt.prepare_selected_dispatch(&profile).unwrap();
+    let conn1 = VerifiedConnection::verify(&att1, dest.clone(), "a.example.test", true).unwrap();
+    let rec1 = rt
+        .admit_prepared_auth_record_into(&att1, &conn1, &mut auth)
+        .unwrap();
+    assert_eq!(rec1.credential_rev, 1);
+    auth.clear();
+    att1.finish();
+    assert!(matches!(
+        sub.wait_change(Duration::from_millis(50)),
+        Ok(Some(_))
+    ));
+
+    // 2. Second steady-state admission of the SAME credential_rev=1 MUST NOT queue a change wake!
+    let att2 = rt.prepare_selected_dispatch(&profile).unwrap();
+    let conn2 = VerifiedConnection::verify(&att2, dest.clone(), "a.example.test", true).unwrap();
+    let rec2 = rt
+        .admit_prepared_auth_record_into(&att2, &conn2, &mut auth)
+        .unwrap();
+    assert_eq!(rec2.credential_rev, 1);
+    auth.clear();
+    att2.finish();
+    assert_eq!(sub.wait_change(Duration::from_millis(10)), Ok(None));
+
+    // 3. Rotate key -> SetLocal wakes once, then FIRST admission of credential_rev=2 wakes once,
+    //    and subsequent admission of credential_rev=2 stays silent!
+    let admin = rt.local_admin(reg_a.slot_id).unwrap();
+    let rev2 = admin
+        .set_local(1, SecretInput::from_bytes(b"sk-obs-v2").unwrap())
+        .unwrap();
+    assert_eq!(rev2, 2);
+    assert!(matches!(
+        sub.wait_change(Duration::from_millis(50)),
+        Ok(Some(_))
+    ));
+
+    let att3 = rt.prepare_selected_dispatch(&profile).unwrap();
+    let conn3 = VerifiedConnection::verify(&att3, dest.clone(), "a.example.test", true).unwrap();
+    rt.admit_prepared_auth_record_into(&att3, &conn3, &mut auth)
+        .unwrap();
+    auth.clear();
+    att3.finish();
+    assert!(matches!(
+        sub.wait_change(Duration::from_millis(50)),
+        Ok(Some(_))
+    ));
+
+    let att4 = rt.prepare_selected_dispatch(&profile).unwrap();
+    let conn4 = VerifiedConnection::verify(&att4, dest, "a.example.test", true).unwrap();
+    rt.admit_prepared_auth_record_into(&att4, &conn4, &mut auth)
+        .unwrap();
+    auth.clear();
+    att4.finish();
+    assert_eq!(sub.wait_change(Duration::from_millis(10)), Ok(None));
+
+    // 4. Local-only policy change impact preview works cleanly with 0 grants and validates policy.
+    let invalid_private_get_key = SlotAccessPolicy {
+        visibility: keynexus_types::SlotVisibility::Private,
+        discover: false,
+        pair: true,
+        inspect: true,
+        preview_config: false,
+        get_key: true,
+        write_credential: false,
+        write_config: false,
+    };
+    assert_eq!(
+        admin.preview_policy_change_impact(invalid_private_get_key),
+        Err(NexusError::InvalidPolicy)
+    );
+    let valid_public = SlotAccessPolicy {
+        visibility: keynexus_types::SlotVisibility::Public,
+        discover: true,
+        pair: true,
+        inspect: true,
+        preview_config: true,
+        get_key: true,
+        write_credential: true,
+        write_config: true,
+    };
+    let impact = admin.preview_policy_change_impact(valid_public).unwrap();
+    assert_eq!(impact.slot_id, reg_a.slot_id);
+    assert!(!impact.will_pause_external_writes);
+    assert!(impact.external_writes_stay_paused);
+    assert!(impact.affected_grants.is_empty());
+
+    rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

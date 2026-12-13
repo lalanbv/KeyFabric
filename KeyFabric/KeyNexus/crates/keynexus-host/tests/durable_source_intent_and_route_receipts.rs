@@ -536,3 +536,105 @@ fn route_install_receipts_blocked_states_leaf_projection_fence_and_slot_dependen
     let _: SettingId = reg.setting_id;
     rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+#[test]
+fn startup_restore_blocks_invalid_target_or_max_rev_and_summary_tracks_pending_switch() {
+    let (rt, profile, reg) = build_host_with_one_setting();
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let mgr = LocalPersistenceManager::new(Arc::clone(&backend), Arc::clone(&backend));
+
+    // 1. Applying an Active(Nexus) state whose setting does not exist in this runtime MUST fail
+    //    closed into BlockedPendingConfirmation(CorruptedOrIncompleteIntent) rather than resuming.
+    let missing_nexus = SelectedSource::Nexus {
+        setting_id: SettingId::from_bytes([0xde; 16]),
+        model_entry_id: reg.model_entry_ids[0],
+        operation: OperationKind::OpenAiResponses,
+    };
+    let applied_missing = rt
+        .apply_restored_source_intent(&profile, SourceIntentState::Active(missing_nexus), 3)
+        .unwrap();
+    assert!(matches!(
+        applied_missing.state,
+        SourceIntentState::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            ..
+        }
+    ));
+    assert_eq!(
+        rt.begin_dispatch(&profile).err(),
+        Some(NexusError::Forbidden)
+    );
+    assert_eq!(
+        rt.apply_restored_source_intent(&profile, SourceIntentState::Unselected, u64::MAX),
+        Err(NexusError::InvalidArgument)
+    );
+
+    // 2. Corrupted selection_rev == u64::MAX on disk MUST fail closed without poisoning runtime rev.
+    backend
+        .put_source_intent(SourceIntentRecord {
+            profile_id: profile.clone(),
+            selection_rev: u64::MAX,
+            state: SourceIntentState::Unselected,
+        })
+        .unwrap();
+    let restored_max = mgr
+        .restore_mixed_source_intent_on_startup(&rt, &profile)
+        .unwrap();
+    assert!(matches!(
+        restored_max,
+        SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            ..
+        }
+    ));
+    assert!(rt.source_intent_record(&profile).unwrap().selection_rev < u64::MAX);
+
+    // 3. SlotDependencySummary reports `selected_by_profile == true` while PendingSwitch enters
+    //    or drains away from a setting backed by the slot.
+    let cur_rev = rt.source_intent_record(&profile).unwrap().selection_rev;
+    let nexus_src = SelectedSource::Nexus {
+        setting_id: reg.setting_id,
+        model_entry_id: reg.model_entry_ids[0],
+        operation: OperationKind::OpenAiResponses,
+    };
+    let (sw_in, _) = rt
+        .begin_source_switch(&profile, cur_rev, nexus_src)
+        .unwrap();
+    assert!(
+        rt.slot_dependency_summary(reg.slot_id)
+            .unwrap()
+            .selected_by_profile
+    );
+    let active_rec = rt
+        .complete_source_switch(&sw_in, ShutdownDeadline::from_millis(200))
+        .unwrap();
+    assert!(
+        rt.slot_dependency_summary(reg.slot_id)
+            .unwrap()
+            .selected_by_profile
+    );
+
+    // Begin switching away from Nexus to NoAuth: summary MUST keep `selected_by_profile == true`
+    // while PendingSwitch is active until drain completes.
+    let no_auth = SelectedSource::NoAuth(
+        NoAuthTarget::loopback_http("http://127.0.0.1:11434/v1", OperationKind::OpenAiResponses)
+            .unwrap(),
+    );
+    let (sw_out, _) = rt
+        .begin_source_switch(&profile, active_rec.selection_rev, no_auth)
+        .unwrap();
+    assert!(
+        rt.slot_dependency_summary(reg.slot_id)
+            .unwrap()
+            .selected_by_profile
+    );
+    rt.complete_source_switch(&sw_out, ShutdownDeadline::from_millis(200))
+        .unwrap();
+    assert!(
+        !rt.slot_dependency_summary(reg.slot_id)
+            .unwrap()
+            .selected_by_profile
+    );
+
+    rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

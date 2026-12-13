@@ -116,6 +116,51 @@ impl GrantCapabilities {
         true
     }
 
+    /// Returns the effective subset of capabilities in `self` currently allowed under `policy`,
+    /// enforcing protocol capability dependencies (`15-visibility-getkey-sharing-hotreload.md`).
+    #[must_use]
+    pub const fn effective_under(self, policy: SlotAccessPolicy) -> Self {
+        let inspect = self.inspect && policy.inspect;
+        let write = self.write && inspect && policy.write_credential;
+        let renew = self.renew && write;
+        let get_key =
+            self.get_key && matches!(policy.visibility, SlotVisibility::Public) && policy.get_key;
+        let preview_config = self.preview_config && inspect && policy.preview_config;
+        let edit_own_settings = self.edit_own_settings && preview_config && policy.write_config;
+        Self {
+            inspect,
+            write,
+            renew,
+            get_key,
+            preview_config,
+            edit_own_settings,
+        }
+    }
+
+    /// Returns the capabilities enabled in `self` that are NOT enabled in `other`.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self {
+            inspect: self.inspect && !other.inspect,
+            write: self.write && !other.write,
+            renew: self.renew && !other.renew,
+            get_key: self.get_key && !other.get_key,
+            preview_config: self.preview_config && !other.preview_config,
+            edit_own_settings: self.edit_own_settings && !other.edit_own_settings,
+        }
+    }
+
+    /// Returns true if no capability flags are enabled.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !(self.inspect
+            || self.write
+            || self.renew
+            || self.get_key
+            || self.preview_config
+            || self.edit_own_settings)
+    }
+
     /// Returns the deduplicated wire capability strings in canonical order.
     #[must_use]
     pub fn as_wire_names(&self) -> Vec<&'static str> {
@@ -425,6 +470,39 @@ pub struct GrantSummary {
     pub holds_active_lease: bool,
     pub pending_key_read: bool,
     pub host_display_name: Option<String>,
+}
+
+/// Per-grant capability delta previewed before applying a new [`SlotAccessPolicy`]
+/// (`15-visibility-getkey-sharing-hotreload.md` §公有、私有及操作开关).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrantPolicyImpact {
+    pub grant_id: GrantId,
+    pub host_display_name: Option<String>,
+    pub holds_active_lease: bool,
+    /// Capabilities this unexpired grant will REGAIN once the proposed policy takes effect.
+    pub regained_capabilities: GrantCapabilities,
+    /// Capabilities this unexpired grant will LOSE once the proposed policy takes effect.
+    pub revoked_capabilities: GrantCapabilities,
+    /// True if this grant has `get_key` and will regain `get_key` eligibility (still requires
+    /// a fresh one-shot host approval for every `GetKey` call).
+    pub regains_get_key_eligibility: bool,
+}
+
+/// Non-secret pre-confirmation preview of applying a proposed [`SlotAccessPolicy`] to a slot
+/// (`15-visibility-getkey-sharing-hotreload.md` §公有、私有及操作开关).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyChangeImpact {
+    pub slot_id: SlotId,
+    pub current_policy: SlotAccessPolicy,
+    pub proposed_policy: SlotAccessPolicy,
+    /// True when the proposed policy disables `inspect` or `write_credential` while external
+    /// writes are currently open, which will automatically drop the temporary write gate.
+    pub will_pause_external_writes: bool,
+    /// True when external writes are currently paused (or will be paused) and reopening
+    /// `inspect` / `write_credential` will NOT automatically re-enable external writes.
+    pub external_writes_stay_paused: bool,
+    /// Unexpired grants whose effective capabilities would change under `proposed_policy`.
+    pub affected_grants: Vec<GrantPolicyImpact>,
 }
 
 /// Accepted business outcome recorded in a grant's bounded receipt pool (`04-protocol.md` §5).

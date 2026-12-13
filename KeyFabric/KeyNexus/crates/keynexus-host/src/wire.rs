@@ -1278,6 +1278,9 @@ pub fn encode_get_slot_response_frame(
             lease_id,
             remaining_ms,
         }) => {
+            if *remaining_ms > keynexus_types::limits::MAX_LEASE_TTL_MS {
+                return Err(WireErrorCode::BadRequest);
+            }
             out.push_str(r#"{"relation":"self","leaseId":""#);
             out.push_str(&lease_id.to_base64url());
             out.push_str(r#"","remainingMs":"#);
@@ -1285,6 +1288,9 @@ pub fn encode_get_slot_response_frame(
             out.push('}');
         }
         Some(LeaseProjection::OtherLease { remaining_ms }) => {
+            if *remaining_ms > keynexus_types::limits::MAX_LEASE_TTL_MS {
+                return Err(WireErrorCode::BadRequest);
+            }
             out.push_str(r#"{"relation":"other","remainingMs":"#);
             out.push_str(&remaining_ms.to_string());
             out.push('}');
@@ -1380,7 +1386,9 @@ pub fn encode_settings_page_response_frame(
     let mut out = String::with_capacity(512);
     out.push_str(r#"{"id":""#);
     out.push_str(&request_id.to_string());
-    out.push_str(r#"","result":{"items":["#);
+    out.push_str(r#"","result":"#);
+    let result_start = out.len();
+    out.push_str(r#"{"items":["#);
     for (idx, item) in page.items.iter().enumerate() {
         if idx > 0 {
             out.push(',');
@@ -1392,7 +1400,11 @@ pub fn encode_settings_page_response_frame(
         Some(c) => push_json_str(&mut out, c),
         None => out.push_str("null"),
     }
-    out.push_str("}}");
+    out.push('}');
+    if out.len() - result_start > keynexus_types::limits::MAX_PAGE_RESULT_BYTES {
+        return Err(WireErrorCode::LimitExceeded);
+    }
+    out.push('}');
     encode_frame_bytes(out.as_bytes())
 }
 
@@ -1418,7 +1430,9 @@ pub fn encode_setting_models_page_response_frame(
     let mut out = String::with_capacity(512);
     out.push_str(r#"{"id":""#);
     out.push_str(&request_id.to_string());
-    out.push_str(r#"","result":{"settingId":""#);
+    out.push_str(r#"","result":"#);
+    let result_start = out.len();
+    out.push_str(r#"{"settingId":""#);
     out.push_str(&page.setting_id.to_base64url());
     out.push_str(r#"","items":["#);
     for (idx, item) in page.items.iter().enumerate() {
@@ -1432,7 +1446,11 @@ pub fn encode_setting_models_page_response_frame(
         Some(c) => push_json_str(&mut out, c),
         None => out.push_str("null"),
     }
-    out.push_str("}}");
+    out.push('}');
+    if out.len() - result_start > keynexus_types::limits::MAX_PAGE_RESULT_BYTES {
+        return Err(WireErrorCode::LimitExceeded);
+    }
+    out.push('}');
     encode_frame_bytes(out.as_bytes())
 }
 
