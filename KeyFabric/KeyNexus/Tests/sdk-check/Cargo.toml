@@ -10,6 +10,8 @@ publish = false
 
 [dev-dependencies]
 keynexus-core = { path = "../../crates/keynexus-core" }
+keynexus-host = { path = "../../crates/keynexus-host" }
+keynexus-types = { path = "../../crates/keynexus-types" }
 # 独立参照实现，只用于测试对照。
 hmac = "0.12.1"
 sha2 = "0.10.9"
