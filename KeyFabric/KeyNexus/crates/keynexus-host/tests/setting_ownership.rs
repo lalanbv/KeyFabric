@@ -107,8 +107,24 @@ fn start_runtime_with_control(
             },
         )
         .unwrap();
-    let started = builder.start_local().unwrap();
-    let runtime = started.runtime;
+    let runtime = builder.start_local().unwrap().runtime;
+    let (control, clock) = start_settings_control(&runtime, clock_ms);
+    (
+        runtime,
+        control,
+        clock,
+        profile_id,
+        reg.setting_id,
+        reg.slot_id,
+        binding,
+    )
+}
+
+/// <summary>在已登记的配置上启动可控时钟，供单槽与多槽授权复跑使用。</summary>
+fn start_settings_control(
+    runtime: &LocalNexusRuntime,
+    clock_ms: u64,
+) -> (ControlRuntime, Arc<ManualClock>) {
     let clock = ManualClock::new(clock_ms);
     let control = runtime
         .start_control(ControlStartConfig {
@@ -121,15 +137,7 @@ fn start_runtime_with_control(
     control
         .mark_listener_ready(control.control_runtime_id())
         .unwrap();
-    (
-        runtime,
-        control,
-        clock,
-        profile_id,
-        reg.setting_id,
-        reg.slot_id,
-        binding,
-    )
+    (control, clock)
 }
 
 fn pair_and_bind(
@@ -1912,4 +1920,324 @@ fn reopened_shared_view_reclaims_only_old_chains_on_new_page() {
         .set_grant_owner_id(grant, Some(OwnerId::from_bytes([0x57; 16])))
         .unwrap();
     assert!(models(Some(&current)).unwrap().next_cursor.is_none());
+}
+
+/// <summary>共享只对管理槽上的本期有效授权生效。拒绝时保留其他授权的分页，失效后仍可清理。</summary>
+#[test]
+fn sharing_requires_a_live_grant_and_preserves_unrelated_pages() {
+    let (runtime, control, clock, profile, setting, slot, binding) =
+        start_runtime_with_control(1_000);
+    let admin = runtime.local_admin(slot).unwrap();
+    let epoch = control.control_runtime_id();
+    let pair = |seed, ttl| {
+        pair_and_bind(
+            &control,
+            &profile,
+            slot,
+            seed,
+            None,
+            full_settings_caps(),
+            ttl,
+        )
+    };
+    let (_, _, removed) = pair(0x61, 100_000);
+    let (_, _, expiring) = pair(0x62, 10_000);
+    let (conn, target, live) = pair(0x63, 100_000);
+    let share = |id, grant, can_view| {
+        runtime.set_setting_object_acl(
+            &profile,
+            id,
+            grant,
+            setting,
+            SettingObjectAcl {
+                can_view,
+                can_copy: can_view,
+            },
+        )
+    };
+    add_page_model(&runtime, &profile, setting, 0);
+    for grant in [removed, expiring, live] {
+        share(epoch, grant, true).unwrap();
+    }
+    let page =
+        |token: Option<&str>| control.list_setting_models(conn, &target, live, setting, token, 1);
+    let token = page(None).unwrap().next_cursor.unwrap();
+    assert!(admin.remove_grant(removed).unwrap().1);
+    let original = runtime.setting_snapshot(&profile, setting).unwrap();
+    let mut other_epoch = epoch;
+    let mut bytes = *epoch.epoch.as_bytes();
+    bytes[0] ^= 1;
+    other_epoch.epoch = keynexus_types::EpochId::from_bytes(bytes);
+    // 精确到达截止时间。旧共享、同槽其他授权与已有本地使用权不能代替本次授权。
+    clock.set_exact(11_000);
+    for (id, grant) in [
+        (epoch, removed),
+        (epoch, expiring),
+        (epoch, GrantId::from_bytes([0x65; 16])),
+        (other_epoch, live),
+    ] {
+        assert_eq!(share(id, grant, true), Err(NexusError::Forbidden));
+        assert_eq!(
+            runtime.approve_setting_binding_and_use(
+                &profile,
+                setting,
+                binding.clone(),
+                slot,
+                Some((id, grant)),
+            ),
+            Err(NexusError::Forbidden)
+        );
+        share(id, grant, false).unwrap();
+    }
+    assert_eq!(
+        runtime.setting_snapshot(&profile, setting).unwrap(),
+        original
+    );
+    assert!(page(Some(&token)).unwrap().next_cursor.is_none());
+    runtime
+        .stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(share(epoch, live, true), Err(NexusError::Forbidden));
+    share(epoch, live, false).unwrap();
+    let (next, _) = start_settings_control(&runtime, 12_000);
+    let (new_conn, new_target, new_grant) = pair_and_bind(
+        &next,
+        &profile,
+        slot,
+        0x63,
+        None,
+        full_settings_caps(),
+        100_000,
+    );
+    assert_eq!(share(epoch, new_grant, true), Err(NexusError::Forbidden));
+    assert_eq!(
+        next.preview_config(new_conn, &new_target, new_grant, setting),
+        Err(NexusError::Forbidden)
+    );
+    share(next.control_runtime_id(), new_grant, true).unwrap();
+    next.preview_config(new_conn, &new_target, new_grant, setting)
+        .unwrap();
+}
+
+/// <summary>无活动值仍可共享。组织策略拒绝时不能扩大复制权或重新批准使用，撤销不依赖控制时钟。</summary>
+#[test]
+fn denied_setting_approvals_preserve_binding_and_allow_local_cleanup() {
+    let (runtime, control, clock, profile, setting, slot, binding) =
+        start_runtime_with_control(1_000);
+    let (conn, target, grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x66,
+        Some(OwnerId::from_bytes([0x66; 16])),
+        full_settings_caps(),
+        100_000,
+    );
+    let admin = runtime.local_admin(slot).unwrap();
+    let epoch = control.control_runtime_id();
+    let share = |can_view, can_copy| {
+        runtime.set_setting_object_acl(
+            &profile,
+            epoch,
+            grant,
+            setting,
+            SettingObjectAcl { can_view, can_copy },
+        )
+    };
+    let approve = |dependency| {
+        runtime.approve_setting_binding_and_use(
+            &profile,
+            setting,
+            binding.clone(),
+            slot,
+            dependency,
+        )
+    };
+    assert_eq!(share(false, true), Err(NexusError::InvalidPolicy));
+    share(true, false).unwrap();
+    approve(Some((epoch, grant))).unwrap();
+    let before = runtime.setting_snapshot(&profile, setting).unwrap();
+    admin.set_organization_allows(false).unwrap();
+    assert_eq!(approve(None), Err(NexusError::Forbidden));
+    assert_eq!(approve(Some((epoch, grant))), Err(NexusError::Forbidden));
+    assert_eq!(share(true, true), Err(NexusError::Forbidden));
+    assert_eq!(runtime.setting_snapshot(&profile, setting).unwrap(), before);
+    admin.set_organization_allows(true).unwrap();
+    control
+        .preview_config(conn, &target, grant, setting)
+        .unwrap();
+    assert_eq!(
+        control.copy_setting(
+            conn,
+            &target,
+            grant,
+            1,
+            admin.snapshot().unwrap().rev,
+            setting,
+            0,
+            DisplayLabel::new("Copy").unwrap(),
+            None
+        ),
+        Err(NexusError::Forbidden)
+    );
+    clock.set_faulted(true);
+    assert_eq!(share(true, true), Err(NexusError::ClockFault));
+    share(false, false).unwrap();
+    runtime.revoke_setting_use(&profile, setting).unwrap();
+    approve(None).unwrap();
+}
+
+/// <summary>本地改绑只改变使用来源。共享按管理槽判断，控制器草稿不能改绑到另一个管理目标。</summary>
+#[test]
+fn setting_sharing_follows_management_scope_and_use_follows_source() {
+    let mut builder = NexusBuilder::new(ApplicationId::new("com.example.kf15.scopes").unwrap());
+    let profile = builder
+        .register_profile(
+            ProfileId::new("work").unwrap(),
+            DisplayLabel::new("Work").unwrap(),
+        )
+        .unwrap();
+    let binding = |seed| {
+        test_binding(
+            seed,
+            AllowedOperations::single(OperationKind::OpenAiResponses),
+        )
+    };
+    let mut register = |seed| {
+        builder
+            .register_local_setting(
+                &profile,
+                LocalSettingSpec {
+                    label: DisplayLabel::new(format!("Setting {seed}")).unwrap(),
+                    slot_label: None,
+                    binding: binding(seed),
+                    access_policy: full_settings_policy(),
+                    initial_models: vec![],
+                },
+            )
+            .unwrap()
+    };
+    let a = register(1);
+    let b = register(2);
+    let runtime = builder.start_local().unwrap().runtime;
+    let (control, _) = start_settings_control(&runtime, 1_000);
+    let epoch = control.control_runtime_id();
+    let pair = |slot, seed| {
+        pair_and_bind(
+            &control,
+            &profile,
+            slot,
+            seed,
+            Some(OwnerId::from_bytes([seed; 16])),
+            full_settings_caps(),
+            100_000,
+        )
+    };
+    let (conn, target, grant_a) = pair(a.slot_id, 0x67);
+    let (conn_b, target_b, grant_b) = pair(b.slot_id, 0x68);
+    let share = |grant| {
+        runtime.set_setting_object_acl(
+            &profile,
+            epoch,
+            grant,
+            a.setting_id,
+            SettingObjectAcl {
+                can_view: true,
+                can_copy: false,
+            },
+        )
+    };
+    let approve = |setting, grant| {
+        runtime.approve_setting_binding_and_use(
+            &profile,
+            setting,
+            binding(2),
+            b.slot_id,
+            Some((epoch, grant)),
+        )
+    };
+    assert_eq!(approve(a.setting_id, grant_a), Err(NexusError::Forbidden));
+    approve(a.setting_id, grant_b).unwrap();
+    assert_eq!(share(grant_b), Err(NexusError::Forbidden));
+    share(grant_a).unwrap();
+    let view = control
+        .preview_config(conn, &target, grant_a, a.setting_id)
+        .unwrap();
+    assert_eq!(view.credential_relation, CredentialRelation::None);
+    let OperationQueryResult::Complete {
+        outcome: OperationOutcome::CreateSetting {
+            setting_id: draft, ..
+        },
+        ..
+    } = control
+        .create_setting(
+            conn,
+            &target,
+            grant_a,
+            1,
+            1,
+            DisplayLabel::new("Draft").unwrap(),
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("应创建独立草稿");
+    };
+    let original = runtime.setting_snapshot(&profile, draft).unwrap();
+    assert_eq!(approve(draft, grant_b), Err(NexusError::WrongTarget));
+    assert_eq!(
+        runtime.approve_setting_binding_and_use(&profile, draft, binding(2), b.slot_id, None),
+        Err(NexusError::WrongTarget)
+    );
+    assert_eq!(runtime.setting_snapshot(&profile, draft).unwrap(), original);
+    // 关闭时只清理来源槽自己的共享和游标，另一管理槽的查看依据不变。
+    add_page_model(&runtime, &profile, b.setting_id, 0);
+    add_page_model(&runtime, &profile, b.setting_id, 1);
+    runtime
+        .set_setting_object_acl(
+            &profile,
+            epoch,
+            grant_b,
+            b.setting_id,
+            SettingObjectAcl {
+                can_view: true,
+                can_copy: false,
+            },
+        )
+        .unwrap();
+    let page = control
+        .list_setting_models(conn_b, &target_b, grant_b, b.setting_id, None, 1)
+        .unwrap();
+    assert!(page.next_cursor.is_some());
+    assert_eq!(
+        runtime.close_canonical_slot(&profile, b.slot_id, false),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        control.resource_watermarks().unwrap().active_cursor_chains,
+        1
+    );
+    assert_eq!(
+        runtime.close_canonical_slot(&profile, b.slot_id, true),
+        Ok(2)
+    );
+    assert_eq!(
+        control.resource_watermarks().unwrap().active_cursor_chains,
+        0
+    );
+    for setting in [a.setting_id, b.setting_id] {
+        let closed = runtime.setting_snapshot(&profile, setting).unwrap();
+        assert!(closed.local_disabled && closed.use_authority.is_none());
+    }
+    assert_eq!(runtime.setting_snapshot(&profile, draft).unwrap(), original);
+    assert_eq!(
+        control
+            .preview_config(conn, &target, grant_a, a.setting_id)
+            .unwrap(),
+        view
+    );
+    assert_eq!(
+        runtime.close_canonical_slot(&profile, b.slot_id, true),
+        Err(NexusError::Closed)
+    );
 }

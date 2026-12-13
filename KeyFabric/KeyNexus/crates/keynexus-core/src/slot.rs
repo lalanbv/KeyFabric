@@ -758,6 +758,27 @@ impl SlotCore {
     /// Permanently terminates this slot (`CloseSlot`), returning revoked grant IDs for
     /// lock-outside cursor and object-ACL cleanup.
     pub fn close_slot_returning_grants(&self) -> Result<RevokedSlotGrants, NexusError> {
+        self.close_slot_inner(None)
+    }
+
+    /// <summary>目录已在配置锁下核对所有引用，取得槽锁后才申请本宿主的提交许可。</summary>
+    /// <remarks>登记不属本宿主、停机先行或槽已关闭时不修改槽。成功后由宿主在锁外清理返回的授权。
+    /// 紧急关槽仍走原入口，不依赖登记、时钟或控制状态。</remarks>
+    pub fn close_slot_for_catalog(
+        &self,
+        registration: &Registration,
+    ) -> Result<RevokedSlotGrants, NexusError> {
+        if !registration.belongs_to(&self.host_gate) {
+            return Err(NexusError::WrongTarget);
+        }
+        self.close_slot_inner(Some(registration))
+    }
+
+    /// <summary>两种关槽只在是否需要宿主许可上有差异。许可和槽锁均在销毁被撤授权之前归还。</summary>
+    fn close_slot_inner(
+        &self,
+        registration: Option<&Registration>,
+    ) -> Result<RevokedSlotGrants, NexusError> {
         let mut retired = RetiredGrants::new();
         {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
@@ -765,6 +786,7 @@ impl SlotCore {
                 return Err(NexusError::RuntimeStopped);
             }
             inner.require_open()?;
+            let _permit = registration.map(Registration::try_permit).transpose()?;
             inner.enter_closed(&mut retired);
         }
         let revoked_ids = retired.collect_ids();

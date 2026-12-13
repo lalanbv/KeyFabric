@@ -2,19 +2,22 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use keynexus_core::{BoundedPool, PoolLease, Registration};
+use keynexus_core::{
+    BoundedPool, ControlAdmissionContext, PoolLease, Registration, SlotCore, VerifiedDestinationRef,
+};
 use keynexus_types::limits::MAX_MEMBERS_PER_ROUTE_GROUP;
 #[cfg(feature = "control")]
 use keynexus_types::limits::{
     MAX_COPY_MODELS, MAX_COPY_TYPED_BYTES, MAX_DRAFTS_PER_GRANT, MAX_ISSUED_SLOT_IDS_PER_HOST,
 };
 use keynexus_types::{
-    AllowedOperations, BindingId, BlockedConfirmationReason, CanonicalDestination, CatalogEvidence,
-    ControlRuntimeId, ConversationLeaf, DisplayLabel, GrantId, HostRunId, ModelEntryId, NexusError,
-    OperationKind, OwnerId, ProfileId, ProjectionApplyState, ProviderBinding, ProviderModelId,
-    RouteGroupId, RouteGroupMember, RouteGroupSnapshot, RouteMemberUseId, SelectedSource,
-    SettingId, SettingObjectAcl, SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotId,
-    SourceIntentRecord, SourceIntentState, SwitchId, UseAuthId,
+    AllowedOperations, AuthGeneration, BindingId, BlockedConfirmationReason, CanonicalDestination,
+    CatalogEvidence, ControlRuntimeId, ConversationLeaf, DisplayLabel, GrantId, HostRunId,
+    ModelEntryId, NexusError, OperationKind, OwnerId, ProfileId, ProjectionApplyState,
+    ProviderBinding, ProviderModelId, RouteGroupId, RouteGroupMember, RouteGroupSnapshot,
+    RouteMemberUseId, SelectedSource, SettingId, SettingObjectAcl, SettingOwner,
+    SettingUseAuthority, ShutdownDeadline, SlotId, SourceIntentRecord, SourceIntentState, SwitchId,
+    UseAuthId,
 };
 #[cfg(feature = "control")]
 use keynexus_types::{
@@ -407,6 +410,7 @@ struct GrantVisibility {
 }
 
 /// <summary>记录本次连续查看的起点。撤销后删除，重新授予时从该授权的共享目录取得新版本。</summary>
+#[derive(Default)]
 struct ObjectView {
     acl: SettingObjectAcl,
     #[cfg(feature = "control")]
@@ -1545,21 +1549,37 @@ impl ProfileDirectory {
     /// Host-approved binding & `use` attachment for a setting or unbound draft (`15` §多 KeyScout 共享与独立编辑).
     ///
     /// Caller verifies that `source_slot_id` belongs to THIS profile and has `binding.binding_id`.
+    /// <summary>配置锁下先完成模型和版本检查，再在来源槽的短许可内一次替换绑定与使用权。</summary>
     pub(crate) fn approve_setting_binding_and_use(
         &self,
         reg: &Registration,
         setting_id: SettingId,
         binding: ProviderBinding,
-        source_slot_id: SlotId,
-        use_authority: SettingUseAuthority,
-    ) -> Result<u64, NexusError> {
-        binding.validate()?;
+        slot: &SlotCore,
+        use_auth_id: UseAuthId,
+        control: Option<ControlAdmissionContext<'_>>,
+    ) -> Result<(u64, SettingUseAuthority), NexusError> {
+        // 只记录最终核验使用的同一控制期和授权，避免验证与写回分别指定依赖。
+        let use_authority = match control {
+            None => SettingUseAuthority::IndependentLocal { use_auth_id },
+            Some(context) => SettingUseAuthority::GrantDependent {
+                use_auth_id,
+                control_runtime: context.control_runtime,
+                grant_id: context.required_use_grant.ok_or(NexusError::Forbidden)?,
+            },
+        };
+        let source_slot_id = slot.slot_id();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
         let entry = inner
             .settings
             .get_mut(&setting_id)
             .ok_or(NexusError::NotFound)?;
+        // 本地设置允许由可信宿主改绑。控制器只能复用本管理目标的规范槽。
+        if matches!(entry.owner, SettingOwner::Controller(_))
+            && entry.managed_scope_slot_id != source_slot_id
+        {
+            return Err(NexusError::WrongTarget);
+        }
         for model in entry.models.values() {
             if !binding.allowed_operations.contains_all(model.operations) {
                 return Err(NexusError::OperationNotAllowed);
@@ -1568,12 +1588,26 @@ impl ProfileDirectory {
         let next_dispatch = bump_rev(entry.dispatch_rev)?;
         let scope_slot_id = entry.managed_scope_slot_id;
         let owner = entry.owner;
-        entry.binding = Some(binding);
-        entry.source_slot_id = Some(source_slot_id);
-        entry.use_authority = Some(use_authority);
-        entry.dispatch_rev = next_dispatch;
+        let previous = {
+            let _guard = slot.lock_for_catalog_commit(
+                reg,
+                control,
+                VerifiedDestinationRef {
+                    host_run_id: self.host_run_id,
+                    slot_id: source_slot_id,
+                    binding_id: binding.binding_id,
+                },
+                AuthGeneration::Unauthenticated,
+            )?;
+            entry.source_slot_id = Some(source_slot_id);
+            entry.use_authority = Some(use_authority);
+            entry.dispatch_rev = next_dispatch;
+            entry.binding.replace(binding)
+        };
+        // 归还槽锁和短许可后再释放原绑定、更新分页。配置锁仍隔离同一行的读写。
+        drop(previous);
         inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
-        Ok(next_dispatch)
+        Ok((next_dispatch, use_authority))
     }
 
     /// Host-approved revocation of a setting's runtime `use` authority without touching unrelated
@@ -1596,46 +1630,82 @@ impl ProfileDirectory {
     }
 
     /// Grants, updates, or revokes a non-owner per-grant object ACL (`view` / `copy`) on `setting_id`.
+    /// <summary>按对象的管理槽复核授权。新行先预留空记录，失败时丢弃，不推进分页或留下共享权限。</summary>
     pub(crate) fn set_setting_object_acl(
         &self,
         reg: &Registration,
-        control_runtime: ControlRuntimeId,
-        grant_id: GrantId,
+        grant: (ControlRuntimeId, GrantId),
         setting_id: SettingId,
         acl: SettingObjectAcl,
+        control: Option<ControlAdmissionContext<'_>>,
+        resolve: impl FnOnce(SlotId) -> Result<Arc<SlotCore>, NexusError>,
     ) -> Result<(), NexusError> {
-        acl.validate()?;
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
-        let scope_slot_id = inner
+        let scope = inner
             .settings
             .get(&setting_id)
             .ok_or(NexusError::NotFound)?
             .managed_scope_slot_id;
-        let key = (control_runtime, grant_id, setting_id);
-        // 复制权不参与只读投影。仅更改复制权时，原查看和分页仍连续有效。
-        if let Some(view) = inner.object_acls.get_mut(&key) {
-            if acl.can_view {
-                view.acl = acl;
+        let key = (grant.0, grant.1, setting_id);
+        let visibility = (grant.0, grant.1, scope);
+        let next_rev = inner
+            .grant_visibility
+            .get(&visibility)
+            .map_or(1, |entry| entry.shared_rev.saturating_add(1));
+        if acl.is_empty() {
+            // 撤权不取控制资源。短许可内只清标记，归还许可后再移除树节点。
+            let Some(view) = inner.object_acls.get_mut(&key) else {
                 return Ok(());
+            };
+            {
+                let _permit = reg.try_permit()?;
+                view.acl = acl;
             }
             inner.object_acls.remove(&key);
-        } else if acl.is_empty() {
-            return Ok(());
-        }
-        let grant = inner
-            .grant_visibility
-            .entry((control_runtime, grant_id, scope_slot_id))
-            .or_default();
-        grant.shared_rev = grant.shared_rev.saturating_add(1);
-        if acl.can_view {
-            let view = ObjectView {
-                acl,
-                #[cfg(feature = "control")]
-                since_rev: grant.shared_rev,
+        } else {
+            let control = control.ok_or(NexusError::Forbidden)?;
+            if control.control_runtime != grant.0 || control.required_use_grant != Some(grant.1) {
+                return Err(NexusError::Forbidden);
+            }
+            let slot = resolve(scope)?;
+            let verified = VerifiedDestinationRef {
+                host_run_id: self.host_run_id,
+                slot_id: scope,
+                binding_id: slot.spec().binding_id,
             };
-            inner.object_acls.insert(key, view);
+            let view = inner.object_acls.entry(key).or_default();
+            let already_visible = view.acl.can_view;
+            match slot.lock_for_catalog_commit(
+                reg,
+                Some(control),
+                verified,
+                AuthGeneration::Unauthenticated,
+            ) {
+                Ok(_guard) => {
+                    view.acl = acl;
+                    #[cfg(feature = "control")]
+                    if !already_visible {
+                        view.since_rev = next_rev;
+                    }
+                }
+                Err(err) => {
+                    if !already_visible {
+                        inner.object_acls.remove(&key);
+                    }
+                    return Err(err);
+                }
+            }
+            // 复制权不参与只读投影。仅更改复制权时，原查看和分页仍连续有效。
+            if already_visible {
+                return Ok(());
+            }
         }
+        // 仍在同一配置锁内，必要的新版本记录在归还槽锁及短许可后分配。
+        inner
+            .grant_visibility
+            .entry(visibility)
+            .or_default()
+            .shared_rev = next_rev;
         Ok(())
     }
 
@@ -1689,33 +1759,37 @@ impl ProfileDirectory {
         }
     }
 
-    /// Checks or force-revokes settings referencing `slot_id` before closing the canonical slot
+    /// Checks settings referencing `slot_id` before closing the canonical slot
     /// (`17-multi-config-catalog.md` §4).
-    pub(crate) fn prepare_close_canonical_slot(
+    /// <summary>配置锁从核对依赖一直保留到关槽与撤权结束。任一版本耗尽或关槽失败时目录保持原样。</summary>
+    pub(crate) fn close_canonical_slot(
         &self,
         reg: &Registration,
-        slot_id: SlotId,
+        slot: &SlotCore,
         force_revoke_dependents: bool,
-    ) -> Result<usize, NexusError> {
+    ) -> Result<(usize, keynexus_core::slot::RevokedSlotGrants), NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
-        let dependent_ids: Vec<SettingId> = inner
-            .settings
-            .values()
-            .filter(|s| s.source_slot_id == Some(slot_id) && s.use_authority.is_some())
-            .map(|s| s.setting_id)
-            .collect();
-        if !dependent_ids.is_empty() && !force_revoke_dependents {
-            return Err(NexusError::Conflict);
-        }
-        for sid in &dependent_ids {
-            if let Some(entry) = inner.settings.get_mut(sid) {
-                entry.use_authority = None;
-                entry.local_disabled = true;
-                entry.dispatch_rev = bump_rev(entry.dispatch_rev)?;
+        // 先检查所有版本。保存行引用和计算结果，持有槽锁与短许可时无需扫描或分配。
+        let mut dependents = Vec::new();
+        for entry in inner.settings.values_mut() {
+            if entry.source_slot_id != Some(slot.slot_id()) || entry.use_authority.is_none() {
+                continue;
             }
+            if !force_revoke_dependents {
+                return Err(NexusError::Conflict);
+            }
+            let next = bump_rev(entry.dispatch_rev)?;
+            dependents.push((entry, next));
         }
-        Ok(dependent_ids.len())
+        // 配置锁已阻止新引用和派发。关槽是最后一个可能失败的步骤，成功后只需写回已核对的行。
+        let revoked = slot.close_slot_for_catalog(reg)?;
+        let count = dependents.len();
+        for (entry, next) in dependents {
+            entry.use_authority = None;
+            entry.local_disabled = true;
+            entry.dispatch_rev = next;
+        }
+        Ok((count, revoked))
     }
 
     /// Registers a host-approved route group with initial leaves in priority order (`21` §3.2).

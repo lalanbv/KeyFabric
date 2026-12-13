@@ -31,6 +31,16 @@
 
 取页和送出前复核使用同一版次规则。组页期间投影发生变化且仍有权查看时，首页返回 `BUSY`，续页返回 `CURSOR_STALE`。当前已无权查看时优先返回 `FORBIDDEN`。可见版本到达计数上限时停止该范围的新分页，保留撤权能力。以上版本只存在于宿主内存，控制期结束时清理对应授权记录，线协议及游标格式不变。
 
+### 共享授权、使用权和关槽的提交顺序
+
+宿主给设置授予查看或复制权时，依据该设置的管理槽核对当前控制期、指定授权、组织策略和截止时间。仅调整复制权或重复授予也要重新核对。失败时保留原权限和分页版本。清空共享只需要宿主仍在运行，控制已停止、授权已失效或控制时钟故障时仍能清理。实际预览和复制仍须逐次检查当前操作开关、能力及对象权限。
+
+宿主批准使用权时，先核对同一配置下来源槽的完整规范绑定和模型操作。控制器设置限原管理槽。可信宿主可将本地设置改绑到另一个来源槽，原共享范围不随之移动。依赖授权的使用权只接受来源槽上的指定授权，独立本地使用权不取控制时钟。批准不要求槽内已有活动值，也不代替实际发送准入。
+
+两种批准都先锁配置，再锁一个槽，并在短许可内写入。槽锁和短许可释放后，宿主在同一配置锁下更新分页版本。关闭规范槽时，存在使用引用且未确认强制关闭就返回 `Conflict`（引用冲突）。确认后先检查全部依赖的派发版本，持有配置锁直到关槽和撤权完成。版本耗尽、停机先行或关槽失败不会部分停用设置。关槽一旦成功，新批准和迟到的批准都不能恢复引用。游标清理、通知和审计在锁外执行。
+
+核心库新增 `SlotCore::close_slot_for_catalog`，供已核对引用的宿主在槽锁内取得本地提交许可。紧急关槽仍走 `LocalSlotAdmin::close_slot`，不等待目录检查或控制资源。既有宿主接口签名、控制协议和固定向量保持不变。
+
 ## 复跑命令
 
 ```bash
@@ -39,6 +49,9 @@ cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
 cargo test --manifest-path Cargo.toml --locked --all-features --test setting_ownership
+cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib setting_commit_tests
+cargo test --manifest-path Cargo.toml --locked -p keynexus-core --lib catalog_close
+cargo test --manifest-path Cargo.toml --locked --all-features --test deadlock_isolation_and_protocol_hardening --test runtime_barriers_g16_g17
 cargo test --manifest-path Cargo.toml --locked -p keynexus-host --all-features --lib setting_page_tests
 cargo test --locked --release --test zero_alloc_admission
 ```

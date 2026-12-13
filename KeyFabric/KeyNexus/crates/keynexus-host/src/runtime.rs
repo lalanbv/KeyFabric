@@ -828,6 +828,7 @@ impl LocalNexusRuntime {
     ///
     /// Pass `grant_dependency = None` for independent local `use`, or
     /// `Some((control_runtime, grant_id))` to bind `use` to that exact grant on `source_slot_id`.
+    /// <summary>控制器设置限原管理槽。本地改绑仍须匹配完整规范绑定。槽关闭、策略或授权失效时保留旧引用。</summary>
     pub fn approve_setting_binding_and_use(
         &self,
         profile_id: &ProfileId,
@@ -852,35 +853,27 @@ impl LocalNexusRuntime {
                 .slot_bindings
                 .read()
                 .map_err(|_| NexusError::Unavailable)?;
-            if let Some(canonical) = bindings.get(&source_slot_id) {
-                if canonical != &binding {
-                    return Err(NexusError::DestinationMismatch);
-                }
+            if bindings.get(&source_slot_id) != Some(&binding) {
+                return Err(NexusError::DestinationMismatch);
             }
         }
         let reg = self.host_gate.register()?;
-        if let Some((control_runtime, grant_id)) = grant_dependency {
-            self.verify_dependent_grant_live(&slot, &reg, control_runtime, grant_id)?;
-        }
+        // 锁外预约控制资源。槽的开放状态与指定授权必须在配置锁内复核到引用写入为止。
+        let control = self.prepare_dispatch_control(false, grant_dependency)?;
         let use_auth_id = UseAuthId::from_bytes(random_id()?);
-        let use_authority = match grant_dependency {
-            None => SettingUseAuthority::IndependentLocal { use_auth_id },
-            Some((control_runtime, grant_id)) => SettingUseAuthority::GrantDependent {
-                use_auth_id,
-                control_runtime,
-                grant_id,
-            },
-        };
         let profile = self.profile(profile_id)?;
-        let dispatch_rev = profile.approve_setting_binding_and_use(
+        let approved = profile.approve_setting_binding_and_use(
             &reg,
             setting_id,
             binding,
-            source_slot_id,
-            use_authority,
+            &slot,
+            use_auth_id,
+            control
+                .as_ref()
+                .map(PreparedControlAttempt::as_admission_context),
         )?;
         self.subscriptions.notify_change();
-        Ok((dispatch_rev, use_authority))
+        Ok(approved)
     }
 
     /// Revokes a setting's runtime `use` authority without touching unrelated settings or the
@@ -899,6 +892,7 @@ impl LocalNexusRuntime {
 
     /// Grants, updates, or revokes a per-grant, per-object sharing ACL (`view` / `copy`) on
     /// `setting_id` inside `control_runtime` (`15` §多 KeyScout 共享与独立编辑).
+    /// <summary>授予或调整共享须有管理槽的当前有效授权。清空权限只需宿主运行，不要求控制期或时钟仍可用。</summary>
     pub fn set_setting_object_acl(
         &self,
         profile_id: &ProfileId,
@@ -909,7 +903,19 @@ impl LocalNexusRuntime {
     ) -> Result<(), NexusError> {
         let profile = self.profile(profile_id)?;
         let reg = self.host_gate.register()?;
-        profile.set_setting_object_acl(&reg, control_runtime, grant_id, setting_id, acl)?;
+        acl.validate()?;
+        let grant = (control_runtime, grant_id);
+        let control = self.prepare_dispatch_control(false, acl.can_view.then_some(grant))?;
+        profile.set_setting_object_acl(
+            &reg,
+            grant,
+            setting_id,
+            acl,
+            control
+                .as_ref()
+                .map(PreparedControlAttempt::as_admission_context),
+            |scope| self.slot(scope),
+        )?;
         self.subscriptions.notify_change();
         Ok(())
     }
@@ -933,7 +939,8 @@ impl LocalNexusRuntime {
     ///
     /// Returns [`NexusError::Conflict`] when `force_revoke_dependents == false` and any setting
     /// still holds an active `use` reference to `slot_id`. When `force_revoke_dependents == true`,
-    /// atomically revokes and disables all dependent settings first, then closes the slot.
+    /// atomically blocks all dependent settings and closes the slot, revoking their use authorities.
+    /// <summary>未确认影响时拒绝关闭仍有引用的槽。强制关闭前逐项核对版本，失败时不改变任何引用。</summary>
     pub fn close_canonical_slot(
         &self,
         profile_id: &ProfileId,
@@ -941,49 +948,19 @@ impl LocalNexusRuntime {
         force_revoke_dependents: bool,
     ) -> Result<usize, NexusError> {
         let started = std::time::Instant::now();
-        let slot = self.slot(slot_id)?;
-        if &slot.spec().profile_id != profile_id {
+        let admin = self.local_admin(slot_id)?;
+        if &admin.slot.spec().profile_id != profile_id {
             return Err(NexusError::WrongTarget);
         }
-        if slot.state_and_credential_rev()?.0 == SlotStateKind::Closed {
+        if admin.slot.state_and_credential_rev()?.0 == SlotStateKind::Closed {
             return Err(NexusError::Closed);
         }
         let profile = self.profile(profile_id)?;
         let reg = self.host_gate.register()?;
-        let revoked_count =
-            profile.prepare_close_canonical_slot(&reg, slot_id, force_revoke_dependents)?;
-        let revoked_grants = slot.close_slot_returning_grants()?;
-        #[cfg(feature = "control")]
-        {
-            let ctrl = self
-                .active_control
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone());
-            for (control_runtime_id, grant_id) in revoked_grants.iter().flatten().copied() {
-                if let Some(ctrl_inner) = ctrl.as_ref() {
-                    if ctrl_inner.control_runtime_id == control_runtime_id {
-                        ctrl_inner.clear_grant_cursors(grant_id);
-                    }
-                }
-                profile.clear_grant_acls(control_runtime_id, grant_id);
-            }
-        }
-        #[cfg(not(feature = "control"))]
-        let _ = revoked_grants;
-        self.subscriptions.notify_change();
-        self.audit_log.record_best_effort(HostAuditEvent {
-            host_run_id: self.host_run_id,
-            instance_id: None,
-            slot_id: Some(slot_id),
-            actor: HostAuditActor::Local,
-            action: HostAuditAction::CloseSlot,
-            rev: None,
-            credential_rev: None,
-            outcome: HostAuditOutcome::Ok,
-            elapsed_us: started.elapsed().as_micros() as u64,
-        });
-        Ok(revoked_count)
+        let (count, revoked) =
+            profile.close_canonical_slot(&reg, &admin.slot, force_revoke_dependents)?;
+        admin.finish_close(started, revoked);
+        Ok(count)
     }
 
     /// Explicitly confirms the user's active setting, model, and operation selection.
@@ -5593,6 +5570,16 @@ impl LocalSlotAdmin {
     pub fn close_slot(&self) -> Result<(), NexusError> {
         let started = std::time::Instant::now();
         let revoked_grants = self.slot.close_slot_returning_grants()?;
+        self.finish_close(started, revoked_grants);
+        Ok(())
+    }
+
+    /// <summary>两种关槽共用提交后的清理、通知和审计。此时已释放配置锁及槽锁。</summary>
+    fn finish_close(
+        &self,
+        started: std::time::Instant,
+        revoked_grants: keynexus_core::slot::RevokedSlotGrants,
+    ) {
         #[cfg(feature = "control")]
         self.cleanup_revoked_grants_best_effort(&revoked_grants);
         #[cfg(not(feature = "control"))]
@@ -5609,7 +5596,6 @@ impl LocalSlotAdmin {
             outcome: HostAuditOutcome::Ok,
             elapsed_us: started.elapsed().as_micros() as u64,
         });
-        Ok(())
     }
 
     #[cfg(feature = "control")]
@@ -5949,5 +5935,129 @@ impl LocalSlotAdmin {
     /// Returns a non-secret public snapshot of this slot.
     pub fn snapshot(&self) -> Result<SlotSnapshot, NexusError> {
         self.slot.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod setting_commit_tests {
+    use super::*;
+    use crate::NexusBuilder;
+    use keynexus_types::{AllowedOperations, AuthMode, BindingId, EndpointId, ProviderId};
+
+    /// <summary>登记两个独立设置，便于精确安排本地改绑与关槽的先后顺序。</summary>
+    fn two_local_settings() -> (
+        LocalNexusRuntime,
+        ProfileId,
+        RegisteredLocalSetting,
+        RegisteredLocalSetting,
+    ) {
+        let mut builder = NexusBuilder::new(ApplicationId::new("test.setting.close").unwrap());
+        let profile = builder
+            .register_profile(
+                ProfileId::new("work").unwrap(),
+                DisplayLabel::new("Work").unwrap(),
+            )
+            .unwrap();
+        let mut register = |seed| {
+            builder
+                .register_local_setting(
+                    &profile,
+                    LocalSettingSpec {
+                        label: DisplayLabel::new(format!("Setting {seed}")).unwrap(),
+                        slot_label: None,
+                        binding: ProviderBinding {
+                            binding_id: BindingId::from_bytes([seed; 16]),
+                            provider_id: ProviderId::new("provider").unwrap(),
+                            endpoint_id: EndpointId::new("primary").unwrap(),
+                            destination: CanonicalDestination::parse_https(
+                                "https://api.example.test/v1",
+                            )
+                            .unwrap(),
+                            auth_mode: AuthMode::ApiKey,
+                            allowed_operations: AllowedOperations::single(
+                                OperationKind::OpenAiResponses,
+                            ),
+                        },
+                        access_policy: SlotAccessPolicy::private(),
+                        initial_models: Vec::new(),
+                    },
+                )
+                .unwrap()
+        };
+        let a = register(1);
+        let b = register(2);
+        (builder.start_local().unwrap().runtime, profile, a, b)
+    }
+
+    /// <summary>登记与解析完成后先关闭来源槽，迟到的批准不得覆盖仍在使用的另一个来源。</summary>
+    #[test]
+    fn prepared_binding_cannot_commit_after_the_source_has_closed() {
+        let (runtime, profile, a, b) = two_local_settings();
+        let directory = runtime.profile(&profile).unwrap();
+        let registration = runtime.host_gate.register().unwrap();
+        let slot = runtime.slot(a.slot_id).unwrap();
+        let binding = runtime
+            .setting_snapshot(&profile, a.setting_id)
+            .unwrap()
+            .binding
+            .unwrap();
+        let original = runtime.setting_snapshot(&profile, b.setting_id).unwrap();
+        assert_eq!(
+            runtime.close_canonical_slot(&profile, a.slot_id, true),
+            Ok(1)
+        );
+        assert_eq!(
+            directory.approve_setting_binding_and_use(
+                &registration,
+                b.setting_id,
+                binding,
+                &slot,
+                UseAuthId::from_bytes([3; 16]),
+                None,
+            ),
+            Err(NexusError::Closed)
+        );
+        assert_eq!(
+            runtime.setting_snapshot(&profile, b.setting_id).unwrap(),
+            original
+        );
+    }
+
+    /// <summary>让最后一个依赖的版本先耗尽，确认失败不会关槽，也不会撤销前一行或耗尽行。</summary>
+    #[test]
+    fn exhausted_dispatch_revision_leaves_all_references_and_slot_unchanged() {
+        let (runtime, profile, a, b) = two_local_settings();
+        let binding = runtime
+            .setting_snapshot(&profile, a.setting_id)
+            .unwrap()
+            .binding
+            .unwrap();
+        runtime
+            .approve_setting_binding_and_use(&profile, b.setting_id, binding, a.slot_id, None)
+            .unwrap();
+        let last = a.setting_id.max(b.setting_id);
+        let directory = runtime.profile(&profile).unwrap();
+        directory
+            .inner
+            .lock()
+            .unwrap()
+            .settings
+            .get_mut(&last)
+            .unwrap()
+            .dispatch_rev = u64::MAX - 1;
+        let admin = runtime.local_admin(a.slot_id).unwrap();
+        let slot_before = admin.snapshot().unwrap();
+        let before = runtime.list_settings(&profile).unwrap();
+        assert_eq!(
+            runtime.close_canonical_slot(&profile, a.slot_id, false),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(
+            runtime.close_canonical_slot(&profile, a.slot_id, true),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(admin.snapshot().unwrap(), slot_before);
+        assert_eq!(runtime.list_settings(&profile).unwrap(), before);
+        assert!(runtime.drain_host_audit_events().unwrap().is_empty());
     }
 }

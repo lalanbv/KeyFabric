@@ -551,3 +551,26 @@ fn expired_attempt_is_rejected_at_the_slot_before_copy() {
     assert_eq!(attempt.admitted_rev(), None);
     assert_eq!(slot.snapshot().unwrap(), before);
 }
+
+/// <summary>目录关槽必须持有同宿主的有效登记，停机拒绝目录提交后仍可紧急关槽。</summary>
+#[test]
+fn catalog_close_checks_host_and_stop_without_blocking_emergency_close() {
+    let gate = RuntimeGate::new(2);
+    let registration = gate.register().unwrap();
+    let other = RuntimeGate::new(1).register().unwrap();
+    let slot = make_slot(1, 2, 3, &gate);
+    let before = slot.snapshot().unwrap();
+    assert_eq!(
+        slot.close_slot_for_catalog(&other),
+        Err(NexusError::WrongTarget)
+    );
+    gate.request_stop();
+    assert_eq!(
+        slot.close_slot_for_catalog(&registration),
+        Err(NexusError::RuntimeStopping)
+    );
+    assert_eq!(slot.snapshot().unwrap(), before);
+    assert_eq!(gate.active_permits(), 0);
+    slot.close_slot().unwrap();
+    assert_eq!(slot.snapshot().unwrap().state, SlotStateKind::Closed);
+}
