@@ -18,6 +18,7 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 |---|---|---|
 | `crypto_reference` | `keynexus_core::{sha256, hmac_sha256, constant_time_eq_32}` | 见下 |
 | `route_graph_limits` | `keynexus_host::compile_route_projection` | [11 号路由文档](../../Docs/11-routing.md) |
+| `route_admission_boundaries` | `LocalNexusRuntime` 的路由审批、安装、`prepare_route_attempt`、`admit_route_attempt_into`；`LocalSlotAdmin::block_and_disarm` | 同上 |
 
 `crypto_reference` 的预期来源：
 
@@ -55,4 +56,11 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 - 跨多条路由汇总的每 profile 组数；
 - 每 profile 的路由条数。SDK 设为 64，11 号文档未写这项限额；
 - 投影字节预算的具体数值；
-- 安装、准入与急停：见宿主侧的路由准入核对。
+- 安装与准入的其余规则（意图代际、票据重放与过期、纯偏好更新）：由 SDK 自带的 `routing_projection` 覆盖，本目录不重复。
+
+`route_admission_boundaries` 起一个真实宿主，含三条设置和三把合成 key。它安装路由后逐次请求叶子，放行时核对交出的正是该叶子的 key，拒绝时核对没有留下 key。文档没有规定拒绝的错误种类，所以只断言“准备或准入失败”。
+
+- **别名精确匹配：** 已发布 `fast-a`、`Fast-B` 时，各自只放行自己的叶子。`Fast-A`、`FAST-A`、`fast-b`、`FAST-B` 都不是已发布别名，没有默认项时一律拒绝（文档：不按大小写猜目标）。
+- **大小写变体与显式默认：** 有显式默认时，`Fast-A` 也不能放行 `fast-a` 的叶子（文档：显式默认不用于修补具体别名）。
+- **组别名：** 只放行组成员，不在组内的叶子须拒绝。
+- **组内急停：** 只在 slot 上急停组成员 A、不重新发布路由时，经组别名访问 A 须被拒，同组的 B 继续放行（文档：slot 急停独立于路由发布）。
