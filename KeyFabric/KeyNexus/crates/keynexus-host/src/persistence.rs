@@ -457,6 +457,8 @@ pub struct LocalPersistenceManager<V, M> {
     metadata: M,
     scope: RwLock<()>,
     run_marker: Mutex<()>,
+    /// <summary>存储范围只允许一项清理作业。额度忙时保留耐久待办，禁止占用运行态锁等待。</summary>
+    cleanup: Mutex<()>,
     /// Per-setting busy guard enforcing at most one in-flight storage task per setting.
     in_flight_settings: Mutex<HashSet<SettingId>>,
     /// Slots currently fenced against external credential writes because an entry on that slot
@@ -487,13 +489,134 @@ struct RecoveryBinding {
     dispatch_rev: u64,
 }
 
+/// <summary>一次回收的确认数和最后一个尚待处理的引用。失败时保留准确的存储阶段。</summary>
+#[derive(Default)]
+struct CleanupProgress {
+    cleaned: usize,
+    failure: Option<(SecretRefId, StorageError)>,
+}
+
+/// <summary>仅返回中断保存所预留的新引用。原引用始终由当前记录持有。</summary>
+fn pending_save_ref(record: &PersistedMetadataRecord) -> Option<SecretRefId> {
+    match record.pending_intent?.kind {
+        PendingStorageOpKind::SaveNewVersion { new_secret_ref, .. } => Some(new_secret_ref),
+        _ => None,
+    }
+}
+
+/// <summary>撤销待办仅能接续当前版本，或确认本版本已撤销的批准。重试与清理共用同一条件。</summary>
+fn pending_revocation_matches(
+    record: &PersistedMetadataRecord,
+    intent: PendingStorageIntent,
+) -> bool {
+    matches!(intent.kind, PendingStorageOpKind::RevokeAutoRecovery)
+        && intent.setting_id == record.setting_id
+        && (record.storage_rev.checked_add(1) == Some(intent.expected_storage_rev)
+            || (record.storage_rev == intent.expected_storage_rev
+                && record.auto_recovery.is_none()))
+}
+
+/// <summary>核对待办归属、版本及删除终态。不能将未经提交的删除意图当作清理凭据。</summary>
+fn validate_cleanup_record(record: &PersistedMetadataRecord) -> Result<(), StorageError> {
+    if matches!(
+        record.state,
+        PersistedEntryState::DeletedPendingCleanup | PersistedEntryState::DeletedCleaned
+    ) {
+        return is_confirmed_tombstone(record)
+            .then_some(())
+            .ok_or(StorageError::CorruptedOrUnknownSchema);
+    }
+    let Some(intent) = record.pending_intent else {
+        return Ok(());
+    };
+    let valid = match intent.kind {
+        // 新保存必须接续同一条目的现用版本，且上一次替换的清理已经完成。
+        PendingStorageOpKind::SaveNewVersion { replacing_ref, .. } => {
+            intent.setting_id == record.setting_id
+                && record.storage_rev.checked_add(1) == Some(intent.expected_storage_rev)
+                && replacing_ref == record.active_secret_ref
+                && record.pending_cleanup_refs.is_empty()
+                && matches!(
+                    record.state,
+                    PersistedEntryState::SavedUnapplied | PersistedEntryState::SavedAndApplied
+                )
+        }
+        PendingStorageOpKind::Delete { .. } => {
+            pending_block_intent_matches(record, SavedEntryBlock::Delete)
+        }
+        PendingStorageOpKind::Disable => {
+            pending_block_intent_matches(record, SavedEntryBlock::Disable)
+        }
+        PendingStorageOpKind::RevokeAutoRecovery => pending_revocation_matches(record, intent),
+    };
+    valid
+        .then_some(())
+        .ok_or(StorageError::CorruptedOrUnknownSchema)
+}
+
+/// <summary>在非秘密元数据快照中核对每个待回收引用只能归属一个条目的一种用途。</summary>
+/// <remarks>即时清理只为当前条目建索引。批量重试在第一笔删除前核对整个范围。</remarks>
+fn validate_cleanup_refs(
+    entries: &[PersistedMetadataRecord],
+    selected: Option<&PersistedMetadataRecord>,
+) -> Result<(), StorageError> {
+    let mut candidates = HashSet::new();
+    for record in selected.map_or(entries, std::slice::from_ref) {
+        validate_cleanup_record(record)?;
+        let pending = pending_save_ref(record);
+        candidates
+            .try_reserve(record.pending_cleanup_refs.len() + usize::from(pending.is_some()))
+            .map_err(|_| StorageError::QuotaExceeded)?;
+        for reference in record.pending_cleanup_refs.iter().copied().chain(pending) {
+            if !candidates.insert(reference) {
+                return Err(StorageError::CorruptedOrUnknownSchema);
+            }
+        }
+    }
+    let mut matched = selected.is_none();
+    for record in entries {
+        if record
+            .active_secret_ref
+            .is_some_and(|id| candidates.contains(&id))
+        {
+            return Err(StorageError::CorruptedOrUnknownSchema);
+        }
+        let Some(expected) = selected else {
+            continue;
+        };
+        if expected.setting_id == record.setting_id {
+            if matched || record != expected {
+                return Err(StorageError::LockConflict);
+            }
+            matched = true;
+        } else if pending_save_ref(record).is_some_and(|id| candidates.contains(&id))
+            || record
+                .pending_cleanup_refs
+                .iter()
+                .any(|id| candidates.contains(id))
+        {
+            return Err(StorageError::CorruptedOrUnknownSchema);
+        }
+    }
+    if !matched {
+        return Err(StorageError::LockConflict);
+    }
+    Ok(())
+}
+
+/// <summary>按字段顺序先释放条目，再释放范围读锁，防止退场越过仍有写入权的操作。</summary>
 struct SettingStorageGuard<'a> {
+    _setting: SettingReservation<'a>,
     _scope: RwLockReadGuard<'a, ()>,
+}
+
+/// <summary>独占一个设置的存储修改权。批量清理在同一范围读锁下逐个取得、归还。</summary>
+struct SettingReservation<'a> {
     set: &'a Mutex<HashSet<SettingId>>,
     setting_id: SettingId,
 }
 
-impl Drop for SettingStorageGuard<'_> {
+impl Drop for SettingReservation<'_> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.set.lock() {
             guard.remove(&self.setting_id);
@@ -514,6 +637,7 @@ where
             metadata,
             scope: RwLock::new(()),
             run_marker: Mutex::new(()),
+            cleanup: Mutex::new(()),
             in_flight_settings: Mutex::new(HashSet::new()),
             recovery: Mutex::new(RecoveryState::default()),
             unconfirmed_blocks: Mutex::new(HashMap::new()),
@@ -533,11 +657,24 @@ where
         &self.metadata
     }
 
+    /// <summary>单条目操作的写入权随存储范围一起归还。先释放条目，再允许启动或退场。</summary>
     fn acquire_setting_guard(
         &self,
         setting_id: SettingId,
     ) -> Result<SettingStorageGuard<'_>, NexusError> {
         let scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
+        Ok(SettingStorageGuard {
+            _setting: self.reserve_setting(setting_id, &scope)?,
+            _scope: scope,
+        })
+    }
+
+    /// <summary>调用者已持有范围读锁。批量清理在条目之间沿用同一把读锁，避免重入取锁。</summary>
+    fn reserve_setting(
+        &self,
+        setting_id: SettingId,
+        _scope: &RwLockReadGuard<'_, ()>,
+    ) -> Result<SettingReservation<'_>, NexusError> {
         let mut set = self
             .in_flight_settings
             .lock()
@@ -545,8 +682,7 @@ where
         if !set.insert(setting_id) {
             return Err(NexusError::Busy);
         }
-        Ok(SettingStorageGuard {
-            _scope: scope,
+        Ok(SettingReservation {
             set: &self.in_flight_settings,
             setting_id,
         })
@@ -812,11 +948,9 @@ where
         self.release_recovery_fence(setting_id)?;
 
         // Step 4: Best-effort cleanup of replaced old secret version (if cleanup fails, keep in pending_cleanup_refs).
-        if let Some(old_ref) = replacing_ref {
-            if self.vault.delete_secret(old_ref).is_ok() {
-                committed.pending_cleanup_refs.retain(|&r| r != old_ref);
-                let _ = self.metadata.put_entry(committed.clone());
-            }
+        if replacing_ref.is_some() {
+            // 新版本已确认保存。清理结果没有得到确认时，返回上一步已提交的完整待办。
+            let _ = self.cleanup_after_commit(&mut committed);
         }
         Ok((committed, snap.dispatch_rev))
     }
@@ -858,10 +992,8 @@ where
             &registration,
         ) {
             Ok(slot_rev) => {
-                let mut applied = saved;
-                applied.state = PersistedEntryState::SavedAndApplied;
-                let storage_rev = applied.storage_rev;
-                let _ = self.metadata.put_entry(applied);
+                let storage_rev = saved.storage_rev;
+                self.record_applied_version(saved);
                 Ok(PersistenceStageOutcome::SavedAndApplied {
                     storage_rev,
                     slot_rev,
@@ -874,6 +1006,24 @@ where
                 runtime_error: err,
             }),
         }
+    }
+
+    /// <summary>运行应用已完成。若清理回执曾丢失，仅在后端确认原版本后更新状态，保留其最新清单。</summary>
+    fn record_applied_version(&self, mut record: PersistedMetadataRecord) {
+        if !record.pending_cleanup_refs.is_empty() {
+            let Ok(Some(current)) = self.metadata.get_entry(record.setting_id) else {
+                return;
+            };
+            // 同条目仍持有写入权。这里仅允许已确认的清理缩短待办，不能覆盖其它状态变化。
+            if current.pending_cleanup_refs.is_empty() {
+                record.pending_cleanup_refs.clear();
+            }
+            if current != record {
+                return;
+            }
+        }
+        record.state = PersistedEntryState::SavedAndApplied;
+        let _ = self.metadata.put_entry(record);
     }
 
     /// Explicitly applies an existing saved local version to the runtime slot without re-entering the key
@@ -895,7 +1045,7 @@ where
         self.ensure_running_marker(runtime.host_run_id())
             .map_err(|_| NexusError::Unavailable)?;
 
-        let mut record = self
+        let record = self
             .metadata
             .get_entry(setting_id)
             .map_err(|_| NexusError::Unavailable)?
@@ -960,8 +1110,7 @@ where
         buf.clear();
 
         let slot_rev = apply_res?;
-        record.state = PersistedEntryState::SavedAndApplied;
-        let _ = self.metadata.put_entry(record);
+        self.record_applied_version(record);
         Ok(slot_rev)
     }
 
@@ -1249,11 +1398,16 @@ where
             PersistedEntryState::DeletedPendingCleanup | PersistedEntryState::DeletedCleaned
         );
         if operation == SavedEntryBlock::Delete && deleted {
-            return if is_tombstone_shape(record) {
-                Ok(())
-            } else {
-                Err(StorageError::CorruptedOrUnknownSchema)
-            };
+            if !is_confirmed_tombstone(record) {
+                return Err(StorageError::CorruptedOrUnknownSchema);
+            }
+            // 兼容旧版空保存项留下的空清单，先确认终态再报告已清理。
+            if record.state == PersistedEntryState::DeletedPendingCleanup
+                && record.pending_cleanup_refs.is_empty()
+            {
+                self.cleanup_verified_refs(record)?;
+            }
+            return Ok(());
         }
         if operation == SavedEntryBlock::Disable
             && record.state == PersistedEntryState::Disabled
@@ -1287,9 +1441,15 @@ where
                         record.pending_cleanup_refs.push(reference);
                     }
                 }
-                record.state = PersistedEntryState::DeletedPendingCleanup;
                 record.auto_recovery = None;
-                record.pending_intent = Some(intent);
+                // 首次保存失败后可能只剩空记录。没有待清理引用时一次提交即可完成删除。
+                if record.pending_cleanup_refs.is_empty() {
+                    record.state = PersistedEntryState::DeletedCleaned;
+                    record.pending_intent = None;
+                } else {
+                    record.state = PersistedEntryState::DeletedPendingCleanup;
+                    record.pending_intent = Some(intent);
+                }
             }
         }
         if let Err(err) = self.metadata.put_entry(record.clone()) {
@@ -1299,119 +1459,126 @@ where
         Ok(())
     }
 
+    /// <summary>已确认删除的条目始终拒绝加载。后续错误只影响待回收引用及清理回执。</summary>
     fn clean_deleted_record(&self, mut record: PersistedMetadataRecord) -> PersistenceStageOutcome {
-        let mut remaining = Vec::new();
-        let mut last_cleanup_err = None;
-        let mut cleanup_outcome_unknown = false;
-        for &r in &record.pending_cleanup_refs {
-            if let Err(err) = self.vault.delete_secret(r) {
-                cleanup_outcome_unknown |= err == StorageError::WriteOutcomeUnknown;
-                remaining.push(r);
-                last_cleanup_err = Some((r, err));
-            }
-        }
-        record.pending_cleanup_refs = remaining;
-        if let Some((pending_ref, cleanup_error)) = last_cleanup_err {
-            if let Some(intent) = record.pending_intent.as_mut() {
-                intent.outcome_unknown = cleanup_outcome_unknown;
-            }
-            let storage_rev = record.storage_rev;
-            if let Err(storage_error) = self.metadata.put_entry(record.clone()) {
-                if let Ok(mut pending) = self.unconfirmed_blocks.lock() {
-                    pending.insert(record.setting_id, (SavedEntryBlock::Delete, record.slot_id));
-                }
-                return PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
-                    storage_error,
-                };
-            }
-            return PersistenceStageOutcome::DurablyDeletedPendingCleanup {
-                storage_rev,
-                pending_ref,
-                cleanup_error,
-            };
-        }
-
         let storage_rev = record.storage_rev;
-        record.state = PersistedEntryState::DeletedCleaned;
-        record.pending_intent = None;
-        if let Err(storage_error) = self.metadata.put_entry(record.clone()) {
-            if let Ok(mut pending) = self.unconfirmed_blocks.lock() {
-                pending.insert(record.setting_id, (SavedEntryBlock::Delete, record.slot_id));
+        let Some(&first) = record.pending_cleanup_refs.first() else {
+            return PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev };
+        };
+        let failure = match self.cleanup_after_commit(&mut record) {
+            Ok(progress) => progress.failure,
+            // 回执未确认时按上一次已知的删除标记报告，后续重读再决定是否需要重试。
+            Err(error) => Some((first, error)),
+        };
+        match failure {
+            Some((pending_ref, cleanup_error)) => {
+                PersistenceStageOutcome::DurablyDeletedPendingCleanup {
+                    storage_rev,
+                    pending_ref,
+                    cleanup_error,
+                }
             }
-            return PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error };
+            None => PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev },
         }
-        PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev }
     }
 
-    /// Retries physical vault deletion ONLY for references explicitly recorded in `pending_cleanup_refs`
+    /// <summary>保存或删除已提交后，在条目写入权内核对后端记录及引用归属，再清理旧版本。</summary>
+    fn cleanup_after_commit(
+        &self,
+        record: &mut PersistedMetadataRecord,
+    ) -> Result<CleanupProgress, StorageError> {
+        let _cleanup = self
+            .cleanup
+            .try_lock()
+            .map_err(|_| StorageError::LockConflict)?;
+        validate_cleanup_refs(&self.metadata.list_entries()?, Some(record))?;
+        self.cleanup_verified_refs(record)
+    }
+
+    /// <summary>只处理核对过的待办。元数据写入成功后才向调用方发布缩短的清单和确认数。</summary>
+    fn cleanup_verified_refs(
+        &self,
+        record: &mut PersistedMetadataRecord,
+    ) -> Result<CleanupProgress, StorageError> {
+        let mut next = record.clone();
+        let mut progress = CleanupProgress::default();
+        let mut outcome_unknown = false;
+        next.pending_cleanup_refs
+            .retain(|&reference| match self.vault.delete_secret(reference) {
+                Ok(()) => {
+                    progress.cleaned += 1;
+                    false
+                }
+                Err(error) => {
+                    outcome_unknown |= error == StorageError::WriteOutcomeUnknown;
+                    progress.failure = Some((reference, error));
+                    true
+                }
+            });
+        if next.state == PersistedEntryState::DeletedPendingCleanup {
+            if next.pending_cleanup_refs.is_empty() {
+                next.state = PersistedEntryState::DeletedCleaned;
+                next.pending_intent = None;
+            } else if let Some(intent) = &mut next.pending_intent {
+                // 替换留下的旧版本可能比删除时的当前版本更晚清完。两处记录必须同批更新，
+                // 否则重启会把已经清理的引用当作缺失的待办，误报元数据损坏。
+                if let PendingStorageOpKind::Delete { ref_to_cleanup } = &mut intent.kind {
+                    if ref_to_cleanup.is_some_and(|id| !next.pending_cleanup_refs.contains(&id)) {
+                        *ref_to_cleanup = None;
+                    }
+                }
+                // 后续一次明确失败不能证明上一次未确认的删除已经终结。
+                intent.outcome_unknown |= outcome_unknown;
+            }
+        }
+        if next != *record {
+            self.metadata.put_entry(next.clone())?;
+            *record = next;
+        }
+        Ok(progress)
+    }
+
+    /// Retries physical vault deletion ONLY for references explicitly recorded in `pending_cleanup_refs` or a pending save
     /// (`18` §持久化与恢复 #3: never touches active saved refs or reactivates deleted entries).
+    /// <summary>返回已确认清理的待办数，重试不推进存储版本。普通清理失败保留待办，零项不表示全部完成。</summary>
+    /// <remarks>异常引用返回 `CorruptedOrUnknownSchema`。作业忙或快照过期返回 `LockConflict`，请重新读取后重试。</remarks>
     pub fn reconcile_pending_cleanups(&self) -> Result<usize, StorageError> {
+        // 从版本检查和清单读取开始保护整个作业。退场不得在后端读取中途写入完成标记。
+        let scope = self
+            .scope
+            .try_read()
+            .map_err(|_| StorageError::LockConflict)?;
+        let _cleanup = self
+            .cleanup
+            .try_lock()
+            .map_err(|_| StorageError::LockConflict)?;
         self.check_schema()?;
         let entries = self.metadata.list_entries()?;
+        validate_cleanup_refs(&entries, None)?;
         let mut cleaned_count = 0usize;
-        for record in entries {
-            let _guard = self
-                .acquire_setting_guard(record.setting_id)
-                .map_err(|_| StorageError::LockConflict)?;
-            let Some(mut record) = self.metadata.get_entry(record.setting_id)? else {
-                continue;
-            };
-            let pending_save = record.pending_intent.and_then(|intent| match intent.kind {
-                PendingStorageOpKind::SaveNewVersion {
-                    new_secret_ref,
-                    replacing_ref,
-                } => Some((intent, new_secret_ref, replacing_ref)),
-                _ => None,
-            });
-            if let Some((intent, new_ref, replacing_ref)) = pending_save {
-                if intent.setting_id != record.setting_id
-                    || record.storage_rev.checked_add(1) != Some(intent.expected_storage_rev)
-                    || replacing_ref != record.active_secret_ref
-                    || Some(new_ref) == record.active_secret_ref
-                {
-                    return Err(StorageError::CorruptedOrUnknownSchema);
-                }
-                self.vault.delete_secret(new_ref)?;
-                record.pending_intent = None;
-                self.metadata.put_entry(record.clone())?;
-                cleaned_count += 1;
-            }
-            if record.pending_cleanup_refs.is_empty()
+        for mut record in entries {
+            let pending_save = pending_save_ref(&record);
+            if pending_save.is_none()
+                && record.pending_cleanup_refs.is_empty()
                 && record.state != PersistedEntryState::DeletedPendingCleanup
             {
                 continue;
             }
-            let active = record.active_secret_ref;
-            let mut still_pending = Vec::new();
-            let mut cleanup_outcome_unknown = false;
-            for &r in &record.pending_cleanup_refs {
-                if Some(r) == active {
-                    continue;
-                }
-                match self.vault.delete_secret(r) {
-                    Ok(()) => cleaned_count += 1,
-                    Err(err) => {
-                        cleanup_outcome_unknown |= err == StorageError::WriteOutcomeUnknown;
-                        still_pending.push(r);
-                    }
-                }
+            let _guard = self
+                .reserve_setting(record.setting_id, &scope)
+                .map_err(|_| StorageError::LockConflict)?;
+            // 快照仅用于核对引用。取得条目写入权后重新读取，拒绝处理已被替换的待办。
+            if self.metadata.get_entry(record.setting_id)?.as_ref() != Some(&record) {
+                return Err(StorageError::LockConflict);
             }
-            record.pending_cleanup_refs = still_pending;
-            if cleanup_outcome_unknown {
-                if let Some(intent) = record.pending_intent.as_mut() {
-                    intent.outcome_unknown = true;
-                }
-            }
-            if record.pending_cleanup_refs.is_empty()
-                && record.state == PersistedEntryState::DeletedPendingCleanup
-                && record
-                    .pending_intent
-                    .is_none_or(|intent| matches!(intent.kind, PendingStorageOpKind::Delete { .. }))
-            {
-                record.state = PersistedEntryState::DeletedCleaned;
+            if let Some(new_ref) = pending_save {
+                self.vault.delete_secret(new_ref)?;
                 record.pending_intent = None;
+                self.metadata.put_entry(record)?;
+                cleaned_count += 1;
+            } else {
+                cleaned_count += self.cleanup_verified_refs(&mut record)?.cleaned;
             }
-            self.metadata.put_entry(record)?;
         }
         Ok(cleaned_count)
     }
@@ -1522,15 +1689,7 @@ where
     ) -> Result<(), StorageError> {
         let setting_id = record.setting_id;
         let intent = match record.pending_intent {
-            Some(intent)
-                if matches!(intent.kind, PendingStorageOpKind::RevokeAutoRecovery)
-                    && intent.setting_id == setting_id
-                    && (Some(intent.expected_storage_rev) == record.storage_rev.checked_add(1)
-                        || (intent.expected_storage_rev == record.storage_rev
-                            && record.auto_recovery.is_none())) =>
-            {
-                intent
-            }
+            Some(intent) if pending_revocation_matches(&record, intent) => intent,
             Some(_) => return Err(StorageError::LockConflict),
             None => {
                 if record.auto_recovery.is_none() {
@@ -2236,11 +2395,8 @@ fn record_matches_setting(
         })
 }
 
+/// <summary>启动、清理及退场共用删除确认条件。意图仍指向某一版本时，该版本必须在同一条目的清单中。</summary>
 fn is_confirmed_tombstone(record: &PersistedMetadataRecord) -> bool {
-    is_tombstone_shape(record)
-}
-
-fn is_tombstone_shape(record: &PersistedMetadataRecord) -> bool {
     record.active_secret_ref.is_none()
         && record.active_secret_storage_rev.is_none()
         && record.auto_recovery.is_none()
@@ -2252,13 +2408,15 @@ fn is_tombstone_shape(record: &PersistedMetadataRecord) -> bool {
                 record.pending_intent.is_some_and(|intent| {
                     intent.setting_id == record.setting_id
                         && intent.expected_storage_rev == record.storage_rev
-                        && matches!(intent.kind, PendingStorageOpKind::Delete { .. })
+                        && matches!(intent.kind, PendingStorageOpKind::Delete { ref_to_cleanup }
+                            if ref_to_cleanup.is_none_or(|id| record.pending_cleanup_refs.contains(&id)))
                 })
             }
             _ => false,
         }
 }
 
+/// <summary>提交前核对下一代与现用引用。提交后只接受已经确认的删除标记。</summary>
 fn pending_block_intent_matches(
     record: &PersistedMetadataRecord,
     operation: SavedEntryBlock,
@@ -2276,13 +2434,14 @@ fn pending_block_intent_matches(
                     && intent.expected_storage_rev == record.storage_rev)
         }
         (SavedEntryBlock::Delete, PendingStorageOpKind::Delete { ref_to_cleanup }) => {
-            let precommit = Some(intent.expected_storage_rev) == record.storage_rev.checked_add(1)
-                && ref_to_cleanup == record.active_secret_ref;
-            let postcommit = is_tombstone_shape(record)
-                && intent.expected_storage_rev == record.storage_rev
-                && ref_to_cleanup
-                    .is_none_or(|reference| record.pending_cleanup_refs.contains(&reference));
-            precommit || postcommit
+            if matches!(
+                record.state,
+                PersistedEntryState::DeletedPendingCleanup | PersistedEntryState::DeletedCleaned
+            ) {
+                return is_confirmed_tombstone(record);
+            }
+            Some(intent.expected_storage_rev) == record.storage_rev.checked_add(1)
+                && ref_to_cleanup == record.active_secret_ref
         }
         _ => false,
     }
