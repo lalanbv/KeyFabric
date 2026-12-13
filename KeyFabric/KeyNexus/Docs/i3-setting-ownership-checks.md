@@ -41,6 +41,14 @@
 
 核心库新增 `SlotCore::close_slot_for_catalog`，供已核对引用的宿主在槽锁内取得本地提交许可。紧急关槽仍走 `LocalSlotAdmin::close_slot`，不等待目录检查或控制资源。既有宿主接口签名、控制协议和固定向量保持不变。
 
+### 删除设置和清理目录任务
+
+删除设置时，宿主先锁定目录管理器，再锁定配置。短许可只覆盖移除该行的提交步骤。宿主在两把锁下更新受影响的可见版本、清空该行的共享权限、取消刷新和探测，并归还对应的并发名额。移除失败时，原任务、缓存和设置保持不变。锁外释放模型列表、目录前缀和探测历史，再通知订阅者。
+
+宿主按设置标识清理。即使另一行引用同一来源槽、同一绑定和同名模型，它的续页、历史和并发名额也保留。删除不关闭来源槽，不改变用户选择。已删除行的投影构建票据再提交时返回 `NotFound`（找不到设置）。宿主不会把迟到的结果应用到另一行。
+
+刷新和探测先解析来源，再申请名额。申请时重新核对该行是否仍存在及派发版本是否一致。删除先完成时返回 `NotFound`，版本已变化时返回 `Conflict`（状态冲突），都不占名额。若任务已登记，删除时的取消、历史清理和关停等待按[目录与探测复跑说明](i3-catalog-and-probes-checks.md#删除设置后的任务与缓存)核对。
+
 ## 复跑命令
 
 ```bash
@@ -50,6 +58,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
 cargo test --manifest-path Cargo.toml --locked --all-features --test setting_ownership
 cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib setting_commit_tests
+cargo test --manifest-path Cargo.toml --locked -p keynexus-host --test catalog_lifecycle deleting_setting
 cargo test --manifest-path Cargo.toml --locked -p keynexus-core --lib catalog_close
 cargo test --manifest-path Cargo.toml --locked --all-features --test deadlock_isolation_and_protocol_hardening --test runtime_barriers_g16_g17
 cargo test --manifest-path Cargo.toml --locked -p keynexus-host --all-features --lib setting_page_tests

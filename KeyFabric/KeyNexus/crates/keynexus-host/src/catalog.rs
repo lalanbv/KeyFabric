@@ -17,7 +17,7 @@ use keynexus_types::{
     ProviderModelId, SettingId, SlotId, UpstreamPageToken, UseAuthId,
 };
 
-use crate::directory::ProfileDispatchToken;
+use crate::directory::{ProfileDirectory, ProfileDispatchToken};
 use crate::dispatch::PreparedControlAttempt;
 use crate::subscription::SubscriptionHub;
 
@@ -127,6 +127,13 @@ pub(crate) struct RetiredCatalogPage {
     _entry: Option<PublishedCatalogEntry>,
 }
 
+/// <summary>被删除设置的在途前缀、缓存和历史可能各自持有模型列表，统一移到业务锁外释放。</summary>
+pub(crate) struct RetiredSettingCatalog {
+    _refresh: Option<ActiveRefreshState>,
+    _entry: Option<PublishedCatalogEntry>,
+    _evidences: Option<VecDeque<StoredProbeEvidence>>,
+}
+
 pub(crate) struct StoredProbeEvidence {
     pub(crate) evidence: ProbeEvidence,
     pub(crate) required_use_grant: Option<(ControlRuntimeId, GrantId)>,
@@ -188,16 +195,58 @@ impl CatalogManager {
         Ok(())
     }
 
+    /// <summary>取得目录锁后复核解析阶段捕获的设置。删除也先取目录锁，直到占额完成都不会插入其间。</summary>
+    fn lock_for_registration(
+        &self,
+        profile: &ProfileDirectory,
+        setting_id: SettingId,
+        dispatch_rev: u64,
+    ) -> Result<MutexGuard<'_, CatalogManagerInner>, NexusError> {
+        let inner = self.lock_current()?;
+        let directory = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let entry = directory
+            .settings
+            .get(&setting_id)
+            .ok_or(NexusError::NotFound)?;
+        if entry.dispatch_rev != dispatch_rev {
+            return Err(NexusError::Conflict);
+        }
+        Ok(inner)
+    }
+
+    /// <summary>只给仍在原配置中的设置登记刷新。首次核对来源期间无需持有全宿主目录锁。</summary>
     pub(crate) fn reserve_refresh_slot(
         &self,
-        profile_id: &ProfileId,
-        setting_id: SettingId,
+        profile: &ProfileDirectory,
+        task_id: CatalogTaskId,
+        isolation_key: CatalogIsolationKey,
+        source_kind: CatalogSourceKind,
+        required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+    ) -> Result<CatalogIsolationKey, NexusError> {
+        let mut inner = self.lock_for_registration(
+            profile,
+            isolation_key.setting_id,
+            isolation_key.dispatch_rev,
+        )?;
+        Self::reserve_refresh_locked(
+            &mut inner,
+            task_id,
+            isolation_key,
+            source_kind,
+            required_use_grant,
+        )
+    }
+
+    /// <summary>在目录锁内按同一隔离键分配轮次和名额。</summary>
+    fn reserve_refresh_locked(
+        inner: &mut CatalogManagerInner,
         task_id: CatalogTaskId,
         mut isolation_key: CatalogIsolationKey,
         source_kind: CatalogSourceKind,
         required_use_grant: Option<(ControlRuntimeId, GrantId)>,
     ) -> Result<CatalogIsolationKey, NexusError> {
-        let mut inner = self.lock_current()?;
+        let profile_id = &isolation_key.profile_id;
+        let setting_id = isolation_key.setting_id;
         if inner.host_active_ops >= MAX_HOST_CONCURRENT_PROBES {
             return Err(NexusError::Busy);
         }
@@ -274,13 +323,10 @@ impl CatalogManager {
         mut inner: MutexGuard<'_, CatalogManagerInner>,
         task_id: CatalogTaskId,
     ) {
-        let Some(mut state) = inner.active_refreshes.remove(&task_id) else {
+        let Some(mut state) = Self::take_refresh_locked(&mut inner, task_id) else {
             return;
         };
-        state.retire_attempt();
         let setting_id = state.isolation_key.setting_id;
-        inner.setting_active_refreshes.remove(&setting_id);
-        decrement_op_counts(&mut inner, &state.isolation_key.profile_id);
         let changed = inner
             .published_catalogs
             .get_mut(&setting_id)
@@ -304,6 +350,46 @@ impl CatalogManager {
         }
     }
 
+    /// <summary>只有取到原任务的一方能封闭尝试并归还名额。保留前缀供调用者决定封存或清理。</summary>
+    fn take_refresh_locked(
+        inner: &mut CatalogManagerInner,
+        task_id: CatalogTaskId,
+    ) -> Option<ActiveRefreshState> {
+        let mut state = inner.active_refreshes.remove(&task_id)?;
+        state.retire_attempt();
+        inner
+            .setting_active_refreshes
+            .remove(&state.isolation_key.setting_id);
+        decrement_op_counts(inner, &state.isolation_key.profile_id);
+        Some(state)
+    }
+
+    /// <summary>仅在设置移除成功后调用。标识在宿主内不复用，无需保留该行的刷新代际或部分结果。</summary>
+    pub(crate) fn retire_setting_locked(
+        inner: &mut CatalogManagerInner,
+        setting_id: SettingId,
+    ) -> RetiredSettingCatalog {
+        let refresh = inner
+            .setting_active_refreshes
+            .get(&setting_id)
+            .copied()
+            .and_then(|id| Self::take_refresh_locked(inner, id));
+        inner.refresh_generations.remove(&setting_id);
+        // 宿主至多四项在途。同一行可持有多张探测票据，逐个沿用正常结束路径，不分配临时列表。
+        while let Some(id) = inner
+            .active_probes
+            .iter()
+            .find_map(|(id, state)| (state.setting_id == setting_id).then_some(*id))
+        {
+            Self::finish_probe_locked(inner, id);
+        }
+        RetiredSettingCatalog {
+            _refresh: refresh,
+            _entry: remove_cached_catalog(inner, setting_id),
+            _evidences: inner.probe_evidences.remove(&setting_id),
+        }
+    }
+
     /// <summary>显式取消和票据析构共用清理路径，过期票据再次释放不会重复扣减。</summary>
     pub(crate) fn release_refresh(&self, task_id: CatalogTaskId) {
         if let Ok(inner) = self.inner.lock() {
@@ -314,10 +400,12 @@ impl CatalogManager {
     /// <summary>在探测登记时预留历史容量，失败不占用宿主或配置名额。</summary>
     pub(crate) fn reserve_probe_slot(
         &self,
+        profile: &ProfileDirectory,
         probe_task_id: ProbeTaskId,
         state: ActiveProbeState,
     ) -> Result<(), NexusError> {
-        let mut inner = self.lock_current()?;
+        let mut inner =
+            self.lock_for_registration(profile, state.setting_id, state.dispatch_rev)?;
         if inner.host_active_ops >= MAX_HOST_CONCURRENT_PROBES {
             return Err(NexusError::Busy);
         }
@@ -715,12 +803,20 @@ fn evict_cache_to_budget(inner: &mut CatalogManagerInner, protected: Option<Sett
         let Some(victim_id) = victim else {
             break;
         };
-        if let Some(removed) = inner.published_catalogs.remove(&victim_id) {
-            inner.total_cached_bytes = inner
-                .total_cached_bytes
-                .saturating_sub(removed.snapshot.cached_bytes);
-        }
+        remove_cached_catalog(inner, victim_id);
     }
+}
+
+/// <summary>逐出和删除共用同一计量点。仅在缓存仍持有该页时扣除字节，在途前缀不重复计费。</summary>
+fn remove_cached_catalog(
+    inner: &mut CatalogManagerInner,
+    setting_id: SettingId,
+) -> Option<PublishedCatalogEntry> {
+    let removed = inner.published_catalogs.remove(&setting_id)?;
+    inner.total_cached_bytes = inner
+        .total_cached_bytes
+        .saturating_sub(removed.snapshot.cached_bytes);
+    Some(removed)
 }
 
 /// Active host-tracked handle for one bounded provider catalog refresh round (`16-provider-catalog.md`).
@@ -1051,9 +1147,9 @@ mod tests {
         let old = CatalogTaskId::from_bytes([2; 16]);
         let new = CatalogTaskId::from_bytes([3; 16]);
         let reserve = |id| {
-            manager.reserve_refresh_slot(
-                &profile,
-                setting,
+            let mut inner = manager.lock_current()?;
+            CatalogManager::reserve_refresh_locked(
+                &mut inner,
                 id,
                 CatalogIsolationKey {
                     host_run_id: HostRunId::from_bytes([4; 16]),

@@ -31,6 +31,12 @@
 
 宿主为已接受的续页令牌保留至多八个位置，可信适配器直接提交类型化页时也检查页码、循环和期限。直接交页不能证明实际网络请求已发送。准备候选目录时，任务和缓存共享上一页的不可变快照。宿主在取得配置锁和提交许可之前准备模型列表和表容量，在短许可内复核时间、封闭旧尝试并替换缓存引用。调用者收到独立的快照副本。缓存被逐出后，在途任务仍可保留有界前缀继续刷新。测试用缓存限额只能在 8 MiB 以内调整。
 
+## 删除设置后的任务与缓存
+
+[设置删除](i3-setting-ownership-checks.md#删除设置和清理目录任务)从宿主撤下该行的参考目录、刷新代际和探测记录。后续查询目录返回 `Ok(None)`（无快照），查询探测历史返回空列表。若缓存已被逐出，只释放仍在途的前缀，不再扣减缓存字节。此前已交给调用者的快照副本仍由调用者持有。
+
+删除会封闭该行准备中的尝试，归还所有刷新和探测名额。已失效的票据在提交合法续页或探测结果时返回 `Conflict`（状态冲突），包括提交已取消的探测结果。旧票据的取消和释放不会再次扣减名额。已交接的传输不能撤回，适配器仍须结束尝试并释放句柄。关停继续等待尚未归还的宿主登记。
+
 ## 发布与撤权的先后顺序
 
 宿主按任务捕获的授权预约控制资源，再取得配置锁，逐项比对来源、绑定、派发版本、使用权和依赖授权。核心层新增 `SlotCore::lock_for_catalog_commit`（取得目录提交守卫）。守卫将槽锁和所需短许可保留到目录引用替换或探测证据写入完成。提交期间不读取密钥，不更新首次发送观测。此改动保留原有宿主调用签名，公共线协议和 C 接口不变。
@@ -54,6 +60,7 @@ cargo fmt --manifest-path Cargo.toml --all --check
 cargo clippy --manifest-path Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --manifest-path Cargo.toml --locked --all-features
 cargo test --manifest-path Cargo.toml --locked --test catalog_lifecycle
+cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib setting_commit_tests
 cargo test --manifest-path Cargo.toml --locked --all-features --test catalog_and_probes
 cargo test --manifest-path Cargo.toml --locked -p keynexus-core catalog_commit_guard
 cargo test --manifest-path Cargo.toml --locked --release --test zero_alloc_admission

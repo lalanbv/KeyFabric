@@ -510,3 +510,102 @@ fn evicted_prefix_can_resume_without_skipping_items_after_a_budget_change() {
         );
     }
 }
+
+/// <summary>删除时同时收回两类任务。保留的票据和尝试仍须单独排空，不能再发布结果。</summary>
+#[test]
+fn deleting_setting_retires_refresh_and_probe_before_handles_are_released() {
+    let (runtime, setting) = fixture();
+    let profile = &setting.profile_id;
+    let id = setting.setting_id;
+    let mut refresh = runtime
+        .begin_catalog_refresh(profile, id, CatalogQueryScope::authenticated(None))
+        .unwrap();
+    let page_attempt = runtime
+        .prepare_catalog_page_attempt(&refresh, None)
+        .unwrap();
+    let probe = runtime
+        .begin_probe(profile, id, ProbeKind::TestProtocol, None, None, false)
+        .unwrap();
+    let probe_attempt = runtime.prepare_probe_attempt(&probe).unwrap();
+    assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((2, 2)));
+    let build = runtime
+        .begin_setting_projection_update(profile, id)
+        .unwrap();
+    let mut changes = runtime.subscribe().unwrap();
+    runtime.delete_setting(profile, id).unwrap();
+    assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+    assert!(page_attempt.is_cancelled());
+    assert!(page_attempt.remaining_budget().is_zero());
+    assert!(probe_attempt.is_cancelled());
+    assert!(changes.wait_change(Duration::ZERO).unwrap().is_some());
+    assert_eq!(
+        runtime.publish_setting_projection(build),
+        Err(NexusError::NotFound)
+    );
+    assert_eq!(
+        runtime.commit_catalog_refresh_page(&mut refresh, page(0, None), true),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        runtime.commit_probe_evidence(probe, ProbeResultCode::Verified, 1),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(runtime.catalog_snapshot(profile, id), Ok(None));
+    assert!(runtime.probe_evidences(profile, id).unwrap().is_empty());
+    assert_eq!(changes.wait_change(Duration::ZERO), Ok(None));
+    drop(changes);
+    drop(refresh);
+    assert_eq!(
+        runtime.stop(ShutdownDeadline::from_millis(1)),
+        Err(NexusError::ShutdownTimeout)
+    );
+    page_attempt.finish();
+    probe_attempt.finish();
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>删除时清理已发布前缀和历史。即使缓存先被逐出，旧轮次也不能接回前缀。</summary>
+#[test]
+fn deleting_setting_forgets_cached_pages_and_evidence_even_after_eviction() {
+    use keynexus_types::{CatalogModelItem, ProviderModelId};
+    for evict in [false, true] {
+        let (runtime, setting) = fixture();
+        let profile = &setting.profile_id;
+        let id = setting.setting_id;
+        let probe = runtime
+            .begin_probe(profile, id, ProbeKind::TestBaseUrl, None, None, false)
+            .unwrap();
+        runtime
+            .commit_probe_evidence(probe, ProbeResultCode::Verified, 1)
+            .unwrap();
+        assert_eq!(runtime.probe_evidences(profile, id).unwrap().len(), 1);
+        let mut refresh = runtime
+            .begin_catalog_refresh(profile, id, CatalogQueryScope::public_reference(None))
+            .unwrap();
+        let mut first = page(0, Some("next"));
+        first.items.push(CatalogModelItem::new(
+            ProviderModelId::new("model").unwrap(),
+            None,
+            AllowedOperations::single(OperationKind::OpenAiResponses),
+        ));
+        let prefix = runtime
+            .commit_catalog_refresh_page(&mut refresh, first, false)
+            .unwrap();
+        assert!(prefix.cached_bytes > 0);
+        assert_eq!(runtime.catalog_cached_bytes(), Ok(prefix.cached_bytes));
+        if evict {
+            runtime.set_catalog_cache_limit_for_test(0).unwrap();
+            assert_eq!(runtime.catalog_cached_bytes(), Ok(0));
+        }
+        runtime.delete_setting(profile, id).unwrap();
+        assert_eq!(runtime.catalog_cached_bytes(), Ok(0));
+        assert_eq!(runtime.catalog_snapshot(profile, id), Ok(None));
+        assert!(runtime.probe_evidences(profile, id).unwrap().is_empty());
+        assert_eq!(
+            runtime.commit_catalog_refresh_page(&mut refresh, page(1, None), true),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+        assert_eq!(prefix.items.len(), 1);
+    }
+}

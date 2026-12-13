@@ -469,6 +469,26 @@ pub(crate) struct ProfileInner {
 }
 
 impl ProfileInner {
+    /// Deletes a single setting row (`17-multi-config-catalog.md` §4):
+    /// blocks & removes the setting, clears its ACLs, advances visible generations of affected
+    /// grants, preserves user selection intent without switching, and never cascades to other settings.
+    /// <summary>调用者持有目录锁和配置锁。短许可仅覆盖移除，清理索引后将整行交给调用者在锁外释放。</summary>
+    pub(crate) fn delete_setting(
+        &mut self,
+        reg: &Registration,
+        setting_id: SettingId,
+    ) -> Result<SettingEntry, NexusError> {
+        let entry = {
+            let _permit = reg.try_permit()?;
+            self.settings
+                .remove(&setting_id)
+                .ok_or(NexusError::NotFound)?
+        };
+        self.bump_visible_rev_for_setting(setting_id, entry.managed_scope_slot_id, entry.owner);
+        self.object_acls.retain(|&(_, _, sid), _| sid != setting_id);
+        Ok(entry)
+    }
+
     /// <summary>切换时核对受管目标的可用性。锁外写入期间重新授权或停用后再启用都会推进派发版本。</summary>
     fn switch_dispatch_rev(&self, target: &SelectedSource) -> Result<Option<u64>, NexusError> {
         let SelectedSource::Nexus {
@@ -1706,27 +1726,6 @@ impl ProfileDirectory {
             .entry(visibility)
             .or_default()
             .shared_rev = next_rev;
-        Ok(())
-    }
-
-    /// Deletes a single setting row (`17-multi-config-catalog.md` §4):
-    /// blocks & removes the setting, clears its ACLs, advances visible generations of affected
-    /// grants, preserves user selection intent without switching, and never cascades to other settings.
-    pub(crate) fn delete_setting(
-        &self,
-        reg: &Registration,
-        setting_id: SettingId,
-    ) -> Result<(), NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
-        let entry = inner
-            .settings
-            .remove(&setting_id)
-            .ok_or(NexusError::NotFound)?;
-        inner.bump_visible_rev_for_setting(setting_id, entry.managed_scope_slot_id, entry.owner);
-        inner
-            .object_acls
-            .retain(|&(_, _, sid), _| sid != setting_id);
         Ok(())
     }
 

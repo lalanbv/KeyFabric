@@ -923,6 +923,7 @@ impl LocalNexusRuntime {
     /// Deletes a single setting row (`17-multi-config-catalog.md` §4):
     /// blocks & removes the setting, clears its ACLs, preserves user selection intent without
     /// silently switching, and never cascades to other settings.
+    /// <summary>成功时撤下本行目录与探测历史，取消未完成任务并立即归还并发名额。调用者仍须释放原票据和尝试。</summary>
     pub fn delete_setting(
         &self,
         profile_id: &ProfileId,
@@ -930,7 +931,19 @@ impl LocalNexusRuntime {
     ) -> Result<(), NexusError> {
         let profile = self.profile(profile_id)?;
         let reg = self.host_gate.register()?;
-        profile.delete_setting(&reg, setting_id)?;
+        // 与刷新、探测的登记和发布采用相同锁序。移除失败时不得清退任何任务或缓存。
+        let retired = {
+            let mut catalogs = self
+                .catalogs
+                .inner
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            let mut directory = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let entry = directory.delete_setting(&reg, setting_id)?;
+            let catalog = CatalogManager::retire_setting_locked(&mut catalogs, setting_id);
+            (entry, catalog)
+        };
+        drop(retired);
         self.subscriptions.notify_change();
         Ok(())
     }
@@ -3310,8 +3323,7 @@ impl LocalNexusRuntime {
         };
 
         let isolation_key = self.catalogs.reserve_refresh_slot(
-            profile_id,
-            setting_id,
+            profile,
             task_id,
             base_key,
             source_kind,
@@ -3787,6 +3799,7 @@ impl LocalNexusRuntime {
         let probe_task_id = ProbeTaskId::from_bytes(next_attempt_bytes(self.host_run_id)?);
         let requires_auth = !probe_kind.is_keyless();
         self.catalogs.reserve_probe_slot(
+            profile,
             probe_task_id,
             ActiveProbeState {
                 attempt: None,
@@ -5958,6 +5971,12 @@ mod setting_commit_tests {
                 DisplayLabel::new("Work").unwrap(),
             )
             .unwrap();
+        builder
+            .register_profile(
+                ProfileId::new("other").unwrap(),
+                DisplayLabel::new("Other").unwrap(),
+            )
+            .unwrap();
         let mut register = |seed| {
             builder
                 .register_local_setting(
@@ -5987,6 +6006,221 @@ mod setting_commit_tests {
         let a = register(1);
         let b = register(2);
         (builder.start_local().unwrap().runtime, profile, a, b)
+    }
+
+    /// <summary>在解析设置与申请名额之间改变派发版本或删除该行，两类任务都不能重新占额。</summary>
+    #[test]
+    fn late_catalog_registration_rechecks_the_resolved_setting_before_reserving() {
+        let (runtime, profile, a, _) = two_local_settings();
+        let directory = runtime.profile(&profile).unwrap();
+        let refresh = runtime
+            .begin_catalog_refresh(
+                &profile,
+                a.setting_id,
+                CatalogQueryScope::public_reference(None),
+            )
+            .unwrap();
+        let key = refresh.isolation_key().clone();
+        refresh.cancel();
+        let reserve = |expected| {
+            let refresh_id =
+                CatalogTaskId::from_bytes(next_attempt_bytes(runtime.host_run_id).unwrap());
+            let probe_id =
+                ProbeTaskId::from_bytes(next_attempt_bytes(runtime.host_run_id).unwrap());
+            let probe = ActiveProbeState {
+                attempt: None,
+                profile_id: profile.clone(),
+                setting_id: a.setting_id,
+                slot_id: a.slot_id,
+                binding_id: key.binding_id,
+                dispatch_rev: key.dispatch_rev,
+                auth_generation: key.auth_generation,
+                use_auth_id: key.use_auth_id,
+                required_use_grant: None,
+                probe_kind: ProbeKind::TestBaseUrl,
+                operation: None,
+                model_entry_id: None,
+                provider_model_id: None,
+            };
+            assert_eq!(
+                runtime
+                    .catalogs
+                    .reserve_refresh_slot(
+                        directory,
+                        refresh_id,
+                        key.clone(),
+                        CatalogSourceKind::PublicReference,
+                        None
+                    )
+                    .err(),
+                Some(expected)
+            );
+            assert_eq!(
+                runtime
+                    .catalogs
+                    .reserve_probe_slot(directory, probe_id, probe),
+                Err(expected)
+            );
+            assert_eq!(
+                runtime.catalog_active_operation_counts(&profile),
+                Ok((0, 0))
+            );
+        };
+        runtime.revoke_setting_use(&profile, a.setting_id).unwrap();
+        reserve(NexusError::Conflict);
+        runtime.delete_setting(&profile, a.setting_id).unwrap();
+        reserve(NexusError::NotFound);
+        let catalogs = runtime.catalogs.inner.lock().unwrap();
+        assert!(!catalogs.refresh_generations.contains_key(&a.setting_id));
+        assert!(!catalogs.probe_evidences.contains_key(&a.setting_id));
+    }
+
+    /// <summary>一行可以占用两个探测名额。删除后逆序释放旧票据，不得影响同配置的新任务。</summary>
+    #[test]
+    fn deleting_setting_reclaims_all_probes_exactly_once() {
+        let (runtime, profile, a, b) = two_local_settings();
+        let probe = |id| {
+            runtime
+                .begin_probe(&profile, id, ProbeKind::TestBaseUrl, None, None, false)
+                .unwrap()
+        };
+        let first = probe(a.setting_id);
+        let second = probe(a.setting_id);
+        runtime.delete_setting(&profile, a.setting_id).unwrap();
+        assert_eq!(
+            runtime.catalog_active_operation_counts(&profile),
+            Ok((0, 0))
+        );
+        let replacement = probe(b.setting_id);
+        second.cancel();
+        assert_eq!(
+            runtime.commit_probe_evidence(first, ProbeResultCode::Cancelled, 0),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(
+            runtime.catalog_active_operation_counts(&profile),
+            Ok((1, 1))
+        );
+        runtime
+            .commit_probe_evidence(replacement, ProbeResultCode::Verified, 1)
+            .unwrap();
+        assert_eq!(
+            runtime.catalog_active_operation_counts(&profile),
+            Ok((0, 0))
+        );
+        assert!(
+            runtime
+                .probe_evidences(&profile, a.setting_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            runtime
+                .probe_evidences(&profile, b.setting_id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// <summary>同槽两行各自保存刷新结果。错配置删除不动任务，正确删除只归还本行名额。</summary>
+    #[test]
+    fn deleting_setting_preserves_sibling_on_same_slot_and_reuses_only_returned_capacity() {
+        let (runtime, profile, a, b) = two_local_settings();
+        let binding = runtime
+            .setting_snapshot(&profile, a.setting_id)
+            .unwrap()
+            .binding
+            .unwrap();
+        runtime
+            .approve_setting_binding_and_use(&profile, b.setting_id, binding, a.slot_id, None)
+            .unwrap();
+        let refresh = |id| {
+            runtime
+                .begin_catalog_refresh(&profile, id, CatalogQueryScope::public_reference(None))
+                .unwrap()
+        };
+        let probe =
+            |id| runtime.begin_probe(&profile, id, ProbeKind::TestBaseUrl, None, None, false);
+        let mut first = refresh(a.setting_id);
+        let mut second = refresh(b.setting_id);
+        let page = |index, next| CatalogPageDraft {
+            page_index: index,
+            items: vec![keynexus_types::CatalogModelItem::new(
+                ProviderModelId::new("shared-model").unwrap(),
+                None,
+                AllowedOperations::single(OperationKind::OpenAiResponses),
+            )],
+            decoded_bytes: 128,
+            next_page_token: next,
+            truncated: false,
+        };
+        let token = UpstreamPageToken::new("more").unwrap();
+        let publish = |ticket: &mut CatalogRefreshTicket| {
+            runtime
+                .commit_catalog_refresh_page(ticket, page(0, Some(token.clone())), false)
+                .unwrap()
+        };
+        let left = publish(&mut first);
+        let right = publish(&mut second);
+        let first_attempt = runtime
+            .prepare_catalog_page_attempt(&first, Some(&token))
+            .unwrap();
+        let second_attempt = runtime
+            .prepare_catalog_page_attempt(&second, Some(&token))
+            .unwrap();
+        let mut changes = runtime.subscribe().unwrap();
+        assert_eq!(
+            runtime.delete_setting(&ProfileId::new("other").unwrap(), a.setting_id),
+            Err(NexusError::NotFound)
+        );
+        assert_eq!(changes.wait_change(std::time::Duration::ZERO), Ok(None));
+        assert!(!first_attempt.is_cancelled());
+        assert_eq!(
+            runtime.catalog_cached_bytes(),
+            Ok(left.cached_bytes + right.cached_bytes)
+        );
+        assert_eq!(probe(b.setting_id).err(), Some(NexusError::Busy));
+
+        runtime.delete_setting(&profile, a.setting_id).unwrap();
+        assert!(first_attempt.is_cancelled());
+        assert!(!second_attempt.is_cancelled());
+        assert_eq!(runtime.catalog_cached_bytes(), Ok(right.cached_bytes));
+        assert_eq!(
+            runtime.catalog_snapshot(&profile, b.setting_id),
+            Ok(Some(right))
+        );
+        assert_eq!(
+            runtime.catalog_active_operation_counts(&profile),
+            Ok((1, 1))
+        );
+        let replacement = probe(b.setting_id).unwrap();
+        // 旧票据析构和重复删除不能再扣一次，也不能影响新登记的探测。
+        drop(first);
+        assert_eq!(
+            runtime.delete_setting(&profile, a.setting_id),
+            Err(NexusError::NotFound)
+        );
+        assert_eq!(
+            runtime.catalog_active_operation_counts(&profile),
+            Ok((2, 2))
+        );
+        assert_eq!(probe(b.setting_id).err(), Some(NexusError::Busy));
+        runtime
+            .commit_probe_evidence(replacement, ProbeResultCode::Verified, 1)
+            .unwrap();
+        let completed = runtime
+            .commit_catalog_refresh_page(&mut second, page(1, None), true)
+            .unwrap();
+        assert_eq!(completed.pages_fetched, 2);
+        assert_eq!(
+            runtime.catalog_active_operation_counts(&profile),
+            Ok((0, 0))
+        );
+        assert_eq!(runtime.catalog_cached_bytes(), Ok(completed.cached_bytes));
+        let catalogs = runtime.catalogs.inner.lock().unwrap();
+        assert!(!catalogs.refresh_generations.contains_key(&a.setting_id));
+        assert!(catalogs.refresh_generations.contains_key(&b.setting_id));
     }
 
     /// <summary>登记与解析完成后先关闭来源槽，迟到的批准不得覆盖仍在使用的另一个来源。</summary>
