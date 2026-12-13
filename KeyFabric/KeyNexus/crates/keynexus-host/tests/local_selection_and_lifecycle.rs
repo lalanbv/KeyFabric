@@ -328,7 +328,7 @@ fn shutdown_drains_in_flight_attempts_rejects_reentrancy_and_reopen_starts_clean
     assert_eq!(admin_b2.snapshot().unwrap().state, SlotStateKind::Blocked);
     assert_eq!(admin_b2.snapshot().unwrap().rev, 0);
 
-    let mut reveal = RevealBuffer::<64>::new();
+    let mut reveal = RevealBuffer::<MAX_API_KEY_LEN>::new();
     assert_eq!(
         admin_b2.get_key_into(1, &mut reveal),
         Err(NexusError::NoCurrentValue)

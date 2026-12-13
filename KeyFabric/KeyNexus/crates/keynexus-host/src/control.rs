@@ -292,27 +292,16 @@ impl CursorTable {
             entry.scope.grant_id != grant_id || sample.is_before(entry.deadline_ms)
         });
 
-        // Enforce at most `MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT` (2) active chains per grant.
-        loop {
-            let count = self
-                .by_token
-                .values()
-                .filter(|e| e.scope.grant_id == grant_id)
-                .count();
-            if count < MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT {
-                break;
-            }
-            let oldest_token = self
-                .by_token
-                .iter()
-                .filter(|(_, e)| e.scope.grant_id == grant_id)
-                .min_by_key(|(_, e)| e.chain_id)
-                .map(|(k, _)| k.clone());
-            if let Some(evict) = oldest_token {
-                self.by_token.remove(&evict);
-            } else {
-                break;
-            }
+        // Enforce at most `MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT` (2) active chains per grant:
+        // reject a new chain when full rather than evicting an active chain (`04-protocol.md` §7,
+        // `Contracts/0/runtime-budgets.md`).
+        let count = self
+            .by_token
+            .values()
+            .filter(|e| e.scope.grant_id == grant_id)
+            .count();
+        if count >= MAX_ACTIVE_CURSOR_CHAINS_PER_GRANT {
+            return Err(NexusError::Busy);
         }
 
         self.by_token.insert(
@@ -353,6 +342,7 @@ pub(crate) struct ControlRuntimeInner {
     pub(crate) issued_lease_ids: IssuedIdRegistry,
     pub(crate) issued_read_ids: IssuedIdRegistry,
     pub(crate) issued_slot_ids: Arc<IssuedIdRegistry>,
+    pub(crate) issued_setting_ids: Arc<IssuedIdRegistry>,
     pub(crate) slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
     pub(crate) profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     pub(crate) subscriptions: Arc<SubscriptionHub>,
@@ -372,6 +362,7 @@ impl ControlRuntimeInner {
         config: ControlStartConfig,
         host_gate: Arc<RuntimeGate>,
         issued_slot_ids: Arc<IssuedIdRegistry>,
+        issued_setting_ids: Arc<IssuedIdRegistry>,
         slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
         profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
         subscriptions: Arc<SubscriptionHub>,
@@ -417,6 +408,7 @@ impl ControlRuntimeInner {
             issued_lease_ids: IssuedIdRegistry::new(MAX_ISSUED_LEASE_IDS_PER_EPOCH),
             issued_read_ids: IssuedIdRegistry::new(MAX_ISSUED_READ_IDS_PER_EPOCH),
             issued_slot_ids,
+            issued_setting_ids,
             slots,
             profiles,
             subscriptions,
@@ -541,7 +533,7 @@ impl ControlRuntime {
             return Err(NexusError::Unavailable);
         }
         let result = (|| {
-            let host_reg = self.inner.host_gate.register()?;
+            let host_reg = self.inner.host_gate.register_control_linked()?;
             let control_reg = self.inner.control_gate.register()?;
             let (_host, _control) = acquire_dual_permits(&host_reg, &control_reg)?;
             if self.inner.clock_guard.is_faulted() {
@@ -704,7 +696,7 @@ impl ControlRuntime {
         }
 
         let slot = self.slot_in_profile(profile_id, slot_id)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let ticket = ConfirmationTicketId::from_bytes(random_id()?);
         let binding_confirmed = binding_disclosure.is_some();
@@ -769,8 +761,39 @@ impl ControlRuntime {
         let binding_info =
             self.find_setting_binding_for_slot(&confirmation.profile_id, confirmation.slot_id)?;
 
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
+
+        // Pre-validate confirmation, policy, and unused identity BEFORE burning epoch `grantId`
+        // (`Contracts/0/runtime-budgets.md`).
+        let expected = ConfirmationMatch {
+            ticket: confirmation.ticket,
+            control_runtime: self.inner.control_runtime_id,
+            offer_id: confirmation.offer.offer_id,
+            client_leaf_sha256: confirmation.offer.client_leaf_sha256,
+            expected_rev: confirmation.observed_rev,
+            grant_ttl_ms: confirmation.grant_ttl_ms,
+            capabilities: confirmation.capabilities,
+            binding_confirmed: confirmation.binding_disclosure.is_some(),
+        };
+        let (pre_identity_unused, pre_used_capacity) = {
+            let coord = self
+                .inner
+                .coordinator
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            (
+                coord.identity_is_unused(
+                    confirmation.offer.offer_id,
+                    confirmation.offer.client_leaf_sha256,
+                ),
+                coord.has_used_identity_capacity(),
+            )
+        };
+        slot.precheck_pending_confirmation(&self.inner.clock_guard, expected, pre_identity_unused)?;
+        if !pre_used_capacity {
+            return Err(NexusError::LimitExceeded);
+        }
 
         // Reserve grant pool and prepare material outside locks (`27-runtime-lifecycle-contract.md` §1).
         let grant_pool_lease = self
@@ -818,17 +841,6 @@ impl ControlRuntime {
         );
         let used_capacity_available = coord.has_used_identity_capacity();
 
-        let expected = ConfirmationMatch {
-            ticket: confirmation.ticket,
-            control_runtime: self.inner.control_runtime_id,
-            offer_id: confirmation.offer.offer_id,
-            client_leaf_sha256: confirmation.offer.client_leaf_sha256,
-            expected_rev: confirmation.observed_rev,
-            grant_ttl_ms: confirmation.grant_ttl_ms,
-            capabilities: confirmation.capabilities,
-            binding_confirmed: confirmation.binding_disclosure.is_some(),
-        };
-
         let rev = slot.commit_approved_grant(
             &host_reg,
             &control_reg,
@@ -869,7 +881,7 @@ impl ControlRuntime {
     ) -> Result<ApprovedGrantMaterial, NexusError> {
         self.inner.require_ready()?;
         let slot = self.slot_in_profile(profile_id, slot_id)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         slot.redeliver_grant_material(
             &host_reg,
@@ -948,7 +960,7 @@ impl ControlRuntime {
             .get(&row.profile_id)
             .ok_or(NexusError::NotFound)?;
 
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
         // Reserve grant pool and prepare objects outside locks.
@@ -989,7 +1001,12 @@ impl ControlRuntime {
                 .issue()
                 .map_err(|_| NexusError::LimitExceeded)?,
         );
-        let setting_id = SettingId::from_bytes(random_id()?);
+        let setting_id = SettingId::from_bytes(
+            self.inner
+                .issued_setting_ids
+                .issue()
+                .map_err(|_| NexusError::LimitExceeded)?,
+        );
         let grant_id = GrantId::from_bytes(
             self.inner
                 .issued_grant_ids
@@ -1054,10 +1071,23 @@ impl ControlRuntime {
             );
         }
 
+        // Prepare SettingEntry completely outside profile/slots locks and short permits
+        // (`27-runtime-lifecycle-contract.md` §1).
+        let owner = owner_id
+            .map(SettingOwner::Controller)
+            .unwrap_or(SettingOwner::LocalHost);
+        let setting_entry = SettingEntry::new_bound(
+            setting_id,
+            slot_id,
+            row.binding,
+            owner,
+            row.setting_label,
+            model_map,
+            issued_models,
+        )?;
+
         // Commit initial grant on the new slot before publishing into profile/slots maps.
-        // If anything fails here, nothing is published to profiles, slots, or used_offers!
-        let (_publish_host_permit, _publish_control_permit) =
-            acquire_dual_permits(&host_reg, &control_reg)?;
+        // `commit_initial_onboarding_grant` acquires its own short dual permits under `slot.inner`.
         let slot_rev = slot.commit_initial_onboarding_grant(
             &host_reg,
             &control_reg,
@@ -1070,10 +1100,7 @@ impl ControlRuntime {
             prepared,
         )?;
 
-        // Check slot capacity under write lock, then publish setting and slot atomically.
-        let owner = owner_id
-            .map(SettingOwner::Controller)
-            .unwrap_or(SettingOwner::LocalHost);
+        // Acquire short dual permits ONLY after taking profile/slots locks for the O(1) publish.
         {
             let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let mut slots_guard = self
@@ -1081,24 +1108,15 @@ impl ControlRuntime {
                 .slots
                 .write()
                 .map_err(|_| NexusError::Unavailable)?;
+            let (_publish_host_permit, _publish_control_permit) =
+                acquire_dual_permits(&host_reg, &control_reg)?;
             if slots_guard.len() >= MAX_SLOTS_PER_HOST {
                 return Err(NexusError::LimitExceeded);
             }
             if profile_inner.settings.contains_key(&setting_id) {
                 return Err(NexusError::AlreadyExists);
             }
-            profile_inner.settings.insert(
-                setting_id,
-                SettingEntry::new_bound(
-                    setting_id,
-                    slot_id,
-                    row.binding,
-                    owner,
-                    row.setting_label,
-                    model_map,
-                    issued_models,
-                )?,
-            );
+            profile_inner.settings.insert(setting_id, setting_entry);
             profile_inner.bump_visible_rev_for_setting(setting_id, slot_id, owner);
             slots_guard.insert(slot_id, slot);
         }
@@ -1136,20 +1154,23 @@ impl ControlRuntime {
     pub fn accept_connection(&self) -> Result<u64, NexusError> {
         self.inner.require_ready()?;
         let sample = self.inner.clock_guard.sample_verified()?;
-        let prebind_deadline_ms = sample
-            .earliest_ms()
-            .saturating_add(CONTROL_PREBIND_TIMEOUT_MS);
+        let prebind_deadline_ms = self
+            .inner
+            .clock_guard
+            .deadline_after(sample, CONTROL_PREBIND_TIMEOUT_MS)?;
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        // Lazily reap expired prebind/bound entries before enforcing the 4-slot pool (`04-protocol.md` §5 #2).
+        coord.reap_expired(sample);
         let lease = self
             .inner
             .prebind_pool
             .try_reserve()
             .map_err(|_| NexusError::ConnectionClosed)?;
         let conn_id = next_sequence(&self.inner.next_conn_id)?;
-        let mut coord = self
-            .inner
-            .coordinator
-            .lock()
-            .map_err(|_| NexusError::Unavailable)?;
         coord.prebind_connections.insert(
             conn_id,
             PrebindEntry {
@@ -1183,6 +1204,9 @@ impl ControlRuntime {
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
+        if let Ok(sample) = self.inner.clock_guard.sample_verified() {
+            coord.reap_expired(sample);
+        }
         let prebind = coord
             .prebind_connections
             .remove(&conn_id)
@@ -1201,7 +1225,7 @@ impl ControlRuntime {
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
         // Authorize exact (control_runtime, peer, target, grant) before taking bound pool slot.
@@ -1213,6 +1237,9 @@ impl ControlRuntime {
             grant_id,
         )?;
 
+        let sample = self.inner.clock_guard.sample_verified()?;
+        coord.reap_expired(sample);
+
         // Enforce at most 1 bound connection per grant without evicting the existing one.
         if coord
             .bound_connections
@@ -1221,13 +1248,14 @@ impl ControlRuntime {
         {
             return Err(NexusError::Busy);
         }
-        let sample = self.inner.clock_guard.sample_verified()?;
-        let bound_max_deadline_ms = sample
-            .earliest_ms()
-            .saturating_add(CONTROL_BOUND_MAX_LIFETIME_MS);
-        let idle_deadline_ms = sample
-            .earliest_ms()
-            .saturating_add(CONTROL_BOUND_IDLE_TIMEOUT_MS)
+        let bound_max_deadline_ms = self
+            .inner
+            .clock_guard
+            .deadline_after(sample, CONTROL_BOUND_MAX_LIFETIME_MS)?;
+        let idle_deadline_ms = self
+            .inner
+            .clock_guard
+            .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
             .min(bound_max_deadline_ms);
         let bound_lease = self
             .inner
@@ -1276,19 +1304,15 @@ impl ControlRuntime {
         processing_deadline_ms: Option<u64>,
     ) -> Result<BoundRequestGuard, NexusError> {
         self.inner.require_ready()?;
-        if let Some(deadline_ms) = processing_deadline_ms {
-            let sample = self.inner.clock_guard.sample_verified()?;
-            if !sample.is_before(deadline_ms) {
-                return Err(NexusError::Busy);
-            }
-        }
-        let host_reg = self.inner.host_gate.register()?;
+        let sample = self.inner.clock_guard.sample_verified()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let mut coord = self
             .inner
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
+        coord.reap_expired(sample);
         let entry = coord
             .bound_connections
             .get_mut(&conn_id)
@@ -1296,10 +1320,21 @@ impl ControlRuntime {
         if entry.target != target || entry.grant_id != grant_id {
             return Err(NexusError::Forbidden);
         }
+        // Check processing deadline AFTER verifying bound connection & target/grant (Priority 2/4 -> 5).
+        if let Some(deadline_ms) = processing_deadline_ms {
+            if !sample.is_before(deadline_ms) {
+                return Err(NexusError::Busy);
+            }
+        }
         if entry.in_flight_request {
             return Err(NexusError::Busy);
         }
         entry.in_flight_request = true;
+        entry.idle_deadline_ms = self
+            .inner
+            .clock_guard
+            .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
+            .min(entry.bound_max_deadline_ms);
         let peer = entry.peer;
         drop(coord);
         Ok(BoundRequestGuard {
@@ -1342,7 +1377,7 @@ impl ControlRuntime {
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         slot.external_get_slot(
             &host_reg,
@@ -1379,12 +1414,6 @@ impl ControlRuntime {
             .mac_key
             .mac_acquire(target, grant_id, seq, if_rev, mode, ttl_ms, &api_key)?;
         let secret = SecretBuffer::from_input(api_key);
-        let lease_id = LeaseId::from_bytes(
-            self.inner
-                .issued_lease_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
@@ -1393,10 +1422,11 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let res = slot.external_credential_write_with(
+        let lease_id_capacity_available = self.inner.issued_lease_ids.has_capacity();
+        let res = slot.external_credential_write_with_lease_issuer(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
@@ -1409,8 +1439,17 @@ impl ControlRuntime {
             ExternalWriteCommand::Acquire {
                 mode,
                 ttl_ms,
-                lease_id,
+                // Placeholder replaced lazily by `issue_lease_id` only when Step 5 commits.
+                lease_id: LeaseId::from_bytes([0u8; 16]),
                 secret,
+            },
+            lease_id_capacity_available,
+            || {
+                self.inner
+                    .issued_lease_ids
+                    .issue()
+                    .map(LeaseId::from_bytes)
+                    .map_err(|_| NexusError::LimitExceeded)
             },
             |owner_id, receipt| {
                 verify_setting_receipt_access(
@@ -1459,7 +1498,7 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let res = slot.external_credential_write_with(
@@ -1520,7 +1559,7 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let res = slot.external_credential_write_with(
@@ -1579,7 +1618,7 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let res = slot.external_credential_write_with(
@@ -1627,7 +1666,7 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
         slot.external_get_operation_with(
@@ -1672,7 +1711,7 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
         // Phase 1: authorize under `profile lock -> slot lock` and capture bounded snapshot.
@@ -1740,9 +1779,10 @@ impl ControlRuntime {
                 )
             }
             None => {
-                let deadline = grant_ctx
-                    .sample
-                    .deadline_after(CURSOR_TTL_MS)?
+                let deadline = self
+                    .inner
+                    .clock_guard
+                    .deadline_after(grant_ctx.sample, CURSOR_TTL_MS)?
                     .min(grant_ctx.grant_deadline_ms);
                 (None, deadline, None)
             }
@@ -1777,7 +1817,12 @@ impl ControlRuntime {
                 recheck.owner_id,
             );
             if current_visible_rev != visible_rev || !recheck.sample.is_before(chain_deadline_ms) {
-                return Err(NexusError::CursorStale);
+                // `Contracts/0/credential-responses.md`: `CURSOR_STALE` is allowed ONLY on continuation pages.
+                return Err(if cursor.is_some() {
+                    NexusError::CursorStale
+                } else {
+                    NexusError::Busy
+                });
             }
             recheck.sample
         };
@@ -1835,7 +1880,7 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
@@ -1886,7 +1931,7 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
         // Phase 1: authorize scope & exact object visibility under `profile lock -> slot lock`.
@@ -1955,9 +2000,10 @@ impl ControlRuntime {
                 )
             }
             None => {
-                let deadline = grant_ctx
-                    .sample
-                    .deadline_after(CURSOR_TTL_MS)?
+                let deadline = self
+                    .inner
+                    .clock_guard
+                    .deadline_after(grant_ctx.sample, CURSOR_TTL_MS)?
                     .min(grant_ctx.grant_deadline_ms);
                 (None, deadline, None)
             }
@@ -2004,7 +2050,12 @@ impl ControlRuntime {
             if entry.models_visible_rev != visible_rev
                 || !recheck.sample.is_before(chain_deadline_ms)
             {
-                return Err(NexusError::CursorStale);
+                // `Contracts/0/credential-responses.md`: `CURSOR_STALE` is allowed ONLY on continuation pages.
+                return Err(if cursor.is_some() {
+                    NexusError::CursorStale
+                } else {
+                    NexusError::Busy
+                });
             }
             recheck.sample
         };
@@ -2072,7 +2123,7 @@ impl ControlRuntime {
             .inner
             .mac_key
             .mac_create_setting(target, grant_id, seq, if_rev, &label)?;
-        let new_setting_id = SettingId::from_bytes(random_id()?);
+        let candidate_setting_id = random_id()?;
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
@@ -2081,7 +2132,7 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
         let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
@@ -2115,15 +2166,22 @@ impl ControlRuntime {
             },
             |pi, owner_id, rev_matches| {
                 let owner_id = owner_id.ok_or(NexusError::Forbidden)?;
-                // Step 5 (`settings.md`): check draft hard quota BEFORE Step 6 CAS conflict!
+                // Step 5 (`settings.md`): check draft & settingId hard quotas BEFORE Step 6 CAS conflict!
                 if pi.draft_count_for_grant(self.inner.control_runtime_id, grant_id)
                     >= keynexus_types::limits::MAX_DRAFTS_PER_GRANT
+                    || !self.inner.issued_setting_ids.has_capacity()
                 {
                     return Err(NexusError::LimitExceeded);
                 }
                 if !rev_matches {
                     return Ok((OperationOutcome::Conflict, None, None));
                 }
+                let new_setting_id = SettingId::from_bytes(
+                    self.inner
+                        .issued_setting_ids
+                        .issue_with_candidate(candidate_setting_id)
+                        .map_err(|_| NexusError::LimitExceeded)?,
+                );
                 let (setting_id, setting_rev) = pi.create_external_draft(
                     target.slot_id,
                     self.inner.control_runtime_id,
@@ -2178,7 +2236,7 @@ impl ControlRuntime {
             if_setting_rev,
             &label,
         )?;
-        let new_setting_id = SettingId::from_bytes(random_id()?);
+        let candidate_setting_id = random_id()?;
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
@@ -2187,8 +2245,36 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
+
+        // Prepare bounded model snapshot & fresh modelEntryIds completely OUTSIDE slot lock
+        // and dual commit permits (`04-protocol.md` §3).
+        let snapshot_models = {
+            let pi = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            pi.settings.get(&source_setting_id).and_then(|src| {
+                if src.setting_rev == if_setting_rev
+                    && ProfileInner::check_copy_budget(src, &label).is_ok()
+                {
+                    Some(src.models.values().cloned().collect::<Vec<_>>())
+                } else {
+                    None
+                }
+            })
+        };
+        let mut prepared_entry = if let Some(models) = snapshot_models {
+            Some(ProfileInner::build_prepared_copy_entry(
+                target.slot_id,
+                self.inner.control_runtime_id,
+                grant_id,
+                OwnerId::from_bytes([0u8; 16]),
+                SettingId::from_bytes(candidate_setting_id),
+                label.clone(),
+                models,
+            )?)
+        } else {
+            None
+        };
 
         let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let res = slot.external_setting_write_with(
@@ -2232,9 +2318,10 @@ impl ControlRuntime {
             },
             |pi, owner_id, rev_matches| {
                 let owner_id = owner_id.ok_or(NexusError::Forbidden)?;
-                // Step 5 (`settings.md`): check draft hard quota & copy budget BEFORE Step 6 CAS conflict!
+                // Step 5 (`settings.md`): check draft/settingId hard quotas & copy budget BEFORE Step 6 CAS conflict!
                 if pi.draft_count_for_grant(self.inner.control_runtime_id, grant_id)
                     >= keynexus_types::limits::MAX_DRAFTS_PER_GRANT
+                    || !self.inner.issued_setting_ids.has_capacity()
                 {
                     return Err(NexusError::LimitExceeded);
                 }
@@ -2243,18 +2330,28 @@ impl ControlRuntime {
                     .get(&source_setting_id)
                     .ok_or(NexusError::Forbidden)?;
                 ProfileInner::check_copy_budget(src, &label)?;
-                if !rev_matches {
+                if !rev_matches || src.setting_rev != if_setting_rev {
                     return Ok((OperationOutcome::Conflict, Some(source_setting_id), None));
                 }
-                match pi.copy_external_setting(
+                if prepared_entry.is_none() {
+                    return Err(NexusError::Busy);
+                }
+                let committed_setting_id = SettingId::from_bytes(
+                    self.inner
+                        .issued_setting_ids
+                        .issue_with_candidate(candidate_setting_id)
+                        .map_err(|_| NexusError::LimitExceeded)?,
+                );
+                match pi.commit_prepared_copy_external_setting(
                     target.slot_id,
                     self.inner.control_runtime_id,
                     grant_id,
                     owner_id,
-                    new_setting_id,
+                    committed_setting_id,
                     source_setting_id,
                     if_setting_rev,
-                    label.clone(),
+                    &label,
+                    &mut prepared_entry,
                 )? {
                     Some((setting_id, setting_rev)) => Ok((
                         OperationOutcome::CopySetting {
@@ -2313,11 +2410,16 @@ impl ControlRuntime {
             .profiles
             .get(&target.profile_id)
             .ok_or(NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
+        let candidate_model_id = if matches!(change, SettingChange::AddModel { .. }) {
+            Some(random_id()?)
+        } else {
+            None
+        };
         let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let res = slot.external_setting_write_with(
+        let res = slot.external_setting_write_with_expired_check(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
@@ -2339,10 +2441,16 @@ impl ControlRuntime {
                     receipt,
                 )
             },
-            |pi, owner_id| {
+            |pi, owner_id, is_expired_retry| {
                 let entry = pi.settings.get(&setting_id).ok_or(NexusError::Forbidden)?;
                 if !pi.can_edit_setting(target.slot_id, owner_id, entry) {
                     return Err(NexusError::Forbidden);
+                }
+                // For expired `seq <= highWater` retries, ownership/edit access to `setting_id`
+                // suffices so retrying an expired `RemoveModel` returns `OUTCOME_EXPIRED` rather
+                // than `FORBIDDEN` after the model was already removed (`04-protocol.md` §5 #4).
+                if is_expired_retry {
+                    return Ok(());
                 }
                 match &change {
                     SettingChange::RenameModel { model_entry_id, .. }
@@ -2374,6 +2482,7 @@ impl ControlRuntime {
                     setting_id,
                     if_setting_rev,
                     &change,
+                    candidate_model_id,
                 )? {
                     Some((setting_rev, added_model_entry_id)) => Ok((
                         OperationOutcome::UpdateOwnSetting {
@@ -2406,23 +2515,23 @@ impl ControlRuntime {
         // `05-security.md` §4: fail closed if organization requires durable audit without a durable sink.
         self.inner.audit_log.verify_external_get_key_policy()?;
         let slot = self.slot_in_profile(profile_id, slot_id)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
-        let read_id = ReadId::from_bytes(
-            self.inner
-                .issued_read_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
-        slot.approve_external_key_read(
+        slot.approve_external_key_read_with(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
             self.inner.control_runtime_id,
             grant_id,
-            read_id,
             expected_policy_rev,
             expected_credential_rev,
+            || {
+                self.inner
+                    .issued_read_ids
+                    .issue()
+                    .map(ReadId::from_bytes)
+                    .map_err(|_| NexusError::LimitExceeded)
+            },
         )
     }
 
@@ -2451,6 +2560,27 @@ impl ControlRuntime {
         read_id: ReadId,
         expected_credential_rev: u64,
     ) -> Result<PreparedExternalKeyRead, NexusError> {
+        self.commit_get_key_with_deadline(
+            conn_id,
+            target,
+            grant_id,
+            read_id,
+            expected_credential_rev,
+            None,
+        )
+    }
+
+    /// First `GetKey` fence enforcing `processing_deadline_ms` at Priority 5 inside the slot lock
+    /// (preserving valid approvals on `Busy`, `Contracts/0/get-key.md`).
+    pub fn commit_get_key_with_deadline(
+        &self,
+        conn_id: u64,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        read_id: ReadId,
+        expected_credential_rev: u64,
+        processing_deadline_ms: Option<u64>,
+    ) -> Result<PreparedExternalKeyRead, NexusError> {
         let started = std::time::Instant::now();
         self.inner.require_ready()?;
         // `05-security.md` §4: enforce durable audit policy before consuming approval.
@@ -2458,7 +2588,7 @@ impl ControlRuntime {
         let slot = self
             .slot_in_profile(&target.profile_id, target.slot_id)
             .map_err(|_| NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
 
         let read_lease = self.inner.external_key_read_pool.try_reserve().ok();
@@ -2471,18 +2601,20 @@ impl ControlRuntime {
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?;
             let peer = coord.bound_peer(conn_id, target, grant_id)?;
-            let (prepared, audit_event, audit_lease) = slot.commit_external_key_read(
-                host_reg,
-                control_reg,
-                &self.inner.clock_guard,
-                conn_id,
-                peer,
-                grant_id,
-                read_id,
-                expected_credential_rev,
-                read_lease,
-                audit_lease,
-            )?;
+            let (prepared, audit_event, audit_lease) = slot
+                .commit_external_key_read_with_deadline(
+                    host_reg,
+                    control_reg,
+                    &self.inner.clock_guard,
+                    conn_id,
+                    peer,
+                    grant_id,
+                    read_id,
+                    expected_credential_rev,
+                    read_lease,
+                    audit_lease,
+                    processing_deadline_ms,
+                )?;
             let cred_rev = audit_event.credential_rev;
             coord.record_audit_event(audit_event, audit_lease);
             (prepared, cred_rev)
@@ -2658,12 +2790,7 @@ impl ControlRuntime {
     ) -> Result<BoundRequestGuard, NexusError> {
         self.inner.require_ready()?;
         let sample = self.inner.clock_guard.sample_verified()?;
-        if let Some(deadline_ms) = processing_deadline_ms {
-            if !sample.is_before(deadline_ms) {
-                return Err(NexusError::Busy);
-            }
-        }
-        let host_reg = self.inner.host_gate.register()?;
+        let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let mut coord = self
             .inner
@@ -2685,7 +2812,11 @@ impl ControlRuntime {
             return Err(NexusError::ConnectionClosed);
         }
 
-        // Verify peer identity matches the bound connection if provided.
+        // Advance `last_request_id` as soon as a valid increasing id is observed on an open
+        // bound connection so a `FORBIDDEN` / `BUSY` reply cannot be followed by reusing `id`.
+        entry.last_request_id = request_id;
+
+        // Verify peer identity & target/grant BEFORE checking processing deadline (Priority 2/4 -> 5).
         if let Some(p) = peer {
             if p != entry.peer {
                 return Err(NexusError::Forbidden);
@@ -2694,16 +2825,21 @@ impl ControlRuntime {
         if entry.target != target || entry.grant_id != grant_id {
             return Err(NexusError::Forbidden);
         }
+        if let Some(deadline_ms) = processing_deadline_ms {
+            if !sample.is_before(deadline_ms) {
+                return Err(NexusError::Busy);
+            }
+        }
         if entry.in_flight_request {
             return Err(NexusError::Busy);
         }
 
-        entry.last_request_id = request_id;
         entry.in_flight_request = true;
-        // Slide idle deadline on activity, never exceeding the absolute 60s bound lifetime.
-        entry.idle_deadline_ms = sample
-            .earliest_ms()
-            .saturating_add(CONTROL_BOUND_IDLE_TIMEOUT_MS)
+        // Slide idle deadline on activity with checked arithmetic, never exceeding 60s bound lifetime.
+        entry.idle_deadline_ms = self
+            .inner
+            .clock_guard
+            .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
             .min(entry.bound_max_deadline_ms);
         let verified_peer = entry.peer;
         drop(coord);
@@ -3014,14 +3150,31 @@ fn fit_models_page(
     )
 }
 
-fn validate_binding_disclosure(disclosure: &BindingDisclosureSpec) -> Result<(), NexusError> {
-    if disclosure.audience.is_empty() || disclosure.audience.len() > 128 {
+fn validate_binding_disclosure_text(text: &str) -> Result<(), NexusError> {
+    if text.is_empty() || text.len() > 128 {
         return Err(NexusError::InvalidArgument);
     }
-    if let Some(scope) = &disclosure.scope {
-        if scope.is_empty() || scope.len() > 128 {
+    for ch in text.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
             return Err(NexusError::InvalidArgument);
         }
+    }
+    Ok(())
+}
+
+fn validate_binding_disclosure(disclosure: &BindingDisclosureSpec) -> Result<(), NexusError> {
+    validate_binding_disclosure_text(&disclosure.audience)?;
+    if let Some(scope) = &disclosure.scope {
+        validate_binding_disclosure_text(scope)?;
     }
     Ok(())
 }

@@ -391,7 +391,7 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
         ),
         Ok(1)
     );
-    let mut reveal_a = RevealBuffer::<64>::new();
+    let mut reveal_a = RevealBuffer::<MAX_API_KEY_LEN>::new();
     assert_eq!(
         admin_a.get_key_into(1, &mut reveal_a),
         Ok(b"synthetic-key-A-alpha".len())

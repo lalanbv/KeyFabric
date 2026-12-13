@@ -382,11 +382,16 @@ pub struct BindingConfirmation {
 
 impl BindingConfirmation {
     /// Validates text fields (`audience` 1..=128 bytes, optional `scope` 1..=128 bytes,
-    /// disallowing Unicode Cc and bidi controls).
+    /// disallowing Unicode Cc and bidi controls) and canonical `baseUrl` length
+    /// (`9..=1024` bytes per `Contracts/0/pairing.md` & `pairing-schema.json`).
     pub fn validate(&self) -> Result<(), NexusError> {
         validate_binding_text(&self.audience)?;
         if let Some(scope) = &self.scope {
             validate_binding_text(scope)?;
+        }
+        let url_len = self.base_url.canonical_url().len();
+        if !(9..=1024).contains(&url_len) {
+            return Err(NexusError::InvalidDestination);
         }
         Ok(())
     }

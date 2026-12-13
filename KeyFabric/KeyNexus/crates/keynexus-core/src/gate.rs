@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -50,9 +50,19 @@ impl Drop for CallbackScopeGuard {
 /// - `Stopped` (drained) is only reached after `SEALED` AND active registrations == 0.
 /// - `wait_lock` + `Condvar` pairs predicate checks with notifications so concurrent waiters
 ///   never miss the final permit or final registration release.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RegistrationGroup {
+    Local,
+    ControlLinked,
+}
+
 pub struct RuntimeGate {
     gate_id: u64,
     max_registrations: u64,
+    local_cap: usize,
+    control_linked_cap: usize,
+    local_regs: AtomicUsize,
+    control_linked_regs: AtomicUsize,
     state: AtomicU64,
     wait_lock: Mutex<()>,
     changed: Condvar,
@@ -69,6 +79,34 @@ impl RuntimeGate {
         Arc::new(Self {
             gate_id: NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed),
             max_registrations: max_u64,
+            local_cap: max_registrations,
+            control_linked_cap: max_registrations,
+            local_regs: AtomicUsize::new(0),
+            control_linked_regs: AtomicUsize::new(0),
+            state: AtomicU64::new(0),
+            wait_lock: Mutex::new(()),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Creates an open serving gate with isolated local and control-linked registration
+    /// groups (`Contracts/0/runtime-budgets.md`: 64 host-local + 64 control-linked = 128).
+    ///
+    /// Panics if either capacity is `0` or their sum exceeds `COUNT_MASK`.
+    #[must_use]
+    pub fn new_partitioned(local_cap: usize, control_linked_cap: usize) -> Arc<Self> {
+        let total = local_cap
+            .checked_add(control_linked_cap)
+            .expect("partitioned registration capacity fits in usize");
+        let max_u64 = u64::try_from(total).expect("total registrations fits in u64");
+        assert!(local_cap > 0 && control_linked_cap > 0 && max_u64 <= COUNT_MASK);
+        Arc::new(Self {
+            gate_id: NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed),
+            max_registrations: max_u64,
+            local_cap,
+            control_linked_cap,
+            local_regs: AtomicUsize::new(0),
+            control_linked_regs: AtomicUsize::new(0),
             state: AtomicU64::new(0),
             wait_lock: Mutex::new(()),
             changed: Condvar::new(),
@@ -94,10 +132,22 @@ impl RuntimeGate {
         }
     }
 
-    /// Returns the current number of active registrations.
+    /// Returns the current number of active registrations across all groups.
     #[must_use]
     pub fn active_registrations(&self) -> usize {
         reg_count(self.state.load(Ordering::Acquire)) as usize
+    }
+
+    /// Returns the current number of active host-local group registrations.
+    #[must_use]
+    pub fn active_local_registrations(&self) -> usize {
+        self.local_regs.load(Ordering::Acquire)
+    }
+
+    /// Returns the current number of active control-linked group registrations.
+    #[must_use]
+    pub fn active_control_linked_registrations(&self) -> usize {
+        self.control_linked_regs.load(Ordering::Acquire)
     }
 
     /// Returns the current number of active short commit permits.
@@ -125,14 +175,50 @@ impl RuntimeGate {
         state & SEALED != 0 && reg_count(state) == 0
     }
 
-    /// Acquires a bounded in-flight registration before scheduling or starting work.
+    /// Acquires a bounded in-flight registration in the host-local group before starting work.
     pub fn register(self: &Arc<Self>) -> Result<Registration, NexusError> {
+        self.register_in_group(RegistrationGroup::Local)
+    }
+
+    /// Acquires a bounded in-flight registration in the isolated control-linked group
+    /// (`Contracts/0/runtime-budgets.md`: control load cannot starve local host admission).
+    pub fn register_control_linked(self: &Arc<Self>) -> Result<Registration, NexusError> {
+        self.register_in_group(RegistrationGroup::ControlLinked)
+    }
+
+    fn register_in_group(
+        self: &Arc<Self>,
+        group: RegistrationGroup,
+    ) -> Result<Registration, NexusError> {
+        if self.state.load(Ordering::Acquire) & STOP_REQUESTED != 0 {
+            return Err(NexusError::RuntimeStopping);
+        }
+        let (group_counter, group_cap) = match group {
+            RegistrationGroup::Local => (&self.local_regs, self.local_cap),
+            RegistrationGroup::ControlLinked => {
+                (&self.control_linked_regs, self.control_linked_cap)
+            }
+        };
+        let mut g = group_counter.load(Ordering::Acquire);
+        loop {
+            if g >= group_cap {
+                return Err(NexusError::CapacityExhausted);
+            }
+            match group_counter.compare_exchange_weak(g, g + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(observed) => g = observed,
+            }
+        }
+
         let mut state = self.state.load(Ordering::Acquire);
         loop {
             if state & STOP_REQUESTED != 0 {
+                group_counter.fetch_sub(1, Ordering::AcqRel);
                 return Err(NexusError::RuntimeStopping);
             }
             if reg_count(state) >= self.max_registrations {
+                group_counter.fetch_sub(1, Ordering::AcqRel);
                 return Err(NexusError::CapacityExhausted);
             }
             match self.state.compare_exchange_weak(
@@ -144,6 +230,7 @@ impl RuntimeGate {
                 Ok(_) => {
                     return Ok(Registration {
                         gate: Arc::clone(self),
+                        group,
                         finished: false,
                     });
                 }
@@ -287,6 +374,7 @@ impl RuntimeGate {
 /// until all associated cleanup finishes.
 pub struct Registration {
     gate: Arc<RuntimeGate>,
+    group: RegistrationGroup,
     finished: bool,
 }
 
@@ -336,6 +424,12 @@ impl Registration {
             return;
         }
         self.finished = true;
+        let group_counter = match self.group {
+            RegistrationGroup::Local => &self.gate.local_regs,
+            RegistrationGroup::ControlLinked => &self.gate.control_linked_regs,
+        };
+        let prev_group = group_counter.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev_group >= 1, "group registration count underflowed");
         let prev = self.gate.state.fetch_sub(REG_ONE, Ordering::AcqRel);
         debug_assert!(reg_count(prev) >= 1, "registration count underflowed");
         if prev & STOP_REQUESTED != 0 && reg_count(prev) == 1 {

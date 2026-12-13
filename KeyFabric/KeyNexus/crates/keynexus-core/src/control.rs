@@ -194,6 +194,18 @@ impl RetiredGrants {
             *len += 1;
         }
     }
+
+    pub(crate) fn collect_ids(&self) -> [Option<(ControlRuntimeId, GrantId)>; MAX_GRANTS_PER_SLOT] {
+        let mut out = [None; MAX_GRANTS_PER_SLOT];
+        if let Some((items, len)) = &self.items {
+            for (dst, src) in out.iter_mut().zip(items[..*len].iter()) {
+                if let Some(grant) = src {
+                    *dst = Some((grant.control_runtime, grant.grant_id));
+                }
+            }
+        }
+        out
+    }
 }
 
 impl SlotControlState {

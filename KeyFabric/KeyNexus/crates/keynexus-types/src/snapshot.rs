@@ -101,6 +101,8 @@ pub struct HostResourceWatermarks {
     pub slots_active: usize,
     pub slots_capacity: usize,
     pub host_registrations: usize,
+    pub host_local_registrations: usize,
+    pub host_control_registrations: usize,
     pub local_write_preparations: PoolWatermarkSnapshot,
     pub local_views: PoolWatermarkSnapshot,
     pub local_attempts: PoolWatermarkSnapshot,
