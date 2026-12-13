@@ -37,7 +37,8 @@ use keynexus_types::{
 
 use crate::audit::BoundedHostAuditLog;
 use crate::directory::{
-    ModelEntry, ModelSpec, ProfileDirectory, ProfileInner, SettingEntry, external_model_projection,
+    ModelEntry, ModelSpec, PageVersion, ProfileDirectory, ProfileInner, SettingEntry,
+    external_model_projection,
 };
 use crate::id_gen::{IssuedIdRegistry, next_sequence, random_id};
 use crate::shutdown::ShutdownCompletion;
@@ -273,25 +274,19 @@ impl CursorScope {
         profile: &ProfileInner,
         runtime: ControlRuntimeId,
         owner: Option<OwnerId>,
-    ) -> Option<u64> {
-        let slot = self.target.slot_id;
-        match self.query {
-            CursorQueryScope::ListSettings => {
-                Some(profile.list_visible_rev(slot, runtime, self.grant_id, owner))
-            }
-            CursorQueryScope::ListSettingModels(id) => {
-                let item = profile.settings.get(&id)?;
-                profile.setting_visibility_for(slot, runtime, self.grant_id, owner, item)?;
-                Some(item.models_visible_rev)
-            }
-        }
+    ) -> Option<PageVersion> {
+        let setting = match self.query {
+            CursorQueryScope::ListSettings => None,
+            CursorQueryScope::ListSettingModels(id) => Some(id),
+        };
+        profile.page_version(self.target.slot_id, runtime, self.grant_id, owner, setting)
     }
 }
 
 /// <summary>页快照只保留前驱令牌和链号。续页不会更新首次签发时的截止时间。</summary>
 struct PageCursor<'a> {
     scope: CursorScope,
-    visible_rev: u64,
+    visible_rev: PageVersion,
     previous: Option<(&'a str, u64)>,
     after_id: Option<[u8; 16]>,
     deadline_ms: u64,
@@ -301,7 +296,7 @@ struct PageCursor<'a> {
 struct CursorChainEntry {
     chain_id: u64,
     scope: CursorScope,
-    visible_rev: u64,
+    visible_rev: PageVersion,
     after_id: [u8; 16],
     deadline_ms: u64,
 }
@@ -344,16 +339,21 @@ impl CursorTable {
             deadline_ms,
             ..
         } = page;
+        let current = scope.visible_rev(profile, runtime, grant.owner_id);
         if let Some((old, id)) = previous {
             if !self
                 .by_token
                 .get(old)
                 .is_some_and(|entry| entry.chain_id == id)
             {
-                return Err(NexusError::CursorStale);
+                // 另一请求已推进旧链时也先遵守当前对象权限，不得移除后继令牌。
+                return Err(if current.is_none() {
+                    NexusError::Forbidden
+                } else {
+                    NexusError::CursorStale
+                });
             }
         }
-        let current = scope.visible_rev(profile, runtime, grant.owner_id);
         if current != Some(visible_rev) || !grant.sample.is_before(deadline_ms) {
             if let Some((old, _)) = previous {
                 self.by_token.remove(old);
@@ -1851,10 +1851,23 @@ impl ControlRuntime {
         &self,
         scope: CursorScope,
         token: Option<&'a str>,
-        visible_rev: u64,
+        profile: &mut ProfileInner,
         grant: ExternalSettingGrantContext,
     ) -> Result<PageCursor<'a>, NexusError> {
+        let runtime = self.inner.control_runtime_id;
+        profile.observe_grant_owner(
+            runtime,
+            scope.grant_id,
+            scope.target.slot_id,
+            grant.owner_id,
+        );
+        let visible_rev = scope
+            .visible_rev(profile, runtime, grant.owner_id)
+            .ok_or(NexusError::Forbidden)?;
         let Some(token) = token else {
+            if visible_rev.exhausted() {
+                return Err(NexusError::Unavailable);
+            }
             let deadline_ms = self
                 .inner
                 .clock_guard
@@ -1923,7 +1936,7 @@ impl ControlRuntime {
 
         // Phase 1: authorize under `profile lock -> slot lock` and capture bounded snapshot.
         let (page, snapshot) = {
-            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let grant_ctx = slot.authorize_external_setting_read(
                 &host_reg,
                 &control_reg,
@@ -1931,14 +1944,8 @@ impl ControlRuntime {
                 peer,
                 grant_id,
             )?;
-            let visible_rev = profile_inner.list_visible_rev(
-                target.slot_id,
-                self.inner.control_runtime_id,
-                grant_id,
-                grant_ctx.owner_id,
-            );
             // Phase 2: validate incoming cursor (after scope/object auth) and resolve chain deadline.
-            let page = self.page_cursor(scope, cursor, visible_rev, grant_ctx)?;
+            let page = self.page_cursor(scope, cursor, &mut profile_inner, grant_ctx)?;
             // 有序索引以原始 16 字节标识排序。跳过前页末项，最多复制请求条数并探测一项。
             let start = page
                 .after_id
@@ -2081,7 +2088,7 @@ impl ControlRuntime {
 
         // Phase 1: authorize scope & exact object visibility under `profile lock -> slot lock`.
         let (page, snapshot) = {
-            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let grant_ctx = slot.authorize_external_setting_read(
                 &host_reg,
                 &control_reg,
@@ -2089,24 +2096,12 @@ impl ControlRuntime {
                 peer,
                 grant_id,
             )?;
+            // Phase 2: validate incoming cursor after object visibility check.
+            let page = self.page_cursor(scope, cursor, &mut profile_inner, grant_ctx)?;
             let entry = profile_inner
                 .settings
                 .get(&setting_id)
                 .ok_or(NexusError::Forbidden)?;
-            if profile_inner
-                .setting_visibility_for(
-                    target.slot_id,
-                    self.inner.control_runtime_id,
-                    grant_id,
-                    grant_ctx.owner_id,
-                    entry,
-                )
-                .is_none()
-            {
-                return Err(NexusError::Forbidden);
-            }
-            // Phase 2: validate incoming cursor after object visibility check.
-            let page = self.page_cursor(scope, cursor, entry.models_visible_rev, grant_ctx)?;
             // 有序索引以原始 16 字节标识排序。跳过前页末项，最多复制请求条数并探测一项。
             let start = page
                 .after_id
@@ -3650,5 +3645,107 @@ impl<T> ControlFairScheduler<T> {
     #[must_use]
     pub const fn disconnected_dropped_count(&self) -> u64 {
         self.disconnected_dropped
+    }
+}
+
+#[cfg(test)]
+mod setting_page_tests {
+    use super::*;
+    use keynexus_core::ClockSample;
+    use keynexus_types::SourceIntentState;
+
+    /// <summary>在锁外组页期间改变所有者。首页不签发新链，续页只能回收原链，不能返回准备好的内容。</summary>
+    #[test]
+    fn owner_change_during_page_preparation_discards_both_first_and_later_pages() {
+        let runtime = ControlRuntimeId {
+            instance_id: InstanceId::from_bytes([1; 16]),
+            epoch: EpochId::from_bytes([2; 16]),
+        };
+        let slot = SlotId::from_bytes([3; 16]);
+        let grant = GrantId::from_bytes([4; 16]);
+        let profile_id = ProfileId::new("work").unwrap();
+        let directory = ProfileDirectory::new(
+            HostRunId::from_bytes([5; 16]),
+            profile_id.clone(),
+            DisplayLabel::new("Work").unwrap(),
+            BTreeMap::new(),
+            SourceIntentState::Unselected,
+            0,
+        );
+        let scope = CursorScope {
+            target: TargetAddress {
+                instance_id: runtime.instance_id,
+                epoch: runtime.epoch,
+                profile_id,
+                slot_id: slot,
+            },
+            grant_id: grant,
+            query: CursorQueryScope::ListSettings,
+        };
+        let first = ExternalSettingGrantContext {
+            owner_id: Some(OwnerId::from_bytes([6; 16])),
+            grant_deadline_ms: 1_000,
+            sample: ClockSample::exact(1),
+        };
+        let mut table = CursorTable::new();
+        let mut profile = directory.inner.lock().unwrap();
+        profile.observe_grant_owner(runtime, grant, slot, first.owner_id);
+        let visible_rev = scope
+            .visible_rev(&profile, runtime, first.owner_id)
+            .unwrap();
+        let page = |previous| PageCursor {
+            scope: scope.clone(),
+            visible_rev,
+            previous,
+            after_id: None,
+            deadline_ms: 1_000,
+        };
+        let next = || Some((String::from("later"), [9; 16]));
+        let token = table
+            .finish_page(page(None), &profile, runtime, first, next())
+            .unwrap()
+            .unwrap();
+        let chain = table.by_token[&token].chain_id;
+        let pending = page(Some((token.as_str(), chain)));
+        let pending_first = page(None);
+        let changed = ExternalSettingGrantContext {
+            owner_id: Some(OwnerId::from_bytes([7; 16])),
+            ..first
+        };
+        profile.observe_grant_owner(runtime, grant, slot, changed.owner_id);
+        assert_eq!(
+            table.finish_page(pending_first, &profile, runtime, changed, next()),
+            Err(NexusError::Busy)
+        );
+        assert_eq!(table.by_token.len(), 1);
+        profile.observe_grant_owner(runtime, grant, slot, first.owner_id);
+        assert_eq!(
+            table.finish_page(pending, &profile, runtime, first, None),
+            Err(NexusError::CursorStale)
+        );
+        assert!(table.by_token.is_empty());
+
+        // 末值是不可再签发的标记，之后的可见更新也不能回绕到旧值。
+        let owner = first.owner_id.unwrap();
+        profile
+            .owner_visible_revs
+            .insert((slot, owner), u64::MAX - 1);
+        for _ in 0..2 {
+            profile.bump_visible_rev_for_setting(
+                SettingId::from_bytes([8; 16]),
+                slot,
+                SettingOwner::Controller(owner),
+            );
+            assert!(
+                scope
+                    .visible_rev(&profile, runtime, first.owner_id)
+                    .unwrap()
+                    .exhausted()
+            );
+        }
+        assert_ne!(
+            scope.visible_rev(&profile, runtime, first.owner_id),
+            Some(visible_rev)
+        );
     }
 }

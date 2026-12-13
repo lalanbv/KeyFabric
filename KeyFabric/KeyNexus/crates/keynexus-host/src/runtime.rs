@@ -5817,12 +5817,39 @@ impl LocalSlotAdmin {
     }
 
     /// Associates or updates a trusted host [`OwnerId`] on an existing grant (`15` §多 KeyScout 共享与独立编辑).
+    /// <summary>按原授权更新关联，废止该授权的旧目录和自有模型分页，不改槽版本、草稿归属和历史结果。</summary>
     pub fn set_grant_owner_id(
         &self,
         grant_id: GrantId,
         owner_id: Option<OwnerId>,
     ) -> Result<(), NexusError> {
-        self.slot.set_grant_owner_id(grant_id, owner_id)
+        #[cfg(feature = "control")]
+        {
+            let profile = self
+                .profiles
+                .get(&self.slot.spec().profile_id)
+                .ok_or(NexusError::NotFound)?;
+            // 与分页的取样和发送前复核保持相同的配置锁、槽锁顺序。改派失败不能废止原分页。
+            let mut inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            // 控制期清理先清槽再清目录。持有配置锁时取得当前代际，释放控制引用锁后再取槽锁。
+            // 本地解除关联不占控制请求名额。
+            let control_runtime = self
+                .active_control
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?
+                .as_ref()
+                .map(|control| control.control_runtime_id)
+                .ok_or(NexusError::NotFound)?;
+            self.slot.set_grant_owner_id(grant_id, owner_id)?;
+            inner.observe_grant_owner(control_runtime, grant_id, self.slot.slot_id(), owner_id);
+            drop(inner);
+            self.subscriptions.notify_change();
+            Ok(())
+        }
+        #[cfg(not(feature = "control"))]
+        {
+            self.slot.set_grant_owner_id(grant_id, owner_id)
+        }
     }
 
     /// Lists live grants on this slot for the trusted host management UI (`10-multi-control.md`).

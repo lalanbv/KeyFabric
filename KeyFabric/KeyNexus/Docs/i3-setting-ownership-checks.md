@@ -23,6 +23,14 @@
 
 宿主从有序索引的前页末项之后开始扫描，每次最多复制请求条数加一项。额外一项用于判定是否还有下一页。按字节预算裁剪时，游标记录最后一条实际返回的标识，下一页会重新读取被裁掉的项目。分页结果仍会分配存储空间。
 
+### 所有者变更和共享查看的连续性
+
+设置列表分别核对当前授权的所有者关联、自有目录和共享目录三个版本。即使两个所有者的目录修改次数相等，或先解除再恢复同一个所有者，旧页也不能继续。重复确认当前所有者保留原页。改派不改变槽版本、草稿归属或历史写入结果，读取回执仍按当前对象权限判断。
+
+模型页只核对该设置的模型版本和查看依据。自有模型页跟踪所有者关联，共享模型页跟踪该授权对该对象本次连续查看的起点。撤销查看期间返回 `FORBIDDEN`，重新授予后仍可识别的旧链返回 `CURSOR_STALE`。新开链会回收已失效的名额，其他授权和无关对象的模型页仍可继续。单独调整复制权保留只读页，复制写入、重试和原回执查询立即按当前复制权检查。
+
+取页和送出前复核使用同一版次规则。组页期间投影发生变化且仍有权查看时，首页返回 `BUSY`，续页返回 `CURSOR_STALE`。当前已无权查看时优先返回 `FORBIDDEN`。可见版本到达计数上限时停止该范围的新分页，保留撤权能力。以上版本只存在于宿主内存，控制期结束时清理对应授权记录，线协议及游标格式不变。
+
 ## 复跑命令
 
 ```bash
@@ -30,7 +38,8 @@
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
-cargo test --locked --all-features --test setting_ownership
+cargo test --manifest-path Cargo.toml --locked --all-features --test setting_ownership
+cargo test --manifest-path Cargo.toml --locked -p keynexus-host --all-features --lib setting_page_tests
 cargo test --locked --release --test zero_alloc_admission
 ```
 

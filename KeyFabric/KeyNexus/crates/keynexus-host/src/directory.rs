@@ -396,6 +396,48 @@ impl RouteGroupEntry {
     }
 }
 
+/// <summary>同一授权的目录变更和所有者关联分别计数。记录只用于废止分页，不能决定权限。</summary>
+#[derive(Default)]
+struct GrantVisibility {
+    shared_rev: u64,
+    #[cfg(feature = "control")]
+    owner_id: Option<OwnerId>,
+    #[cfg(feature = "control")]
+    owner_rev: u64,
+}
+
+/// <summary>记录本次连续查看的起点。撤销后删除，重新授予时从该授权的共享目录取得新版本。</summary>
+struct ObjectView {
+    acl: SettingObjectAcl,
+    #[cfg(feature = "control")]
+    since_rev: u64,
+}
+
+/// <summary>分页逐项比较投影版本和查看依据，不能用两个独立计数的和代替它们。</summary>
+#[cfg(feature = "control")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PageVersion {
+    Settings { owned: u64, shared: u64, owner: u64 },
+    OwnedModels { models: u64, owner: u64 },
+    SharedModels { models: u64, view: u64 },
+}
+
+#[cfg(feature = "control")]
+impl PageVersion {
+    /// <summary>末值只标记耗尽。停止该范围的分页，仍允许撤权和无关范围的读取。</summary>
+    pub(crate) fn exhausted(self) -> bool {
+        match self {
+            Self::Settings {
+                owned,
+                shared,
+                owner,
+            } => [owned, shared, owner].contains(&u64::MAX),
+            Self::OwnedModels { models, owner } => models == u64::MAX || owner == u64::MAX,
+            Self::SharedModels { models, view } => models == u64::MAX || view == u64::MAX,
+        }
+    }
+}
+
 pub(crate) struct ProfileInner {
     pub(crate) label: DisplayLabel,
     pub(crate) selection_rev: u64,
@@ -411,13 +453,13 @@ pub(crate) struct ProfileInner {
     /// Cannot be bypassed by toggling `enabled` or deleting/re-adding the same model (`15` & G17).
     pub(crate) host_model_blocks: HashSet<HostModelBlockKey>,
     /// Per-grant, per-object non-owner ACLs scoped strictly to one control epoch.
-    pub(crate) object_acls: BTreeMap<(ControlRuntimeId, GrantId, SettingId), SettingObjectAcl>,
+    object_acls: BTreeMap<(ControlRuntimeId, GrantId, SettingId), ObjectView>,
     /// Visible-catalog generation per `(managed_scope_slot_id, OwnerId)` for owner-visible edits.
     pub(crate) owner_visible_revs: BTreeMap<(SlotId, OwnerId), u64>,
     /// Visible-catalog generation per `(control_runtime, grant_id, managed_scope_slot_id)` for
     /// shared-object visibility and ACL changes. Combined with `owner_visible_revs` so invisible
     /// objects never advance a caller's visible projection generation (`Contracts/0/settings.md`).
-    pub(crate) shared_grant_visible_revs: BTreeMap<(ControlRuntimeId, GrantId, SlotId), u64>,
+    grant_visibility: BTreeMap<(ControlRuntimeId, GrantId, SlotId), GrantVisibility>,
     /// Host-approved route groups for controlled `FollowRouteGroup` conversations (`21` §3.2).
     pub(crate) route_groups: BTreeMap<RouteGroupId, RouteGroupEntry>,
 }
@@ -544,7 +586,7 @@ impl ProfileInner {
         if self
             .object_acls
             .get(&(control_runtime, grant_id, setting.setting_id))
-            .is_some_and(|acl| acl.can_view)
+            .is_some_and(|view| view.acl.can_view)
         {
             return Some(OwnerRelation::Shared);
         }
@@ -571,7 +613,7 @@ impl ProfileInner {
         }
         self.object_acls
             .get(&(control_runtime, grant_id, setting.setting_id))
-            .is_some_and(|acl| acl.can_view && acl.can_copy)
+            .is_some_and(|view| view.acl.can_view && view.acl.can_copy)
     }
 
     /// Returns true if the caller owns `setting` inside `scope_slot_id` (required for `UpdateOwnSetting`).
@@ -586,24 +628,73 @@ impl ProfileInner {
             && grant_owner_id.is_some_and(|oid| setting.owner == SettingOwner::Controller(oid))
     }
 
-    /// Returns the combined visible-list generation for `ListSettings` on `(control_runtime, grant_id, scope_slot_id)`.
+    /// <summary>只在配置锁内登记已核验的所有者。首次分页与之后的本地改派共用同一条记录。</summary>
     #[cfg(feature = "control")]
-    pub(crate) fn list_visible_rev(
+    pub(crate) fn observe_grant_owner(
+        &mut self,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        slot_id: SlotId,
+        owner_id: Option<OwnerId>,
+    ) {
+        let visibility = self
+            .grant_visibility
+            .entry((control_runtime, grant_id, slot_id))
+            .or_default();
+        if visibility.owner_id != owner_id {
+            visibility.owner_id = owner_id;
+            visibility.owner_rev = visibility.owner_rev.saturating_add(1);
+        }
+    }
+
+    /// Returns the combined visible-list generation for `ListSettings` on `(control_runtime, grant_id, scope_slot_id)`.
+    /// <summary>目录包含自有和共享两部分。模型页只依赖本对象的模型及其当前查看依据。</summary>
+    #[cfg(feature = "control")]
+    pub(crate) fn page_version(
         &self,
         scope_slot_id: SlotId,
         control_runtime: ControlRuntimeId,
         grant_id: GrantId,
         grant_owner_id: Option<OwnerId>,
-    ) -> u64 {
-        let owner_part = grant_owner_id
-            .and_then(|oid| self.owner_visible_revs.get(&(scope_slot_id, oid)).copied())
-            .unwrap_or(0);
-        let shared_part = self
-            .shared_grant_visible_revs
-            .get(&(control_runtime, grant_id, scope_slot_id))
-            .copied()
-            .unwrap_or(0);
-        owner_part.wrapping_add(shared_part)
+        setting_id: Option<SettingId>,
+    ) -> Option<PageVersion> {
+        let grant = self
+            .grant_visibility
+            .get(&(control_runtime, grant_id, scope_slot_id))?;
+        if grant.owner_id != grant_owner_id {
+            return None;
+        }
+        let Some(id) = setting_id else {
+            let owned = grant_owner_id
+                .and_then(|oid| self.owner_visible_revs.get(&(scope_slot_id, oid)).copied())
+                .unwrap_or(0);
+            return Some(PageVersion::Settings {
+                owned,
+                shared: grant.shared_rev,
+                owner: grant.owner_rev,
+            });
+        };
+        let setting = self.settings.get(&id)?;
+        let models = setting.models_visible_rev;
+        match self.setting_visibility_for(
+            scope_slot_id,
+            control_runtime,
+            grant_id,
+            grant_owner_id,
+            setting,
+        )? {
+            OwnerRelation::SelfOwned => Some(PageVersion::OwnedModels {
+                models,
+                owner: grant.owner_rev,
+            }),
+            OwnerRelation::Shared => {
+                let view = self.object_acls.get(&(control_runtime, grant_id, id))?;
+                Some(PageVersion::SharedModels {
+                    models,
+                    view: view.since_rev,
+                })
+            }
+        }
     }
 
     /// Advances visible-list generations ONLY for grants that can currently see `setting_id`.
@@ -618,21 +709,17 @@ impl ProfileInner {
                 .owner_visible_revs
                 .entry((scope_slot_id, oid))
                 .or_insert(0);
-            *entry = entry.wrapping_add(1);
+            *entry = entry.saturating_add(1);
         }
-        let shared_grants: Vec<(ControlRuntimeId, GrantId)> = self
-            .object_acls
-            .iter()
-            .filter_map(|(&(ctrl, gid, sid), acl)| {
-                (sid == setting_id && acl.can_view).then_some((ctrl, gid))
-            })
-            .collect();
-        for (ctrl, gid) in shared_grants {
-            let entry = self
-                .shared_grant_visible_revs
-                .entry((ctrl, gid, scope_slot_id))
-                .or_insert(0);
-            *entry = entry.wrapping_add(1);
+        // 更新同一授权下可见的目录，避免在提交锁内另建共享者列表。
+        for (&(ctrl, gid, sid), view) in &self.object_acls {
+            if sid == setting_id && view.acl.can_view {
+                let grant = self
+                    .grant_visibility
+                    .entry((ctrl, gid, scope_slot_id))
+                    .or_default();
+                grant.shared_rev = grant.shared_rev.saturating_add(1);
+            }
         }
     }
 
@@ -912,7 +999,7 @@ impl ProfileInner {
                     },
                 );
                 entry.setting_rev = next_rev;
-                entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+                entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
                 added_model_id = Some(model_id);
             }
             SettingChange::RenameModel {
@@ -925,7 +1012,7 @@ impl ProfileInner {
                     .ok_or(NexusError::Forbidden)?;
                 model.label = label.clone();
                 entry.setting_rev = next_rev;
-                entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+                entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
             }
             SettingChange::SetModelEnabled {
                 model_entry_id,
@@ -939,14 +1026,14 @@ impl ProfileInner {
                 model.enabled = *enabled;
                 entry.setting_rev = next_rev;
                 entry.dispatch_rev = next_dispatch;
-                entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+                entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
             }
             SettingChange::RemoveModel { model_entry_id } => {
                 let next_dispatch = bump_rev(entry.dispatch_rev)?;
                 entry.models.remove(model_entry_id);
                 entry.setting_rev = next_rev;
                 entry.dispatch_rev = next_dispatch;
-                entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+                entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
             }
         }
 
@@ -984,7 +1071,7 @@ impl ProfileDirectory {
             host_model_blocks: HashSet::new(),
             object_acls: BTreeMap::new(),
             owner_visible_revs: BTreeMap::new(),
-            shared_grant_visible_revs: BTreeMap::new(),
+            grant_visibility: BTreeMap::new(),
             route_groups: BTreeMap::new(),
         });
         drop(inner.lock());
@@ -1250,7 +1337,7 @@ impl ProfileDirectory {
             },
         );
         entry.setting_rev = next_rev;
-        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
         inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         Ok((model_entry_id, next_rev))
     }
@@ -1281,7 +1368,7 @@ impl ProfileDirectory {
             .ok_or(NexusError::NotFound)?;
         model.label = new_label;
         entry.setting_rev = next_rev;
-        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
         inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         // Renaming a model does NOT advance `dispatch_rev`.
         Ok(next_rev)
@@ -1315,7 +1402,7 @@ impl ProfileDirectory {
         model.enabled = enabled;
         entry.setting_rev = next_rev;
         entry.dispatch_rev = next_dispatch;
-        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
         inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         Ok(next_rev)
     }
@@ -1346,7 +1433,7 @@ impl ProfileDirectory {
         entry.models.remove(&model_entry_id);
         entry.setting_rev = next_rev;
         entry.dispatch_rev = next_dispatch;
-        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
         inner.bump_visible_rev_for_setting(setting_id, scope_slot_id, owner);
         // Intentionally keeps `inner.source_state` untouched so user intent is never silently switched.
         Ok(next_rev)
@@ -1370,7 +1457,7 @@ impl ProfileDirectory {
             .get_mut(&model_entry_id)
             .ok_or(NexusError::NotFound)?;
         model.catalog_evidence = evidence;
-        entry.models_visible_rev = entry.models_visible_rev.wrapping_add(1);
+        entry.models_visible_rev = entry.models_visible_rev.saturating_add(1);
         // Catalog evidence never alters dispatch_rev or grants dispatch authorization.
         Ok(())
     }
@@ -1526,18 +1613,28 @@ impl ProfileDirectory {
             .ok_or(NexusError::NotFound)?
             .managed_scope_slot_id;
         let key = (control_runtime, grant_id, setting_id);
-        let prev = inner.object_acls.get(&key).copied().unwrap_or_default();
-        if acl.is_empty() {
+        // 复制权不参与只读投影。仅更改复制权时，原查看和分页仍连续有效。
+        if let Some(view) = inner.object_acls.get_mut(&key) {
+            if acl.can_view {
+                view.acl = acl;
+                return Ok(());
+            }
             inner.object_acls.remove(&key);
-        } else {
-            inner.object_acls.insert(key, acl);
+        } else if acl.is_empty() {
+            return Ok(());
         }
-        if prev.can_view != acl.can_view || prev.can_copy != acl.can_copy {
-            let rev = inner
-                .shared_grant_visible_revs
-                .entry((control_runtime, grant_id, scope_slot_id))
-                .or_insert(0);
-            *rev = rev.wrapping_add(1);
+        let grant = inner
+            .grant_visibility
+            .entry((control_runtime, grant_id, scope_slot_id))
+            .or_default();
+        grant.shared_rev = grant.shared_rev.saturating_add(1);
+        if acl.can_view {
+            let view = ObjectView {
+                acl,
+                #[cfg(feature = "control")]
+                since_rev: grant.shared_rev,
+            };
+            inner.object_acls.insert(key, view);
         }
         Ok(())
     }
@@ -1574,7 +1671,7 @@ impl ProfileDirectory {
             .object_acls
             .retain(|&(ctrl, _, _), _| ctrl != control_runtime);
         inner
-            .shared_grant_visible_revs
+            .grant_visibility
             .retain(|&(ctrl, _, _), _| ctrl != control_runtime);
         Ok(())
     }
@@ -1587,7 +1684,7 @@ impl ProfileDirectory {
                 .object_acls
                 .retain(|&(ctrl, gid, _), _| !(ctrl == control_runtime && gid == grant_id));
             inner
-                .shared_grant_visible_revs
+                .grant_visibility
                 .retain(|&(ctrl, gid, _), _| !(ctrl == control_runtime && gid == grant_id));
         }
     }

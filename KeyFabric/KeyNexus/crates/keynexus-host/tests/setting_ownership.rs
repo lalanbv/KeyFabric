@@ -1577,3 +1577,339 @@ fn explicit_use_authority_grant_dependency_revocation_and_deletion_isolation() {
     control.stop(ShutdownDeadline::from_millis(500)).unwrap();
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+/// <summary>用同一授权在两个拥有相同数量草稿的所有者之间切换，目录数字相同也须重新取首页。</summary>
+#[test]
+fn settings_pages_follow_the_current_owner_even_at_equal_revisions() {
+    let (runtime, control, _, profile, _, slot, _) = start_runtime_with_control(1_000);
+    let admin = runtime.local_admin(slot).unwrap();
+    let first = OwnerId::from_bytes([0x51; 16]);
+    let second = OwnerId::from_bytes([0x52; 16]);
+    let (conn, target, grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x51,
+        Some(first),
+        full_settings_caps(),
+        100_000,
+    );
+    let rev = admin.snapshot().unwrap().rev;
+    for seq in 1..=4 {
+        if seq == 3 {
+            admin.set_grant_owner_id(grant, Some(second)).unwrap();
+        }
+        control
+            .create_setting(
+                conn,
+                &target,
+                grant,
+                seq,
+                rev,
+                DisplayLabel::new(format!("draft-{seq}")).unwrap(),
+                None,
+            )
+            .unwrap();
+    }
+    let list = |token: Option<&str>| control.list_settings(conn, &target, grant, token, 1);
+    let old = list(None).unwrap().next_cursor.unwrap();
+    admin.set_grant_owner_id(grant, Some(first)).unwrap();
+    assert_eq!(list(Some(&old)), Err(NexusError::CursorStale));
+    assert_eq!(list(Some(&old)), Err(NexusError::Forbidden));
+    let current = control
+        .list_settings(conn, &target, grant, None, 16)
+        .unwrap();
+    assert_eq!(current.items.len(), 2);
+    for item in current.items {
+        assert!(matches!(item.label.as_str(), "draft-1" | "draft-2"));
+    }
+    assert_eq!(
+        control.get_operation(conn, &target, grant, 3),
+        Err(NexusError::Forbidden)
+    );
+    assert!(control.get_operation(conn, &target, grant, 1).is_ok());
+    assert_eq!(admin.snapshot().unwrap().rev, rev);
+}
+
+/// <summary>暂时解除所有者关联会终止旧目录和模型分页，原所有者恢复后也不能拼接旧页。</summary>
+#[test]
+fn restoring_owner_does_not_revive_old_setting_and_model_pages() {
+    let (runtime, control, _, profile, _, slot, _) = start_runtime_with_control(1_000);
+    let admin = runtime.local_admin(slot).unwrap();
+    let owner = OwnerId::from_bytes([0x53; 16]);
+    let (conn, target, grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x53,
+        Some(owner),
+        full_settings_caps(),
+        100_000,
+    );
+    let rev = admin.snapshot().unwrap().rev;
+    for seq in 1..=2 {
+        control
+            .create_setting(
+                conn,
+                &target,
+                grant,
+                seq,
+                rev,
+                DisplayLabel::new(format!("owned-{seq}")).unwrap(),
+                None,
+            )
+            .unwrap();
+    }
+    let setting = control
+        .list_settings(conn, &target, grant, None, 1)
+        .unwrap()
+        .items[0]
+        .setting_id;
+    for version in 0..2 {
+        add_page_model(&runtime, &profile, setting, version);
+    }
+    let settings = |token: Option<&str>| control.list_settings(conn, &target, grant, token, 1);
+    let models =
+        |token: Option<&str>| control.list_setting_models(conn, &target, grant, setting, token, 1);
+    let directory = settings(None).unwrap().next_cursor.unwrap();
+    let model = models(None).unwrap().next_cursor.unwrap();
+    admin.set_grant_owner_id(grant, None).unwrap();
+    assert_eq!(models(Some(&model)), Err(NexusError::Forbidden));
+    admin.set_grant_owner_id(grant, Some(owner)).unwrap();
+    assert_eq!(settings(Some(&directory)), Err(NexusError::CursorStale));
+    assert_eq!(models(Some(&model)), Err(NexusError::CursorStale));
+    assert_eq!(
+        control.resource_watermarks().unwrap().active_cursor_chains,
+        0
+    );
+    let fresh = settings(None).unwrap().next_cursor.unwrap();
+    admin.set_grant_owner_id(grant, Some(owner)).unwrap();
+    assert!(settings(Some(&fresh)).unwrap().next_cursor.is_none());
+}
+
+/// <summary>向指定配置添加一个可分页的合成模型。</summary>
+fn add_page_model(
+    runtime: &LocalNexusRuntime,
+    profile: &ProfileId,
+    setting: SettingId,
+    version: u64,
+) {
+    runtime
+        .add_model(
+            profile,
+            setting,
+            version,
+            ModelSpec {
+                provider_model_id: ProviderModelId::new(format!("page-model-{version}")).unwrap(),
+                label: DisplayLabel::new("Page model").unwrap(),
+                operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                enabled: true,
+            },
+        )
+        .unwrap();
+}
+
+/// <summary>撤销后重新授予查看只废止原授权对该对象的链，同一授权下其他模型页仍可续用。</summary>
+#[test]
+fn shared_view_reapproval_invalidates_only_the_affected_model_chain() {
+    let (runtime, control, _, profile, shared, slot, _) = start_runtime_with_control(1_000);
+    let (conn, target, grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x54,
+        Some(OwnerId::from_bytes([0x54; 16])),
+        full_settings_caps(),
+        100_000,
+    );
+    let rev = runtime.local_admin(slot).unwrap().snapshot().unwrap().rev;
+    control
+        .create_setting(
+            conn,
+            &target,
+            grant,
+            1,
+            rev,
+            DisplayLabel::new("Own").unwrap(),
+            None,
+        )
+        .unwrap();
+    let own = control
+        .list_settings(conn, &target, grant, None, 1)
+        .unwrap()
+        .items[0]
+        .setting_id;
+    add_page_model(&runtime, &profile, shared, 0);
+    add_page_model(&runtime, &profile, own, 0);
+    add_page_model(&runtime, &profile, own, 1);
+    let share = |can_view| {
+        runtime
+            .set_setting_object_acl(
+                &profile,
+                control.control_runtime_id(),
+                grant,
+                shared,
+                SettingObjectAcl {
+                    can_view,
+                    can_copy: false,
+                },
+            )
+            .unwrap()
+    };
+    let page =
+        |id, token: Option<&str>| control.list_setting_models(conn, &target, grant, id, token, 1);
+    share(true);
+    let shared_token = page(shared, None).unwrap().next_cursor.unwrap();
+    let own_token = page(own, None).unwrap().next_cursor.unwrap();
+    share(false);
+    assert_eq!(
+        page(shared, Some(&shared_token)),
+        Err(NexusError::Forbidden)
+    );
+    share(true);
+    assert_eq!(
+        page(shared, Some(&shared_token)),
+        Err(NexusError::CursorStale)
+    );
+    assert!(page(own, Some(&own_token)).unwrap().next_cursor.is_none());
+    assert_eq!(
+        control.resource_watermarks().unwrap().active_cursor_chains,
+        0
+    );
+    assert!(page(shared, None).unwrap().next_cursor.is_some());
+}
+
+/// <summary>仅撤销复制不影响读取。原写结果与重发仍要检查当前复制权，拒绝的新写不消耗序号。</summary>
+#[test]
+fn copy_permission_changes_leave_read_pages_and_other_grants_intact() {
+    let (runtime, control, _, profile, shared, slot, _) = start_runtime_with_control(1_000);
+    let (conn, target, grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x55,
+        Some(OwnerId::from_bytes([0x55; 16])),
+        full_settings_caps(),
+        100_000,
+    );
+    let (other, other_target, other_grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x56,
+        None,
+        full_settings_caps(),
+        100_000,
+    );
+    add_page_model(&runtime, &profile, shared, 0);
+    let share = |id, can_view, can_copy| {
+        runtime
+            .set_setting_object_acl(
+                &profile,
+                control.control_runtime_id(),
+                id,
+                shared,
+                SettingObjectAcl { can_view, can_copy },
+            )
+            .unwrap()
+    };
+    share(grant, true, true);
+    share(other_grant, true, false);
+    let rev = runtime.local_admin(slot).unwrap().snapshot().unwrap().rev;
+    let copy = |seq| {
+        control.copy_setting(
+            conn,
+            &target,
+            grant,
+            seq,
+            rev,
+            shared,
+            1,
+            DisplayLabel::new("Copy").unwrap(),
+            None,
+        )
+    };
+    let receipt = copy(1).unwrap();
+    let list = |token: Option<&str>| control.list_settings(conn, &target, grant, token, 1);
+    let models =
+        |token: Option<&str>| control.list_setting_models(conn, &target, grant, shared, token, 1);
+    let others = |token: Option<&str>| {
+        control.list_setting_models(other, &other_target, other_grant, shared, token, 1)
+    };
+    let directory = list(None).unwrap().next_cursor.unwrap();
+    let model = models(None).unwrap().next_cursor.unwrap();
+    let independent = others(None).unwrap().next_cursor.unwrap();
+    share(grant, true, false);
+    assert_eq!(
+        control.get_operation(conn, &target, grant, 1),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(copy(1), Err(NexusError::Forbidden));
+    assert_eq!(copy(2), Err(NexusError::Forbidden));
+    assert!(list(Some(&directory)).unwrap().next_cursor.is_none());
+    assert!(models(Some(&model)).unwrap().next_cursor.is_none());
+    share(grant, false, false);
+    assert!(others(Some(&independent)).unwrap().next_cursor.is_none());
+    share(grant, true, true);
+    assert_eq!(copy(1), Ok(receipt));
+    assert!(matches!(
+        copy(2).unwrap(),
+        OperationQueryResult::Complete {
+            seq: 2,
+            outcome: OperationOutcome::CopySetting { .. }
+        }
+    ));
+}
+
+/// <summary>共享查看重新授权后，即使未再使用旧游标，也要回收名额，不能逐出另一条有效链。</summary>
+#[test]
+fn reopened_shared_view_reclaims_only_old_chains_on_new_page() {
+    let (runtime, control, _, profile, shared, slot, _) = start_runtime_with_control(1_000);
+    let (conn, target, grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x57,
+        None,
+        full_settings_caps(),
+        100_000,
+    );
+    add_page_model(&runtime, &profile, shared, 0);
+    let share = |can_view| {
+        runtime
+            .set_setting_object_acl(
+                &profile,
+                control.control_runtime_id(),
+                grant,
+                shared,
+                SettingObjectAcl {
+                    can_view,
+                    can_copy: false,
+                },
+            )
+            .unwrap()
+    };
+    let models =
+        |token: Option<&str>| control.list_setting_models(conn, &target, grant, shared, token, 1);
+    share(true);
+    let old = models(None).unwrap().next_cursor.unwrap();
+    let old_again = models(None).unwrap().next_cursor.unwrap();
+    assert_eq!(models(None), Err(NexusError::Busy));
+    share(false);
+    share(true);
+    let current = models(None).unwrap().next_cursor.unwrap();
+    assert_eq!(
+        control.resource_watermarks().unwrap().active_cursor_chains,
+        1
+    );
+    for token in [old, old_again] {
+        assert_eq!(models(Some(&token)), Err(NexusError::Forbidden));
+    }
+    // 共享对象的查看依据没有变化，另行关联所有者也不影响这次模型读取。
+    runtime
+        .local_admin(slot)
+        .unwrap()
+        .set_grant_owner_id(grant, Some(OwnerId::from_bytes([0x57; 16])))
+        .unwrap();
+    assert!(models(Some(&current)).unwrap().next_cursor.is_none());
+}
