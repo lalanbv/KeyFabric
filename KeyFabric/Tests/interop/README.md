@@ -21,7 +21,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `every_request_vector_decodes_to_the_expected_method_or_error` | `keynexus_host::wire::decode_wire_request_frame` | `request-vectors.json` 每条向量：预期接受的须解码为同一方法，预期拒绝的须给出同一错误码 |
 | `every_write_vector_macs_over_the_contract_canonical_bytes` | `keynexus_core::EpochMacKey` 的 7 个写方法 MAC | 带 `canonicalHex` 的每条写向量：KeyNexus 按解码出的字段算出的 MAC，须等于参照 HMAC-SHA-256 对向量规范字节的结果 |
 | `single_document_vectors_decode_like_the_contract` | `keynexus_host::wire` 的五个配对材料解码函数 | `pairing-vectors.json` 的单文档向量：有效的须解码成功，无效的须给出同一错误码；`registryName` 与 `expectedTarget` 一并核对 |
-| `every_scripted_response_frame_passes_the_independent_decoder` | `ControlRuntime::dispatch_wire_frame` 与 `handoff_get_key_wire_frame` | 按脚本发出 27 次请求，每帧应答交 `response::evaluate`，须判为契约规定的种类 |
+| `every_scripted_response_frame_passes_the_independent_decoder` | `ControlRuntime::dispatch_wire_frame` 与 `handoff_get_key_wire_frame` | 按脚本发出 43 次请求，每帧应答交 `response::evaluate`，须判为契约规定的种类 |
 
 **应答脚本。** 用公开接口搭宿主与控制运行期，批准两个 grant，覆盖全部 14 个方法：
 
@@ -30,7 +30,21 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 - 过期 `ifRev` 的业务冲突（`complete` 内 `CONFLICT`）、同序号不同输入（`SEQ_REUSE`）、跳号（`SEQ_GAP`）；
 - `GetOperation` 的原冲突、`notSeen`、`SEQ_GAP`、设置写回执，以及保留期过后的 `outcomeExpired`；
 - `GetKey` 经两道发送栅栏写入专用缓冲后的应答；
-- `CreateSetting`、`UpdateOwnSetting`（`addModel` 与版本冲突）、`CopySetting`、`PreviewConfig`、`ListSettingModels`，以及 `ListSettings` 的首页和续页。
+- `CreateSetting`、`UpdateOwnSetting`（`addModel` 与版本冲突）、`CopySetting`、`PreviewConfig`、`ListSettingModels`，以及 `ListSettings` 的首页和续页；
+- 顶层错误，依据 [凭证应答](../../Docs/Contracts/0/credential-responses.md) 的服务端顺序、[设置](../../Docs/Contracts/0/settings.md)、[取钥](../../Docs/Contracts/0/get-key.md) 与 [运行预算](../../Docs/Contracts/0/runtime-budgets.md)：
+
+  | 错误 | 触发方式 |
+  |---|---|
+  | `OUTCOME_EXPIRED` | 保留期过后原样重发 `Acquire` |
+  | `FORBIDDEN` | 预览不存在的设置；以未知批准 `GetKey` |
+  | `CURSOR_STALE` | 取得游标后新建自己的草稿，再用旧游标续页 |
+  | `LIMIT_EXCEEDED` | 每 grant 第 9 条草稿（结果池仍有空槽） |
+  | `BUSY` | 8 个结果槽在保留期内占满后再写 |
+  | `UNAVAILABLE` | 宿主暂停外写后 `Acquire` |
+
+- 请求 `id` 取 `u64::MAX` 时的应答。
+
+`BUSY`、`UNAVAILABLE` 等对任何方法都是合法错误码，单靠解码器无法发现错码；脚本按契约给出每步的确切预期，所以错码也会被报出。
 
 脚本里的 `rev` 起点按契约推出：新 slot 的 `rev` 为 0，每次成功批准推进一次。前序步骤失败时，后续步骤照常执行并各自报告，第一条失败即根因。
 
@@ -44,7 +58,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 ## 未覆盖
 
-- **应答的错误分支。** 脚本只走到 `SEQ_REUSE`、`SEQ_GAP` 和业务冲突；`FORBIDDEN`、`BUSY`、`UNAVAILABLE`、`CURSOR_STALE`、`LIMIT_EXCEEDED` 等顶层错误还没有覆盖。
+- **其余错误路径。** 时钟故障、运行停止、`GetKey` 的硬配额与暂时容量，以及游标 30 秒截止，脚本没有构造。
 - **捆绑规则。** 上面只计数的配对向量需要按文档之间的关系判定，归 Scout 侧配对检查（KF-11）与宿主导入流程。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 

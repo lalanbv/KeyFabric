@@ -261,7 +261,7 @@ impl<'h> Session<'h> {
     /// 发出一条非 `GetKey` 请求，用独立解码器判定应答帧。
     fn call(&mut self, method: &str, params: &str, ctx: Ctx<'_>) -> Reply {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         let frame = self.frame(id, method, params);
         let response =
             match self
@@ -342,7 +342,7 @@ impl<'h> Session<'h> {
             return;
         };
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         let params = format!(
             r#"{{"readId":"{}","expectedCredentialRev":"{credential_rev}"}}"#,
             token.read_id.to_base64url()
@@ -676,6 +676,155 @@ fn every_scripted_response_frame_passes_the_independent_decoder() {
             ..Ctx::default()
         },
         complete(rev + 1, None),
+    );
+    rev += 1;
+
+    // 顶层错误分支，依据 credential-responses.md「服务端顺序」、settings.md 与 get-key.md。
+    // 保留期内等价重发返回原回执；过期后仍获准的重发为顶层 OUTCOME_EXPIRED。
+    c.expect(
+        "Acquire 过期重发",
+        "Acquire",
+        &format!(
+            r#"{{"seq":"1","ifRev":"{}","mode":"unleased","ttlMs":60000,"apiKey":"{SYNTHETIC_KEY_A}"}}"#,
+            host.rev_after_allow
+        ),
+        Ctx { seq: Some("1"), ..Ctx::default() },
+        Accepted::Error(ErrorCode::OutcomeExpired),
+    );
+    // 读取的当前对象不可见：统一 FORBIDDEN。
+    const UNKNOWN_ID: &str = "_____________________w";
+    c.expect(
+        "PreviewConfig 未知设置",
+        "PreviewConfig",
+        &format!(r#"{{"settingId":"{UNKNOWN_ID}"}}"#),
+        Ctx {
+            settings: Some(format!(r#"{{"settingId":"{UNKNOWN_ID}"}}"#)),
+            ..Ctx::default()
+        },
+        Accepted::Error(ErrorCode::Forbidden),
+    );
+    // 批准未知：统一 FORBIDDEN。
+    let credential_rev_text = credential_rev.to_string();
+    c.expect(
+        "GetKey 未知批准",
+        "GetKey",
+        &format!(r#"{{"readId":"{UNKNOWN_ID}","expectedCredentialRev":"{credential_rev}"}}"#),
+        Ctx {
+            expected_credential_rev: Some(&credential_rev_text),
+            ..Ctx::default()
+        },
+        Accepted::Error(ErrorCode::Forbidden),
+    );
+    // 有权的合法续页发现投影代际失效：CURSOR_STALE。新建自己的草稿会改变调用方可见的投影。
+    let page = c.expect(
+        "ListSettings 取游标",
+        "ListSettings",
+        r#"{"cursor":null,"limit":1}"#,
+        Ctx {
+            settings: Some(r#"{"limit":1,"cursor":null}"#.to_owned()),
+            ..Ctx::default()
+        },
+        Accepted::SettingsPage,
+    );
+    let stale_cursor = c.field("ListSettings 取游标", &page, &["result", "nextCursor"]);
+    let create = |seq: u64, label: &str| {
+        (
+            format!(r#"{{"seq":"{seq}","ifRev":"{rev}","label":"{label}"}}"#),
+            seq.to_string(),
+        )
+    };
+    let (params, seq) = create(10, "Interop Draft 3");
+    c.expect(
+        "CreateSetting 第 3 条草稿",
+        "CreateSetting",
+        &params,
+        Ctx {
+            seq: Some(&seq),
+            ..Ctx::default()
+        },
+        Accepted::SettingComplete,
+    );
+    c.expect(
+        "ListSettings 旧游标续页",
+        "ListSettings",
+        &format!(r#"{{"cursor":"{stale_cursor}","limit":1}}"#),
+        Ctx {
+            settings: Some(format!(r#"{{"limit":1,"cursor":"{stale_cursor}"}}"#)),
+            ..Ctx::default()
+        },
+        Accepted::Error(ErrorCode::CursorStale),
+    );
+    // 每 grant 至多 8 条草稿（runtime-budgets.md）：已有 3 条，再建 5 条到上限。
+    for (n, step) in [
+        (11, "CreateSetting 第 4 条草稿"),
+        (12, "CreateSetting 第 5 条草稿"),
+        (13, "CreateSetting 第 6 条草稿"),
+        (14, "CreateSetting 第 7 条草稿"),
+        (15, "CreateSetting 第 8 条草稿"),
+    ] {
+        let (params, seq) = create(n, "Interop Draft N");
+        c.expect(
+            step,
+            "CreateSetting",
+            &params,
+            Ctx {
+                seq: Some(&seq),
+                ..Ctx::default()
+            },
+            Accepted::SettingComplete,
+        );
+    }
+    // 此时结果池用了 7 槽（seq 9–15），容量仍有余，第 9 条草稿触及硬配额：LIMIT_EXCEEDED，不消耗序号。
+    let (params, seq) = create(16, "Interop Draft 9");
+    c.expect(
+        "CreateSetting 草稿硬配额",
+        "CreateSetting",
+        &params,
+        Ctx {
+            seq: Some(&seq),
+            ..Ctx::default()
+        },
+        Accepted::Error(ErrorCode::LimitExceeded),
+    );
+    // seq 16 未被消耗，用于第 8 个结果槽。
+    c.expect(
+        "UpdateOwnSetting 占满结果池",
+        "UpdateOwnSetting",
+        &format!(
+            r#"{{"seq":"16","ifRev":"{rev}","settingId":"{setting}","ifSettingRev":"1","change":{{"kind":"rename","label":"Interop Draft Renamed"}}}}"#
+        ),
+        Ctx { seq: Some("16"), settings: setting_ctx(r#","changeKind":"rename""#), ..Ctx::default() },
+        Accepted::SettingComplete,
+    );
+    // 结果池满：BUSY，不消耗序号。
+    c.expect(
+        "UpdateOwnSetting 结果池满",
+        "UpdateOwnSetting",
+        &format!(
+            r#"{{"seq":"17","ifRev":"{rev}","settingId":"{setting}","ifSettingRev":"2","change":{{"kind":"rename","label":"Interop Draft Again"}}}}"#
+        ),
+        Ctx { seq: Some("17"), settings: setting_ctx(r#","changeKind":"rename""#), ..Ctx::default() },
+        Accepted::Error(ErrorCode::Busy),
+    );
+    // 暂停外写先于序号与结果容量检查：UNAVAILABLE。
+    let paused_rev = admin.pause_external(rev).unwrap();
+    c.expect(
+        "Acquire 外写已暂停",
+        "Acquire",
+        &format!(
+            r#"{{"seq":"17","ifRev":"{paused_rev}","mode":"unleased","ttlMs":60000,"apiKey":"{SYNTHETIC_KEY_A}"}}"#
+        ),
+        Ctx { seq: Some("17"), ..Ctx::default() },
+        Accepted::Error(ErrorCode::Unavailable),
+    );
+    // 请求 id 取上限 u64::MAX 合法（request-vectors 的 kf04-envelope-id-u64-max），应答须照常可解。
+    c.next_id = u64::MAX;
+    c.expect(
+        "GetSlot 请求 id 为 u64::MAX",
+        "GetSlot",
+        "{}",
+        slot(),
+        Accepted::Slot,
     );
     c.finish(&mut checked, &mut failures);
 
