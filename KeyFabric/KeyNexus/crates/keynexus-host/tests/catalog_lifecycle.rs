@@ -1,0 +1,423 @@
+#![forbid(unsafe_code)]
+
+//! KF-14 宿主目录刷新和探测生命周期，默认构建也运行。
+
+use std::time::Duration;
+
+use keynexus_core::{AuthBuffer, SecretInput};
+use keynexus_host::{
+    LocalNexusRuntime, LocalSettingSpec, NexusBuilder, RegisteredLocalSetting, VerifiedConnection,
+};
+use keynexus_types::{
+    AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination,
+    CatalogCompleteness, CatalogPageDraft, CatalogQueryScope, DisplayLabel, EndpointId, NexusError,
+    OperationKind, ProbeKind, ProbeResultCode, ProfileId, ProviderBinding, ProviderId,
+    ShutdownDeadline, SlotAccessPolicy, UpstreamPageToken,
+};
+
+/// <summary>创建一条独立本地设置，所有请求只使用合成数据。</summary>
+fn fixture() -> (LocalNexusRuntime, RegisteredLocalSetting) {
+    let mut builder = NexusBuilder::new(ApplicationId::new("catalog-lifecycle").unwrap());
+    let profile = builder
+        .register_profile(
+            ProfileId::new("default").unwrap(),
+            DisplayLabel::new("Default").unwrap(),
+        )
+        .unwrap();
+    let setting = builder
+        .register_local_setting(
+            &profile,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Test").unwrap(),
+                slot_label: None,
+                binding: ProviderBinding {
+                    binding_id: BindingId::from_bytes([42; 16]),
+                    provider_id: ProviderId::new("test").unwrap(),
+                    endpoint_id: EndpointId::new("local").unwrap(),
+                    destination: CanonicalDestination::parse_https(
+                        "https://catalog.example.test/v1",
+                    )
+                    .unwrap(),
+                    auth_mode: AuthMode::ApiKey,
+                    allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                },
+                access_policy: SlotAccessPolicy::private(),
+                initial_models: Vec::new(),
+            },
+        )
+        .unwrap();
+    let runtime = builder.start_local().unwrap().runtime;
+    runtime
+        .local_admin(setting.slot_id)
+        .unwrap()
+        .set_local(0, SecretInput::from_bytes(b"kf_synthetic_catalog").unwrap())
+        .unwrap();
+    (runtime, setting)
+}
+
+/// <summary>空页仍可包含下一页令牌，不能据此判定上游目录为空。</summary>
+fn page(index: usize, next: Option<&str>) -> CatalogPageDraft {
+    CatalogPageDraft {
+        page_index: index,
+        items: Vec::new(),
+        decoded_bytes: 32,
+        next_page_token: next.map(|value| UpstreamPageToken::new(value).unwrap()),
+        truncated: false,
+    }
+}
+
+/// <summary>只接受同一轮上一页给出的令牌，错误令牌不占用本页的准备机会。</summary>
+#[test]
+fn continuation_matches_the_last_accepted_page_even_for_direct_drafts() {
+    let (runtime, setting) = fixture();
+    let mut ticket = runtime
+        .begin_catalog_refresh(
+            &setting.profile_id,
+            setting.setting_id,
+            CatalogQueryScope::public_reference(None),
+        )
+        .unwrap();
+    let foreign = UpstreamPageToken::new("foreign").unwrap();
+    let expected = UpstreamPageToken::new("next").unwrap();
+    assert_eq!(
+        runtime
+            .prepare_catalog_page_attempt(&ticket, Some(&foreign))
+            .err(),
+        Some(NexusError::Conflict)
+    );
+    runtime
+        .commit_catalog_refresh_page(&mut ticket, page(0, Some("next")), false)
+        .unwrap();
+    for wrong in [None, Some(&foreign)] {
+        assert_eq!(
+            runtime.prepare_catalog_page_attempt(&ticket, wrong).err(),
+            Some(NexusError::Conflict)
+        );
+    }
+    let valid = runtime
+        .prepare_catalog_page_attempt(&ticket, Some(&expected))
+        .unwrap();
+    assert_eq!(valid.page_index(), 1);
+    assert!(!valid.remaining_budget().is_zero());
+    assert!(valid.remaining_budget() <= Duration::from_secs(5));
+    valid.finish();
+    runtime
+        .commit_catalog_refresh_page(&mut ticket, page(1, Some("later")), false)
+        .unwrap();
+    // 即使在可信适配器直接交页的路径，旧令牌也不能再次进入链内。
+    assert_eq!(
+        runtime.commit_catalog_refresh_page(&mut ticket, page(2, Some("next")), false),
+        Err(NexusError::Conflict)
+    );
+    let complete = runtime
+        .commit_catalog_refresh_page(&mut ticket, page(2, None), true)
+        .unwrap();
+    assert_eq!(complete.pages_fetched, 3);
+    assert_eq!(complete.completeness, CatalogCompleteness::CompleteEmpty);
+}
+
+/// <summary>同页竞争只有一个准备者可以领取尝试，首个无令牌页也受约束。</summary>
+#[test]
+fn concurrent_preparations_share_one_page_reservation() {
+    let (runtime, setting) = fixture();
+    let ticket = runtime
+        .begin_catalog_refresh(
+            &setting.profile_id,
+            setting.setting_id,
+            CatalogQueryScope::authenticated(None),
+        )
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let prepare = || {
+        barrier.wait();
+        runtime
+            .prepare_catalog_page_attempt(&ticket, None)
+            .map(|attempt| attempt.page_index())
+    };
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(prepare);
+        let results = [prepare(), worker.join().unwrap()];
+        assert!(results.contains(&Ok(0)));
+        assert!(results.contains(&Err(NexusError::Conflict)));
+    });
+    ticket.cancel();
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>已提交、取消或析构的刷新不能再使用旧尝试。尝试自身的排空登记保留至释放。</summary>
+#[test]
+fn retired_page_cannot_admit_after_advance_cancel_or_drop() {
+    let (runtime, setting) = fixture();
+    for action in 0..3 {
+        let mut ticket = runtime
+            .begin_catalog_refresh(
+                &setting.profile_id,
+                setting.setting_id,
+                CatalogQueryScope::authenticated(None),
+            )
+            .unwrap();
+        let attempt = runtime.prepare_catalog_page_attempt(&ticket, None).unwrap();
+        let connection = VerifiedConnection::verify_catalog_page(
+            &attempt,
+            ticket.destination().clone(),
+            "catalog.example.test",
+            true,
+        )
+        .unwrap();
+        match action {
+            0 => {
+                runtime
+                    .commit_catalog_refresh_page(&mut ticket, page(0, Some("next")), false)
+                    .unwrap();
+            }
+            1 => {
+                ticket.cancel();
+            }
+            _ => {
+                drop(ticket);
+            }
+        }
+        let mut out = AuthBuffer::<64>::new();
+        assert_eq!(
+            runtime.admit_catalog_page_auth_into(&attempt, &connection, &mut out),
+            Err(NexusError::Forbidden)
+        );
+        assert!(out.is_empty());
+        assert!(attempt.is_cancelled());
+        assert!(attempt.remaining_budget().is_zero());
+        if action == 2 {
+            assert_eq!(
+                runtime.stop(ShutdownDeadline::from_millis(1)),
+                Err(NexusError::ShutdownTimeout)
+            );
+        }
+        attempt.finish();
+    }
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>中止时只结束本轮已发布的前缀，下一轮没有发布时保留原快照。</summary>
+#[test]
+fn abandoned_refresh_seals_partial_snapshot_and_wakes_subscriber() {
+    let (runtime, setting) = fixture();
+    let begin = || {
+        runtime
+            .begin_catalog_refresh(
+                &setting.profile_id,
+                setting.setting_id,
+                CatalogQueryScope::public_reference(None),
+            )
+            .unwrap()
+    };
+    let mut ticket = begin();
+    let prefix = runtime
+        .commit_catalog_refresh_page(&mut ticket, page(0, Some("more")), false)
+        .unwrap();
+    assert_eq!(prefix.completeness, CatalogCompleteness::Loading);
+    let mut changes = runtime.subscribe().unwrap();
+    drop(ticket);
+    let snapshot = || {
+        runtime
+            .catalog_snapshot(&setting.profile_id, setting.setting_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        snapshot().completeness,
+        CatalogCompleteness::PartialTruncated
+    );
+    assert!(changes.wait_change(Duration::ZERO).unwrap().is_some());
+    let next = begin();
+    assert!(next.isolation_key().refresh_generation > prefix.isolation_key.refresh_generation);
+    next.cancel();
+    assert_eq!(snapshot().task_id, prefix.task_id);
+    assert_eq!(changes.wait_change(Duration::ZERO), Ok(None));
+    assert_eq!(
+        runtime.catalog_active_operation_counts(&setting.profile_id),
+        Ok((0, 0))
+    );
+}
+
+/// <summary>探测票据终止时，已准备的尝试同样失效。</summary>
+#[test]
+fn probe_completion_and_cancellation_retire_outstanding_attempts() {
+    let (runtime, setting) = fixture();
+    for complete in [false, true] {
+        let ticket = runtime
+            .begin_probe(
+                &setting.profile_id,
+                setting.setting_id,
+                ProbeKind::TestProtocol,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let attempt = runtime.prepare_probe_attempt(&ticket).unwrap();
+        assert_eq!(
+            runtime.prepare_probe_attempt(&ticket).err(),
+            Some(NexusError::Conflict)
+        );
+        let connection = VerifiedConnection::verify_probe(
+            &attempt,
+            ticket.destination().clone(),
+            "catalog.example.test",
+            true,
+        )
+        .unwrap();
+        if complete {
+            runtime
+                .commit_probe_evidence(ticket, ProbeResultCode::TransportFailed, 10)
+                .unwrap();
+        } else {
+            ticket.cancel();
+        }
+        let mut out = AuthBuffer::<64>::new();
+        assert_eq!(
+            runtime.admit_probe_auth_into(&attempt, &connection, &mut out),
+            Err(NexusError::Forbidden)
+        );
+        assert!(out.is_empty());
+        attempt.finish();
+    }
+    assert_eq!(
+        runtime
+            .probe_evidences(&setting.profile_id, setting.setting_id)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// <summary>尝试先取消时，保留票据不能让迟到结果变成成功证据。</summary>
+#[test]
+fn cancelled_attempt_rejects_late_success_even_when_the_ticket_is_held() {
+    let (runtime, setting) = fixture();
+    let mut ticket = runtime
+        .begin_catalog_refresh(
+            &setting.profile_id,
+            setting.setting_id,
+            CatalogQueryScope::public_reference(None),
+        )
+        .unwrap();
+    let attempt = runtime.prepare_catalog_page_attempt(&ticket, None).unwrap();
+    attempt.cancel();
+    assert!(attempt.remaining_budget().is_zero());
+    assert_eq!(
+        runtime.commit_catalog_refresh_page(&mut ticket, page(0, None), true),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        runtime.catalog_snapshot(&setting.profile_id, setting.setting_id),
+        Ok(None)
+    );
+    ticket.cancel();
+    attempt.finish();
+
+    for result in [ProbeResultCode::Verified, ProbeResultCode::Cancelled] {
+        let ticket = runtime
+            .begin_probe(
+                &setting.profile_id,
+                setting.setting_id,
+                ProbeKind::TestProtocol,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let attempt = runtime.prepare_probe_attempt(&ticket).unwrap();
+        attempt.cancel();
+        let outcome = runtime.commit_probe_evidence(ticket, result, 0);
+        if result == ProbeResultCode::Cancelled {
+            assert_eq!(outcome.unwrap().result_code, ProbeResultCode::Cancelled);
+        } else {
+            assert_eq!(outcome, Err(NexusError::Conflict));
+        }
+    }
+    assert_eq!(
+        runtime.catalog_active_operation_counts(&setting.profile_id),
+        Ok((0, 0))
+    );
+    assert_eq!(
+        runtime
+            .probe_evidences(&setting.profile_id, setting.setting_id)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// <summary>测试入口可以缩小缓存，不能绕过宿主发布预算。</summary>
+#[test]
+fn test_cache_limit_cannot_increase_the_host_ceiling() {
+    let (runtime, _) = fixture();
+    let cap = keynexus_types::limits::MAX_HOST_REFERENCE_CATALOG_CACHE_BYTES;
+    assert_eq!(
+        runtime.set_catalog_cache_limit_for_test(cap + 1),
+        Err(NexusError::LimitExceeded)
+    );
+    assert_eq!(runtime.set_catalog_cache_limit_for_test(cap), Ok(()));
+}
+
+/// <summary>缓存逐出不丢失在途前缀，缩容后只能发布仍然放得下的连续项目。</summary>
+#[test]
+fn evicted_prefix_can_resume_without_skipping_items_after_a_budget_change() {
+    use keynexus_types::{CatalogModelItem, ProviderModelId};
+    let (runtime, setting) = fixture();
+    let item = |name: &str| {
+        CatalogModelItem::new(
+            ProviderModelId::new(name).unwrap(),
+            None,
+            AllowedOperations::single(OperationKind::OpenAiResponses),
+        )
+    };
+    let first = item("a");
+    let second = item("b");
+    let third = item("c");
+    for restore_limit in [false, true] {
+        runtime.set_catalog_cache_limit_for_test(1024).unwrap();
+        let mut ticket = runtime
+            .begin_catalog_refresh(
+                &setting.profile_id,
+                setting.setting_id,
+                CatalogQueryScope::public_reference(None),
+            )
+            .unwrap();
+        let mut initial = page(0, Some("next"));
+        initial.items = vec![first.clone(), second.clone()];
+        let original = runtime
+            .commit_catalog_refresh_page(&mut ticket, initial, false)
+            .unwrap();
+        runtime
+            .set_catalog_cache_limit_for_test(first.minimum_bytes())
+            .unwrap();
+        assert_eq!(runtime.catalog_cached_bytes(), Ok(0));
+        assert_eq!(
+            runtime.catalog_snapshot(&setting.profile_id, setting.setting_id),
+            Ok(None)
+        );
+        if restore_limit {
+            runtime.set_catalog_cache_limit_for_test(1024).unwrap();
+        }
+        let mut last = page(1, None);
+        last.items.push(third.clone());
+        let result = runtime
+            .commit_catalog_refresh_page(&mut ticket, last, true)
+            .unwrap();
+        if restore_limit {
+            assert_eq!(result.completeness, CatalogCompleteness::CompleteNonEmpty);
+            assert_eq!(result.items, [first.clone(), second.clone(), third.clone()]);
+        } else {
+            assert_eq!(result.completeness, CatalogCompleteness::PartialTruncated);
+            assert_eq!(result.items.as_slice(), std::slice::from_ref(&first));
+        }
+        assert_eq!(original.items.len(), 2);
+        assert_eq!(runtime.catalog_cached_bytes(), Ok(result.cached_bytes));
+        assert_eq!(
+            runtime
+                .catalog_snapshot(&setting.profile_id, setting.setting_id)
+                .unwrap(),
+            Some(result)
+        );
+    }
+}

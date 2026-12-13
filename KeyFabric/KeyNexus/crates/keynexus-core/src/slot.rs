@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use keynexus_types::limits::{
     CLOSED_REV, CONFIRMATION_WINDOW_MS, KEY_READ_APPROVAL_WINDOW_MS, MAX_API_KEY_LEN,
@@ -53,31 +54,63 @@ pub struct ControlAdmissionContext<'a> {
 
 /// Single-use admission fence for one host-prepared dispatch attempt.
 #[derive(Default)]
-pub struct AttemptAdmission(AtomicU64);
+pub struct AttemptAdmission {
+    revision: AtomicU64,
+    deadline: Option<Instant>,
+}
 
 impl AttemptAdmission {
+    /// <summary>为单次尝试设置本地处理截止时刻。到点后拒绝新准入，不撤回已交接的结果。</summary>
+    ///
+    /// 这是额外的耗时上限。租约和依赖授权始终使用各自的控制时钟复核。
+    #[must_use]
+    pub fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            revision: AtomicU64::new(0),
+            deadline: Some(deadline),
+        }
+    }
+
+    /// <summary>返回本地处理期限，未限制耗时的尝试返回空值。取消不改变原期限。</summary>
+    #[must_use]
+    pub const fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// Cancels the attempt; an admission that already won cannot be retracted.
     pub fn cancel(&self) {
-        self.0.store(CLOSED_REV, Ordering::Release);
+        self.revision.store(CLOSED_REV, Ordering::Release);
+    }
+
+    /// <summary>封闭尝试并返回是否首次封闭，用于把结果提交与显式取消排成唯一顺序。</summary>
+    ///
+    /// 返回真只表示此前未取消。已经准入的请求可能已交接，调用者仍须清理其资源。
+    #[must_use]
+    pub fn try_close(&self) -> bool {
+        self.revision.swap(CLOSED_REV, Ordering::AcqRel) != CLOSED_REV
     }
 
     /// Reports whether this attempt has been cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == CLOSED_REV
+        self.revision.load(Ordering::Acquire) == CLOSED_REV
     }
 
     /// Returns the version admitted by this attempt if it has not since been cancelled.
     #[must_use]
     pub fn admitted_rev(&self) -> Option<u64> {
-        match self.0.load(Ordering::Acquire) {
+        match self.revision.load(Ordering::Acquire) {
             0 | CLOSED_REV => None,
             revision => Some(revision),
         }
     }
 
     fn commit(&self, revision: u64) -> Result<(), NexusError> {
-        self.0
+        // 等待槽锁与核验授权也计入尝试耗时。普通请求跳过取时，超时不修改准入观测。
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(NexusError::Busy);
+        }
+        self.revision
             .compare_exchange(0, revision, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| ())
             .map_err(|state| {

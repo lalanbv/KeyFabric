@@ -461,3 +461,30 @@ fn policy_switches_external_gate_and_non_secret_snapshot_sentinel() {
     let sentinel_str = std::str::from_utf8(sentinel).unwrap();
     assert!(!debug_text.contains(sentinel_str));
 }
+
+/// <summary>在槽内拒绝已到期的尝试，清除输出且不改变首次准入观测。</summary>
+#[test]
+fn expired_attempt_is_rejected_at_the_slot_before_copy() {
+    let gate = RuntimeGate::new(8);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 1, 1, &gate);
+    let rev = set_value(&slot, &reg, &BoundedPool::new(1), KEY_A);
+    let attempt = crate::AttemptAdmission::with_deadline(std::time::Instant::now());
+    let before = slot.snapshot().unwrap();
+    let mut out = AuthBuffer::<64>::new();
+    out.dirty_for_test(DIRTY);
+    assert_eq!(
+        slot.admit_attempt_auth_into(
+            &reg,
+            None,
+            verified_for(&slot),
+            Some(rev),
+            &attempt,
+            &mut out
+        ),
+        Err(NexusError::Busy)
+    );
+    assert!(out.backing_for_test().iter().all(|&byte| byte == 0));
+    assert_eq!(attempt.admitted_rev(), None);
+    assert_eq!(slot.snapshot().unwrap(), before);
+}

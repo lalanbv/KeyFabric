@@ -1,11 +1,13 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use keynexus_core::{AttemptAdmission, ControlAdmissionContext, PoolLease, Registration};
 use keynexus_types::limits::{
-    MAX_CATALOG_PAGES_PER_ROUND, MAX_HOST_CONCURRENT_PROBES,
-    MAX_HOST_REFERENCE_CATALOG_CACHE_BYTES, MAX_PROBE_EVIDENCES_PER_SETTING,
-    MAX_PROFILE_CONCURRENT_PROBES, MAX_SETTING_CONCURRENT_REFRESHES,
+    CATALOG_PAGE_TIMEOUT_MS, CATALOG_ROUND_TIMEOUT_MS, MAX_CATALOG_PAGES_PER_ROUND,
+    MAX_HOST_CONCURRENT_PROBES, MAX_HOST_REFERENCE_CATALOG_CACHE_BYTES,
+    MAX_PROBE_EVIDENCES_PER_SETTING, MAX_PROFILE_CONCURRENT_PROBES,
+    MAX_SETTING_CONCURRENT_REFRESHES,
 };
 use keynexus_types::{
     AttemptId, AuthGeneration, BindingId, CanonicalDestination, CatalogCompleteness,
@@ -17,19 +19,81 @@ use keynexus_types::{
 
 use crate::directory::ProfileDispatchToken;
 use crate::dispatch::PreparedControlAttempt;
+use crate::subscription::SubscriptionHub;
+
+/// <summary>本地抓取预算独立于授权时钟。每页从可开始处理时计时，整轮截止固定。</summary>
+#[derive(Clone, Copy)]
+struct RefreshBudget {
+    round_end: Instant,
+    page_end: Instant,
+}
+
+impl RefreshBudget {
+    /// <summary>首页包含从刷新登记到提交期间的排队、连接和解析耗时。</summary>
+    fn new(now: Instant) -> Result<Self, NexusError> {
+        let round_end = now
+            .checked_add(Duration::from_millis(CATALOG_ROUND_TIMEOUT_MS))
+            .ok_or(NexusError::Unavailable)?;
+        Self::page(now, round_end)
+    }
+
+    /// <summary>续页不能延长整轮期限。满额或错误令牌重试也不能重置本页预算。</summary>
+    fn page(now: Instant, round_end: Instant) -> Result<Self, NexusError> {
+        let page_end = now
+            .checked_add(Duration::from_millis(CATALOG_PAGE_TIMEOUT_MS))
+            .ok_or(NexusError::Unavailable)?
+            .min(round_end);
+        Ok(Self {
+            round_end,
+            page_end,
+        })
+    }
+
+    /// <summary>在提交点重新取时，恰好命中截止也不能发布迟到页。</summary>
+    fn advance(self, now: Instant) -> Result<Self, NexusError> {
+        if now >= self.page_end {
+            return Err(NexusError::Conflict);
+        }
+        Self::page(now, self.round_end)
+    }
+}
 
 pub(crate) struct ActiveRefreshState {
     pub(crate) isolation_key: CatalogIsolationKey,
     pub(crate) source_kind: CatalogSourceKind,
     pub(crate) pages_fetched: usize,
-    pub(crate) seen_tokens: HashSet<String>,
-    pub(crate) staged_items: Vec<CatalogModelItem>,
-    pub(crate) staged_bytes: usize,
+    // 按页保存已接受的下一页令牌，最多八个。无令牌页也占一个下标。
+    continuations: Vec<Option<UpstreamPageToken>>,
+    budget: RefreshBudget,
+    attempt: Option<Arc<AttemptAdmission>>,
+    // 当前轮与已发布缓存共享不可变前缀。缓存被逐出后仍能续页，释放轮次时一起归还。
+    prefix: Option<Arc<CatalogSnapshot>>,
     pub(crate) truncated: bool,
     pub(crate) required_use_grant: Option<(ControlRuntimeId, GrantId)>,
 }
 
+impl ActiveRefreshState {
+    /// <summary>令牌只对本轮紧邻的下一页有效，首页必须没有令牌。</summary>
+    fn check_preparation(&self, token: Option<&UpstreamPageToken>) -> Result<(), NexusError> {
+        if self.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND {
+            return Err(NexusError::LimitExceeded);
+        }
+        if self.attempt.is_some() || token != self.continuations.last().and_then(Option::as_ref) {
+            return Err(NexusError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// <summary>与槽内单次准入共用原子状态，封闭旧页且保留尝试自己的排空登记。</summary>
+    fn retire_attempt(&mut self) {
+        if let Some(attempt) = self.attempt.take() {
+            attempt.cancel();
+        }
+    }
+}
+
 pub(crate) struct ActiveProbeState {
+    pub(crate) attempt: Option<Arc<AttemptAdmission>>,
     pub(crate) profile_id: ProfileId,
     pub(crate) setting_id: SettingId,
     pub(crate) source_id: CatalogSourceRef,
@@ -45,9 +109,22 @@ pub(crate) struct ActiveProbeState {
 }
 
 pub(crate) struct PublishedCatalogEntry {
-    pub(crate) snapshot: CatalogSnapshot,
+    pub(crate) snapshot: Arc<CatalogSnapshot>,
     pub(crate) lru_tick: u64,
     pub(crate) required_use_grant: Option<(ControlRuntimeId, GrantId)>,
+}
+
+/// <summary>有界候选页在取得配置锁及短许可前构建。验证失败时完整丢弃。</summary>
+pub(crate) struct PreparedCatalogPage {
+    snapshot: Arc<CatalogSnapshot>,
+    truncated: bool,
+    continuation: Option<UpstreamPageToken>,
+}
+
+/// <summary>保持被替换页的所有权，直到释放业务锁及短许可。</summary>
+pub(crate) struct RetiredCatalogPage {
+    _prefix: Option<Arc<CatalogSnapshot>>,
+    _entry: Option<PublishedCatalogEntry>,
 }
 
 pub(crate) struct StoredProbeEvidence {
@@ -62,7 +139,7 @@ pub(crate) struct CatalogManagerInner {
     pub(crate) refresh_generations: BTreeMap<SettingId, u64>,
     pub(crate) active_refreshes: BTreeMap<CatalogTaskId, ActiveRefreshState>,
     pub(crate) active_probes: BTreeMap<ProbeTaskId, ActiveProbeState>,
-    pub(crate) published_catalogs: BTreeMap<SettingId, PublishedCatalogEntry>,
+    pub(crate) published_catalogs: HashMap<SettingId, PublishedCatalogEntry>,
     pub(crate) total_cached_bytes: usize,
     pub(crate) max_cache_bytes: usize,
     pub(crate) lru_clock: u64,
@@ -76,10 +153,11 @@ pub(crate) struct CatalogManagerInner {
 /// Lock ordering invariant: `CatalogManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s)`.
 pub(crate) struct CatalogManager {
     pub(crate) inner: Mutex<CatalogManagerInner>,
+    subscriptions: Arc<SubscriptionHub>,
 }
 
 impl CatalogManager {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(subscriptions: Arc<SubscriptionHub>) -> Arc<Self> {
         let inner = Mutex::new(CatalogManagerInner {
             host_active_ops: 0,
             profile_active_ops: BTreeMap::new(),
@@ -87,18 +165,24 @@ impl CatalogManager {
             refresh_generations: BTreeMap::new(),
             active_refreshes: BTreeMap::new(),
             active_probes: BTreeMap::new(),
-            published_catalogs: BTreeMap::new(),
+            published_catalogs: HashMap::new(),
             total_cached_bytes: 0,
             max_cache_bytes: MAX_HOST_REFERENCE_CATALOG_CACHE_BYTES,
             lru_clock: 0,
             probe_evidences: BTreeMap::new(),
         });
         drop(inner.lock());
-        Arc::new(Self { inner })
+        Arc::new(Self {
+            inner,
+            subscriptions,
+        })
     }
 
     pub(crate) fn set_max_cache_bytes(&self, max_bytes: usize) -> Result<(), NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        if max_bytes > MAX_HOST_REFERENCE_CATALOG_CACHE_BYTES {
+            return Err(NexusError::LimitExceeded);
+        }
         inner.max_cache_bytes = max_bytes;
         evict_cache_to_budget(&mut inner, None);
         Ok(())
@@ -113,7 +197,7 @@ impl CatalogManager {
         source_kind: CatalogSourceKind,
         required_use_grant: Option<(ControlRuntimeId, GrantId)>,
     ) -> Result<CatalogIsolationKey, NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let mut inner = self.lock_current()?;
         if inner.host_active_ops >= MAX_HOST_CONCURRENT_PROBES {
             return Err(NexusError::Busy);
         }
@@ -131,6 +215,7 @@ impl CatalogManager {
             return Err(NexusError::Busy);
         }
 
+        let budget = RefreshBudget::new(Instant::now())?;
         let gen_entry = inner.refresh_generations.entry(setting_id).or_insert(0);
         *gen_entry = gen_entry
             .checked_add(1)
@@ -149,9 +234,10 @@ impl CatalogManager {
                 isolation_key: isolation_key.clone(),
                 source_kind,
                 pages_fetched: 0,
-                seen_tokens: HashSet::new(),
-                staged_items: Vec::new(),
-                staged_bytes: 0,
+                continuations: Vec::with_capacity(MAX_CATALOG_PAGES_PER_ROUND),
+                budget,
+                attempt: None,
+                prefix: None,
                 truncated: false,
                 required_use_grant,
             },
@@ -159,15 +245,69 @@ impl CatalogManager {
         Ok(isolation_key)
     }
 
-    pub(crate) fn release_refresh(&self, task_id: CatalogTaskId) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(state) = inner.active_refreshes.remove(&task_id) {
-                let setting_id = state.isolation_key.setting_id;
-                if inner.setting_active_refreshes.get(&setting_id) == Some(&task_id) {
-                    inner.setting_active_refreshes.remove(&setting_id);
+    /// <summary>新任务占额或读取目录前，清退已过期的轮次。最多检查四个在途任务。</summary>
+    pub(crate) fn lock_current(&self) -> Result<MutexGuard<'_, CatalogManagerInner>, NexusError> {
+        loop {
+            let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let now = Instant::now();
+            let expired = inner
+                .active_refreshes
+                .iter()
+                .find(|(_, state)| {
+                    now >= state.budget.page_end
+                        || state
+                            .attempt
+                            .as_ref()
+                            .is_some_and(|attempt| attempt.is_cancelled())
+                })
+                .map(|(id, _)| *id);
+            let Some(task_id) = expired else {
+                return Ok(inner);
+            };
+            self.retire_refresh(inner, task_id);
+        }
+    }
+
+    /// <summary>取消或超时仅封存同一任务的已发布前缀，不覆盖其他代际的目录。</summary>
+    fn retire_refresh(
+        &self,
+        mut inner: MutexGuard<'_, CatalogManagerInner>,
+        task_id: CatalogTaskId,
+    ) {
+        let Some(mut state) = inner.active_refreshes.remove(&task_id) else {
+            return;
+        };
+        state.retire_attempt();
+        let setting_id = state.isolation_key.setting_id;
+        inner.setting_active_refreshes.remove(&setting_id);
+        decrement_op_counts(&mut inner, &state.isolation_key.profile_id);
+        let changed = inner
+            .published_catalogs
+            .get_mut(&setting_id)
+            .is_some_and(|entry| {
+                if entry.snapshot.task_id != task_id
+                    || entry.snapshot.completeness != CatalogCompleteness::Loading
+                {
+                    return false;
                 }
-                decrement_op_counts(&mut inner, &state.isolation_key.profile_id);
-            }
+                // 缓存持有同一前缀，先释放暂存引用，通常无需复制任何模型。
+                state.prefix = None;
+                Arc::make_mut(&mut entry.snapshot).completeness =
+                    CatalogCompleteness::PartialTruncated;
+                true
+            });
+        // 锁外释放暂存页和通知订阅者。旧票据及传输尝试仍各自持有宿主登记。
+        drop(inner);
+        drop(state);
+        if changed {
+            self.subscriptions.notify_change();
+        }
+    }
+
+    /// <summary>显式取消和票据析构共用清理路径，过期票据再次释放不会重复扣减。</summary>
+    pub(crate) fn release_refresh(&self, task_id: CatalogTaskId) {
+        if let Ok(inner) = self.inner.lock() {
+            self.retire_refresh(inner, task_id);
         }
     }
 
@@ -176,7 +316,7 @@ impl CatalogManager {
         probe_task_id: ProbeTaskId,
         state: ActiveProbeState,
     ) -> Result<(), NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let mut inner = self.lock_current()?;
         if inner.host_active_ops >= MAX_HOST_CONCURRENT_PROBES {
             return Err(NexusError::Busy);
         }
@@ -201,47 +341,59 @@ impl CatalogManager {
     pub(crate) fn release_probe(&self, probe_task_id: ProbeTaskId) {
         if let Ok(mut inner) = self.inner.lock() {
             if let Some(state) = inner.active_probes.remove(&probe_task_id) {
+                if let Some(attempt) = state.attempt {
+                    attempt.cancel();
+                }
                 decrement_op_counts(&mut inner, &state.profile_id);
             }
         }
     }
 
+    /// <summary>在资源预约成功后绑定探测尝试，一份确认只允许准备一次发送。</summary>
+    pub(crate) fn claim_probe_attempt(
+        &self,
+        task_id: ProbeTaskId,
+    ) -> Result<Arc<AttemptAdmission>, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let state = inner
+            .active_probes
+            .get_mut(&task_id)
+            .ok_or(NexusError::Conflict)?;
+        if state.attempt.is_some() {
+            return Err(NexusError::Conflict);
+        }
+        let attempt = Arc::new(AttemptAdmission::default());
+        state.attempt = Some(Arc::clone(&attempt));
+        Ok(attempt)
+    }
+
+    /// <summary>仅核对活跃页和令牌，资源预约前不占用尝试。</summary>
     /// Read-only validation before preparing a page attempt so transient failures (e.g., busy
-    /// attempt/control pools) never poison `seen_tokens` before an attempt is actually created.
+    /// attempt/control pools) never consume the continuation before an attempt is actually created.
     pub(crate) fn inspect_refresh_for_page(
         &self,
         task_id: CatalogTaskId,
         next_page_token: Option<&UpstreamPageToken>,
-    ) -> Result<(usize, CatalogIsolationKey, CatalogSourceKind), NexusError> {
-        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+    ) -> Result<usize, NexusError> {
+        let inner = self.lock_current()?;
         let state = inner
             .active_refreshes
             .get(&task_id)
             .ok_or(NexusError::Conflict)?;
-        if state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND {
-            return Err(NexusError::LimitExceeded);
-        }
-        if let Some(token) = next_page_token {
-            if state.seen_tokens.contains(token.as_str()) {
-                return Err(NexusError::Conflict);
-            }
-        }
-        Ok((
-            state.pages_fetched,
-            state.isolation_key.clone(),
-            state.source_kind,
-        ))
+        state.check_preparation(next_page_token)?;
+        Ok(state.pages_fetched)
     }
 
-    /// Commits `next_page_token` into `seen_tokens` once page attempt preparation succeeds,
-    /// re-verifying the task is still active at `expected_page_index` and not cyclic.
-    pub(crate) fn commit_page_token(
+    /// <summary>资源就绪后在目录锁内重新检查，确保同页只有一个准备者成功。</summary>
+    /// Commits the page reservation once attempt preparation succeeds, re-verifying the task
+    /// is still active at the expected page and the token is the exact continuation.
+    pub(crate) fn claim_page_attempt(
         &self,
         task_id: CatalogTaskId,
         expected_page_index: usize,
         next_page_token: Option<&UpstreamPageToken>,
-    ) -> Result<(), NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+    ) -> Result<Arc<AttemptAdmission>, NexusError> {
+        let mut inner = self.lock_current()?;
         let state = inner
             .active_refreshes
             .get_mut(&task_id)
@@ -249,23 +401,20 @@ impl CatalogManager {
         if state.pages_fetched != expected_page_index {
             return Err(NexusError::Conflict);
         }
-        if state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND {
-            return Err(NexusError::LimitExceeded);
-        }
-        if let Some(token) = next_page_token {
-            if !state.seen_tokens.insert(token.as_str().to_owned()) {
-                return Err(NexusError::Conflict);
-            }
-        }
-        Ok(())
+        state.check_preparation(next_page_token)?;
+        let attempt = Arc::new(AttemptAdmission::with_deadline(state.budget.page_end));
+        state.attempt = Some(Arc::clone(&attempt));
+        Ok(attempt)
     }
 
     /// Pre-validates a page draft against an active refresh task while holding `CatalogManager`.
-    pub(crate) fn validate_page_commit_locked(
-        inner: &CatalogManagerInner,
+    /// <summary>只复制仍在预算内的有序前缀，准备期间不改动任务、令牌或已发布缓存。</summary>
+    pub(crate) fn prepare_page_locked(
+        inner: &mut CatalogManagerInner,
         task_id: CatalogTaskId,
-        page_draft: &CatalogPageDraft,
-    ) -> Result<(), NexusError> {
+        page_draft: CatalogPageDraft,
+        is_final: bool,
+    ) -> Result<PreparedCatalogPage, NexusError> {
         let state = inner
             .active_refreshes
             .get(&task_id)
@@ -276,132 +425,157 @@ impl CatalogManager {
         if state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND {
             return Err(NexusError::LimitExceeded);
         }
-        if let Some(ref next_tok) = page_draft.next_page_token {
-            if state.seen_tokens.contains(next_tok.as_str()) {
+        if let Some(next) = &page_draft.next_page_token {
+            if state
+                .continuations
+                .iter()
+                .flatten()
+                .any(|seen| seen == next)
+            {
                 return Err(NexusError::Conflict);
             }
         }
-        Ok(())
-    }
-
-    /// Stages and publishes a validated catalog page atomically while the caller holds
-    /// `CatalogManager -> ProfileDirectory -> CommitPermit` (`16-provider-catalog.md`).
-    pub(crate) fn stage_and_publish_page_locked(
-        inner: &mut CatalogManagerInner,
-        task_id: CatalogTaskId,
-        page_draft: CatalogPageDraft,
-        is_final: bool,
-    ) -> Result<CatalogSnapshot, NexusError> {
-        Self::validate_page_commit_locked(inner, task_id, &page_draft)?;
-        let max_cache_bytes = inner.max_cache_bytes;
-        let (required_use_grant, snapshot, finished, setting_id, new_bytes) = {
-            let state = inner
-                .active_refreshes
-                .get_mut(&task_id)
-                .ok_or(NexusError::Conflict)?;
-
-            let mut hit_cache_cap = false;
-            for item in page_draft.items {
-                let item_bytes = item.effective_bytes();
-                if state.staged_bytes.saturating_add(item_bytes) > max_cache_bytes {
-                    state.truncated = true;
-                    hit_cache_cap = true;
-                    break;
-                }
-                state.staged_bytes = state.staged_bytes.saturating_add(item_bytes);
-                state.staged_items.push(item);
-            }
-            // If max_cache_bytes shrank since an earlier page, trim tail items to stay within cap.
-            while state.staged_bytes > max_cache_bytes {
+        let pages_fetched = state.pages_fetched + 1;
+        let previous = state
+            .prefix
+            .as_ref()
+            .map_or(&[][..], |prior| prior.items.as_slice());
+        let mut items =
+            Vec::<CatalogModelItem>::with_capacity(previous.len() + page_draft.items.len());
+        let mut cached_bytes = 0usize;
+        let mut hit_cache_cap = false;
+        // If max_cache_bytes shrank since an earlier page, trim tail items to stay within cap.
+        // 从头计量并在首个放不下的模型处停止，防止跳过被裁掉的旧项再追加新项。
+        for item in previous.iter().cloned().chain(page_draft.items) {
+            let next_bytes = cached_bytes.saturating_add(item.effective_bytes());
+            if next_bytes > inner.max_cache_bytes {
                 hit_cache_cap = true;
-                if let Some(dropped) = state.staged_items.pop() {
-                    state.staged_bytes =
-                        state.staged_bytes.saturating_sub(dropped.effective_bytes());
-                    state.truncated = true;
-                } else {
-                    state.staged_bytes = 0;
-                    state.truncated = true;
-                    break;
-                }
+                break;
             }
-
-            state.pages_fetched += 1;
-            if page_draft.truncated {
-                state.truncated = true;
-            }
-
-            let hit_page_cap = state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND
-                && (page_draft.next_page_token.is_some() || !is_final);
-            // If the caller stopped early (`is_final == true`) while upstream still advertised
-            // another page (`next_page_token.is_some()`), report `PartialTruncated` instead of
-            // misclassifying the bounded sample as complete (`16-provider-catalog.md`).
-            let early_final_with_more = is_final && page_draft.next_page_token.is_some();
-            if hit_page_cap || early_final_with_more {
-                state.truncated = true;
-            }
-            let finished = is_final || hit_page_cap || hit_cache_cap;
-
-            let completeness = if !finished {
-                CatalogCompleteness::Loading
-            } else if state.truncated {
-                CatalogCompleteness::PartialTruncated
-            } else if state.staged_items.is_empty() {
-                CatalogCompleteness::CompleteEmpty
-            } else {
-                CatalogCompleteness::CompleteNonEmpty
-            };
-
-            let snapshot = CatalogSnapshot {
+            cached_bytes = next_bytes;
+            items.push(item);
+        }
+        let hit_page_cap = pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND
+            && (page_draft.next_page_token.is_some() || !is_final);
+        // If the caller stopped early (`is_final == true`) while upstream still advertised
+        // another page (`next_page_token.is_some()`), report `PartialTruncated` instead of
+        // misclassifying the bounded sample as complete (`16-provider-catalog.md`).
+        let early_final_with_more = is_final && page_draft.next_page_token.is_some();
+        let truncated = state.truncated
+            || page_draft.truncated
+            || hit_cache_cap
+            || hit_page_cap
+            || early_final_with_more;
+        let completeness = if !(is_final || hit_page_cap || hit_cache_cap) {
+            CatalogCompleteness::Loading
+        } else if truncated {
+            CatalogCompleteness::PartialTruncated
+        } else if items.is_empty() {
+            CatalogCompleteness::CompleteEmpty
+        } else {
+            CatalogCompleteness::CompleteNonEmpty
+        };
+        // 保持目录锁直到提交，确保预留的表容量不会被并发发布使用。
+        if !inner
+            .published_catalogs
+            .contains_key(&state.isolation_key.setting_id)
+        {
+            inner
+                .published_catalogs
+                .try_reserve(1)
+                .map_err(|_| NexusError::CapacityExhausted)?;
+        }
+        Ok(PreparedCatalogPage {
+            snapshot: Arc::new(CatalogSnapshot {
                 task_id,
                 isolation_key: state.isolation_key.clone(),
                 source_kind: state.source_kind,
                 completeness,
-                items: state.staged_items.clone(),
-                pages_fetched: state.pages_fetched,
-                cached_bytes: state.staged_bytes,
+                items,
+                pages_fetched,
+                cached_bytes,
                 is_stale: false,
-            };
+            }),
+            truncated,
+            continuation: page_draft.next_page_token,
+        })
+    }
 
-            (
-                state.required_use_grant,
-                snapshot,
-                finished,
-                state.isolation_key.setting_id,
-                state.staged_bytes,
-            )
+    /// Stages and publishes a validated catalog page atomically while the caller holds
+    /// `CatalogManager -> ProfileDirectory -> CommitPermit` (`16-provider-catalog.md`).
+    /// <summary>短许可只保护最终取时、取消排序及引用替换。调用者在许可外清理旧页和缓存。</summary>
+    pub(crate) fn publish_page_locked(
+        inner: &mut CatalogManagerInner,
+        page: &mut PreparedCatalogPage,
+    ) -> Result<RetiredCatalogPage, NexusError> {
+        let snapshot = &page.snapshot;
+        let task_id = snapshot.task_id;
+        let setting_id = snapshot.isolation_key.setting_id;
+        let state = inner
+            .active_refreshes
+            .get_mut(&task_id)
+            .ok_or(NexusError::Conflict)?;
+        if state.pages_fetched + 1 != snapshot.pages_fetched {
+            return Err(NexusError::Conflict);
+        }
+        // 等待配置锁和槽锁也计入本页预算，必须在任何状态变更之前复核。
+        let next_budget = state.budget.advance(Instant::now())?;
+        // 读取取消位后再写会留下竞争窗口。只有先封闭尝试的一方能决定本页结果。
+        if state
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| !attempt.try_close())
+        {
+            return Err(NexusError::Conflict);
+        }
+        let prior = state.prefix.take();
+        let required_use_grant = state.required_use_grant;
+        if snapshot.completeness == CatalogCompleteness::Loading {
+            state.attempt = None;
+            state.budget = next_budget;
+            state.pages_fetched = snapshot.pages_fetched;
+            state.prefix = Some(Arc::clone(snapshot));
+            state.truncated = page.truncated;
+            state.continuations.push(page.continuation.take());
+        }
+        inner.lru_clock = inner.lru_clock.saturating_add(1);
+        let entry = PublishedCatalogEntry {
+            snapshot: Arc::clone(snapshot),
+            lru_tick: inner.lru_clock,
+            required_use_grant,
         };
+        let old_entry = if let Some(previous) = inner.published_catalogs.get_mut(&setting_id) {
+            Some(std::mem::replace(previous, entry))
+        } else {
+            inner.published_catalogs.insert(setting_id, entry)
+        };
+        let old_bytes = old_entry
+            .as_ref()
+            .map_or(0, |entry| entry.snapshot.cached_bytes);
+        inner.total_cached_bytes = inner.total_cached_bytes - old_bytes + snapshot.cached_bytes;
+        Ok(RetiredCatalogPage {
+            _prefix: prior,
+            _entry: old_entry,
+        })
+    }
 
+    /// <summary>仍持有目录锁，释放已完成轮次的并发名额，确保读者只会看到预算内的缓存。</summary>
+    pub(crate) fn finish_page_locked(
+        inner: &mut CatalogManagerInner,
+        page: PreparedCatalogPage,
+    ) -> Arc<CatalogSnapshot> {
+        let snapshot = page.snapshot;
+        let setting_id = snapshot.isolation_key.setting_id;
         // Publish into bounded host reference cache, evicting LRU entries from OTHER settings
         // first if total_cached_bytes would exceed max_cache_bytes. Manual models and ACLs live
         // in ProfileDirectory and are NEVER evicted.
-        if let Some(prev) = inner.published_catalogs.remove(&setting_id) {
-            inner.total_cached_bytes = inner
-                .total_cached_bytes
-                .saturating_sub(prev.snapshot.cached_bytes);
-        }
-        inner.lru_clock = inner.lru_clock.saturating_add(1);
-        let tick = inner.lru_clock;
-        inner.total_cached_bytes = inner.total_cached_bytes.saturating_add(new_bytes);
-        inner.published_catalogs.insert(
-            setting_id,
-            PublishedCatalogEntry {
-                snapshot: snapshot.clone(),
-                lru_tick: tick,
-                required_use_grant,
-            },
-        );
         evict_cache_to_budget(inner, Some(setting_id));
-
-        if finished {
-            if let Some(state) = inner.active_refreshes.remove(&task_id) {
-                if inner.setting_active_refreshes.get(&setting_id) == Some(&task_id) {
-                    inner.setting_active_refreshes.remove(&setting_id);
-                }
-                decrement_op_counts(inner, &state.isolation_key.profile_id);
-            }
+        if snapshot.completeness != CatalogCompleteness::Loading {
+            inner.active_refreshes.remove(&snapshot.task_id);
+            inner.setting_active_refreshes.remove(&setting_id);
+            decrement_op_counts(inner, &snapshot.isolation_key.profile_id);
         }
-
-        Ok(snapshot)
+        snapshot
     }
 
     pub(crate) fn commit_probe_evidence_locked(
@@ -411,10 +585,17 @@ impl CatalogManager {
         result_code: ProbeResultCode,
         duration_ms: u64,
     ) -> Result<ProbeEvidence, NexusError> {
-        let state = inner
-            .active_probes
-            .remove(&probe_task_id)
-            .ok_or(NexusError::Conflict)?;
+        let entry = match inner.active_probes.entry(probe_task_id) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry,
+            std::collections::btree_map::Entry::Vacant(_) => return Err(NexusError::Conflict),
+        };
+        // 取消先于提交时，只能记录已取消，不能将迟到的成功解释为当前探测证据。
+        if let Some(attempt) = &entry.get().attempt {
+            if !attempt.try_close() && result_code != ProbeResultCode::Cancelled {
+                return Err(NexusError::Conflict);
+            }
+        }
+        let state = entry.remove();
         decrement_op_counts(inner, &state.profile_id);
 
         let evidence = ProbeEvidence {
@@ -451,7 +632,7 @@ impl CatalogManager {
         &self,
         profile_id: &ProfileId,
     ) -> Result<(usize, usize), NexusError> {
-        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let inner = self.lock_current()?;
         let profile = inner
             .profile_active_ops
             .get(profile_id)
@@ -466,7 +647,7 @@ impl CatalogManager {
     }
 
     pub(crate) fn host_active_counts(&self) -> Result<(usize, usize), NexusError> {
-        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let inner = self.lock_current()?;
         Ok((inner.active_refreshes.len(), inner.active_probes.len()))
     }
 }
@@ -502,8 +683,8 @@ fn evict_cache_to_budget(inner: &mut CatalogManagerInner, protected: Option<Sett
 
 /// Active host-tracked handle for one bounded provider catalog refresh round (`16-provider-catalog.md`).
 ///
-/// Holds a host [`Registration`] and concurrency budget reservations until finalized,
-/// cancelled, or dropped.
+/// Holds a host [`Registration`] until finalized, cancelled, or dropped. The refresh
+/// concurrency reservation is also reclaimed when the host observes an expired deadline.
 pub struct CatalogRefreshTicket {
     pub(crate) task_id: CatalogTaskId,
     pub(crate) isolation_key: CatalogIsolationKey,
@@ -578,7 +759,7 @@ pub struct CatalogPageAttempt {
     pub(crate) _attempt_lease: Option<PoolLease>,
     pub(crate) _profile_dispatch: Option<ProfileDispatchToken>,
     pub(crate) control: Option<PreparedControlAttempt>,
-    pub(crate) admission: AttemptAdmission,
+    pub(crate) admission: Arc<AttemptAdmission>,
     pub(crate) registration: Registration,
 }
 
@@ -611,6 +792,19 @@ impl CatalogPageAttempt {
     #[must_use]
     pub fn destination(&self) -> &CanonicalDestination {
         &self.destination
+    }
+
+    /// <summary>适配器在连接和读取前获取剩余时间。取消、翻页或到期时返回零。</summary>
+    ///
+    /// 公开参考页和认证页共用此预算。适配器负责限制传输等待，宿主在准入和提交时复核。
+    #[must_use]
+    pub fn remaining_budget(&self) -> Duration {
+        if self.is_cancelled() {
+            return Duration::ZERO;
+        }
+        self.admission.deadline().map_or(Duration::ZERO, |end| {
+            end.saturating_duration_since(Instant::now())
+        })
     }
 
     pub fn cancel(&self) {
@@ -731,7 +925,7 @@ pub struct ProbeAttempt {
     pub(crate) _attempt_lease: PoolLease,
     pub(crate) _profile_dispatch: ProfileDispatchToken,
     pub(crate) control: Option<PreparedControlAttempt>,
-    pub(crate) admission: AttemptAdmission,
+    pub(crate) admission: Arc<AttemptAdmission>,
     pub(crate) registration: Registration,
 }
 
@@ -773,5 +967,126 @@ impl ProbeAttempt {
 
     pub fn finish(self) {
         drop(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keynexus_types::CatalogQueryScope;
+
+    /// <summary>固定瞬时值验证边界，不依赖线程休眠或测试机调度。</summary>
+    #[test]
+    fn page_deadlines_are_exclusive_and_never_extend_the_round() {
+        let start = Instant::now();
+        let mut budget = RefreshBudget::new(start).unwrap();
+        let end = start + Duration::from_secs(30);
+        assert_eq!(budget.round_end, end);
+        assert_eq!(budget.page_end, start + Duration::from_secs(5));
+        assert_eq!(
+            budget.advance(budget.page_end).err(),
+            Some(NexusError::Conflict)
+        );
+        // 连续六页各耗时 4.9 秒，第七页仅剩 600 毫秒。
+        for index in 1..=6 {
+            budget = budget
+                .advance(start + Duration::from_millis(4_900 * index))
+                .unwrap();
+            assert_eq!(budget.round_end, end);
+        }
+        assert_eq!(budget.page_end, end);
+        assert!(budget.advance(end - Duration::from_millis(1)).is_ok());
+        assert_eq!(budget.advance(end).err(), Some(NexusError::Conflict));
+    }
+
+    /// <summary>模拟首个已发布页之后到期，保留前缀并让原设置立即开始下一轮。</summary>
+    #[test]
+    fn expiry_seals_only_the_old_prefix_and_returns_the_reservation_once() {
+        let subscriptions = SubscriptionHub::new();
+        let manager = CatalogManager::new(Arc::clone(&subscriptions));
+        let profile = ProfileId::new("default").unwrap();
+        let setting = SettingId::from_bytes([1; 16]);
+        let old = CatalogTaskId::from_bytes([2; 16]);
+        let new = CatalogTaskId::from_bytes([3; 16]);
+        let reserve = |id| {
+            manager.reserve_refresh_slot(
+                &profile,
+                setting,
+                id,
+                CatalogIsolationKey {
+                    host_run_id: HostRunId::from_bytes([4; 16]),
+                    profile_id: profile.clone(),
+                    setting_id: setting,
+                    source_id: CatalogSourceRef::NexusSlot(SlotId::from_bytes([5; 16])),
+                    binding_id: BindingId::from_bytes([6; 16]),
+                    dispatch_rev: 1,
+                    auth_generation: AuthGeneration::Unauthenticated,
+                    refresh_generation: 0,
+                    query_scope: CatalogQueryScope::public_reference(None),
+                    use_auth_id: None,
+                },
+                CatalogSourceKind::PublicReference,
+                None,
+            )
+        };
+        let first = reserve(old).unwrap();
+        let token = UpstreamPageToken::new("page2").unwrap();
+        let draft = |page_index, next_page_token| CatalogPageDraft {
+            page_index,
+            items: Vec::new(),
+            decoded_bytes: 32,
+            next_page_token,
+            truncated: false,
+        };
+        {
+            let mut inner = manager.lock_current().unwrap();
+            let mut page = CatalogManager::prepare_page_locked(
+                &mut inner,
+                old,
+                draft(0, Some(token.clone())),
+                false,
+            )
+            .unwrap();
+            let _old = CatalogManager::publish_page_locked(&mut inner, &mut page).unwrap();
+            CatalogManager::finish_page_locked(&mut inner, page);
+        }
+        let attempt = manager.claim_page_attempt(old, 1, Some(&token)).unwrap();
+        let mut changes = subscriptions.subscribe().unwrap();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let mut page =
+                CatalogManager::prepare_page_locked(&mut inner, old, draft(1, None), true).unwrap();
+            // 模拟任务通过初检，等待业务锁时越过截止，不能把旧前缀改写为完整目录。
+            inner
+                .active_refreshes
+                .get_mut(&old)
+                .unwrap()
+                .budget
+                .page_end = Instant::now();
+            assert_eq!(
+                CatalogManager::publish_page_locked(&mut inner, &mut page).err(),
+                Some(NexusError::Conflict)
+            );
+            assert_eq!(inner.published_catalogs[&setting].snapshot.pages_fetched, 1);
+        }
+        let next = reserve(new).unwrap();
+        assert_eq!(next.refresh_generation, first.refresh_generation + 1);
+        assert!(changes.wait_change(Duration::ZERO).unwrap().is_some());
+        assert!(attempt.is_cancelled());
+        assert_eq!(
+            manager.inspect_refresh_for_page(old, Some(&token)),
+            Err(NexusError::Conflict)
+        );
+        manager.release_refresh(old);
+        assert_eq!(manager.active_operation_counts(&profile), Ok((1, 1)));
+        assert_eq!(manager.inspect_refresh_for_page(new, None), Ok(0));
+        let inner = manager.lock_current().unwrap();
+        let snapshot = &inner.published_catalogs[&setting].snapshot;
+        assert_eq!(snapshot.task_id, old);
+        assert_eq!(snapshot.completeness, CatalogCompleteness::PartialTruncated);
+        drop(inner);
+        manager.release_refresh(new);
+        assert_eq!(manager.active_operation_counts(&profile), Ok((0, 0)));
+        assert_eq!(changes.wait_change(Duration::ZERO), Ok(None));
     }
 }

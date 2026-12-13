@@ -138,6 +138,7 @@ impl LocalNexusRuntime {
             projection_build_pool: BoundedPool::new(MAX_CONCURRENT_PROJECTION_BUILDS),
             retired_projection_pool: BoundedPool::new(MAX_RETIRED_PROJECTIONS),
             next_projection_task_seq: AtomicU64::new(1),
+            catalogs: CatalogManager::new(Arc::clone(&subscriptions)),
             subscriptions,
             issued_slot_ids,
             issued_setting_ids,
@@ -154,7 +155,6 @@ impl LocalNexusRuntime {
             control_start: Mutex::new(()),
             shutdown: ShutdownCompletion::default(),
             conversations: ConversationManager::new(),
-            catalogs: CatalogManager::new(),
             routes: RouteManager::new(),
         }
     }
@@ -3237,6 +3237,8 @@ impl LocalNexusRuntime {
     /// Enforces host (4), per-profile (2), and per-setting (1) concurrency budgets and
     /// captures the complete isolation key `(hostRunId, profileId, settingId, sourceId,
     /// bindingId, dispatchRev, authGeneration, refreshGeneration, queryScope)`.
+    /// 每页 5 秒，整轮 30 秒。超时后需开启新一轮，原票据须由调用者释放。
+    /// 已发布的前缀在取消或发现超时时标为部分结果。
     pub fn begin_catalog_refresh(
         &self,
         profile_id: &ProfileId,
@@ -3312,7 +3314,8 @@ impl LocalNexusRuntime {
             )
         };
 
-        let task_id = CatalogTaskId::from_bytes(random_id()?);
+        // 任务标识在同一运行期内不复用，迟到的析构不能清退后续同设置任务。
+        let task_id = CatalogTaskId::from_bytes(next_attempt_bytes(self.host_run_id)?);
         let base_key = CatalogIsolationKey {
             host_run_id: self.host_run_id,
             profile_id: profile_id.clone(),
@@ -3352,6 +3355,8 @@ impl LocalNexusRuntime {
     /// Rejects duplicate/cyclic upstream pagination tokens and enforces the per-round page
     /// limit (`MAX_CATALOG_PAGES_PER_ROUND = 8`). Authenticated rounds require per-page
     /// re-admission against a [`VerifiedConnection`]; public reference rounds never read a key.
+    /// 首页传入空令牌，后续传入上一页返回的令牌。重复准备、错用令牌或轮次
+    /// 已失效返回 [`NexusError::Conflict`]，资源预约失败可在原期限内重试。
     pub fn prepare_catalog_page_attempt(
         &self,
         ticket: &CatalogRefreshTicket,
@@ -3364,10 +3369,11 @@ impl LocalNexusRuntime {
             return Err(NexusError::WrongTarget);
         }
         let registration = self.host_gate.register()?;
-        let (page_index, isolation_key, source_kind) = self
+        let page_index = self
             .catalogs
             .inspect_refresh_for_page(ticket.task_id, next_page_token)?;
-        let requires_auth = matches!(source_kind, CatalogSourceKind::AuthenticatedList);
+        let isolation_key = &ticket.isolation_key;
+        let requires_auth = matches!(ticket.source_kind, CatalogSourceKind::AuthenticatedList);
 
         let profile = self.profile(&isolation_key.profile_id)?;
         let slot_id = ticket.slot_id.ok_or(NexusError::Forbidden)?;
@@ -3440,15 +3446,16 @@ impl LocalNexusRuntime {
         };
 
         let attempt_id = AttemptId::from_bytes(next_attempt_bytes(self.host_run_id)?);
-        // Commit the page token only after all fallible reservations succeed so transient
-        // failures (such as a busy attempt/control pool) never poison seen_tokens.
-        self.catalogs
-            .commit_page_token(ticket.task_id, page_index, next_page_token)?;
+        // Commit the page reservation only after all fallible reservations succeed so transient
+        // failures (such as a busy attempt/control pool) never consume the continuation.
+        let admission =
+            self.catalogs
+                .claim_page_attempt(ticket.task_id, page_index, next_page_token)?;
         Ok(CatalogPageAttempt {
             host_run_id: self.host_run_id,
             attempt_id,
             task_id: ticket.task_id,
-            profile_id: isolation_key.profile_id,
+            profile_id: isolation_key.profile_id.clone(),
             setting_id: isolation_key.setting_id,
             slot_id: Some(slot_id),
             binding_id: isolation_key.binding_id,
@@ -3461,7 +3468,7 @@ impl LocalNexusRuntime {
             _attempt_lease: attempt_lease,
             _profile_dispatch: profile_dispatch,
             control,
-            admission: keynexus_core::AttemptAdmission::default(),
+            admission,
             registration,
         })
     }
@@ -3469,6 +3476,8 @@ impl LocalNexusRuntime {
     /// Admits the bound credential for one authenticated [`CatalogPageAttempt`] after TLS
     /// destination verification. Public reference attempts are always rejected with
     /// [`NexusError::Forbidden`].
+    /// 先取消或已经翻页返回 [`NexusError::Forbidden`]，在槽内发现处理期限已过返回
+    /// [`NexusError::Busy`]。两种情况都会清空输出，调用方需结束尝试并释放票据。
     pub fn admit_catalog_page_auth_into<const N: usize>(
         &self,
         attempt: &CatalogPageAttempt,
@@ -3542,6 +3551,8 @@ impl LocalNexusRuntime {
     /// Re-verifies exact `(hostRunId, settingId, bindingId, dispatchRev, authGeneration,
     /// useAuthId, dependent grant)` and active task identity under `ProfileDirectory ->
     /// single SlotCore -> CommitPermit(s)` before publishing into the bounded reference cache.
+    /// 接受可信适配器直接提供的类型化页，仍复核期限、页码和重复令牌。
+    /// 超时或取消后返回 [`NexusError::Conflict`]，调用方负责释放旧票据和尝试。
     pub fn commit_catalog_refresh_page(
         &self,
         ticket: &mut CatalogRefreshTicket,
@@ -3565,16 +3576,13 @@ impl LocalNexusRuntime {
 
         // Phase 2 authoritative verification and publication in a single lock window:
         // CatalogManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s).
-        let snapshot = {
-            let mut catalogs_inner = self
-                .catalogs
-                .inner
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?;
-            CatalogManager::validate_page_commit_locked(
-                &catalogs_inner,
+        let (snapshot, retired) = {
+            let mut catalogs_inner = self.catalogs.lock_current()?;
+            let mut page = CatalogManager::prepare_page_locked(
+                &mut catalogs_inner,
                 ticket.task_id,
-                &page_draft,
+                page_draft,
+                is_final,
             )?;
 
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
@@ -3619,19 +3627,24 @@ impl LocalNexusRuntime {
                 _ => {}
             }
 
-            let _permit = ticket_registration.try_permit()?;
-            CatalogManager::stage_and_publish_page_locked(
-                &mut catalogs_inner,
-                ticket.task_id,
-                page_draft,
-                is_final,
-            )?
+            let retired = {
+                let _permit = ticket_registration.try_permit()?;
+                CatalogManager::publish_page_locked(&mut catalogs_inner, &mut page)?
+            };
+            drop(profile_inner);
+            (
+                CatalogManager::finish_page_locked(&mut catalogs_inner, page),
+                retired,
+            )
         };
+        // 大目录析构、通知与交给调用者的副本均在业务锁外完成，并由票据登记覆盖。
+        drop(retired);
+        self.subscriptions.notify_change();
+        let snapshot = (*snapshot).clone();
         if snapshot.completeness != CatalogCompleteness::Loading {
             ticket.released = true;
             ticket.registration = None;
         }
-        self.subscriptions.notify_change();
         Ok(snapshot)
     }
 
@@ -3650,11 +3663,7 @@ impl LocalNexusRuntime {
     ) -> Result<Option<CatalogSnapshot>, NexusError> {
         let profile = self.profile(profile_id)?;
         let entry_opt = {
-            let mut inner = self
-                .catalogs
-                .inner
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?;
+            let mut inner = self.catalogs.lock_current()?;
             let matches_profile = inner
                 .published_catalogs
                 .get(&setting_id)
@@ -3670,9 +3679,10 @@ impl LocalNexusRuntime {
                 })
             }
         };
-        let Some((mut snapshot, required_use_grant)) = entry_opt else {
+        let Some((cached, required_use_grant)) = entry_opt else {
             return Ok(None);
         };
+        let mut snapshot = (*cached).clone();
         let is_current = self.check_isolation_current(
             profile,
             setting_id,
@@ -3801,11 +3811,12 @@ impl LocalNexusRuntime {
             )
         };
 
-        let probe_task_id = ProbeTaskId::from_bytes(random_id()?);
+        let probe_task_id = ProbeTaskId::from_bytes(next_attempt_bytes(self.host_run_id)?);
         let requires_auth = !probe_kind.is_keyless();
         self.catalogs.reserve_probe_slot(
             probe_task_id,
             ActiveProbeState {
+                attempt: None,
                 profile_id: profile_id.clone(),
                 setting_id,
                 source_id: CatalogSourceRef::NexusSlot(slot_id),
@@ -3846,6 +3857,8 @@ impl LocalNexusRuntime {
     /// Prepares an authenticated [`ProbeAttempt`] for an active authenticated [`ProbeTicket`].
     ///
     /// Rejects `TestBaseUrl` with [`NexusError::Forbidden`] so keyless probes never read keys.
+    /// 每份票据限一次成功准备。重复准备返回 [`NexusError::Conflict`]。
+    /// 取消或完成探测会封闭尚未准入的尝试，尝试句柄仍须单独释放。
     pub fn prepare_probe_attempt(&self, ticket: &ProbeTicket) -> Result<ProbeAttempt, NexusError> {
         if !ticket.requires_auth {
             return Err(NexusError::Forbidden);
@@ -3936,7 +3949,7 @@ impl LocalNexusRuntime {
             _attempt_lease: attempt_lease,
             _profile_dispatch: profile_dispatch,
             control,
-            admission: keynexus_core::AttemptAdmission::default(),
+            admission: self.catalogs.claim_probe_attempt(ticket.probe_task_id)?,
             registration,
         })
     }
@@ -4033,6 +4046,8 @@ impl LocalNexusRuntime {
     ///
     /// An `AuthRejected401` or `AuthRejected403` result never revokes the slot's active key
     /// or changes the user's selected source.
+    /// 尝试取消后只接受 [`ProbeResultCode::Cancelled`]，其他迟到结果返回
+    /// [`NexusError::Conflict`]。无论成功或失败都会消耗票据。
     pub fn commit_probe_evidence(
         &self,
         mut ticket: ProbeTicket,
@@ -4195,6 +4210,7 @@ impl LocalNexusRuntime {
     }
 
     /// Configures a smaller reference catalog cache cap for deterministic eviction tests.
+    /// 超过宿主上限时返回 [`NexusError::LimitExceeded`]，不改变当前缓存。
     pub fn set_catalog_cache_limit_for_test(&self, max_bytes: usize) -> Result<(), NexusError> {
         self.catalogs.set_max_cache_bytes(max_bytes)
     }

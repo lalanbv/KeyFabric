@@ -15,16 +15,35 @@
   - 逐页重新核验 `VerifiedConnection` 并检测重复/循环上游分页 token；触达 8 页上限标 `PartialTruncated` 而非空目录；8 MiB 全局参考目录缓存仅按 LRU 驱逐非权威参考页，绝不驱逐手工模型定义或 ACL。
   - `TestBaseUrl` 与 `PublicReference` 在空槽/`Blocked` 下可用且禁止取钥；`TestInference` 须显式确认计费并校验启用且未阻断的模型；401/403 不吊销活动 Key 或修改宿主选择；活动刷新/探测持有宿主登记直至释放或取消，排空停机等待其结束。
 
+## 刷新时限和取消顺序
+
+每轮从宿主登记刷新时开始计时，最多 30 秒。首页的 5 秒从登记时开始，续页的 5 秒从上一页提交时开始，均受整轮截止约束。排队、连接、读取和解析都计入预算。例如前六页已用 29.4 秒，第七页最多还可用 600 毫秒。恰好到期也会拒绝。
+
+适配器可在连接和每次读取前调用 `CatalogPageAttempt::remaining_budget()` 获取剩余时间，返回零时结束尝试。适配器负责限制网络等待并清理传输资源。宿主以 `Instant`（本地单调时钟）限制处理耗时，授权和租约仍走原有控制时钟。这里没有跨平台挂起计时保证。
+
+| 场景 | 宿主处理与适配器责任 |
+|---|---|
+| 准备首页和续页 | 首页不传令牌。续页传上一页给出的令牌。错误令牌、重复准备和循环令牌返回 `Conflict`（状态冲突）。尝试池满时未领取本页，释放容量后可在原期限内重试。 |
+| 到期与中止 | 已过期的刷新在下次申请名额、检查页、读取目录或统计在途任务时清退。已发布的本轮前缀转为 `PartialTruncated`（部分结果）并通知订阅者。还没有发布时保留先前目录。旧票据不得影响后续轮次。 |
+| 认证准入 | 翻页、票据取消或析构会封闭未准入的旧尝试。若在槽内发现到期，返回 `Busy`（处理超时），已封闭的尝试返回 `Forbidden`（拒绝访问）。失败时清空输出。已交接的请求仍按实际交接结果处理。 |
+| 单次探测 | 每份票据只能成功准备一次。准备后取消尝试时，只能提交 `Cancelled`（已取消）记录。取消或完成探测后，尚未准入的尝试失效。 |
+| 清理和关停 | 适配器须释放旧票据和独立的尝试句柄。即使已归还刷新名额，未释放的宿主登记仍计入关停等待。重试已取消或超时的任务需申请新票据，计费探测重新确认。 |
+
+宿主为已接受的续页令牌保留至多八个位置，可信适配器直接提交类型化页时也检查页码、循环和期限。直接交页不能证明实际网络请求已发送。准备候选目录时，任务和缓存共享上一页的不可变快照。宿主在取得配置锁和提交许可之前准备模型列表和表容量，在短许可内复核时间、封闭旧尝试并替换缓存引用。调用者收到独立的快照副本。缓存被逐出后，在途任务仍可保留有界前缀继续刷新。测试用缓存限额只能在 8 MiB 以内调整。
+
 ## 复跑命令
 
 ```bash
 # 在 KeyFabric/KeyNexus 目录执行（支持独立克隆）
-cargo fmt --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
-cargo test --locked --all-features --test catalog_and_probes
-cargo test --locked --release --test zero_alloc_admission
+cargo fmt --manifest-path Cargo.toml --all --check
+cargo clippy --manifest-path Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --manifest-path Cargo.toml --locked --all-features
+cargo test --manifest-path Cargo.toml --locked --test catalog_lifecycle
+cargo test --manifest-path Cargo.toml --locked --all-features --test catalog_and_probes
+cargo test --manifest-path Cargo.toml --locked --release --test zero_alloc_admission
 ```
+
+`catalog_lifecycle`（目录生命周期）在默认和全特性构建下均可运行。宿主单元测试用指定时刻核对截止边界、续页预算和旧轮次清退，核心单元测试核对到期时的缓冲清理与首次准入观测。分配测试覆盖既有准入路径，目录准备、模型复制和缓存驱逐另行计量。
 
 ## 边界说明
 
