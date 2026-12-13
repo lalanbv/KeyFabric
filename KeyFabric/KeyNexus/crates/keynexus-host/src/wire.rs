@@ -398,13 +398,6 @@ impl WireMethodRequest {
                 | Self::UpdateOwnSetting { .. }
         )
     }
-
-    const fn is_paginated_method(&self) -> bool {
-        matches!(
-            self,
-            Self::ListSettings { .. } | Self::ListSettingModels { .. }
-        )
-    }
 }
 
 /// Strictly validated `keyfabric/0` control request envelope (`request-schema.json`).
@@ -1557,21 +1550,23 @@ impl ControlRuntime {
         let request_id = req.id;
         let close_after_send = request_id == u64::MAX;
 
-        // Compute conservative 2 s server processing deadline from receipt time.
-        let processing_deadline_ms = match self.inner.clock_guard.sample_verified() {
-            Ok(sample) => Some(
-                sample
-                    .earliest_ms()
-                    .saturating_add(CONTROL_PROCESSING_TIMEOUT_MS),
-            ),
-            Err(_) => {
-                self.disconnect(conn_id);
-                return match encode_error_response_frame(request_id, WireErrorCode::Unavailable) {
-                    Ok(f) => WireDispatchAction::SendFrameAndClose(f),
-                    Err(_) => WireDispatchAction::CloseConnection,
-                };
-            }
-        };
+        // Compute conservative 2 s server processing deadline from receipt time with checked overflow.
+        let processing_deadline_ms =
+            match self.inner.clock_guard.sample_verified().and_then(|sample| {
+                self.inner
+                    .clock_guard
+                    .deadline_after(sample, CONTROL_PROCESSING_TIMEOUT_MS)
+            }) {
+                Ok(deadline) => Some(deadline),
+                Err(_) => {
+                    self.disconnect(conn_id);
+                    return match encode_error_response_frame(request_id, WireErrorCode::Unavailable)
+                    {
+                        Ok(f) => WireDispatchAction::SendFrameAndClose(f),
+                        Err(_) => WireDispatchAction::CloseConnection,
+                    };
+                }
+            };
 
         let guard = match self.begin_wire_bound_request(
             conn_id,
@@ -1709,12 +1704,13 @@ impl ControlRuntime {
             WireMethodRequest::GetKey {
                 read_id,
                 expected_credential_rev,
-            } => match self.commit_get_key(
+            } => match self.commit_get_key_with_deadline(
                 conn_id,
                 target,
                 grant_id,
                 read_id,
                 expected_credential_rev,
+                deadline,
             ) {
                 Ok(prepared) => WireDispatchAction::PreparedGetKey {
                     request_id,
@@ -1986,11 +1982,21 @@ fn encode_op_result(
 }
 
 fn map_error_for_method(err: NexusError, method: &WireMethodRequest) -> WireErrorCode {
+    let allow_cursor_stale = matches!(
+        method,
+        WireMethodRequest::ListSettings {
+            cursor: Some(_),
+            ..
+        } | WireMethodRequest::ListSettingModels {
+            cursor: Some(_),
+            ..
+        }
+    );
     map_nexus_error(
         err,
         method.is_write_method(),
         matches!(method, WireMethodRequest::GetOperation { .. }),
-        method.is_paginated_method(),
+        allow_cursor_stale,
     )
 }
 

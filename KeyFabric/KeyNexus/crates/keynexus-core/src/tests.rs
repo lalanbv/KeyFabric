@@ -140,7 +140,7 @@ fn stale_clear_fails_cas_and_preserves_current_value() {
     assert_eq!(set_value(&slot, &reg, &write_pool, KEY_B), 2);
     assert_eq!(slot.clear_local(&reg, observed), Err(NexusError::Conflict));
 
-    let mut reveal = RevealBuffer::<64>::new();
+    let mut reveal = RevealBuffer::<MAX_API_KEY_LEN>::new();
     reveal.dirty_for_test(DIRTY);
     assert_eq!(
         slot.get_key_into(&reg, &view_pool, 2, &mut reveal),
@@ -269,7 +269,18 @@ fn short_output_buffers_are_cleared_and_never_advance_observation() {
     assert!(short_auth.backing_for_test().iter().all(|&b| b == 0));
     assert_eq!(slot.snapshot().unwrap().last_admitted_credential_rev, None);
 
-    let mut full_reveal = RevealBuffer::<64>::new();
+    // Even when `N` (64) exceeds the stored key length, local `get_key_into` must require
+    // `N >= MAX_API_KEY_LEN` (4096) upfront so actual key length is never disclosed (`04-protocol.md` §4).
+    let mut sub_max_reveal = RevealBuffer::<64>::new();
+    sub_max_reveal.dirty_for_test(DIRTY);
+    assert_eq!(
+        slot.get_key_into(&reg, &view_pool, 1, &mut sub_max_reveal),
+        Err(NexusError::BufferTooSmall)
+    );
+    assert!(sub_max_reveal.is_empty());
+    assert!(sub_max_reveal.backing_for_test().iter().all(|&b| b == 0));
+
+    let mut full_reveal = RevealBuffer::<MAX_API_KEY_LEN>::new();
     assert_eq!(
         slot.get_key_into(&reg, &view_pool, 1, &mut full_reveal),
         Ok(KEY_A.len())
@@ -359,7 +370,7 @@ fn revision_ceiling_closes_slot_and_zeroizes_secret() {
     assert_eq!(write_pool.in_use(), 0);
 
     assert_eq!(slot.block_and_disarm(), Err(NexusError::Closed));
-    let mut reveal = RevealBuffer::<64>::new();
+    let mut reveal = RevealBuffer::<MAX_API_KEY_LEN>::new();
     reveal.dirty_for_test(DIRTY);
     assert_eq!(
         slot.get_key_into(&reg, &view_pool, 1, &mut reveal),

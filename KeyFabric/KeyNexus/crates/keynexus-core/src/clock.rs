@@ -200,6 +200,21 @@ impl ControlClockGuard {
         Ok(sample)
     }
 
+    /// Computes `sample.deadline_after(ttl_ms)` and permanently latches the epoch fault
+    /// bit if arithmetic overflows (`04-protocol.md` §5 #2).
+    pub fn deadline_after(&self, sample: ClockSample, ttl_ms: u64) -> Result<u64, NexusError> {
+        if self.faulted.load(Ordering::Acquire) {
+            return Err(NexusError::ClockFault);
+        }
+        match sample.deadline_after(ttl_ms) {
+            Ok(deadline) => Ok(deadline),
+            Err(err) => {
+                self.latch_fault();
+                Err(err)
+            }
+        }
+    }
+
     /// Permanently latches the control clock fault bit for this control epoch.
     pub fn latch_fault(&self) {
         self.faulted.store(true, Ordering::Release);

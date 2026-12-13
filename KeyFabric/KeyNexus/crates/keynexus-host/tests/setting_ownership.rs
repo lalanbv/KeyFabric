@@ -968,7 +968,8 @@ fn pagination_cursors_enforce_scope_visibility_isolation_ttl_chain_cap_and_12kib
         Err(NexusError::CursorStale)
     );
 
-    // Max 2 active cursor chains per grant: opening 3 chains evicts chain #1 -> Forbidden on chain #1!
+    // Max 2 active cursor chains per grant: opening a 3rd chain rejects the new chain with Busy
+    // while keeping active chains #1 and #2 intact (`04-protocol.md` §7, `runtime-budgets.md`).
     let c_chain1 = control
         .list_settings(conn_a, &target_a, grant_a, None, 1)
         .unwrap()
@@ -979,24 +980,19 @@ fn pagination_cursors_enforce_scope_visibility_isolation_ttl_chain_cap_and_12kib
         .unwrap()
         .next_cursor
         .unwrap();
-    let c_chain3 = control
-        .list_settings(conn_a, &target_a, grant_a, None, 1)
-        .unwrap()
-        .next_cursor
-        .unwrap();
     assert_eq!(
-        control.list_settings(conn_a, &target_a, grant_a, Some(&c_chain1), 1),
-        Err(NexusError::Forbidden)
+        control.list_settings(conn_a, &target_a, grant_a, None, 1),
+        Err(NexusError::Busy)
     );
-    // Chains 2 and 3 remain valid.
+    // Continuing chains #1 and #2 succeeds and completing them frees both chain slots.
     assert!(
         control
-            .list_settings(conn_a, &target_a, grant_a, Some(&c_chain2), 2)
+            .list_settings(conn_a, &target_a, grant_a, Some(&c_chain1), 16)
             .is_ok()
     );
     assert!(
         control
-            .list_settings(conn_a, &target_a, grant_a, Some(&c_chain3), 2)
+            .list_settings(conn_a, &target_a, grant_a, Some(&c_chain2), 16)
             .is_ok()
     );
 

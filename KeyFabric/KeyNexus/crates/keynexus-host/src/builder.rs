@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 
 use keynexus_core::{BoundedPool, HostSlotMetadata, RuntimeGate, SlotCore};
 use keynexus_types::limits::{
-    MAX_HOST_LOCAL_REGISTRATIONS, MAX_ISSUED_SLOT_IDS_PER_HOST, MAX_LOCAL_ATTEMPTS,
-    MAX_LOCAL_VIEWS, MAX_LOCAL_WRITE_PREPARATIONS, MAX_SLOTS_PER_HOST,
+    MAX_HOST_CONTROL_REGISTRATIONS, MAX_HOST_LOCAL_REGISTRATIONS, MAX_ISSUED_SLOT_IDS_PER_HOST,
+    MAX_LOCAL_ATTEMPTS, MAX_LOCAL_VIEWS, MAX_LOCAL_WRITE_PREPARATIONS, MAX_SLOTS_PER_HOST,
 };
 #[cfg(feature = "control")]
 use keynexus_types::limits::{MAX_ISSUED_EPOCH_IDS_PER_HOST, MAX_ISSUED_INSTANCE_IDS_PER_HOST};
@@ -240,12 +240,16 @@ impl NexusBuilder {
     /// `HostRunId` and fresh runtime slots with no implicit key resurrection.
     pub fn start_local(self) -> Result<StartedLocalNexus, NexusError> {
         let host_run_id = HostRunId::from_bytes(random_id()?);
-        let host_gate = RuntimeGate::new(MAX_HOST_LOCAL_REGISTRATIONS);
+        let host_gate = RuntimeGate::new_partitioned(
+            MAX_HOST_LOCAL_REGISTRATIONS,
+            MAX_HOST_CONTROL_REGISTRATIONS,
+        );
         let write_pool = BoundedPool::new(MAX_LOCAL_WRITE_PREPARATIONS);
         let view_pool = BoundedPool::new(MAX_LOCAL_VIEWS);
         let attempt_pool = BoundedPool::new(MAX_LOCAL_ATTEMPTS);
         let subscriptions = SubscriptionHub::new();
         let issued_slot_ids = Arc::new(IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST));
+        let issued_setting_ids = Arc::new(IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST));
         #[cfg(feature = "control")]
         let issued_instance_ids = IssuedIdRegistry::new(MAX_ISSUED_INSTANCE_IDS_PER_HOST);
         #[cfg(feature = "control")]
@@ -259,6 +263,7 @@ impl NexusBuilder {
             let mut settings_map = BTreeMap::new();
             for pending in pending_profile.settings {
                 issued_slot_ids.reserve_explicit(*pending.slot_id.as_bytes())?;
+                issued_setting_ids.reserve_explicit(*pending.setting_id.as_bytes())?;
                 let slot_spec = SlotSpec {
                     profile_id: profile_id.clone(),
                     binding_id: pending.spec.binding.binding_id,
@@ -342,6 +347,7 @@ impl NexusBuilder {
             attempt_pool,
             subscriptions,
             issued_slot_ids,
+            issued_setting_ids,
             #[cfg(feature = "control")]
             issued_instance_ids,
             #[cfg(feature = "control")]

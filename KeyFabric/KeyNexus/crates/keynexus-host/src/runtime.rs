@@ -85,6 +85,7 @@ pub struct LocalNexusRuntime {
     subscriptions: Arc<SubscriptionHub>,
     audit_log: Arc<BoundedHostAuditLog>,
     issued_slot_ids: Arc<IssuedIdRegistry>,
+    issued_setting_ids: Arc<IssuedIdRegistry>,
     #[cfg(feature = "control")]
     issued_instance_ids: IssuedIdRegistry,
     #[cfg(feature = "control")]
@@ -112,6 +113,7 @@ impl LocalNexusRuntime {
         attempt_pool: Arc<BoundedPool>,
         subscriptions: Arc<SubscriptionHub>,
         issued_slot_ids: Arc<IssuedIdRegistry>,
+        issued_setting_ids: Arc<IssuedIdRegistry>,
         #[cfg(feature = "control")] issued_instance_ids: IssuedIdRegistry,
         #[cfg(feature = "control")] issued_epoch_ids: IssuedIdRegistry,
         slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
@@ -136,6 +138,7 @@ impl LocalNexusRuntime {
             subscriptions,
             audit_log: BoundedHostAuditLog::new(),
             issued_slot_ids,
+            issued_setting_ids,
             #[cfg(feature = "control")]
             issued_instance_ids,
             #[cfg(feature = "control")]
@@ -198,6 +201,8 @@ impl LocalNexusRuntime {
             slots_active,
             slots_capacity: MAX_SLOTS_PER_HOST,
             host_registrations: self.host_gate.active_registrations(),
+            host_local_registrations: self.host_gate.active_local_registrations(),
+            host_control_registrations: self.host_gate.active_control_linked_registrations(),
             local_write_preparations: self.write_pool.watermark(),
             local_views: self.view_pool.watermark(),
             local_attempts: self.attempt_pool.watermark(),
@@ -386,6 +391,7 @@ impl LocalNexusRuntime {
             config,
             Arc::clone(&self.host_gate),
             Arc::clone(&self.issued_slot_ids),
+            Arc::clone(&self.issued_setting_ids),
             Arc::clone(&self.slots),
             Arc::clone(&self.profiles),
             Arc::clone(&self.subscriptions),
@@ -1050,7 +1056,11 @@ impl LocalNexusRuntime {
                 .issue()
                 .map_err(|_| NexusError::LimitExceeded)?,
         );
-        let setting_id = SettingId::from_bytes(random_id()?);
+        let setting_id = SettingId::from_bytes(
+            self.issued_setting_ids
+                .issue()
+                .map_err(|_| NexusError::LimitExceeded)?,
+        );
         let slot_spec = SlotSpec {
             profile_id: profile_id.clone(),
             binding_id: spec.binding.binding_id,
@@ -3853,8 +3863,13 @@ impl LocalNexusRuntime {
             return Err(NexusError::Forbidden);
         }
         let (control_runtime, control_reg, _lease, clock_guard) =
-            ctrl.reserve_dispatch_control()
-                .map_err(|_| NexusError::Forbidden)?;
+            ctrl.reserve_dispatch_control().map_err(|err| {
+                if matches!(err, NexusError::Unavailable) {
+                    NexusError::Forbidden
+                } else {
+                    err
+                }
+            })?;
         let ctrl_ctx = ControlAdmissionContext {
             control_runtime,
             control_registration: &control_reg,
@@ -5112,7 +5127,11 @@ impl LocalSlotAdmin {
     /// Emergency stop (`BlockAndDisarm`), bypassing ordinary registration, control queues, audit, and clocks.
     pub fn block_and_disarm(&self) -> Result<u64, NexusError> {
         let started = std::time::Instant::now();
-        let rev = self.slot.block_and_disarm()?;
+        let (rev, revoked_grants) = self.slot.block_and_disarm_returning_grants()?;
+        #[cfg(feature = "control")]
+        self.cleanup_revoked_grants_best_effort(&revoked_grants);
+        #[cfg(not(feature = "control"))]
+        let _ = revoked_grants;
         self.subscriptions.notify_change();
         // Best-effort audit strictly after commit; sink/ring failure NEVER blocks emergency disarm.
         self.audit_log.record_best_effort(HostAuditEvent {
@@ -5132,7 +5151,11 @@ impl LocalSlotAdmin {
     /// Permanently closes this slot (`CloseSlot`).
     pub fn close_slot(&self) -> Result<(), NexusError> {
         let started = std::time::Instant::now();
-        self.slot.close_slot()?;
+        let revoked_grants = self.slot.close_slot_returning_grants()?;
+        #[cfg(feature = "control")]
+        self.cleanup_revoked_grants_best_effort(&revoked_grants);
+        #[cfg(not(feature = "control"))]
+        let _ = revoked_grants;
         self.subscriptions.notify_change();
         self.audit_log.record_best_effort(HostAuditEvent {
             host_run_id: self.host_run_id,
@@ -5146,6 +5169,30 @@ impl LocalSlotAdmin {
             elapsed_us: started.elapsed().as_micros() as u64,
         });
         Ok(())
+    }
+
+    #[cfg(feature = "control")]
+    fn cleanup_revoked_grants_best_effort(&self, revoked: &[Option<(ControlRuntimeId, GrantId)>]) {
+        if revoked.iter().all(Option::is_none) {
+            return;
+        }
+        // Always clone and drop `active_control` lock BEFORE touching `profile.inner` to avoid AB-BA deadlock.
+        let ctrl = self
+            .active_control
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let profile = self.profiles.get(&self.slot.spec().profile_id);
+        for (control_runtime_id, grant_id) in revoked.iter().flatten().copied() {
+            if let Some(ctrl_inner) = ctrl.as_ref() {
+                if ctrl_inner.control_runtime_id == control_runtime_id {
+                    ctrl_inner.clear_grant_cursors(grant_id);
+                }
+            }
+            if let Some(profile) = profile {
+                profile.clear_grant_acls(control_runtime_id, grant_id);
+            }
+        }
     }
 
     /// Previews which unexpired grants will regain or lose effective capabilities — and whether
@@ -5298,8 +5345,14 @@ impl LocalSlotAdmin {
         let (rev, removed) = self.slot.remove_grant(expected_grant_id)?;
         if removed {
             #[cfg(feature = "control")]
-            if let Ok(guard) = self.active_control.lock() {
-                if let Some(ctrl) = guard.as_ref() {
+            {
+                // Release `active_control` lock before locking `profile.inner` (`profile -> active_control` order).
+                let ctrl = self
+                    .active_control
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if let Some(ctrl) = ctrl {
                     ctrl.clear_grant_cursors(expected_grant_id);
                     if let Some(profile) = self.profiles.get(&self.slot.spec().profile_id) {
                         profile.clear_grant_acls(ctrl.control_runtime_id, expected_grant_id);
@@ -5364,47 +5417,64 @@ impl LocalSlotAdmin {
 
     /// Trusted local viewing of the current API key into a dedicated [`RevealBuffer`].
     ///
-    /// Automatically checks control epoch & clock dependency when the slot holds a `Leased` value.
+    /// Always clears `out` and enforces `N >= MAX_API_KEY_LEN` (4096 B) upfront without disclosing
+    /// key length (`04-protocol.md` §4). Automatically checks control epoch & clock dependency when
+    /// the slot holds a `Leased` value (including a concurrent `Baseline -> Leased` transition).
     pub fn get_key_into<const N: usize>(
         &self,
         expected_credential_rev: u64,
         out: &mut RevealBuffer<N>,
     ) -> Result<usize, NexusError> {
         out.clear();
+        if N < keynexus_types::limits::MAX_API_KEY_LEN {
+            return Err(NexusError::BufferTooSmall);
+        }
         let reg = self.host_gate.register()?;
         let (state, _) = self.slot.state_and_credential_rev()?;
-        if state == SlotStateKind::Leased {
-            #[cfg(feature = "control")]
-            {
-                let ctrl_inner = self
-                    .active_control
-                    .lock()
-                    .map_err(|_| NexusError::Unavailable)?
-                    .clone()
-                    .ok_or(NexusError::Unavailable)?;
-                let ctrl = ControlRuntime { inner: ctrl_inner };
-                let (control_runtime, control_reg, clock_guard) = ctrl.register_control_op()?;
-                let ctx = ControlAdmissionContext {
-                    control_registration: &control_reg,
-                    control_runtime,
-                    clock: &clock_guard,
-                    required_use_grant: None,
-                };
-                self.slot.get_key_into_with_control(
-                    &reg,
-                    Some(ctx),
-                    &self.view_pool,
-                    expected_credential_rev,
-                    out,
-                )
-            }
-            #[cfg(not(feature = "control"))]
+        if state != SlotStateKind::Leased {
+            match self
+                .slot
+                .get_key_into(&reg, &self.view_pool, expected_credential_rev, out)
             {
                 Err(NexusError::Unavailable)
+                    if self
+                        .slot
+                        .state_and_credential_rev()
+                        .is_ok_and(|(s, _)| s == SlotStateKind::Leased) =>
+                {
+                    // Concurrent `Baseline -> Leased` transition raced after our initial state peek;
+                    // fall through to the control-epoch verification path once.
+                }
+                other => return other,
             }
-        } else {
-            self.slot
-                .get_key_into(&reg, &self.view_pool, expected_credential_rev, out)
+        }
+        #[cfg(feature = "control")]
+        {
+            let ctrl_inner = self
+                .active_control
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?
+                .clone()
+                .ok_or(NexusError::Unavailable)?;
+            let ctrl = ControlRuntime { inner: ctrl_inner };
+            let (control_runtime, control_reg, clock_guard) = ctrl.register_control_op()?;
+            let ctx = ControlAdmissionContext {
+                control_registration: &control_reg,
+                control_runtime,
+                clock: &clock_guard,
+                required_use_grant: None,
+            };
+            self.slot.get_key_into_with_control(
+                &reg,
+                Some(ctx),
+                &self.view_pool,
+                expected_credential_rev,
+                out,
+            )
+        }
+        #[cfg(not(feature = "control"))]
+        {
+            Err(NexusError::Unavailable)
         }
     }
 

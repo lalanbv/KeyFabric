@@ -665,18 +665,23 @@ impl ProfileInner {
     ///
     /// Copies ZERO keys, ZERO slot/binding references, ZERO ACLs, ZERO `use` authority, and resets
     /// all copied models' `catalog_evidence` to [`CatalogEvidence::Unverified`].
+    /// Commits a lock-outside prepared setting copy (`04-protocol.md` §3: never clone whole
+    /// model catalogs or call `getrandom` inside slot lock / dual commit permits).
+    ///
+    /// Returns `Ok(None)` when `ifSettingRev` conflicts (consumes `seq`).
     #[cfg(feature = "control")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_external_setting(
+    pub(crate) fn commit_prepared_copy_external_setting(
         &mut self,
         scope_slot_id: SlotId,
         control_runtime: ControlRuntimeId,
         grant_id: GrantId,
         owner_id: OwnerId,
-        new_setting_id: SettingId,
+        committed_setting_id: SettingId,
         source_setting_id: SettingId,
         if_setting_rev: u64,
-        label: DisplayLabel,
+        label: &DisplayLabel,
+        prepared_entry: &mut Option<SettingEntry>,
     ) -> Result<Option<(SettingId, u64)>, NexusError> {
         if self.draft_count_for_grant(control_runtime, grant_id) >= MAX_DRAFTS_PER_GRANT {
             return Err(NexusError::LimitExceeded);
@@ -694,19 +699,42 @@ impl ProfileInner {
         ) {
             return Err(NexusError::Forbidden);
         }
-        Self::check_copy_budget(source, &label)?;
+        Self::check_copy_budget(source, label)?;
         if source.setting_rev != if_setting_rev {
             // Accepted write whose `ifSettingRev` CAS failed -> Conflict (consumes seq).
             return Ok(None);
         }
-        if self.settings.contains_key(&new_setting_id) {
+        let mut entry = prepared_entry.take().ok_or(NexusError::Busy)?;
+        entry.setting_id = committed_setting_id;
+        entry.owner = SettingOwner::Controller(owner_id);
+        if self.settings.contains_key(&committed_setting_id) {
             return Err(NexusError::AlreadyExists);
         }
+        self.settings.insert(committed_setting_id, entry);
+        self.bump_visible_rev_for_setting(
+            committed_setting_id,
+            scope_slot_id,
+            SettingOwner::Controller(owner_id),
+        );
+        Ok(Some((committed_setting_id, 0)))
+    }
 
-        // Snapshot safe model definitions with fresh modelEntryIds and Unverified evidence.
+    /// Builds a lock-outside prepared [`SettingEntry`] from a bounded snapshot of source models
+    /// (`04-protocol.md` §3).
+    #[cfg(feature = "control")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_prepared_copy_entry(
+        scope_slot_id: SlotId,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        owner_id: OwnerId,
+        new_setting_id: SettingId,
+        label: DisplayLabel,
+        source_models: Vec<ModelEntry>,
+    ) -> Result<SettingEntry, NexusError> {
         let issued_models = IssuedIdRegistry::new(MAX_ISSUED_SLOT_IDS_PER_HOST);
         let mut copied_models = BTreeMap::new();
-        for model in source.models.values() {
+        for model in source_models {
             let new_model_id = ModelEntryId::from_bytes(
                 issued_models
                     .issue()
@@ -716,16 +744,15 @@ impl ProfileInner {
                 new_model_id,
                 ModelEntry {
                     model_entry_id: new_model_id,
-                    provider_model_id: model.provider_model_id.clone(),
-                    label: model.label.clone(),
+                    provider_model_id: model.provider_model_id,
+                    label: model.label,
                     operations: model.operations,
                     enabled: model.enabled,
                     catalog_evidence: CatalogEvidence::Unverified,
                 },
             );
         }
-
-        let entry = SettingEntry {
+        Ok(SettingEntry {
             setting_id: new_setting_id,
             managed_scope_slot_id: scope_slot_id,
             source_slot_id: None,
@@ -743,14 +770,7 @@ impl ProfileInner {
             storage_blocked: false,
             models: copied_models,
             issued_models,
-        };
-        self.settings.insert(new_setting_id, entry);
-        self.bump_visible_rev_for_setting(
-            new_setting_id,
-            scope_slot_id,
-            SettingOwner::Controller(owner_id),
-        );
-        Ok(Some((new_setting_id, 0)))
+        })
     }
 
     /// Applies an owner-authorized `UpdateOwnSetting` change with `settingRev` CAS.
@@ -758,6 +778,7 @@ impl ProfileInner {
     /// Returns `Ok(None)` when `ifSettingRev` conflicts (consumes `seq`).
     /// Never mutates slot `rev`, `credentialRev`, binding, or user selection.
     #[cfg(feature = "control")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_external_own_setting(
         &mut self,
         scope_slot_id: SlotId,
@@ -765,6 +786,7 @@ impl ProfileInner {
         setting_id: SettingId,
         if_setting_rev: u64,
         change: &SettingChange,
+        candidate_model_id: Option<[u8; 16]>,
     ) -> Result<Option<(u64, Option<ModelEntryId>)>, NexusError> {
         change.validate()?;
         let Some(entry) = self.settings.get(&setting_id) else {
@@ -811,12 +833,12 @@ impl ProfileInner {
                 label,
                 operations,
             } => {
-                let model_id = ModelEntryId::from_bytes(
-                    entry
-                        .issued_models
-                        .issue()
-                        .map_err(|_| NexusError::LimitExceeded)?,
-                );
+                let raw_model_id = match candidate_model_id {
+                    Some(cand) => entry.issued_models.issue_with_candidate(cand),
+                    None => entry.issued_models.issue(),
+                }
+                .map_err(|_| NexusError::LimitExceeded)?;
+                let model_id = ModelEntryId::from_bytes(raw_model_id);
                 entry.models.insert(
                     model_id,
                     ModelEntry {

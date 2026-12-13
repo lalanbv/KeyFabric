@@ -1665,9 +1665,11 @@ fn organization_policy_blocks_external_credential_writes_and_notifies_subscriber
             .is_some()
     );
 
-    // Disabling org policy must notify subscribers and reject all external credential writes
-    // (Rotate/Renew/Release/Acquire) with Forbidden without advancing seq.
+    // Disabling org policy closes external_writes_allowed (advancing rev 3 -> 4), notifies
+    // subscribers, and rejects GetSlot & external credential writes with Forbidden without advancing seq.
     admin.set_organization_allows(false).unwrap();
+    assert!(!admin.snapshot().unwrap().external_writes_allowed);
+    assert_eq!(admin.snapshot().unwrap().rev, 4);
     assert!(
         sub.wait_change(std::time::Duration::from_millis(50))
             .unwrap()
@@ -1675,12 +1677,16 @@ fn organization_policy_blocks_external_credential_writes_and_notifies_subscriber
     );
 
     assert_eq!(
+        ctrl.get_slot(conn, &target, grant_id),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
         ctrl.rotate(
             conn,
             &target,
             grant_id,
             2,
-            3,
+            4,
             lease_id,
             SecretInput::from_bytes(b"synthetic-org-blocked-rotate").unwrap(),
             None,
@@ -1688,11 +1694,11 @@ fn organization_policy_blocks_external_credential_writes_and_notifies_subscriber
         Err(NexusError::Forbidden)
     );
     assert_eq!(
-        ctrl.renew(conn, &target, grant_id, 2, 3, lease_id, 45_000, None),
+        ctrl.renew(conn, &target, grant_id, 2, 4, lease_id, 45_000, None),
         Err(NexusError::Forbidden)
     );
     assert_eq!(
-        ctrl.release(conn, &target, grant_id, 2, 3, lease_id, None),
+        ctrl.release(conn, &target, grant_id, 2, 4, lease_id, None),
         Err(NexusError::Forbidden)
     );
     assert_eq!(
@@ -1700,17 +1706,25 @@ fn organization_policy_blocks_external_credential_writes_and_notifies_subscriber
         Err(NexusError::Forbidden)
     );
 
-    // Re-enabling org policy restores writes cleanly and seq=2 was never consumed.
+    // Re-enabling org policy restores GetSlot/GetOperation while keeping external writes safely
+    // paused until the trusted host explicitly re-enables them (`04-protocol.md` §3).
     admin.set_organization_allows(true).unwrap();
+    let snap = ctrl.get_slot(conn, &target, grant_id).unwrap();
+    assert!(!snap.external_writes_allowed);
     assert_eq!(
         ctrl.get_operation(conn, &target, grant_id, 2),
         Ok(OperationQueryResult::NotSeen { seq: 2 })
     );
+    assert_eq!(
+        ctrl.release(conn, &target, grant_id, 2, 4, lease_id, None),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(admin.allow_external(4), Ok(5));
     assert!(matches!(
-        ctrl.release(conn, &target, grant_id, 2, 3, lease_id, None),
+        ctrl.release(conn, &target, grant_id, 2, 5, lease_id, None),
         Ok(OperationQueryResult::Complete {
             seq: 2,
-            outcome: OperationOutcome::Release { rev: 4 },
+            outcome: OperationOutcome::Release { rev: 6 },
         })
     ));
 

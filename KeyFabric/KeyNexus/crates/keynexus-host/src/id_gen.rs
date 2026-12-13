@@ -79,6 +79,23 @@ impl IssuedIdRegistry {
         Ok(())
     }
 
+    #[cfg(feature = "control")]
+    pub(crate) fn issue_with_candidate(&self, candidate: [u8; 16]) -> Result<[u8; 16], NexusError> {
+        match self.reserve_explicit(candidate) {
+            Ok(()) => Ok(candidate),
+            Err(NexusError::AlreadyExists) => self.issue(),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(feature = "control")]
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.issued
+            .lock()
+            .map(|g| g.len() < self.max_issued)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.issued.lock().map(|g| g.len()).unwrap_or(0)
     }
