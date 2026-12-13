@@ -1,8 +1,8 @@
 # 跨 SDK 向量对照
 
-用公共契约向量驱动 KeyNexus 的公开解码与 MAC 接口，属于 KF-04 独立互操作对照。A 线检查页 [I7 线协议桥接](../../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 记录的“请求向量 197/197、配对单文档 108/108”是线下核对结果，本目录把这两项核对，以及写入 MAC 的对照，放进 CI，每个 PR 都会复跑。
+用公共契约向量和 B 侧独立应答解码器核对 KeyNexus 的公开线协议接口，属于 KF-04 独立互操作对照。A 线检查页 [I7 线协议桥接](../../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 与 [I7 应答核对](../../KeyNexus/Docs/i7-subscription-policy-impact-and-wire-response-checks.md) 记录的“请求向量 197/197、配对单文档 108/108、真实线帧 20/20”是线下核对结果。本目录把这些核对，以及写入 MAC 的对照，放进 CI，每个 PR 都会复跑。
 
-预期一律取自 `KeyFabric/Contracts/keyfabric/0/` 的向量文件，不从 KeyNexus 的输出反推。输出只打印向量名称，不打印帧、规范字节或 MAC。向量集不能为空，每条配对向量至少包含一份文档。
+请求与配对材料的预期取自 `KeyFabric/Contracts/keyfabric/0/` 的向量文件。向量集不能为空，每条配对向量至少包含一份文档。应答帧由 `KeyFabric/Tests/contract` 的独立解码器按 `credential-responses-4` 判定，每步的预期种类由契约文字推出。两者都不从 KeyNexus 的输出反推。输出只打印向量或步骤名称，不打印帧、规范字节、MAC 或密钥。
 
 ## 复跑
 
@@ -21,6 +21,32 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `every_request_vector_decodes_to_the_expected_method_or_error` | `keynexus_host::wire::decode_wire_request_frame` | `request-vectors.json` 每条向量：预期接受的须解码为同一方法，预期拒绝的须给出同一错误码 |
 | `every_write_vector_macs_over_the_contract_canonical_bytes` | `keynexus_core::EpochMacKey` 的 7 个写方法 MAC | 每条预期接受的写向量均须提供 `canonicalHex` 与 `macHex`。按解码字段算出的 MAC 须等于参照实现对规范字节的计算结果 |
 | `single_document_vectors_decode_like_the_contract` | `keynexus_host::wire` 的五个配对材料解码函数 | `pairing-vectors.json` 的单文档向量：有效的须解码成功，无效的须给出同一错误码；`registryName` 与 `expectedTarget` 一并核对 |
+| `every_scripted_response_frame_passes_the_independent_decoder` | `ControlRuntime::dispatch_wire_frame` 与 `handoff_get_key_wire_frame` | 按脚本发出 43 次请求，每帧应答交 `response::evaluate`，须判为契约规定的种类 |
+
+**应答脚本。** 用公开接口搭宿主与控制运行期，批准两个 grant，覆盖全部 14 个方法：
+
+- `BindTarget`；`GetSlot` 的基线、自有租约、他方租约三种视图；
+- `Acquire` / `Rotate` / `Renew` / `Release` 成功，其中 `rev` 逐次加一，`Acquire` 带 `leaseId`；
+- 过期 `ifRev` 的业务冲突（`complete` 内 `CONFLICT`）、同序号不同输入（`SEQ_REUSE`）、跳号（`SEQ_GAP`）；
+- `GetOperation` 的原冲突、`notSeen`、`SEQ_GAP`、设置写回执，以及保留期过后的 `outcomeExpired`；
+- `GetKey` 经两道发送栅栏写入专用缓冲后的应答；
+- `CreateSetting`、`UpdateOwnSetting`（`addModel` 与版本冲突）、`CopySetting`、`PreviewConfig`、`ListSettingModels`，以及 `ListSettings` 的首页和续页；
+- 顶层错误，依据 [凭证应答](../../Docs/Contracts/0/credential-responses.md) 的服务端顺序、[设置](../../Docs/Contracts/0/settings.md)、[取钥](../../Docs/Contracts/0/get-key.md) 与 [运行预算](../../Docs/Contracts/0/runtime-budgets.md)：
+
+  | 错误 | 触发方式 |
+  |---|---|
+  | `OUTCOME_EXPIRED` | 保留期过后原样重发 `Acquire` |
+  | `FORBIDDEN` | 预览不存在的设置；以未知批准 `GetKey` |
+  | `CURSOR_STALE` | 取得游标后新建自己的草稿，再用旧游标续页 |
+  | `LIMIT_EXCEEDED` | 每 grant 第 9 条草稿（结果池仍有空槽） |
+  | `BUSY` | 8 个结果槽在保留期内占满后再写 |
+  | `UNAVAILABLE` | 宿主暂停外写后 `Acquire` |
+
+- 请求 `id` 取 `u64::MAX` 时的应答。
+
+`BUSY`、`UNAVAILABLE` 等对任何方法都是合法错误码，单靠解码器无法发现错码；脚本按契约给出每步的确切预期，所以错码也会被报出。
+
+脚本里的 `rev` 起点按契约推出：新 slot 的 `rev` 为 0，每次成功批准推进一次。前序步骤失败时，后续步骤照常执行并各自报告，第一条失败即根因。
 
 **写入 MAC 的对照方式。** 契约测试密钥是 33 字节，`EpochMacKey` 只接受 32 字节，不能直接复算向量里的 `macHex`。因此先用测试密钥确认向量自身的规范字节与 MAC 一致，再换一把 32 字节的合成对照密钥，比较 KeyNexus 的 MAC 与参照实现（`hmac` + `sha2`）对 `canonicalHex` 的 HMAC。两者相等，说明 KeyNexus 的字段解码和规范字节构造都与契约一致。
 
@@ -32,10 +58,10 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 ## 未覆盖
 
-- **应答侧。** KeyNexus 编码的应答帧还没有经独立应答解码器（`KeyFabric/Tests/contract` 的 `response::evaluate`）核对。I7 检查页所述“20/20 真实线帧通过”仍是线下结果。
+- **其余错误路径。** 时钟故障、运行停止、`GetKey` 的硬配额与暂时容量，以及游标 30 秒截止，脚本没有构造。
 - **捆绑规则。** 上面只计数的配对向量需要按文档之间的关系判定，归 Scout 侧配对检查（KF-11）与宿主导入流程。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 
 ## 修订号
 
-本对照依据 `credential-requests-4` 与 `pairing-materials-1`。向量文件的 `revision` 变化时测试直接失败，需按新契约重新核对本目录的判定方式。
+本对照依据 `credential-requests-4`、`credential-responses-4` 与 `pairing-materials-1`。向量文件的 `revision`，或独立应答解码器声明的修订号（`response::REVISION`）变化时，测试直接失败，需按新契约重新核对本目录的判定方式。

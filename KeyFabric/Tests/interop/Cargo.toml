@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 
-# 跨 SDK 对照：用公共契约向量驱动 KeyNexus 的公开解码与 MAC 接口。
+# 跨 SDK 对照：用公共契约向量和 B 侧独立应答解码器核对 KeyNexus 的公开线协议接口。
 # 只读引用 KeyNexus 的 crate，不改动其工作区清单与锁文件。
 
 [dependencies]
@@ -13,8 +13,11 @@ hex = "0.4.3"
 serde_json = "1.0"
 
 [dev-dependencies]
+# B 侧独立应答解码器（credential-responses-4）。
+keyfabric-contract-check = { path = "../contract" }
 keynexus-core = { path = "../../KeyNexus/crates/keynexus-core" }
 keynexus-host = { path = "../../KeyNexus/crates/keynexus-host", features = ["control"] }
+keynexus-types = { path = "../../KeyNexus/crates/keynexus-types" }
 # 独立参照实现，只用于计算对照 MAC。
 hmac = "0.12.1"
 sha2 = "0.10.9"
