@@ -172,14 +172,16 @@ impl ConversationManager {
 
     pub(crate) fn create_conversation(
         &self,
+        reg: &keynexus_core::Registration,
         profile_id: ProfileId,
         target_mode: ConversationTargetMode,
     ) -> Result<ConversationId, NexusError> {
+        let conversation_id = ConversationId::from_bytes(random_id()?);
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
         if inner.conversations.len() >= MAX_CONVERSATIONS_PER_HOST {
             return Err(NexusError::CapacityExhausted);
         }
-        let conversation_id = ConversationId::from_bytes(random_id()?);
         inner.conversations.insert(
             conversation_id,
             ConversationRecord {
@@ -399,11 +401,13 @@ impl ConversationManager {
     /// safe recovery when credentials rotated or the previous turn failed/cancelled).
     pub(crate) fn acknowledge_blocked_checkpoint(
         &self,
+        reg: &keynexus_core::Registration,
         conversation_id: ConversationId,
         target_mode_override: Option<ConversationTargetMode>,
         start_fresh_upstream_context: bool,
     ) -> Result<u64, NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
         let conv = inner
             .conversations
             .get_mut(&conversation_id)
@@ -439,6 +443,7 @@ impl ConversationManager {
     /// (e.g. when a `FollowRouteGroup` group reorders from A to B for the next user turn).
     pub(crate) fn approve_next_turn_recipient_consent(
         &self,
+        reg: &keynexus_core::Registration,
         conversation_id: ConversationId,
         setting_id: SettingId,
         model_entry_id: ModelEntryId,
@@ -446,6 +451,7 @@ impl ConversationManager {
         operation: OperationKind,
     ) -> Result<(), NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
         let conv = inner
             .conversations
             .get_mut(&conversation_id)
@@ -464,8 +470,10 @@ impl ConversationManager {
 
     /// Opens a single pending switch/migration proposal bound to this conversation's current
     /// `selection_rev` and `settled_history_rev` (replaces any earlier pending proposal).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn propose_switch(
         &self,
+        reg: &keynexus_core::Registration,
         conversation_id: ConversationId,
         target_mode: ConversationTargetMode,
         target_route_rev: Option<u64>,
@@ -473,13 +481,16 @@ impl ConversationManager {
         explicit_data_consent: bool,
         deadline_ms: Option<u64>,
     ) -> Result<MigrationProposal, NexusError> {
+        context_policy.validate()?;
+        let proposal_id = MigrationProposalId::from_bytes(random_id()?);
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
         let conv = inner
             .conversations
             .get_mut(&conversation_id)
             .ok_or(NexusError::NotFound)?;
         let proposal = MigrationProposal {
-            proposal_id: MigrationProposalId::from_bytes(random_id()?),
+            proposal_id,
             conversation_id,
             expected_selection_rev: conv.selection_rev,
             settled_history_rev: conv.settled_history_rev,
@@ -495,11 +506,14 @@ impl ConversationManager {
 
     /// Mints a short-lived, single-use conditional-send ticket bound to the active turn's
     /// exact target, versions, and member identity (`21-conversation-continuity.md` §2).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn issue_conditional_ticket(
         &self,
+        reg: &keynexus_core::Registration,
         host_run_id: HostRunId,
         conversation_id: ConversationId,
         turn_id: TurnId,
+        current_route_rev: Option<u64>,
         now_ms: u64,
         ttl_ms: u64,
     ) -> Result<ConditionalTurnTicket, NexusError> {
@@ -509,7 +523,9 @@ impl ConversationManager {
         let deadline_ms = now_ms
             .checked_add(ttl_ms)
             .ok_or(NexusError::InvalidArgument)?;
+        let ticket_id = ConditionalTurnTicketId::from_bytes(random_id()?);
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
         // Prune expired tickets first before checking bounded capacity.
         inner
             .conditional_tickets
@@ -528,7 +544,6 @@ impl ConversationManager {
         if active.binding.turn_id != turn_id || active.sealed_reason.is_some() {
             return Err(NexusError::Forbidden);
         }
-        let ticket_id = ConditionalTurnTicketId::from_bytes(random_id()?);
         let ticket = ConditionalTurnTicket {
             ticket_id,
             host_run_id,
@@ -545,11 +560,25 @@ impl ConversationManager {
             expected_dispatch_rev: active.binding.dispatch_rev,
             expected_credential_rev: active.binding.credential_rev,
             route_group_id: active.binding.route_group_id,
+            expected_route_rev: current_route_rev.or(active.binding.route_rev),
             route_member_use_id: active.binding.route_member_use_id,
             deadline_ms,
         };
         inner.conditional_tickets.insert(ticket_id, ticket.clone());
         Ok(ticket)
+    }
+
+    /// Seals all active turns and drops all pending conditional tickets on host shutdown.
+    pub(crate) fn seal_all_for_shutdown(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.conditional_tickets.clear();
+            for conv in inner.conversations.values_mut() {
+                conv.pending_proposal = None;
+                if conv.active_turn.is_some() {
+                    let _ = conv.seal_active_turn(TurnBlockedReason::Cancelled);
+                }
+            }
+        }
     }
 
     /// Atomically consumes a single-use conditional ticket and verifies the turn is still
@@ -696,6 +725,7 @@ pub(crate) struct TurnStepPin {
     pub(crate) turn_id: TurnId,
     pub(crate) pinned_credential_rev: u64,
     pub(crate) route_group_id: Option<RouteGroupId>,
+    pub(crate) prepared_route_rev: Option<u64>,
     pub(crate) route_member_use_id: Option<RouteMemberUseId>,
     pub(crate) _step_token: TurnStepToken,
 }

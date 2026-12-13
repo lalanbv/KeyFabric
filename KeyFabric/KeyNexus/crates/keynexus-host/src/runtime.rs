@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "control")]
 use std::sync::{Mutex, TryLockError};
@@ -91,6 +91,7 @@ pub struct LocalNexusRuntime {
     #[cfg(feature = "control")]
     issued_epoch_ids: IssuedIdRegistry,
     slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
+    slot_bindings: Arc<RwLock<BTreeMap<SlotId, ProviderBinding>>>,
     profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     #[cfg(feature = "control")]
     active_control: Arc<Mutex<Option<Arc<ControlRuntimeInner>>>>,
@@ -117,6 +118,7 @@ impl LocalNexusRuntime {
         #[cfg(feature = "control")] issued_instance_ids: IssuedIdRegistry,
         #[cfg(feature = "control")] issued_epoch_ids: IssuedIdRegistry,
         slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
+        slot_bindings: Arc<RwLock<BTreeMap<SlotId, ProviderBinding>>>,
         profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     ) -> Self {
         #[cfg(feature = "control")]
@@ -144,6 +146,7 @@ impl LocalNexusRuntime {
             #[cfg(feature = "control")]
             issued_epoch_ids,
             slots,
+            slot_bindings,
             profiles,
             #[cfg(feature = "control")]
             active_control,
@@ -253,9 +256,7 @@ impl LocalNexusRuntime {
     ) -> Result<SettingProjectionBuildTicket, NexusError> {
         let registration = self.host_gate.register()?;
         let profile = self.profile(profile_id)?;
-        let task_seq = self
-            .next_projection_task_seq
-            .fetch_add(1, Ordering::Relaxed);
+        let task_seq = crate::id_gen::next_sequence(&self.next_projection_task_seq)?;
         let (expected_dispatch_rev, build_lease) = profile.begin_setting_projection_update(
             &registration,
             setting_id,
@@ -393,6 +394,7 @@ impl LocalNexusRuntime {
             Arc::clone(&self.issued_slot_ids),
             Arc::clone(&self.issued_setting_ids),
             Arc::clone(&self.slots),
+            Arc::clone(&self.slot_bindings),
             Arc::clone(&self.profiles),
             Arc::clone(&self.subscriptions),
             Arc::clone(&self.audit_log),
@@ -662,6 +664,27 @@ impl LocalNexusRuntime {
         if &slot.spec().profile_id != profile_id || slot.spec().binding_id != binding.binding_id {
             return Err(NexusError::WrongTarget);
         }
+        // `16-provider-catalog.md` §认证绑定: slot reuse MUST match the slot's exact immutable
+        // ProviderBinding (destination, provider, endpoint, auth_mode, allowed_operations),
+        // the slot must still be open, and any dependent grant must be currently live on that slot.
+        if slot.state_and_credential_rev()?.0 == SlotStateKind::Closed {
+            return Err(NexusError::Closed);
+        }
+        {
+            let bindings = self
+                .slot_bindings
+                .read()
+                .map_err(|_| NexusError::Unavailable)?;
+            if let Some(canonical) = bindings.get(&source_slot_id) {
+                if canonical != &binding {
+                    return Err(NexusError::DestinationMismatch);
+                }
+            }
+        }
+        let reg = self.host_gate.register()?;
+        if let Some((control_runtime, grant_id)) = grant_dependency {
+            self.verify_dependent_grant_live(&slot, &reg, control_runtime, grant_id)?;
+        }
         let use_auth_id = UseAuthId::from_bytes(random_id()?);
         let use_authority = match grant_dependency {
             None => SettingUseAuthority::IndependentLocal { use_auth_id },
@@ -672,7 +695,6 @@ impl LocalNexusRuntime {
             },
         };
         let profile = self.profile(profile_id)?;
-        let reg = self.host_gate.register()?;
         let dispatch_rev = profile.approve_setting_binding_and_use(
             &reg,
             setting_id,
@@ -741,16 +763,49 @@ impl LocalNexusRuntime {
         slot_id: SlotId,
         force_revoke_dependents: bool,
     ) -> Result<usize, NexusError> {
+        let started = std::time::Instant::now();
         let slot = self.slot(slot_id)?;
         if &slot.spec().profile_id != profile_id {
             return Err(NexusError::WrongTarget);
+        }
+        if slot.state_and_credential_rev()?.0 == SlotStateKind::Closed {
+            return Err(NexusError::Closed);
         }
         let profile = self.profile(profile_id)?;
         let reg = self.host_gate.register()?;
         let revoked_count =
             profile.prepare_close_canonical_slot(&reg, slot_id, force_revoke_dependents)?;
-        slot.close_slot()?;
+        let revoked_grants = slot.close_slot_returning_grants()?;
+        #[cfg(feature = "control")]
+        {
+            let ctrl = self
+                .active_control
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            for (control_runtime_id, grant_id) in revoked_grants.iter().flatten().copied() {
+                if let Some(ctrl_inner) = ctrl.as_ref() {
+                    if ctrl_inner.control_runtime_id == control_runtime_id {
+                        ctrl_inner.clear_grant_cursors(grant_id);
+                    }
+                }
+                profile.clear_grant_acls(control_runtime_id, grant_id);
+            }
+        }
+        #[cfg(not(feature = "control"))]
+        let _ = revoked_grants;
         self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: Some(slot_id),
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::CloseSlot,
+            rev: None,
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
         Ok(revoked_count)
     }
 
@@ -936,7 +991,61 @@ impl LocalNexusRuntime {
         }
         let profile = self.profile(&handle.profile_id)?;
         let reg = self.host_gate.register()?;
-        let record = profile.complete_source_switch(&reg, handle.switch_id, drain_deadline)?;
+        let record = profile.complete_source_switch(
+            &self.host_gate,
+            &reg,
+            handle.switch_id,
+            drain_deadline,
+        )?;
+        self.subscriptions.notify_change();
+        self.audit_log.record_best_effort(HostAuditEvent {
+            host_run_id: self.host_run_id,
+            instance_id: None,
+            slot_id: None,
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::SourceSwitch,
+            rev: Some(record.selection_rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
+        Ok(record)
+    }
+
+    pub(crate) fn drain_source_switch_for_durable_commit(
+        &self,
+        handle: &SourceSwitchHandle,
+        drain_deadline: ShutdownDeadline,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        if handle.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let profile = self.profile(&handle.profile_id)?;
+        let reg = self.host_gate.register()?;
+        profile.drain_source_switch_for_durable_commit(
+            &self.host_gate,
+            &reg,
+            handle.switch_id,
+            drain_deadline,
+        )
+    }
+
+    pub(crate) fn finalize_durable_source_switch(
+        &self,
+        handle: &SourceSwitchHandle,
+        expected_next_selection_rev: u64,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let started = std::time::Instant::now();
+        if handle.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        let profile = self.profile(&handle.profile_id)?;
+        let reg = self.host_gate.register()?;
+        let record = profile.finalize_durable_source_switch(
+            &reg,
+            handle.switch_id,
+            expected_next_selection_rev,
+        )?;
         self.subscriptions.notify_change();
         self.audit_log.record_best_effort(HostAuditEvent {
             host_run_id: self.host_run_id,
@@ -1099,6 +1208,18 @@ impl LocalNexusRuntime {
         }
         let selected_model_id = model_entry_ids[selected_model_index];
 
+        // Prepare `SettingEntry` completely outside locks & CommitPermit (`27` §1).
+        let canonical_binding = spec.binding.clone();
+        let setting_entry = SettingEntry::new_bound(
+            setting_id,
+            slot_id,
+            spec.binding,
+            SettingOwner::LocalHost,
+            spec.label,
+            model_map,
+            issued_models,
+        )?;
+
         // Gate and drain existing dispatches on this profile before publishing!
         let switch_id = SwitchId::from_bytes(random_id()?);
         {
@@ -1129,6 +1250,12 @@ impl LocalNexusRuntime {
         let until = std::time::Instant::now().checked_add(drain_deadline.as_duration());
         let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
         while profile_inner.in_flight_dispatches > 0 {
+            if self.host_gate.is_stop_requested() {
+                if let Some(prev) = profile_inner.previous_before_switch.take() {
+                    profile_inner.source_state = prev;
+                }
+                return Err(NexusError::RuntimeStopping);
+            }
             let remaining = match until {
                 Some(end) => end.saturating_duration_since(std::time::Instant::now()),
                 None => drain_deadline.as_duration(),
@@ -1145,6 +1272,12 @@ impl LocalNexusRuntime {
                 .wait_timeout(profile_inner, remaining)
                 .map_err(|_| NexusError::Unavailable)?;
             profile_inner = next_guard;
+            if self.host_gate.is_stop_requested() {
+                if let Some(prev) = profile_inner.previous_before_switch.take() {
+                    profile_inner.source_state = prev;
+                }
+                return Err(NexusError::RuntimeStopping);
+            }
             if timeout.timed_out() && profile_inner.in_flight_dispatches > 0 {
                 if let Some(prev) = profile_inner.previous_before_switch.take() {
                     profile_inner.source_state = prev;
@@ -1153,33 +1286,56 @@ impl LocalNexusRuntime {
             }
         }
 
-        // Publish setting, slot, and Active(Nexus) selection atomically.
-        let mut slots_guard = self.slots.write().map_err(|_| NexusError::Unavailable)?;
-        if slots_guard.len() >= MAX_SLOTS_PER_HOST {
-            if let Some(prev) = profile_inner.previous_before_switch.take() {
-                profile_inner.source_state = prev;
+        // Publish setting, slot, and Active(Nexus) selection atomically; restore previous
+        // source_state on EVERY post-drain failure so the profile never wedges in PendingSwitch.
+        let restore_prev = |pi: &mut crate::directory::ProfileInner| {
+            if let Some(prev) = pi.previous_before_switch.take() {
+                pi.source_state = prev;
             }
+        };
+        let mut slots_guard = match self.slots.write() {
+            Ok(g) => g,
+            Err(_) => {
+                restore_prev(&mut profile_inner);
+                return Err(NexusError::Unavailable);
+            }
+        };
+        let mut bindings_guard = match self.slot_bindings.write() {
+            Ok(g) => g,
+            Err(_) => {
+                restore_prev(&mut profile_inner);
+                return Err(NexusError::Unavailable);
+            }
+        };
+        if slots_guard.len() >= MAX_SLOTS_PER_HOST {
+            restore_prev(&mut profile_inner);
             return Err(NexusError::LimitExceeded);
         }
-        let _permit = reg.try_permit()?;
-        let next_selection_rev = profile_inner
+        if profile_inner.settings.contains_key(&setting_id) {
+            restore_prev(&mut profile_inner);
+            return Err(NexusError::AlreadyExists);
+        }
+        let _permit = match reg.try_permit() {
+            Ok(p) => p,
+            Err(err) => {
+                restore_prev(&mut profile_inner);
+                return Err(err);
+            }
+        };
+        let next_selection_rev = match profile_inner
             .selection_rev
             .checked_add(1)
             .filter(|&r| r < u64::MAX)
-            .ok_or(NexusError::Unavailable)?;
-        profile_inner.settings.insert(
-            setting_id,
-            SettingEntry::new_bound(
-                setting_id,
-                slot_id,
-                spec.binding,
-                SettingOwner::LocalHost,
-                spec.label,
-                model_map,
-                issued_models,
-            )?,
-        );
+        {
+            Some(r) => r,
+            None => {
+                restore_prev(&mut profile_inner);
+                return Err(NexusError::Unavailable);
+            }
+        };
+        profile_inner.settings.insert(setting_id, setting_entry);
         slots_guard.insert(slot_id, slot);
+        bindings_guard.insert(slot_id, canonical_binding);
         profile_inner.selection_rev = next_selection_rev;
         profile_inner.previous_before_switch = None;
         profile_inner.source_state =
@@ -1331,7 +1487,7 @@ impl LocalNexusRuntime {
         target_mode: ConversationTargetMode,
     ) -> Result<ConversationId, NexusError> {
         let profile = self.profile(profile_id)?;
-        let _reg = self.host_gate.register()?;
+        let reg = self.host_gate.register()?;
         {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             match target_mode {
@@ -1349,7 +1505,7 @@ impl LocalNexusRuntime {
             }
         }
         self.conversations
-            .create_conversation(profile_id.clone(), target_mode)
+            .create_conversation(&reg, profile_id.clone(), target_mode)
     }
 
     /// Closes a settled conversation and frees its bounded table entry.
@@ -1402,10 +1558,14 @@ impl LocalNexusRuntime {
         };
         let profile = self.profile(&profile_id)?;
 
-        // Step 2: Resolve candidate leaf under profile lock.
-        let (resolved, route_group_id, route_rev, route_member_use_id) = {
+        let turn_id = TurnId::from_bytes(random_id()?);
+
+        // Step 2 & 3 in ONE continuous `profile.inner` critical section (zero unlock/relock TOCTOU!)
+        // maintaining strict `ConversationManager -> ProfileDirectory -> active_control / single SlotCore`
+        // lock order (`21-conversation-continuity.md` §3.3).
+        let (resolved, route_group_id, route_rev, route_member_use_id, credential_rev) = {
             let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            match target_mode {
+            let (resolved, route_group_id, route_rev, route_member_use_id) = match target_mode {
                 ConversationTargetMode::FixedLeaf(leaf) => (
                     resolve_leaf_in_profile(&profile_inner, leaf)?,
                     None,
@@ -1426,20 +1586,14 @@ impl LocalNexusRuntime {
                         Some(top.member_use_id),
                     )
                 }
-            }
-        };
-
-        // Step 3: Verify live credential & optional control/use-grant state on single slot without
-        // copying secret bytes (`21` §3.3).
-        let slot = self.slot(resolved.slot_id)?;
-        let control_op = self.prepare_turn_slot_control_op(&slot, resolved.use_authority)?;
-        let verified_ref = VerifiedDestinationRef {
-            host_run_id: self.host_run_id,
-            slot_id: resolved.slot_id,
-            binding_id: resolved.binding_id,
-        };
-        let credential_rev = {
-            let _profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            };
+            let slot = self.slot(resolved.slot_id)?;
+            let control_op = self.prepare_turn_slot_control_op(&slot, resolved.use_authority)?;
+            let verified_ref = VerifiedDestinationRef {
+                host_run_id: self.host_run_id,
+                slot_id: resolved.slot_id,
+                binding_id: resolved.binding_id,
+            };
             let ctx = control_op
                 .as_ref()
                 .map(|(rt, reg, cg, req_grant)| ControlAdmissionContext {
@@ -1448,7 +1602,14 @@ impl LocalNexusRuntime {
                     clock: cg,
                     required_use_grant: *req_grant,
                 });
-            slot.verify_turn_credential_state(&host_reg, ctx, verified_ref)?
+            let credential_rev = slot.verify_turn_credential_state(&host_reg, ctx, verified_ref)?;
+            (
+                resolved,
+                route_group_id,
+                route_rev,
+                route_member_use_id,
+                credential_rev,
+            )
         };
 
         // Step 4: Enforce key-rotation & cross-recipient migration boundaries (`21` §3.5, §4).
@@ -1491,8 +1652,8 @@ impl LocalNexusRuntime {
             }
         }
 
-        // Step 5: Commit turn binding.
-        let turn_id = TurnId::from_bytes(random_id()?);
+        // Step 5: Commit turn binding under short host CommitPermit so `stop()` seals cleanly.
+        let _permit = host_reg.try_permit()?;
         let binding = TurnBindingSnapshot {
             host_run_id: self.host_run_id,
             conversation_id,
@@ -1567,41 +1728,44 @@ impl LocalNexusRuntime {
             operation: binding.operation,
         };
 
-        // Re-verify pinned leaf + route member ID under profile lock.
-        let (resolved, profile_dispatch) = {
+        // Re-verify pinned leaf + route member ID and capture live `prepared_route_rev` under profile lock.
+        let (resolved, prepared_route_rev, profile_dispatch) = {
             let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            let check = (|| -> Result<crate::directory::ResolvedDispatch, NexusError> {
-                if let (Some(gid), Some(mid)) =
-                    (binding.route_group_id, binding.route_member_use_id)
-                {
-                    let group = profile_inner
-                        .route_groups
-                        .get(&gid)
-                        .ok_or(NexusError::Forbidden)?;
-                    let member = group.find_member(mid).ok_or(NexusError::Forbidden)?;
-                    if member.leaf != leaf {
-                        return Err(NexusError::Forbidden);
+            let check =
+                (|| -> Result<(crate::directory::ResolvedDispatch, Option<u64>), NexusError> {
+                    let mut live_route_rev = None;
+                    if let (Some(gid), Some(mid)) =
+                        (binding.route_group_id, binding.route_member_use_id)
+                    {
+                        let group = profile_inner
+                            .route_groups
+                            .get(&gid)
+                            .ok_or(NexusError::Forbidden)?;
+                        let member = group.find_member(mid).ok_or(NexusError::Forbidden)?;
+                        if member.leaf != leaf {
+                            return Err(NexusError::Forbidden);
+                        }
+                        live_route_rev = Some(group.route_rev);
                     }
-                }
-                let resolved = resolve_leaf_in_profile(&profile_inner, leaf)?;
-                if resolved.dispatch_rev != binding.dispatch_rev
-                    || resolved.use_authority.use_auth_id() != binding.use_auth_id
-                    || resolved.slot_id != binding.slot_id
-                    || resolved.binding_id != binding.binding_id
-                    || resolved.destination != binding.destination
-                {
-                    return Err(NexusError::Conflict);
-                }
-                Ok(resolved)
-            })();
+                    let resolved = resolve_leaf_in_profile(&profile_inner, leaf)?;
+                    if resolved.dispatch_rev != binding.dispatch_rev
+                        || resolved.use_authority.use_auth_id() != binding.use_auth_id
+                        || resolved.slot_id != binding.slot_id
+                        || resolved.binding_id != binding.binding_id
+                        || resolved.destination != binding.destination
+                    {
+                        return Err(NexusError::Conflict);
+                    }
+                    Ok((resolved, live_route_rev))
+                })();
             match check {
-                Ok(resolved) => {
+                Ok((resolved, live_route_rev)) => {
                     profile_inner.in_flight_dispatches = profile_inner
                         .in_flight_dispatches
                         .checked_add(1)
                         .ok_or(NexusError::CapacityExhausted)?;
                     let token = crate::directory::ProfileDispatchToken::new(Arc::clone(profile));
-                    (resolved, token)
+                    (resolved, live_route_rev, token)
                 }
                 Err(err) => {
                     if let Some(conv) = conv_inner.conversations.get_mut(&conversation_id) {
@@ -1666,6 +1830,7 @@ impl LocalNexusRuntime {
             turn_id,
             pinned_credential_rev: binding.credential_rev,
             route_group_id: binding.route_group_id,
+            prepared_route_rev,
             route_member_use_id: binding.route_member_use_id,
             _step_token: TurnStepToken::new(
                 Arc::clone(&self.conversations),
@@ -1848,6 +2013,7 @@ impl LocalNexusRuntime {
         target_mode_override: Option<ConversationTargetMode>,
         start_fresh_upstream_context: bool,
     ) -> Result<u64, NexusError> {
+        let reg = self.host_gate.register()?;
         if let Some(mode) = target_mode_override {
             let state = self.conversations.conversation_state(conversation_id)?;
             let profile = self.profile(&state.profile_id)?;
@@ -1867,6 +2033,7 @@ impl LocalNexusRuntime {
             }
         }
         self.conversations.acknowledge_blocked_checkpoint(
+            &reg,
             conversation_id,
             target_mode_override,
             start_fresh_upstream_context,
@@ -1883,7 +2050,25 @@ impl LocalNexusRuntime {
         binding_id: keynexus_types::BindingId,
         operation: OperationKind,
     ) -> Result<(), NexusError> {
+        let reg = self.host_gate.register()?;
+        let state = self.conversations.conversation_state(conversation_id)?;
+        let profile = self.profile(&state.profile_id)?;
+        {
+            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let resolved = resolve_leaf_in_profile(
+                &profile_inner,
+                ConversationLeaf {
+                    setting_id,
+                    model_entry_id,
+                    operation,
+                },
+            )?;
+            if resolved.binding_id != binding_id {
+                return Err(NexusError::DestinationMismatch);
+            }
+        }
         self.conversations.approve_next_turn_recipient_consent(
+            &reg,
             conversation_id,
             setting_id,
             model_entry_id,
@@ -1920,6 +2105,8 @@ impl LocalNexusRuntime {
         explicit_data_consent: bool,
         deadline_ms: Option<u64>,
     ) -> Result<MigrationProposal, NexusError> {
+        context_policy.validate()?;
+        let reg = self.host_gate.register()?;
         let state = self.conversations.conversation_state(conversation_id)?;
         let profile = self.profile(&state.profile_id)?;
         let target_route_rev = {
@@ -1941,6 +2128,7 @@ impl LocalNexusRuntime {
             }
         };
         self.conversations.propose_switch(
+            &reg,
             conversation_id,
             target_mode,
             target_route_rev,
@@ -1988,7 +2176,7 @@ impl LocalNexusRuntime {
         proposal_id: MigrationProposalId,
         now_ms: Option<u64>,
     ) -> Result<u64, NexusError> {
-        let _reg = self.host_gate.register()?;
+        let reg = self.host_gate.register()?;
         let mut conv_inner = self
             .conversations
             .inner
@@ -2004,10 +2192,15 @@ impl LocalNexusRuntime {
             .filter(|p| p.proposal_id == proposal_id)
             .ok_or(NexusError::Forbidden)?;
 
-        if let (Some(now), Some(deadline)) = (now_ms, proposal.deadline_ms) {
-            if now >= deadline {
-                conv.pending_proposal = None;
-                return Err(NexusError::Forbidden);
+        // Fail closed if a proposal carries a deadline and the caller omitted `now_ms`,
+        // or if `now_ms >= deadline_ms` (`21-conversation-continuity.md` §4, G19).
+        if let Some(deadline) = proposal.deadline_ms {
+            match now_ms {
+                Some(now) if now < deadline => {}
+                _ => {
+                    conv.pending_proposal = None;
+                    return Err(NexusError::Forbidden);
+                }
             }
         }
 
@@ -2061,6 +2254,7 @@ impl LocalNexusRuntime {
             return Err(NexusError::Forbidden);
         }
 
+        let _permit = reg.try_permit()?;
         let next_sel_rev = conv
             .selection_rev
             .checked_add(1)
@@ -2095,11 +2289,25 @@ impl LocalNexusRuntime {
         now_ms: u64,
         ttl_ms: u64,
     ) -> Result<ConditionalTurnTicket, NexusError> {
-        let _reg = self.host_gate.register()?;
+        let reg = self.host_gate.register()?;
+        let state = self.conversations.conversation_state(conversation_id)?;
+        let current_route_rev = if let Some(active) = state.active_turn {
+            if let Some(gid) = active.route_group_id {
+                let profile = self.profile(&state.profile_id)?;
+                let pi = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+                pi.route_groups.get(&gid).map(|g| g.route_rev)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.conversations.issue_conditional_ticket(
+            &reg,
             self.host_run_id,
             conversation_id,
             turn_id,
+            current_route_rev,
             now_ms,
             ttl_ms,
         )
@@ -2107,8 +2315,12 @@ impl LocalNexusRuntime {
 
     /// Atomically consumes a single-use [`ConditionalTurnTicket`] at the real egress boundary,
     /// verifies turn liveness, deadline, destination/TLS proof, current `dispatch_rev`,
-    /// `credential_rev`, `route_member_use_id`, and `use` authority, and admits the credential
-    /// into `out` (`21-conversation-continuity.md` §2).
+    /// `credential_rev`, `expected_route_rev`, `route_member_use_id`, and `use` authority,
+    /// and admits the credential into `out` (`21-conversation-continuity.md` §2).
+    ///
+    /// Prefer [`Self::admit_conditional_turn_ticket_guarded_into`] for production senders so
+    /// the returned [`PreparedAttempt`] holds host/turn/control registrations until TLS handoff
+    /// and buffer cleanup complete (`rust-sdk.md` #5–#6).
     pub fn admit_conditional_turn_ticket_into<const N: usize>(
         &self,
         ticket: &ConditionalTurnTicket,
@@ -2118,6 +2330,30 @@ impl LocalNexusRuntime {
         now_ms: u64,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmittedDispatch, NexusError> {
+        self.admit_conditional_turn_ticket_guarded_into(
+            ticket,
+            dialed_destination,
+            verified_tls_server_name,
+            tls_chain_verified,
+            now_ms,
+            out,
+        )
+        .map(|(_attempt, admitted)| admitted)
+    }
+
+    /// Same as [`Self::admit_conditional_turn_ticket_into`], returning the live [`PreparedAttempt`]
+    /// guard alongside [`AdmittedDispatch`] so turn in-flight step accounting, scoped drain,
+    /// and host/control registrations remain active until the caller completes outbound handoff
+    /// and clears `out` (`rust-sdk.md` #5–#6, `07-validation.md` G16 & G19).
+    pub fn admit_conditional_turn_ticket_guarded_into<const N: usize>(
+        &self,
+        ticket: &ConditionalTurnTicket,
+        dialed_destination: CanonicalDestination,
+        verified_tls_server_name: &str,
+        tls_chain_verified: bool,
+        now_ms: u64,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<(PreparedAttempt, AdmittedDispatch), NexusError> {
         self.admit_conditional_turn_ticket_inner(ticket, now_ms, out, |attempt| {
             VerifiedConnection::verify(
                 attempt,
@@ -2139,6 +2375,22 @@ impl LocalNexusRuntime {
         now_ms: u64,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmittedDispatch, NexusError> {
+        self.admit_conditional_turn_ticket_with_egress_guarded_into(
+            ticket, evidence, policy, now_ms, out,
+        )
+        .map(|(_attempt, admitted)| admitted)
+    }
+
+    /// Same as [`Self::admit_conditional_turn_ticket_with_egress_into`], returning the live
+    /// [`PreparedAttempt`] registration guard alongside [`AdmittedDispatch`].
+    pub fn admit_conditional_turn_ticket_with_egress_guarded_into<const N: usize>(
+        &self,
+        ticket: &ConditionalTurnTicket,
+        evidence: &DialedConnectionEvidence,
+        policy: &EgressNetworkPolicy,
+        now_ms: u64,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<(PreparedAttempt, AdmittedDispatch), NexusError> {
         self.admit_conditional_turn_ticket_inner(ticket, now_ms, out, |attempt| {
             VerifiedConnection::verify_with_egress_policy(attempt, evidence, policy)
         })
@@ -2150,7 +2402,7 @@ impl LocalNexusRuntime {
         now_ms: u64,
         out: &mut AuthBuffer<N>,
         verify_conn: impl FnOnce(&PreparedAttempt) -> Result<VerifiedConnection, NexusError>,
-    ) -> Result<AdmittedDispatch, NexusError> {
+    ) -> Result<(PreparedAttempt, AdmittedDispatch), NexusError> {
         let started = std::time::Instant::now();
         out.clear();
         if ticket.host_run_id != self.host_run_id {
@@ -2160,6 +2412,10 @@ impl LocalNexusRuntime {
             .conversations
             .consume_conditional_ticket(ticket, now_ms)?;
         let attempt = self.prepare_turn_step(consumed.conversation_id, consumed.turn_id)?;
+        let attempt_route_rev = attempt
+            .turn_pin
+            .as_ref()
+            .and_then(|pin| pin.prepared_route_rev);
         if attempt.profile_id != consumed.profile_id
             || attempt.setting_id != consumed.setting_id
             || attempt.model_entry_id != consumed.model_entry_id
@@ -2169,6 +2425,7 @@ impl LocalNexusRuntime {
             || attempt.destination != consumed.destination
             || attempt.dispatch_rev != consumed.expected_dispatch_rev
             || attempt.credential_rev != Some(consumed.expected_credential_rev)
+            || attempt_route_rev != consumed.expected_route_rev
         {
             return Err(NexusError::Conflict);
         }
@@ -2190,7 +2447,7 @@ impl LocalNexusRuntime {
             outcome: HostAuditOutcome::Ok,
             elapsed_us: started.elapsed().as_micros() as u64,
         });
-        Ok(admitted)
+        Ok((attempt, admitted))
     }
 
     #[allow(clippy::type_complexity)]
@@ -2307,7 +2564,12 @@ impl LocalNexusRuntime {
             return Err(NexusError::Conflict);
         }
         if let Some(pin) = &prior.turn_pin {
-            return self.prepare_turn_step(pin.conversation_id, pin.turn_id);
+            let next = self.prepare_turn_step(pin.conversation_id, pin.turn_id)?;
+            let next_route_rev = next.turn_pin.as_ref().and_then(|p| p.prepared_route_rev);
+            if next_route_rev != pin.prepared_route_rev {
+                return Err(NexusError::Conflict);
+            }
+            return Ok(next);
         }
         let profile = self.profile(&prior.profile_id)?;
         let registration = self.host_gate.register()?;
@@ -2484,6 +2746,12 @@ impl LocalNexusRuntime {
                 model_entry_id: attempt.model_entry_id,
                 operation: attempt.operation,
             };
+            // `21-conversation-continuity.md` §3.4 & G19:
+            // Pure preference reorder keeps the pinned member A valid in the turn, but an
+            // already-prepared attempt captured before the reorder (`prepared_route_rev != group.route_rev`)
+            // MUST NOT be admitted; return `Conflict` WITHOUT sealing the turn so the caller can
+            // safely re-prepare a fresh step for the same member A under the new `route_rev`.
+            let mut stale_route_prep = false;
             let leaf_ok = (|| -> Result<(), NexusError> {
                 if let (Some(gid), Some(mid)) = (pin.route_group_id, pin.route_member_use_id) {
                     let group = profile_inner
@@ -2493,6 +2761,13 @@ impl LocalNexusRuntime {
                     let member = group.find_member(mid).ok_or(NexusError::Forbidden)?;
                     if member.leaf != leaf {
                         return Err(NexusError::Forbidden);
+                    }
+                    if pin
+                        .prepared_route_rev
+                        .is_some_and(|prep_rev| group.route_rev != prep_rev)
+                    {
+                        stale_route_prep = true;
+                        return Err(NexusError::Conflict);
                     }
                 }
                 let current = resolve_leaf_ref_in_profile(&profile_inner, leaf)?;
@@ -2508,13 +2783,15 @@ impl LocalNexusRuntime {
             })();
             if let Err(err) = leaf_ok {
                 drop(profile_inner);
-                if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
-                    conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
-                }
-                if !conv_inner.conditional_tickets.is_empty() {
-                    conv_inner
-                        .conditional_tickets
-                        .retain(|_, t| t.turn_id != pin.turn_id);
+                if !stale_route_prep {
+                    if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
+                        conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
+                    }
+                    if !conv_inner.conditional_tickets.is_empty() {
+                        conv_inner
+                            .conditional_tickets
+                            .retain(|_, t| t.turn_id != pin.turn_id);
+                    }
                 }
                 return Err(err);
             }
@@ -2650,6 +2927,12 @@ impl LocalNexusRuntime {
         if let Some(ctrl) = self.active_control() {
             ctrl.request_stop();
         }
+        // Wake any profile source-switch drain waiters immediately so they observe `RuntimeStopping`.
+        for profile in self.profiles.values() {
+            if let Ok(_guard) = profile.inner.lock() {
+                profile.dispatch_drained.notify_all();
+            }
+        }
         self.subscriptions.close_all();
     }
 
@@ -2677,6 +2960,7 @@ impl LocalNexusRuntime {
         self.shutdown.finish(
             ShutdownDeadline::from_duration(deadline.as_duration().saturating_sub(start.elapsed())),
             || {
+                self.conversations.seal_all_for_shutdown();
                 // After final seal & drain, zeroize all slot secrets and grants in memory.
                 let slot_list: Vec<Arc<SlotCore>> = {
                     let guard = self.slots.read().map_err(|_| NexusError::Unavailable)?;
@@ -3238,7 +3522,7 @@ impl LocalNexusRuntime {
             slot_id,
             binding_id: attempt.binding_id,
         };
-        let record = slot.admit_attempt_auth_into(
+        let (record, observation_changed) = slot.admit_attempt_auth_with_observation_into(
             &attempt.registration,
             attempt.control_admission_context(),
             verified_ref,
@@ -3246,6 +3530,10 @@ impl LocalNexusRuntime {
             &attempt.admission,
             out,
         )?;
+        drop(profile_inner);
+        if observation_changed {
+            self.subscriptions.notify_change();
+        }
         Ok(record)
     }
 
@@ -3590,6 +3878,21 @@ impl LocalNexusRuntime {
             {
                 return Err(NexusError::Conflict);
             }
+            if let Some(mid) = ticket.model_entry_id {
+                let model = entry.models.get(&mid).ok_or(NexusError::NoModelSelected)?;
+                if !model.enabled {
+                    return Err(NexusError::ModelDisabled);
+                }
+                if let Some(op) = ticket.operation {
+                    if profile_inner.is_model_host_blocked(
+                        binding.binding_id,
+                        &model.provider_model_id,
+                        op,
+                    ) {
+                        return Err(NexusError::ModelDisabled);
+                    }
+                }
+            }
             let required_use_grant = required_use_grant_of(use_authority);
             let live_rev = self.verify_setting_credential_live(
                 &slot,
@@ -3627,6 +3930,9 @@ impl LocalNexusRuntime {
             dispatch_rev: ticket.dispatch_rev,
             use_auth_id,
             expected_credential_rev,
+            model_entry_id: ticket.model_entry_id,
+            provider_model_id: ticket.provider_model_id.clone(),
+            operation: ticket.operation,
             _attempt_lease: attempt_lease,
             _profile_dispatch: profile_dispatch,
             control,
@@ -3677,13 +3983,37 @@ impl LocalNexusRuntime {
         {
             return Err(NexusError::Conflict);
         }
+        // Re-verify model enabled & host model block on billable/model-targeted probes
+        // (`15-visibility-getkey-sharing-hotreload.md` §通知与热更新).
+        if let Some(mid) = attempt.model_entry_id {
+            let model = entry.models.get(&mid).ok_or(NexusError::NoModelSelected)?;
+            if !model.enabled {
+                return Err(NexusError::ModelDisabled);
+            }
+            if let Some(op) = attempt.operation {
+                if !model.operations.contains(op) {
+                    return Err(NexusError::OperationNotAllowed);
+                }
+                if profile_inner.is_model_host_blocked(
+                    binding.binding_id,
+                    &model.provider_model_id,
+                    op,
+                ) {
+                    return Err(NexusError::ModelDisabled);
+                }
+            }
+        } else if let (Some(pmid), Some(op)) = (&attempt.provider_model_id, attempt.operation) {
+            if profile_inner.is_model_host_blocked(binding.binding_id, pmid, op) {
+                return Err(NexusError::ModelDisabled);
+            }
+        }
 
         let verified_ref = VerifiedDestinationRef {
             host_run_id: self.host_run_id,
             slot_id: attempt.slot_id,
             binding_id: attempt.binding_id,
         };
-        let record = slot.admit_attempt_auth_into(
+        let (record, observation_changed) = slot.admit_attempt_auth_with_observation_into(
             &attempt.registration,
             attempt.control_admission_context(),
             verified_ref,
@@ -3691,6 +4021,10 @@ impl LocalNexusRuntime {
             &attempt.admission,
             out,
         )?;
+        drop(profile_inner);
+        if observation_changed {
+            self.subscriptions.notify_change();
+        }
         Ok(record)
     }
 
@@ -3746,6 +4080,21 @@ impl LocalNexusRuntime {
                 || Some(use_authority.use_auth_id()) != ticket.use_auth_id
             {
                 return Err(NexusError::Conflict);
+            }
+            if let Some(mid) = ticket.model_entry_id {
+                let model = entry.models.get(&mid).ok_or(NexusError::NoModelSelected)?;
+                if !model.enabled {
+                    return Err(NexusError::ModelDisabled);
+                }
+                if let Some(op) = ticket.operation {
+                    if profile_inner.is_model_host_blocked(
+                        binding.binding_id,
+                        &model.provider_model_id,
+                        op,
+                    ) {
+                        return Err(NexusError::ModelDisabled);
+                    }
+                }
             }
             let required_use_grant = required_use_grant_of(use_authority);
             match ticket.auth_generation {
@@ -4123,6 +4472,28 @@ impl LocalNexusRuntime {
             .map_err(|_| NexusError::Unavailable)?;
         RouteManager::enforce_profile_route_cap(&routes_inner, &draft.profile_id, draft.route_id)?;
 
+        // Enforce profile-wide group cap (`MAX_ROUTE_GROUPS_PER_PROFILE = 128`) summed across
+        // ALL routes in `draft.profile_id` (`11-routing.md` §4).
+        let other_routes_groups: usize = routes_inner
+            .routes
+            .iter()
+            .filter(|(rid, rec)| **rid != draft.route_id && rec.profile_id == draft.profile_id)
+            .map(|(_, rec)| {
+                let active_groups = rec.active_projection.as_ref().map_or(0, |p| p.group_count);
+                let pending_groups = rec
+                    .pending_intent
+                    .as_ref()
+                    .map_or(0, |p| p.candidate_projection.group_count);
+                active_groups.max(pending_groups)
+            })
+            .sum();
+        if other_routes_groups
+            .checked_add(draft.groups.len())
+            .is_none_or(|total| total > keynexus_types::limits::MAX_ROUTE_GROUPS_PER_PROFILE)
+        {
+            return Err(NexusError::LimitExceeded);
+        }
+
         if let Some(existing) = routes_inner.routes.get(&draft.route_id) {
             if existing.profile_id != draft.profile_id {
                 return Err(NexusError::WrongTarget);
@@ -4372,6 +4743,16 @@ impl LocalNexusRuntime {
         route_id: RouteId,
     ) -> Result<u64, NexusError> {
         self.transition_route_blocked_state(profile_id, route_id, RouteEntryState::Unknown)
+    }
+
+    /// Marks a route entry's installation state as `Failed` (e.g. adapter compilation/install
+    /// failure), immediately closing active projection and invalidating pending tickets (`11-routing.md` §4).
+    pub fn mark_route_failed(
+        &self,
+        profile_id: &ProfileId,
+        route_id: RouteId,
+    ) -> Result<u64, NexusError> {
+        self.transition_route_blocked_state(profile_id, route_id, RouteEntryState::Failed)
     }
 
     fn transition_route_blocked_state(
@@ -4695,6 +5076,7 @@ impl LocalNexusRuntime {
             let route_rev = record.active_route_rev;
 
             let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            ensure_route_source_state_allows_managed(&profile_inner.source_state)?;
             let resolved = resolve_leaf_in_profile(
                 &profile_inner,
                 ConversationLeaf {
@@ -4812,6 +5194,10 @@ impl LocalNexusRuntime {
         }
 
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        ensure_route_source_state_allows_managed(&profile_inner.source_state)?;
+        if profile_inner.selection_rev != attempt.selection_rev {
+            return Err(NexusError::Conflict);
+        }
         let entry = profile_inner
             .settings
             .get(&attempt.leaf.setting_id)
@@ -4887,14 +5273,49 @@ impl LocalNexusRuntime {
         })
     }
 
+    /// Re-prepares a same-leaf route retry pinned to the exact original `route_rev`,
+    /// `selection_rev`, `dispatch_rev`, `leaf`, and `expected_credential_rev` (`11-routing.md` §3).
+    ///
+    /// Refuses with [`NexusError::Conflict`] / [`NexusError::Forbidden`] if route projection,
+    /// profile selection, leaf dispatch version, or active credential changed.
+    pub fn reprepare_route_retry(
+        &self,
+        prior: &PreparedRouteAttempt,
+        expected_credential_rev: u64,
+    ) -> Result<PreparedRouteAttempt, NexusError> {
+        if prior.is_cancelled() {
+            return Err(NexusError::Forbidden);
+        }
+        if prior.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        if prior.credential_rev != Some(expected_credential_rev) {
+            return Err(NexusError::Conflict);
+        }
+        let next =
+            self.prepare_route_attempt(&prior.profile_id, prior.route_id, None, prior.leaf)?;
+        if next.route_rev != prior.route_rev
+            || next.selection_rev != prior.selection_rev
+            || next.dispatch_rev != prior.dispatch_rev
+            || next.slot_id != prior.slot_id
+            || next.destination != prior.destination
+            || next.use_auth_id != prior.use_auth_id
+            || next.credential_rev != Some(expected_credential_rev)
+        {
+            return Err(NexusError::Conflict);
+        }
+        Ok(next)
+    }
+
     // -------------------------------------------------------------------------
     // Host plugin boundary, RequestAdmitter, and FFI external callback handles
     // -------------------------------------------------------------------------
 
     /// Returns a capability-restricted [`RequestAdmitter`] scoped to `slot_id` (`rust-sdk.md`).
     ///
-    /// Grants ONLY local `Baseline` credential admission into caller-owned [`AuthBuffer`]s;
-    /// cannot mutate slot policy, read raw keys via `GetKey`, approve grants, or change routes.
+    /// Grants ONLY bounded credential admission (both `Baseline` and `Leased`) into caller-owned
+    /// [`AuthBuffer`]s; cannot mutate slot policy, read raw keys via `GetKey`, approve grants, or
+    /// change routes.
     pub fn request_admitter(&self, slot_id: SlotId) -> Result<RequestAdmitter, NexusError> {
         let _reg = self.host_gate.register()?;
         let slot = self.slot(slot_id)?;
@@ -4903,6 +5324,9 @@ impl LocalNexusRuntime {
             host_run_id: self.host_run_id,
             slot: Arc::clone(&slot),
             host_gate: Arc::clone(&self.host_gate),
+            subscriptions: Arc::clone(&self.subscriptions),
+            #[cfg(feature = "control")]
+            active_control: Arc::clone(&self.active_control),
             binding_id: spec.binding_id,
             auth_mode: spec.auth_mode,
         })
@@ -5012,6 +5436,20 @@ fn ensure_setting_dispatchable(entry: &SettingEntry) -> Result<(), NexusError> {
         return Err(NexusError::Unavailable);
     }
     Ok(())
+}
+
+fn ensure_route_source_state_allows_managed(
+    state: &keynexus_types::SourceIntentState,
+) -> Result<(), NexusError> {
+    match state {
+        keynexus_types::SourceIntentState::Unselected
+        | keynexus_types::SourceIntentState::Active(SelectedSource::Nexus { .. }) => Ok(()),
+        keynexus_types::SourceIntentState::PendingSwitch { .. } => Err(NexusError::Busy),
+        keynexus_types::SourceIntentState::BlockedPendingConfirmation { .. }
+        | keynexus_types::SourceIntentState::Active(
+            SelectedSource::Existing { .. } | SelectedSource::NoAuth(_),
+        ) => Err(NexusError::Forbidden),
+    }
 }
 
 fn required_use_grant_of(

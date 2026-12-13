@@ -154,14 +154,36 @@ pub fn compile_route_projection(draft: &RouteDraft) -> Result<PreparedRouteProje
     })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StructuralAliasScope {
+    pub(crate) enabled: bool,
+    pub(crate) is_explicit_default: bool,
+    pub(crate) is_group_target: bool,
+    pub(crate) leaves: BTreeSet<RouteLeafTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StructuralGroupScope {
+    pub(crate) enabled: bool,
+    pub(crate) public_alias: Option<String>,
+    pub(crate) is_opaque_external: bool,
+    pub(crate) direct_members: BTreeSet<RouteGroupMemberRef>,
+    pub(crate) active_leaves: BTreeSet<RouteLeafTarget>,
+}
+
 /// Canonical structural scope used to verify `pure_preference_only` updates (`11-routing.md` §3).
+///
+/// Captures every non-preference structural dimension: adapter identity, mode, verification level,
+/// allowed operations, alias target kind (`Leaf` vs `Group`) and expanded leaf set, group
+/// public alias, opaque-external status, direct member set (nested topology), and full active leaf set.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StructuralScope {
+    pub(crate) adapter_id: RouteAdapterId,
     pub(crate) mode: RouteMode,
     pub(crate) verification_level: IntegrationLevel,
     pub(crate) allowed_operations: AllowedOperations,
-    pub(crate) aliases: BTreeMap<String, (bool, bool, BTreeSet<RouteLeafTarget>)>,
-    pub(crate) groups: BTreeMap<RouteGroupId, (bool, BTreeSet<RouteLeafTarget>)>,
+    pub(crate) aliases: BTreeMap<String, StructuralAliasScope>,
+    pub(crate) groups: BTreeMap<RouteGroupId, StructuralGroupScope>,
     pub(crate) all_leaves: BTreeSet<RouteLeafTarget>,
 }
 
@@ -309,6 +331,13 @@ pub(crate) fn validate_and_compile_draft(
     ) {
         return Err(NexusError::Forbidden);
     }
+    // `11-routing.md` §1: `Gateway` verification level proves first-hop gateway entry only and
+    // cannot be declared on a non-gateway route mode (`Group`/`Direct`/`Alias`).
+    if draft.verification_level == IntegrationLevel::Gateway
+        && draft.mode != RouteMode::GatewayEntry
+    {
+        return Err(NexusError::InvalidArgument);
+    }
     if draft.groups.len() > MAX_ROUTE_GROUPS_PER_PROFILE {
         return Err(NexusError::LimitExceeded);
     }
@@ -358,8 +387,7 @@ pub(crate) fn validate_and_compile_draft(
     //    no missing group target, valid leaf operations & gateway opt-in).
     let mut aliases: BTreeMap<String, AliasProjection> = BTreeMap::new();
     let mut explicit_default: Option<AliasProjection> = None;
-    let mut scope_aliases: BTreeMap<String, (bool, bool, BTreeSet<RouteLeafTarget>)> =
-        BTreeMap::new();
+    let mut scope_aliases: BTreeMap<String, StructuralAliasScope> = BTreeMap::new();
     let mut all_leaves: BTreeSet<RouteLeafTarget> = BTreeSet::new();
 
     if draft.aliases.is_empty() && draft.groups.is_empty() {
@@ -367,6 +395,7 @@ pub(crate) fn validate_and_compile_draft(
     }
 
     for alias in &draft.aliases {
+        let is_group_target = matches!(alias.target, RouteAliasTarget::Group(_));
         let target_leaves: BTreeSet<RouteLeafTarget> = match alias.target {
             RouteAliasTarget::Leaf(leaf) => {
                 validate_leaf_static(&leaf, draft.allowed_operations)?;
@@ -390,11 +419,12 @@ pub(crate) fn validate_and_compile_draft(
         if scope_aliases
             .insert(
                 key.clone(),
-                (
-                    alias.enabled,
-                    alias.is_explicit_default,
-                    target_leaves.clone(),
-                ),
+                StructuralAliasScope {
+                    enabled: alias.enabled,
+                    is_explicit_default: alias.is_explicit_default,
+                    is_group_target,
+                    leaves: target_leaves.clone(),
+                },
             )
             .is_some()
         {
@@ -421,8 +451,7 @@ pub(crate) fn validate_and_compile_draft(
         }
     }
 
-    let mut scope_groups: BTreeMap<RouteGroupId, (bool, BTreeSet<RouteLeafTarget>)> =
-        BTreeMap::new();
+    let mut scope_groups: BTreeMap<RouteGroupId, StructuralGroupScope> = BTreeMap::new();
     for (&gid, group) in &group_map {
         let expanded = expanded_groups.get(&gid);
         let active = expanded
@@ -431,16 +460,34 @@ pub(crate) fn validate_and_compile_draft(
         if group.enabled {
             all_leaves.extend(active.iter().copied());
         }
-        scope_groups.insert(gid, (group.enabled, active));
+        let direct_members: BTreeSet<RouteGroupMemberRef> = group.members.iter().copied().collect();
+        scope_groups.insert(
+            gid,
+            StructuralGroupScope {
+                enabled: group.enabled,
+                public_alias: group.public_alias.as_ref().map(|a| a.as_str().to_owned()),
+                is_opaque_external: matches!(
+                    group.policy_kind,
+                    keynexus_types::RoutePolicyKind::OpaqueExternal
+                ),
+                direct_members,
+                active_leaves: active,
+            },
+        );
     }
 
     if all_leaves.is_empty() {
+        return Err(NexusError::InvalidArgument);
+    }
+    if draft.mode == RouteMode::GatewayEntry && all_leaves.iter().any(|leaf| !leaf.is_gateway_entry)
+    {
         return Err(NexusError::InvalidArgument);
     }
 
     let unique_leaves: Vec<RouteLeafTarget> = all_leaves.iter().copied().collect();
     let digest = compute_route_projection_digest(draft);
     let structural_scope = StructuralScope {
+        adapter_id: draft.adapter_id,
         mode: draft.mode,
         verification_level: draft.verification_level,
         allowed_operations: draft.allowed_operations,

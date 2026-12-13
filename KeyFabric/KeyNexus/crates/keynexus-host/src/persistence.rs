@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
 use keynexus_core::{SecretBuffer, SecretInput, SlotCore};
@@ -462,6 +463,10 @@ pub struct LocalPersistenceManager<V, M> {
     /// holds an active auto-recovery approval or an unconfirmed revocation (`18` §可选的本地自动恢复 #2).
     recovery: Mutex<RecoveryState>,
     unconfirmed_blocks: Mutex<HashMap<SettingId, (SavedEntryBlock, SlotId)>>,
+    /// Latched when `recover_on_startup` observes `restored_from_backup == true` before
+    /// `atomic_startup_transition` resets the on-disk marker, so a subsequent
+    /// `restore_mixed_source_intent_on_startup` still enforces `RestartRequiresConfirmation`.
+    backup_restored_latched: AtomicBool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -512,6 +517,7 @@ where
             in_flight_settings: Mutex::new(HashSet::new()),
             recovery: Mutex::new(RecoveryState::default()),
             unconfirmed_blocks: Mutex::new(HashMap::new()),
+            backup_restored_latched: AtomicBool::new(false),
         }
     }
 
@@ -1136,28 +1142,9 @@ where
         }
         runtime.validate_saved_block(&record, &snapshot, confirm_shared_destroy)?;
 
-        if let Err(storage_error) = self.prepare_saved_block_intent(&mut record, operation) {
-            self.unconfirmed_blocks
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?
-                .insert(setting_id, (operation, slot_id));
-            let dispatch_rev = runtime.block_saved_setting(
-                &registration,
-                &record,
-                confirm_shared_destroy,
-                Some(snapshot.dispatch_rev),
-            )?;
-            runtime.retire_saved_value(
-                &registration,
-                &record,
-                dispatch_rev,
-                confirm_shared_destroy,
-            )?;
-            return Ok(
-                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
-            );
-        }
-
+        // `18-implementation-review.md` §持久化与恢复 #3:
+        // Block runtime admission and retire the runtime local value FIRST so a runtime `Conflict`
+        // or `RuntimeStopping` never strands an uncommitted durable `Disable`/`Delete` on disk.
         let dispatch_rev = runtime.block_saved_setting(
             &registration,
             &record,
@@ -1165,6 +1152,17 @@ where
             Some(snapshot.dispatch_rev),
         )?;
         runtime.retire_saved_value(&registration, &record, dispatch_rev, confirm_shared_destroy)?;
+
+        if let Err(storage_error) = self.prepare_saved_block_intent(&mut record, operation) {
+            self.unconfirmed_blocks
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?
+                .insert(setting_id, (operation, slot_id));
+            return Ok(
+                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
+            );
+        }
+
         if let Err(storage_error) = self.commit_saved_block(&mut record, operation) {
             self.unconfirmed_blocks
                 .lock()
@@ -1709,7 +1707,10 @@ where
             return Err(StorageError::LockConflict);
         }
         let (clean_previous_exit, hold_reason) = match prev_marker {
-            Some(m) if m.restored_from_backup => (false, RecoveryHoldReason::RestoredFromBackup),
+            Some(m) if m.restored_from_backup => {
+                self.backup_restored_latched.store(true, Ordering::Release);
+                (false, RecoveryHoldReason::RestoredFromBackup)
+            }
             Some(m) if m.state == RunExitMarkerState::CleanExit => {
                 (true, RecoveryHoldReason::ManualApplyDefault)
             }
@@ -2047,6 +2048,9 @@ where
         runtime: &LocalNexusRuntime,
         profile_id: &ProfileId,
     ) -> Result<SourceIntentRecord, NexusError> {
+        let _registration = runtime.register_storage_task()?;
+        let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let record = runtime.source_intent_record(profile_id)?;
         self.metadata
             .put_source_intent(record.clone())
@@ -2061,9 +2065,11 @@ where
     /// 2. Persists the non-secret `PendingSwitch` intent off-lock:
     ///    - Definite failure (`!= WriteOutcomeUnknown`): aborts cleanly and restores previous source.
     ///    - `WriteOutcomeUnknown`: blocks profile as `SwitchOutcomeUnknown` (never falls back!).
-    /// 3. Drains in-flight dispatches and commits the new runtime selection.
-    /// 4. Persists the finalized `Active` intent off-lock; if this fails or is unknown, blocks the
-    ///    profile (`SwitchOutcomeUnknown`) so runtime never runs ahead of unconfirmed durable intent.
+    /// 3. Drains in-flight dispatches while KEEPING the profile paused in `PendingSwitch`.
+    /// 4. Persists the finalized `Active` intent off-lock BEFORE reopening dispatches; if this
+    ///    fails or is unknown, blocks the profile (`SwitchOutcomeUnknown`) so zero dispatches can
+    ///    escape under unconfirmed durable intent.
+    /// 5. Transitions `PendingSwitch -> Active` only after durable confirmation succeeds.
     pub fn switch_source_durably(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2072,6 +2078,10 @@ where
         target: SelectedSource,
         drain_deadline: ShutdownDeadline,
     ) -> Result<DurableSourceSwitchOutcome, NexusError> {
+        let _registration = runtime.register_storage_task()?;
+        let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
+
         let (handle, pending_record) =
             runtime.begin_source_switch(profile_id, expected_selection_rev, target)?;
 
@@ -2094,18 +2104,24 @@ where
             };
         }
 
-        let committed_record = runtime.complete_source_switch(&handle, drain_deadline)?;
+        let proposed_committed_record =
+            runtime.drain_source_switch_for_durable_commit(&handle, drain_deadline)?;
 
-        if let Err(storage_error) = self.metadata.put_source_intent(committed_record.clone()) {
-            let blocked = runtime.block_profile_pending_confirmation(
-                profile_id,
-                BlockedConfirmationReason::SwitchOutcomeUnknown,
-            )?;
+        // Persist finalized `Active` intent WHILE still paused in `PendingSwitch` so no
+        // concurrent dispatch can observe the new source prior to durable confirmation.
+        if let Err(storage_error) = self
+            .metadata
+            .put_source_intent(proposed_committed_record.clone())
+        {
+            let blocked = runtime.mark_source_switch_unknown(handle)?;
             return Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
                 record: blocked,
                 storage_error,
             });
         }
+
+        let committed_record = runtime
+            .finalize_durable_source_switch(&handle, proposed_committed_record.selection_rev)?;
 
         Ok(DurableSourceSwitchOutcome::Committed(committed_record))
     }
@@ -2125,6 +2141,8 @@ where
         runtime: &LocalNexusRuntime,
         profile_id: &ProfileId,
     ) -> Result<SourceIntentRestoreOutcome, NexusError> {
+        let _registration = runtime.register_storage_task()?;
+        let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         let schema_ok = self
             .metadata
             .schema_version()
@@ -2153,9 +2171,10 @@ where
                 });
             }
         };
-        let backup_or_corrupt_marker = marker_opt.is_some_and(|m| {
-            m.restored_from_backup || m.state == RunExitMarkerState::CorruptedOrUnknown
-        });
+        let backup_or_corrupt_marker = self.backup_restored_latched.load(Ordering::Acquire)
+            || marker_opt.is_some_and(|m| {
+                m.restored_from_backup || m.state == RunExitMarkerState::CorruptedOrUnknown
+            });
 
         let saved_opt = match self.metadata.get_source_intent(profile_id) {
             Ok(Some(rec)) if rec.profile_id == *profile_id && rec.selection_rev < u64::MAX => {

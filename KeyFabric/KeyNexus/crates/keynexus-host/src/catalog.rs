@@ -332,7 +332,11 @@ impl CatalogManager {
 
             let hit_page_cap = state.pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND
                 && (page_draft.next_page_token.is_some() || !is_final);
-            if hit_page_cap {
+            // If the caller stopped early (`is_final == true`) while upstream still advertised
+            // another page (`next_page_token.is_some()`), report `PartialTruncated` instead of
+            // misclassifying the bounded sample as complete (`16-provider-catalog.md`).
+            let early_final_with_more = is_final && page_draft.next_page_token.is_some();
+            if hit_page_cap || early_final_with_more {
                 state.truncated = true;
             }
             let finished = is_final || hit_page_cap || hit_cache_cap;
@@ -721,6 +725,9 @@ pub struct ProbeAttempt {
     pub(crate) dispatch_rev: u64,
     pub(crate) use_auth_id: UseAuthId,
     pub(crate) expected_credential_rev: u64,
+    pub(crate) model_entry_id: Option<ModelEntryId>,
+    pub(crate) provider_model_id: Option<ProviderModelId>,
+    pub(crate) operation: Option<OperationKind>,
     pub(crate) _attempt_lease: PoolLease,
     pub(crate) _profile_dispatch: ProfileDispatchToken,
     pub(crate) control: Option<PreparedControlAttempt>,

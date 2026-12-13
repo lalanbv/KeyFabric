@@ -1,7 +1,7 @@
 use crate::{
     BindingId, CanonicalDestination, ConditionalTurnTicketId, ConversationId, HostRunId,
-    MigrationProposalId, ModelEntryId, OperationKind, ProfileId, ProviderModelId, RouteGroupId,
-    RouteMemberUseId, SettingId, SlotId, TurnId, UseAuthId,
+    MigrationProposalId, ModelEntryId, NexusError, OperationKind, ProfileId, ProviderModelId,
+    RouteGroupId, RouteMemberUseId, SettingId, SlotId, TurnId, UseAuthId,
 };
 
 /// Concrete model leaf pinned by a conversation or referenced by a route group member.
@@ -121,6 +121,43 @@ pub enum MigrationContextPolicy {
     ApprovedLocalSummary { approved_categories: Vec<String> },
 }
 
+impl MigrationContextPolicy {
+    /// Validates `ApprovedLocalSummary` categories: non-empty, at most 16 categories,
+    /// each 1..=64 UTF-8 bytes without Unicode `Cc` or bidi format controls (`21` §4).
+    pub fn validate(&self) -> Result<(), NexusError> {
+        match self {
+            Self::EmptyContext => Ok(()),
+            Self::ApprovedLocalSummary {
+                approved_categories,
+            } => {
+                if approved_categories.is_empty() || approved_categories.len() > 16 {
+                    return Err(NexusError::InvalidArgument);
+                }
+                for category in approved_categories {
+                    if category.is_empty() || category.len() > 64 {
+                        return Err(NexusError::InvalidArgument);
+                    }
+                    for ch in category.chars() {
+                        if ch.is_control()
+                            || matches!(
+                                ch,
+                                '\u{061C}'
+                                    | '\u{200E}'
+                                    | '\u{200F}'
+                                    | '\u{202A}'..='\u{202E}'
+                                    | '\u{2066}'..='\u{2069}'
+                            )
+                        {
+                            return Err(NexusError::InvalidArgument);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Pending switch/migration proposal bound to one conversation's exact state (`21` §4).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MigrationProposal {
@@ -158,6 +195,7 @@ pub struct ConditionalTurnTicket {
     pub expected_dispatch_rev: u64,
     pub expected_credential_rev: u64,
     pub route_group_id: Option<RouteGroupId>,
+    pub expected_route_rev: Option<u64>,
     pub route_member_use_id: Option<RouteMemberUseId>,
     pub deadline_ms: u64,
 }

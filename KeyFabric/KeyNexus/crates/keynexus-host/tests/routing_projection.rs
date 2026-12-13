@@ -1011,10 +1011,22 @@ fn descending_group_ids_cannot_bypass_depth_limit_disabled_nested_groups_isolate
         Err(NexusError::Forbidden)
     ));
 
-    // 4. Pure-preference pending draft does NOT overwrite active adapter_id/source_version
+    // 4. Changing `adapter_id` is structural (rejected under `pure_preference_only: true`),
+    //    while a same-adapter pure-preference draft does NOT overwrite active `source_version`
     //    before publish, and cancelling a structural PendingApply clears state to Disabled.
-    let pref_v2 = RouteDraft {
+    let bad_adapter_pref = RouteDraft {
         adapter_id: adapter_b,
+        source_version: VersionLabel::new("2.0.0").unwrap(),
+        pure_preference_only: true,
+        ..mixed_parent.clone()
+    };
+    assert_eq!(
+        runtime.approve_route_draft(bad_adapter_pref, 1, 1, 2_000, 5_000),
+        Err(NexusError::Conflict)
+    );
+
+    let pref_v2 = RouteDraft {
+        adapter_id: adapter_a,
         source_version: VersionLabel::new("2.0.0").unwrap(),
         pure_preference_only: true,
         ..mixed_parent.clone()

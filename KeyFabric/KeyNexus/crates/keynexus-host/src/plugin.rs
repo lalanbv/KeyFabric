@@ -1,17 +1,35 @@
 use std::sync::Arc;
+#[cfg(feature = "control")]
+use std::sync::Mutex;
 
 use keynexus_core::{
     AttemptAdmission, AuthBuffer, Registration, RuntimeGate, SlotCore, VerifiedDestinationRef,
 };
+#[cfg(feature = "control")]
+use keynexus_core::{ControlAdmissionContext, PoolLease};
 pub use keynexus_plugin_api::{
     CancellationProbe, HostPluginAdapter, PLUGIN_API_VERSION, PluginAdmissionOutcome,
     PluginAdmissionRequest, PluginCancellationToken, PluginDescriptor, validate_plugin_boundary,
 };
+#[cfg(feature = "control")]
+use keynexus_types::SlotStateKind;
 use keynexus_types::{
     AdmissionRecord, AuthMode, BindingId, HostRunId, NexusError, RuntimeLifecycleState, SlotId,
 };
 
+#[cfg(feature = "control")]
+use crate::control::{ControlRuntime, ControlRuntimeInner};
 use crate::runtime::LocalNexusRuntime;
+use crate::subscription::SubscriptionHub;
+
+/// Scoped RAII guard holding the host (and optional control-epoch) registrations obtained during
+/// [`RequestAdmitter::admit_auth_guarded_into`] until the caller completes outbound handoff and
+/// buffer cleanup (`rust-sdk.md` §KeyNexus 宿主与可选控制运行期 #5–#6, G16).
+pub struct AdmittedSlotGuard {
+    _host_reg: Registration,
+    #[cfg(feature = "control")]
+    _control_reg: Option<(Registration, PoolLease)>,
+}
 
 /// Bridges [`AttemptAdmission`] cancellation state into [`CancellationProbe`] without
 /// exposing `keynexus-core` internals across `keynexus-plugin-api`.
@@ -31,11 +49,11 @@ impl CancellationProbe for AttemptCancellationProbe<'_> {
     }
 }
 
-/// Capability-restricted local request admission handle scoped to one slot (`rust-sdk.md`).
+/// Capability-restricted request admission handle scoped to one slot (`rust-sdk.md`).
 ///
-/// Allows ONLY bounded `admit_auth_into` / `admit_auth_with_rev_into` into a caller-owned
-/// [`AuthBuffer`]. Cannot mutate slot policy, read raw keys via `GetKey`, approve grants,
-/// or modify host selection/routes.
+/// Allows ONLY bounded credential admission into a caller-owned [`AuthBuffer`] for both
+/// `Baseline` and `Leased` slot states. Cannot mutate slot policy, read raw keys via `GetKey`,
+/// approve grants, or modify host selection/routes.
 ///
 /// Applications offering Key/model selection MUST use [`LocalNexusRuntime::prepare_selected_dispatch`]
 /// / [`LocalNexusRuntime::admit_prepared_auth_into`] or [`LocalNexusRuntime::admit_route_attempt_into`]
@@ -44,6 +62,9 @@ pub struct RequestAdmitter {
     pub(crate) host_run_id: HostRunId,
     pub(crate) slot: Arc<SlotCore>,
     pub(crate) host_gate: Arc<RuntimeGate>,
+    pub(crate) subscriptions: Arc<SubscriptionHub>,
+    #[cfg(feature = "control")]
+    pub(crate) active_control: Arc<Mutex<Option<Arc<ControlRuntimeInner>>>>,
     pub(crate) binding_id: BindingId,
     pub(crate) auth_mode: AuthMode,
 }
@@ -69,18 +90,20 @@ impl RequestAdmitter {
         self.auth_mode
     }
 
-    /// Admits the current local `Baseline` credential into `out` after verifying `verified_dest`.
+    /// Admits the current credential into `out` after verifying `verified_dest`.
     ///
-    /// Clears `out` on every failure path. Performs zero heap allocations in initialized builds.
+    /// Clears `out` on every failure path. Performs zero heap allocations on `Baseline` slots
+    /// in initialized builds, and supports `Leased` slots via the active control epoch.
     pub fn admit_auth_into<const N: usize>(
         &self,
         verified_dest: VerifiedDestinationRef,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmissionRecord, NexusError> {
         self.admit_inner(verified_dest, None, out)
+            .map(|(_guard, record)| record)
     }
 
-    /// Admits the local `Baseline` credential into `out` only if its `credentialRev` matches
+    /// Admits the current credential into `out` only if its `credentialRev` matches
     /// `expected_credential_rev`.
     pub fn admit_auth_with_rev_into<const N: usize>(
         &self,
@@ -89,6 +112,19 @@ impl RequestAdmitter {
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmissionRecord, NexusError> {
         self.admit_inner(verified_dest, Some(expected_credential_rev), out)
+            .map(|(_guard, record)| record)
+    }
+
+    /// Admits the current credential into `out` and returns an [`AdmittedSlotGuard`] holding the
+    /// host (and optional control-epoch) registrations until the caller finishes TLS handoff and
+    /// clears `out` (`rust-sdk.md` #5–#6).
+    pub fn admit_auth_guarded_into<const N: usize>(
+        &self,
+        verified_dest: VerifiedDestinationRef,
+        expected_credential_rev: Option<u64>,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<(AdmittedSlotGuard, AdmissionRecord), NexusError> {
+        self.admit_inner(verified_dest, expected_credential_rev, out)
     }
 
     fn admit_inner<const N: usize>(
@@ -96,7 +132,7 @@ impl RequestAdmitter {
         verified_dest: VerifiedDestinationRef,
         expected_credential_rev: Option<u64>,
         out: &mut AuthBuffer<N>,
-    ) -> Result<AdmissionRecord, NexusError> {
+    ) -> Result<(AdmittedSlotGuard, AdmissionRecord), NexusError> {
         out.clear();
         if verified_dest.host_run_id != self.host_run_id
             || verified_dest.slot_id != self.slot.slot_id()
@@ -107,8 +143,69 @@ impl RequestAdmitter {
             return Err(NexusError::DestinationMismatch);
         }
         let registration = self.host_gate.register()?;
-        self.slot
-            .admit_auth_into(&registration, verified_dest, expected_credential_rev, out)
+
+        // Fast zero-allocation path for `Baseline` / `Blocked` / `Closed`: avoid touching
+        // `active_control` unless the slot actually holds a `Leased` external credential.
+        let (record, observation_changed, control_guard) =
+            match self.slot.admit_auth_with_observation_into(
+                &registration,
+                None,
+                verified_dest,
+                expected_credential_rev,
+                out,
+            ) {
+                Ok((rec, obs)) => {
+                    #[cfg(feature = "control")]
+                    let ctrl = None;
+                    #[cfg(not(feature = "control"))]
+                    let ctrl = ();
+                    (rec, obs, ctrl)
+                }
+                #[cfg(feature = "control")]
+                Err(NexusError::Unavailable)
+                    if self
+                        .slot
+                        .state_and_credential_rev()
+                        .is_ok_and(|(s, _)| s == SlotStateKind::Leased) =>
+                {
+                    let ctrl_inner = self
+                        .active_control
+                        .lock()
+                        .map_err(|_| NexusError::Unavailable)?
+                        .clone()
+                        .ok_or(NexusError::Unavailable)?;
+                    let ctrl = ControlRuntime { inner: ctrl_inner };
+                    let (control_runtime, control_reg, control_lease, clock_guard) =
+                        ctrl.reserve_dispatch_control()?;
+                    let ctx = ControlAdmissionContext {
+                        control_registration: &control_reg,
+                        control_runtime,
+                        clock: &clock_guard,
+                        required_use_grant: None,
+                    };
+                    let (rec, obs) = self.slot.admit_auth_with_observation_into(
+                        &registration,
+                        Some(ctx),
+                        verified_dest,
+                        expected_credential_rev,
+                        out,
+                    )?;
+                    (rec, obs, Some((control_reg, control_lease)))
+                }
+                Err(err) => return Err(err),
+            };
+
+        if observation_changed {
+            self.subscriptions.notify_change();
+        }
+        let guard = AdmittedSlotGuard {
+            _host_reg: registration,
+            #[cfg(feature = "control")]
+            _control_reg: control_guard,
+        };
+        #[cfg(not(feature = "control"))]
+        let () = control_guard;
+        Ok((guard, record))
     }
 }
 
