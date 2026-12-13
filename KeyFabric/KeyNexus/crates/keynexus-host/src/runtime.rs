@@ -203,6 +203,47 @@ impl TurnSlot {
     }
 }
 
+/// <summary>初始登记和启动恢复共用的单配置预留。只保留配置引用，后端调用期间不持业务锁。</summary>
+pub(crate) struct SourceSnapshotGuard<'a> {
+    runtime: &'a LocalNexusRuntime,
+    profile: &'a ProfileDirectory,
+}
+
+impl SourceSnapshotGuard<'_> {
+    /// <summary>在预留的配置上发布恢复结果，不接受调用方另行指定的配置。</summary>
+    pub(crate) fn apply(
+        &self,
+        state: SourceIntentState,
+        selection_rev: u64,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let reg = self.runtime.host_gate.register()?;
+        let record = self
+            .profile
+            .apply_restored_source_intent(&reg, state, selection_rev)?;
+        self.runtime.subscriptions.notify_change();
+        Ok(record)
+    }
+
+    /// <summary>记录不完整时保留该配置原有意图，等待用户确认。</summary>
+    pub(crate) fn block(
+        &self,
+        reason: BlockedConfirmationReason,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let record = self.profile.block_pending_confirmation(reason)?;
+        self.runtime.subscriptions.notify_change();
+        Ok(record)
+    }
+}
+
+impl Drop for SourceSnapshotGuard<'_> {
+    /// <summary>无论读写是否成功都释放名额，允许同一配置再次尝试。</summary>
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.profile.inner.lock() {
+            inner.source_snapshot_busy = false;
+        }
+    }
+}
+
 /// Authoritative KeyNexus host runtime (`KF-09` local loop + optional `KF-10` control epoch).
 ///
 /// Manages profiles, multi-config settings, explicit selection, local credential
@@ -1217,13 +1258,39 @@ impl LocalNexusRuntime {
         &self,
         handle: SourceSwitchHandle,
     ) -> Result<SourceIntentRecord, NexusError> {
+        self.hold_interrupted_switch(handle, None)
+    }
+
+    /// <summary>中断时只阻断原配置的同一次切换，保留终态写入可能已占用的版本。</summary>
+    pub(crate) fn hold_interrupted_switch(
+        &self,
+        handle: SourceSwitchHandle,
+        reserved_rev: Option<u64>,
+    ) -> Result<SourceIntentRecord, NexusError> {
         if handle.host_run_id != self.host_run_id {
             return Err(NexusError::WrongTarget);
         }
         let profile = self.profile(&handle.profile_id)?;
-        let record = profile.mark_source_switch_unknown(handle.switch_id)?;
+        let record = profile.mark_source_switch_unknown(handle.switch_id, reserved_rev)?;
         self.subscriptions.notify_change();
         Ok(record)
+    }
+
+    /// <summary>按配置与切换互斥，先预约再读写来源。其他配置、目标停用和撤权无需等待该预留。</summary>
+    pub(crate) fn reserve_source_snapshot(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<SourceSnapshotGuard<'_>, NexusError> {
+        let profile = self.profile(profile_id)?;
+        {
+            let mut inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            inner.ensure_source_idle()?;
+            inner.source_snapshot_busy = true;
+        }
+        Ok(SourceSnapshotGuard {
+            runtime: self,
+            profile,
+        })
     }
 
     /// Transitions `profile_id` into `BlockedPendingConfirmation` with `reason` without ever
@@ -1233,24 +1300,19 @@ impl LocalNexusRuntime {
         profile_id: &ProfileId,
         reason: BlockedConfirmationReason,
     ) -> Result<SourceIntentRecord, NexusError> {
-        let profile = self.profile(profile_id)?;
-        let record = profile.block_pending_confirmation(reason)?;
-        self.subscriptions.notify_change();
-        Ok(record)
+        self.reserve_source_snapshot(profile_id)?.block(reason)
     }
 
     /// Applies a startup-restored [`SourceIntentState`] onto an idle profile (`18` §持久化与恢复 #4).
+    /// <remarks>受管来源和未决切换须重新确认。当前选择已改变时拒绝用旧记录开放派发。</remarks>
     pub fn apply_restored_source_intent(
         &self,
         profile_id: &ProfileId,
         state: SourceIntentState,
         selection_rev: u64,
     ) -> Result<SourceIntentRecord, NexusError> {
-        let profile = self.profile(profile_id)?;
-        let reg = self.host_gate.register()?;
-        let record = profile.apply_restored_source_intent(&reg, state, selection_rev)?;
-        self.subscriptions.notify_change();
-        Ok(record)
+        self.reserve_source_snapshot(profile_id)?
+            .apply(state, selection_rev)
     }
 
     /// Optional explicit adoption of a legacy `Existing` entry into a new KeyNexus local slot
@@ -1361,12 +1423,7 @@ impl LocalNexusRuntime {
         {
             let mut inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let _permit = reg.try_permit()?;
-            if matches!(
-                inner.source_state,
-                keynexus_types::SourceIntentState::PendingSwitch { .. }
-            ) {
-                return Err(NexusError::Busy);
-            }
+            inner.ensure_source_idle()?;
             if inner.selection_rev != expected_selection_rev {
                 return Err(NexusError::Conflict);
             }
@@ -5022,7 +5079,7 @@ impl LocalNexusRuntime {
             let route_rev = record.active_route_rev;
 
             let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            ensure_route_source_state_allows_managed(&profile_inner.source_state)?;
+            ensure_route_source_state_allows_managed(&profile_inner)?;
             let resolved = resolve_leaf_in_profile(
                 &profile_inner,
                 ConversationLeaf {
@@ -5138,7 +5195,7 @@ impl LocalNexusRuntime {
         proj.verify_target(None, &attempt.leaf)?;
 
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        ensure_route_source_state_allows_managed(&profile_inner.source_state)?;
+        ensure_route_source_state_allows_managed(&profile_inner)?;
         if profile_inner.selection_rev != attempt.selection_rev {
             return Err(NexusError::Conflict);
         }
@@ -5382,10 +5439,12 @@ fn ensure_setting_dispatchable(entry: &SettingEntry) -> Result<(), NexusError> {
     Ok(())
 }
 
-fn ensure_route_source_state_allows_managed(
-    state: &keynexus_types::SourceIntentState,
-) -> Result<(), NexusError> {
-    match state {
+/// <summary>来源登记、启动恢复或切换尚未结束时，路由准备与准入都不能抢先派发。</summary>
+fn ensure_route_source_state_allows_managed(profile: &ProfileInner) -> Result<(), NexusError> {
+    if profile.source_snapshot_busy {
+        return Err(NexusError::Busy);
+    }
+    match &profile.source_state {
         keynexus_types::SourceIntentState::Unselected
         | keynexus_types::SourceIntentState::Active(SelectedSource::Nexus { .. }) => Ok(()),
         keynexus_types::SourceIntentState::PendingSwitch { .. } => Err(NexusError::Busy),

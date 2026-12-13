@@ -8,8 +8,8 @@
   - 在 `MetadataStoreBackend` 新增默认兼容的 `get_source_intent` / `put_source_intent` 接口，并在 `InMemoryPersistenceBackend` 实现确定性故障注入（`next_source_intent_put_err`、`next_source_intent_get_err`、`schema_version_override` 与 `simulate_backup_restore`）。
   - 在 `LocalPersistenceManager` 新增：
     - `record_initial_source_intent`：首次纳入混合来源管理时从宿主权威状态耐久记录初始 `SourceIntentRecord`。
-    - `switch_source_durably`：按「进入 `PendingSwitch` 暂停新派发 → 锁外耐久写入待切换意图 → 排空在途派发并提交运行选择 → 锁外耐久写入最终意图」两阶段执行；确定未提交故障时安全回退原路径（`AbortedUncommitted`），`WriteOutcomeUnknown` 或提交后落盘失败时显式进入 `BlockedPendingConfirmation(SwitchOutcomeUnknown)`，绝不静默回退到 `Existing`。
-    - `restore_mixed_source_intent_on_startup`：记录缺失或 schema 损坏时进入 `CorruptedOrIncompleteIntent`（绝不当作从未启用）；备份恢复（`restored_from_backup == true`）时即便原为 `Active(Existing)` 也要求人工确认；仅对经核验、非备份恢复的 `Active(Existing | NoAuth)` 或 `Unselected` 直接放行恢复。
+    - `switch_source_durably` 先暂停当前配置的新派发，在目录锁外写入切换待办。排空旧派发并核对目标后，保持暂停并在锁外写入终态。收到终态确认后再次核对目标，才发布运行选择、开放派发。
+    - `restore_mixed_source_intent_on_startup` 核对存储结构、退场标记、配置身份和选择版本。记录缺失或损坏时进入 `CorruptedOrIncompleteIntent`。只有通过核验且无需重新确认的原有或无钥来源可以直接恢复派发。未选择的配置保持未选择。
 - **路由安装回执查询、`RestartRequired` / `Unknown` 状态与叶子投影联动（`11-routing.md` §3-4）**
   - 在 `keynexus-types::limits` 新增 `MAX_ROUTE_RECEIPTS_PER_ROUTE = 8`，`RouteRecord` 按固定上限保存权威 `RouteInstallReceipt`。
   - 在 `LocalNexusRuntime` 新增 `route_install_receipt(profile_id, route_id, route_intent_gen)`（丢失发布回包时按原意图代际向权威发送端核对）、`mark_route_restart_required` 与 `mark_route_unknown`（立即关闭活动投影并推进代际以阻断旧票据与受管派发）。
@@ -20,25 +20,56 @@
 - **全量 14 类宿主审计事件闭环（`05-security.md` §4）**
   - 补齐 `HostAuditAction::SourceSwitch`、`HostAuditAction::RouteProjectionPublish` 与 `HostAuditAction::ApproveGrant` 的锁外无秘密事件记录，实现 `HostAuditAction` 全部 14 类生命周期动作全覆盖。
 
+## 来源切换与恢复判定
+
+首次登记、启动恢复与切换按配置互斥。登记和恢复期间，同一配置的选择修改、普通派发、路由准备和准入返回 `Busy`。存储调用不持有目录锁，其他配置可继续工作，停用和撤权仍可生效。无论读写成功与否，操作结束都会释放预留。
+
+受管目标在切换开始、旧派发排空及终态写入后均须核对设置、模型、操作、投影和使用权。派发版本 `dispatch_rev` 仅保留在本次运行中，停用后再启用也会使原切换失效。单纯改名不影响切换。无法分配下一选择版本时，在写入待办前拒绝切换。
+
+| 中断位置 | 处理方法 |
+|---|---|
+| 分步调用排空超时 | `complete_source_switch` 保留 `PendingSwitch`，调用方持原句柄继续排空。过期句柄不能结算新的切换。 |
+| 切换待办写入失败 | 只有确定未提交时才返回 `AbortedUncommitted` 并恢复切换前状态。回执未知时阻断当前配置，等待用户确认。 |
+| 待办已确认，排空超时或目标失效 | `switch_source_durably` 返回原错误并保留已写入的待办。运行状态转为 `BlockedPendingConfirmation(SwitchOutcomeUnknown)`。旧派发排空前不能用确认或清空绕过等待。 |
+| 终态写入失败或最终核验未通过 | 保持阻断。终态确定未写入时沿用原选择版本。终态可能已提交或已确认写入时保留该版本，避免重试复用。重新读取 `source_intent_record`，按当前 `selection_rev` 和用户明确选择重试。 |
+| 重启读到受管来源、切换待办或已阻断记录 | 直接恢复与从存储恢复都要求确认。旧记录不能解除阻断，较低版本的待办不能覆盖新选择。 |
+| 备份还原或退场标记损坏 | 启动事务覆盖原标记前记下确认要求。参考后端在同一事务中将所有已保存来源置为待确认，包括本次未加载的配置。宿主已加载更新选择时保留其目标和版本并阻断。正常退出再启动也不会替用户确认。 |
+
+`durable_source_switch` 用同步存储回调、合成配置和跨次启动核对上述交错。`durable_source_intent_and_route_receipts` 与 `persistence_projection_route_turn_hardening` 另验待办写入失败、损坏记录和终态写入期间的派发限制。回退前暂停并排空受影响配置，核实两次写入结果和当前版本。只有用户明确确认原路径且终态已写入后，才可启用旧客户端。未决记录保持阻断。
+
 ## 复跑命令
 
 ```bash
 # 在 KeyFabric/KeyNexus 目录执行（支持独立克隆）
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo fmt --manifest-path Cargo.toml --all --check
+cargo clippy --manifest-path Cargo.toml --locked --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path Cargo.toml --locked --workspace --all-features --no-deps
 # 默认本地构建（不启用 control 特性）
-cargo test --locked --test durable_source_intent_and_route_receipts
-cargo test --locked
+cargo test --manifest-path Cargo.toml --locked --test durable_source_switch
+cargo test --manifest-path Cargo.toml --locked --test durable_source_intent_and_route_receipts
+cargo test --manifest-path Cargo.toml --locked --workspace
 # 启用 control 特性（含 ApproveGrant 审计与活跃 grant 影响摘要验证）
-cargo test --locked --all-features --test durable_audit_policy
-cargo test --locked --all-features
-cargo test --locked --release --test zero_alloc_admission
-cargo test --locked --release --test zero_alloc_route_admission
-cargo run --locked --release --all-features --example perf_nexus_alloc -- --quick
-cargo run --locked --release --all-features --example perf_nexus_latency -- --quick
+cargo test --manifest-path Cargo.toml --locked --all-features --test durable_audit_policy
+cargo test --manifest-path Cargo.toml --locked --workspace --all-features
+cargo +1.85.0 test --manifest-path Cargo.toml --locked --workspace
+cargo +1.85.0 test --manifest-path Cargo.toml --locked --workspace --all-features
+cargo test --manifest-path Cargo.toml --locked --workspace --release --all-features \
+  --test durable_source_switch --test existing_and_managed_e2e --test routing_projection \
+  --test persistence_cleanup --test local_persistence --test persistence_projection_route_turn_hardening \
+  --test durable_source_intent_and_route_receipts --test runtime_barriers_g16_g17 \
+  --test zero_alloc_admission --test zero_alloc_route_admission
+cargo test --manifest-path Tests/runtime/Cargo.toml --locked
+cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
+cargo +1.85.0 test --manifest-path Tests/sdk-check/Cargo.toml --locked
+dotnet run --file Tests/runtime/VerifyHttpsHandoff.cs
+# 可选的快速性能采样
+cargo run --manifest-path Cargo.toml --locked --release --all-features --example perf_nexus_alloc -- --quick
+cargo run --manifest-path Cargo.toml --locked --release --all-features --example perf_nexus_latency -- --quick
 ```
 
 ## 边界说明
 
+- KF-13 与 KF-19 的本轮证据覆盖内存参考后端。支持混合来源的其他后端须在启动事务中同步保留待确认记录。平台密钥库、磁盘掉电、跨进程互斥及未知写入的最终核实仍需分别验证，见 [本地保存与恢复](i5-local-persistence-checks.md)。
+- 本轮未改变公共线协议、固定向量、存储结构版本、依赖或 C 接口。
 - 本页交付严格限定于 A 线写域（`KeyFabric/KeyNexus/crates/{keynexus-types,keynexus-host}` 与 `KeyFabric/KeyNexus/Docs/`），不修改 B 线 `KeyScout`、平台/传输层或跨组件契约夹具。

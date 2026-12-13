@@ -7,7 +7,8 @@
 | 能力 | 关键不变量 |
 |---|---|
 | 三类来源并存 | `SelectedSource::{Existing, Nexus, NoAuth}` 与 `LocalNexusRuntime::begin_dispatch` 每次只走单一来源；开启控制与受管建档不改写既有选择，不读取原有密钥库。 |
-| 作用域排空切换 | `begin_source_switch` 立即阻断当前 profile 新派发但不影响无关 profile；`complete_source_switch` 等待当前 profile 在途旧派发排空后才推进 `selection_rev`，超时保持 `PendingSwitch`。 |
+| 分步切换 | `begin_source_switch` 暂停当前配置的新派发。`complete_source_switch` 排空旧派发后才推进 `selection_rev`，超时保留 `PendingSwitch`，可用原句柄继续排空。其他配置不受影响。 |
+| [耐久切换与恢复](i7-source-intent-and-route-lifecycle-checks.md#来源切换与恢复判定) | `switch_source_durably` 在终态写入确认、受管目标复核通过后才开放派发。待办已提交后排空超时，该配置等待确认，排空后按当前版本明确重试。 |
 | 禁止静默回退 | 受管槽到期、撤权、停机、切换结果未知（`mark_source_switch_unknown`）或宿主重启恢复到 `Nexus`/`PendingSwitch`/损坏意图时，一律保持阻断等待用户确认，绝不静默退回 `Existing`。 |
 | 重试与错目的地栅栏 | `reprepare_retry` 与 `admit_prepared_auth_with_rev_into` 复核原 `selection_rev`、`dispatch_rev`、绑定与 `credential_rev`，密钥轮换或目的地不符时拒绝且零发送。 |
 | 可选采用原有条目 | `adopt_existing_entry` 先排空原派发再原子发布新设置与槽位；排空超时或提交前失败则完整恢复原有 `Existing` 状态。 |

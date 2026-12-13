@@ -102,6 +102,7 @@ pub trait MetadataStoreBackend: Send + Sync {
     /// durably writes `Running` for `new_host_run_id` and, when `revoke_all_auto_recovery == true`
     /// (unclean exit or backup restore), atomically and durably revokes every stored
     /// [`AutoRecoveryApproval`] so a later clean exit cannot resurrect them.
+    /// <remarks>同时支持混合来源的后端在覆盖备份或损坏标记前，应在同一事务中保留各配置的待确认状态。</remarks>
     fn atomic_startup_transition(
         &self,
         new_host_run_id: HostRunId,
@@ -406,6 +407,14 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
         {
             return Err(StorageError::Unavailable);
         }
+        // 原标记只能读取一次，未在本次运行中打开的配置也必须保留待确认状态。
+        // 全部前置检查通过后，与新运行标记一起提交，后续正常退场不能替用户重新确认。
+        if inner.exit_marker.is_some_and(requires_source_confirmation) {
+            for record in inner.source_intents.values_mut() {
+                let previous = std::mem::replace(&mut record.state, SourceIntentState::Unselected);
+                record.state = require_source_reconfirmation(previous);
+            }
+        }
         inner.exit_marker = Some(keynexus_types::CleanExitMarker {
             last_host_run_id: new_host_run_id,
             state: RunExitMarkerState::Running,
@@ -465,10 +474,10 @@ pub struct LocalPersistenceManager<V, M> {
     /// holds an active auto-recovery approval or an unconfirmed revocation (`18` §可选的本地自动恢复 #2).
     recovery: Mutex<RecoveryState>,
     unconfirmed_blocks: Mutex<HashMap<SettingId, (SavedEntryBlock, SlotId)>>,
-    /// Latched when `recover_on_startup` observes `restored_from_backup == true` before
+    /// Latched when `recover_on_startup` observes a backup restore or a corrupted exit marker before
     /// `atomic_startup_transition` resets the on-disk marker, so a subsequent
     /// `restore_mixed_source_intent_on_startup` still enforces `RestartRequiresConfirmation`.
-    backup_restored_latched: AtomicBool,
+    source_confirmation_required: AtomicBool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -641,7 +650,7 @@ where
             in_flight_settings: Mutex::new(HashSet::new()),
             recovery: Mutex::new(RecoveryState::default()),
             unconfirmed_blocks: Mutex::new(HashMap::new()),
-            backup_restored_latched: AtomicBool::new(false),
+            source_confirmation_required: AtomicBool::new(false),
         }
     }
 
@@ -1865,11 +1874,14 @@ where
         if prev_marker.is_some_and(|marker| marker.last_host_run_id == runtime.host_run_id()) {
             return Err(StorageError::LockConflict);
         }
+        // 启动事务会覆盖原标记。先记下需确认的原因，即使事务回执丢失也不能恢复旧来源。
+        let needs_confirmation = prev_marker.is_some_and(requires_source_confirmation);
+        if needs_confirmation {
+            self.source_confirmation_required
+                .store(true, Ordering::Release);
+        }
         let (clean_previous_exit, hold_reason) = match prev_marker {
-            Some(m) if m.restored_from_backup => {
-                self.backup_restored_latched.store(true, Ordering::Release);
-                (false, RecoveryHoldReason::RestoredFromBackup)
-            }
+            Some(m) if m.restored_from_backup => (false, RecoveryHoldReason::RestoredFromBackup),
             Some(m) if m.state == RunExitMarkerState::CleanExit => {
                 (true, RecoveryHoldReason::ManualApplyDefault)
             }
@@ -1902,6 +1914,9 @@ where
             }
         };
 
+        // 复用协调器时，只有本次启动事务确认成功后才可以解除上一运行期的限制。
+        self.source_confirmation_required
+            .store(needs_confirmation, Ordering::Release);
         let mut outcomes = Vec::with_capacity(records.len());
         self.unconfirmed_blocks
             .lock()
@@ -2202,6 +2217,7 @@ where
 
     /// Durably records a profile's current authoritative non-secret [`SourceIntentRecord`]
     /// when onboarding that profile into mixed-source management (`18-implementation-review.md` §4).
+    /// <remarks>同一配置的切换或恢复已在进行时返回 Busy，后端写入结束前不接受新的选择。</remarks>
     pub fn record_initial_source_intent(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2209,6 +2225,7 @@ where
     ) -> Result<SourceIntentRecord, NexusError> {
         let _registration = runtime.register_storage_task()?;
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
+        let _snapshot = runtime.reserve_source_snapshot(profile_id)?;
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let record = runtime.source_intent_record(profile_id)?;
         self.metadata
@@ -2229,6 +2246,8 @@ where
     ///    fails or is unknown, blocks the profile (`SwitchOutcomeUnknown`) so zero dispatches can
     ///    escape under unconfirmed durable intent.
     /// 5. Transitions `PendingSwitch -> Active` only after durable confirmation succeeds.
+    ///
+    /// <remarks>待办确认后排空超时或目标失效，保留原错误并阻断当前配置。旧派发排空后可按当前选择版本明确重试。</remarks>
     pub fn switch_source_durably(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2264,25 +2283,36 @@ where
         }
 
         let proposed_committed_record =
-            runtime.drain_source_switch_for_durable_commit(&handle, drain_deadline)?;
+            match runtime.drain_source_switch_for_durable_commit(&handle, drain_deadline) {
+                Ok(proposed) => proposed,
+                Err(error) => {
+                    // 高层接口没有交还句柄。待办已持久化，不允许回到旧来源，也不能留下无法继续的切换。
+                    runtime.mark_source_switch_unknown(handle)?;
+                    return Err(error);
+                }
+            };
 
         // Persist finalized `Active` intent WHILE still paused in `PendingSwitch` so no
         // concurrent dispatch can observe the new source prior to durable confirmation.
-        if let Err(storage_error) = self
-            .metadata
-            .put_source_intent(proposed_committed_record.clone())
-        {
-            let blocked = runtime.mark_source_switch_unknown(handle)?;
+        let rev = proposed_committed_record.selection_rev;
+        if let Err(storage_error) = self.metadata.put_source_intent(proposed_committed_record) {
+            // 终态回执丢失时该版本可能已写入。保留其编号以免下次提交复用，仍报告结果未知。
+            let reserved_rev = (storage_error == StorageError::WriteOutcomeUnknown).then_some(rev);
+            let blocked = runtime.hold_interrupted_switch(handle, reserved_rev)?;
             return Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
                 record: blocked,
                 storage_error,
             });
         }
 
-        let committed_record = runtime
-            .finalize_durable_source_switch(&handle, proposed_committed_record.selection_rev)?;
-
-        Ok(DurableSourceSwitchOutcome::Committed(committed_record))
+        match runtime.finalize_durable_source_switch(&handle, rev) {
+            Ok(committed) => Ok(DurableSourceSwitchOutcome::Committed(committed)),
+            Err(error) => {
+                // 终态已确认，但锁外写入期间目标可能失效。保留该选择版本，等待新的明确决定。
+                runtime.hold_interrupted_switch(handle, Some(rev))?;
+                Err(error)
+            }
+        }
     }
 
     /// Restores a mixed-source profile's durable [`SourceIntentRecord`] on host startup
@@ -2302,75 +2332,41 @@ where
     ) -> Result<SourceIntentRestoreOutcome, NexusError> {
         let _registration = runtime.register_storage_task()?;
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
-        let schema_ok = self
-            .metadata
-            .schema_version()
-            .is_ok_and(|v| v == PERSISTENCE_SCHEMA_VERSION);
-        if !schema_ok {
-            let record = runtime.block_profile_pending_confirmation(
-                profile_id,
-                BlockedConfirmationReason::CorruptedOrIncompleteIntent,
-            )?;
-            return Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
-                record,
-                reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
-            });
+        let snapshot = runtime.reserve_source_snapshot(profile_id)?;
+        let invalid = || {
+            let reason = BlockedConfirmationReason::CorruptedOrIncompleteIntent;
+            let record = snapshot.block(reason)?;
+            Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation { record, reason })
+        };
+        let Ok(marker) = self
+            .check_schema()
+            .and_then(|()| self.metadata.read_exit_marker())
+        else {
+            return invalid();
+        };
+        let backup_or_corrupt_marker = self.source_confirmation_required.load(Ordering::Acquire)
+            || marker.is_some_and(requires_source_confirmation);
+        let Ok(Some(saved)) = self.metadata.get_source_intent(profile_id) else {
+            return invalid();
+        };
+        if saved.profile_id != *profile_id || saved.selection_rev == u64::MAX {
+            return invalid();
         }
-
-        let marker_opt = match self.metadata.read_exit_marker() {
-            Ok(marker) => marker,
-            Err(_) => {
-                let record = runtime.block_profile_pending_confirmation(
-                    profile_id,
-                    BlockedConfirmationReason::CorruptedOrIncompleteIntent,
-                )?;
-                return Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
-                    record,
-                    reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
-                });
-            }
-        };
-        let backup_or_corrupt_marker = self.backup_restored_latched.load(Ordering::Acquire)
-            || marker_opt.is_some_and(|m| {
-                m.restored_from_backup || m.state == RunExitMarkerState::CorruptedOrUnknown
-            });
-
-        let saved_opt = match self.metadata.get_source_intent(profile_id) {
-            Ok(Some(rec)) if rec.profile_id == *profile_id && rec.selection_rev < u64::MAX => {
-                Some(rec)
-            }
-            Ok(Some(_)) | Ok(None) | Err(_) => None,
-        };
-        let Some(saved) = saved_opt else {
-            let record = runtime.block_profile_pending_confirmation(
-                profile_id,
-                BlockedConfirmationReason::CorruptedOrIncompleteIntent,
-            )?;
-            return Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
-                record,
-                reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
-            });
-        };
 
         let saved_rev = saved.selection_rev;
         let post_state = if backup_or_corrupt_marker {
-            let last_intended = match saved.state {
-                SourceIntentState::Active(src) => Some(src),
-                SourceIntentState::PendingSwitch { target, .. } => Some(target),
-                SourceIntentState::BlockedPendingConfirmation { last_intended, .. } => {
-                    last_intended
-                }
-                SourceIntentState::Unselected => None,
-            };
-            SourceIntentState::BlockedPendingConfirmation {
-                reason: BlockedConfirmationReason::RestartRequiresConfirmation,
-                last_intended,
-            }
+            require_source_reconfirmation(saved.state)
         } else {
             saved.into_post_restart_state()
         };
 
-        let applied = runtime.apply_restored_source_intent(profile_id, post_state, saved_rev)?;
+        let applied = match snapshot.apply(post_state, saved_rev) {
+            // 备份可能早于宿主已加载的选择。保留较新的目标与版本，仍须执行本次启动的确认要求。
+            Err(NexusError::Conflict) if backup_or_corrupt_marker => {
+                snapshot.block(BlockedConfirmationReason::RestartRequiresConfirmation)?
+            }
+            result => result?,
+        };
         match &applied.state {
             SourceIntentState::BlockedPendingConfirmation { reason, .. } => {
                 Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
@@ -2380,6 +2376,25 @@ where
             }
             _ => Ok(SourceIntentRestoreOutcome::Resumed(applied)),
         }
+    }
+}
+
+/// <summary>覆盖退场标记前后共用相同的来源重启确认条件。</summary>
+fn requires_source_confirmation(marker: keynexus_types::CleanExitMarker) -> bool {
+    marker.restored_from_backup || marker.state == RunExitMarkerState::CorruptedOrUnknown
+}
+
+/// <summary>保留原有目标供用户核对，禁止在未确认前自动派发。重复恢复不丢失上次目标。</summary>
+fn require_source_reconfirmation(state: SourceIntentState) -> SourceIntentState {
+    let last_intended = match state {
+        SourceIntentState::Active(source)
+        | SourceIntentState::PendingSwitch { target: source, .. } => Some(source),
+        SourceIntentState::BlockedPendingConfirmation { last_intended, .. } => last_intended,
+        SourceIntentState::Unselected => None,
+    };
+    SourceIntentState::BlockedPendingConfirmation {
+        reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+        last_intended,
     }
 }
 
