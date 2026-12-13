@@ -290,10 +290,19 @@ fn has_forbidden_percent_encoding(path: &str) -> bool {
             }
             let h1 = bytes[i + 1].to_ascii_lowercase();
             let h2 = bytes[i + 2].to_ascii_lowercase();
-            // Reject encoded slash, backslash, NUL, or percent (double-encoding ambiguity).
+            // Reject encoded slash, backslash, NUL, percent (double-encoding ambiguity),
+            // query/fragment/authority delimiters (`?`, `#`, `@`), and CR/LF (`16-provider-catalog.md`).
             if matches!(
                 (h1, h2),
-                (b'2', b'f') | (b'5', b'c') | (b'0', b'0') | (b'2', b'5')
+                (b'2', b'f')
+                    | (b'5', b'c')
+                    | (b'0', b'0')
+                    | (b'2', b'5')
+                    | (b'3', b'f')
+                    | (b'2', b'3')
+                    | (b'4', b'0')
+                    | (b'0', b'd')
+                    | (b'0', b'a')
             ) {
                 return true;
             }

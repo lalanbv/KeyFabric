@@ -47,9 +47,9 @@ pub use persistence::{
     MetadataStoreBackend, SecretVaultBackend,
 };
 pub use plugin::{
-    CancellationProbe, ExternalCallbackHandle, HostPluginAdapter, PLUGIN_API_VERSION,
-    PluginAdmissionOutcome, PluginAdmissionRequest, PluginCancellationToken, PluginDescriptor,
-    RequestAdmitter, validate_plugin_boundary,
+    AdmittedSlotGuard, CancellationProbe, ExternalCallbackHandle, HostPluginAdapter,
+    PLUGIN_API_VERSION, PluginAdmissionOutcome, PluginAdmissionRequest, PluginCancellationToken,
+    PluginDescriptor, RequestAdmitter, validate_plugin_boundary,
 };
 pub use routing::{
     PreparedRouteAttempt, compile_route_projection, compute_route_projection_digest,

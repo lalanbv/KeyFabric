@@ -909,10 +909,11 @@ impl ProfileDirectory {
         label: DisplayLabel,
         settings: BTreeMap<SettingId, SettingEntry>,
         initial_source_state: SourceIntentState,
+        initial_selection_rev: u64,
     ) -> Self {
         let inner = Mutex::new(ProfileInner {
             label,
-            selection_rev: 0,
+            selection_rev: initial_selection_rev,
             source_state: initial_source_state,
             previous_before_switch: None,
             in_flight_dispatches: 0,
@@ -989,7 +990,9 @@ impl ProfileDirectory {
             ProjectionApplyState::PendingApply {
                 expected_dispatch_rev: exp,
                 task_seq: seq,
-            } if exp == expected_dispatch_rev && seq == task_seq => {}
+            } if exp == expected_dispatch_rev
+                && seq == task_seq
+                && entry.dispatch_rev == expected_dispatch_rev => {}
             _ => return Err(NexusError::Conflict),
         }
         // Only consume retired-projection budget when external readers still pin the old Arc.
@@ -1319,17 +1322,42 @@ impl ProfileDirectory {
     ) -> Result<u64, NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let _permit = reg.try_permit()?;
-        let entry = inner
+        let binding_id = inner
             .settings
-            .get_mut(&setting_id)
-            .ok_or(NexusError::NotFound)?;
-        let binding_id = entry
+            .get(&setting_id)
+            .ok_or(NexusError::NotFound)?
             .binding
             .as_ref()
             .ok_or(NexusError::Forbidden)?
             .binding_id;
-        let next_dispatch = bump_rev(entry.dispatch_rev)?;
-        entry.dispatch_rev = next_dispatch;
+
+        // Pre-validate dispatch_rev ceiling across ALL sibling settings sharing `binding_id`
+        // so the block commits atomically and invalidates in-flight attempts/probes on every
+        // sibling setting (`15-visibility-getkey-sharing-hotreload.md` §通知与热更新).
+        for entry in inner.settings.values() {
+            if entry
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.binding_id == binding_id)
+            {
+                let _ = bump_rev(entry.dispatch_rev)?;
+            }
+        }
+
+        let mut target_next_dispatch = 0;
+        for (sid, entry) in &mut inner.settings {
+            if entry
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.binding_id == binding_id)
+            {
+                let next_dispatch = bump_rev(entry.dispatch_rev)?;
+                entry.dispatch_rev = next_dispatch;
+                if *sid == setting_id {
+                    target_next_dispatch = next_dispatch;
+                }
+            }
+        }
         let key = HostModelBlockKey {
             binding_id,
             provider_model_id,
@@ -1340,7 +1368,7 @@ impl ProfileDirectory {
         } else {
             inner.host_model_blocks.remove(&key);
         }
-        Ok(next_dispatch)
+        Ok(target_next_dispatch)
     }
 
     pub(crate) fn set_setting_disabled(
@@ -1539,8 +1567,17 @@ impl ProfileDirectory {
         if leaves.is_empty() || leaves.len() > MAX_MEMBERS_PER_ROUTE_GROUP {
             return Err(NexusError::InvalidArgument);
         }
+        let mut seen = HashSet::with_capacity(leaves.len());
+        for leaf in &leaves {
+            if !seen.insert(*leaf) {
+                return Err(NexusError::InvalidArgument);
+            }
+        }
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let _permit = reg.try_permit()?;
+        if inner.route_groups.len() >= keynexus_types::limits::MAX_ROUTE_GROUPS_PER_PROFILE {
+            return Err(NexusError::LimitExceeded);
+        }
         let mut members = Vec::with_capacity(leaves.len());
         for (idx, leaf) in leaves.into_iter().enumerate() {
             let _ = resolve_leaf_in_profile(&inner, leaf)?;
@@ -1777,6 +1814,22 @@ impl ProfileDirectory {
     /// the pending switch atomically and advances `selection_rev`.
     pub(crate) fn complete_source_switch(
         &self,
+        host_gate: &keynexus_core::RuntimeGate,
+        reg: &Registration,
+        switch_id: SwitchId,
+        deadline: ShutdownDeadline,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let proposed =
+            self.drain_source_switch_for_durable_commit(host_gate, reg, switch_id, deadline)?;
+        self.finalize_durable_source_switch(reg, switch_id, proposed.selection_rev)
+    }
+
+    /// Drains in-flight dispatches on THIS profile while KEEPING `source_state == PendingSwitch`
+    /// so new dispatches remain blocked until the caller durably persists the finalized `Active`
+    /// intent off-lock (`14-existing-app-integration.md` §4, `18-implementation-review.md` §4).
+    pub(crate) fn drain_source_switch_for_durable_commit(
+        &self,
+        host_gate: &keynexus_core::RuntimeGate,
         reg: &Registration,
         switch_id: SwitchId,
         deadline: ShutdownDeadline,
@@ -1785,6 +1838,9 @@ impl ProfileDirectory {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
 
         loop {
+            if host_gate.is_stop_requested() {
+                return Err(NexusError::RuntimeStopping);
+            }
             match &inner.source_state {
                 SourceIntentState::PendingSwitch {
                     switch_id: active_id,
@@ -1807,6 +1863,9 @@ impl ProfileDirectory {
                 .wait_timeout(inner, remaining)
                 .map_err(|_| NexusError::Unavailable)?;
             inner = next_guard;
+            if host_gate.is_stop_requested() {
+                return Err(NexusError::RuntimeStopping);
+            }
             if timeout.timed_out() && inner.in_flight_dispatches > 0 {
                 return Err(NexusError::ShutdownTimeout);
             }
@@ -1822,6 +1881,38 @@ impl ProfileDirectory {
         };
         inner.validate_source(&target)?;
         let next_selection_rev = bump_rev(inner.selection_rev)?;
+        Ok(SourceIntentRecord {
+            profile_id: self.profile_id.clone(),
+            selection_rev: next_selection_rev,
+            state: SourceIntentState::Active(target),
+        })
+    }
+
+    /// Opens new dispatches by transitioning `PendingSwitch -> Active(target)` after the
+    /// finalized intent has been durably persisted (`14-existing-app-integration.md` §4).
+    pub(crate) fn finalize_durable_source_switch(
+        &self,
+        reg: &Registration,
+        switch_id: SwitchId,
+        expected_next_selection_rev: u64,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        let target = match &inner.source_state {
+            SourceIntentState::PendingSwitch {
+                switch_id: active_id,
+                target,
+            } if *active_id == switch_id => target.clone(),
+            _ => return Err(NexusError::Conflict),
+        };
+        if inner.in_flight_dispatches != 0 {
+            return Err(NexusError::Busy);
+        }
+        inner.validate_source(&target)?;
+        let next_selection_rev = bump_rev(inner.selection_rev)?;
+        if next_selection_rev != expected_next_selection_rev {
+            return Err(NexusError::Conflict);
+        }
         inner.selection_rev = next_selection_rev;
         inner.source_state = SourceIntentState::Active(target);
         inner.previous_before_switch = None;

@@ -344,6 +344,7 @@ pub(crate) struct ControlRuntimeInner {
     pub(crate) issued_slot_ids: Arc<IssuedIdRegistry>,
     pub(crate) issued_setting_ids: Arc<IssuedIdRegistry>,
     pub(crate) slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
+    pub(crate) slot_bindings: Arc<RwLock<BTreeMap<SlotId, ProviderBinding>>>,
     pub(crate) profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
     pub(crate) subscriptions: Arc<SubscriptionHub>,
     pub(crate) audit_log: Arc<BoundedHostAuditLog>,
@@ -364,6 +365,7 @@ impl ControlRuntimeInner {
         issued_slot_ids: Arc<IssuedIdRegistry>,
         issued_setting_ids: Arc<IssuedIdRegistry>,
         slots: Arc<RwLock<BTreeMap<SlotId, Arc<SlotCore>>>>,
+        slot_bindings: Arc<RwLock<BTreeMap<SlotId, ProviderBinding>>>,
         profiles: Arc<BTreeMap<ProfileId, Arc<ProfileDirectory>>>,
         subscriptions: Arc<SubscriptionHub>,
         audit_log: Arc<BoundedHostAuditLog>,
@@ -410,6 +412,7 @@ impl ControlRuntimeInner {
             issued_slot_ids,
             issued_setting_ids,
             slots,
+            slot_bindings,
             profiles,
             subscriptions,
             audit_log,
@@ -1076,6 +1079,7 @@ impl ControlRuntime {
         let owner = owner_id
             .map(SettingOwner::Controller)
             .unwrap_or(SettingOwner::LocalHost);
+        let canonical_binding = row.binding.clone();
         let setting_entry = SettingEntry::new_bound(
             setting_id,
             slot_id,
@@ -1108,6 +1112,11 @@ impl ControlRuntime {
                 .slots
                 .write()
                 .map_err(|_| NexusError::Unavailable)?;
+            let mut bindings_guard = self
+                .inner
+                .slot_bindings
+                .write()
+                .map_err(|_| NexusError::Unavailable)?;
             let (_publish_host_permit, _publish_control_permit) =
                 acquire_dual_permits(&host_reg, &control_reg)?;
             if slots_guard.len() >= MAX_SLOTS_PER_HOST {
@@ -1119,6 +1128,7 @@ impl ControlRuntime {
             profile_inner.settings.insert(setting_id, setting_entry);
             profile_inner.bump_visible_rev_for_setting(setting_id, slot_id, owner);
             slots_guard.insert(slot_id, slot);
+            bindings_guard.insert(slot_id, canonical_binding);
         }
 
         coord.record_used_identity(row.offer.offer_id, row.offer.client_leaf_sha256);

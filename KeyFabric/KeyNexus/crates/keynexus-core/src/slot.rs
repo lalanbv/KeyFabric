@@ -2864,6 +2864,26 @@ impl SlotCore {
         Ok(record)
     }
 
+    /// Admits auth for either `Baseline` or `Leased` slots and additionally returns
+    /// `observation_changed = true` ONLY when `last_admitted_credential_rev` transitioned.
+    pub fn admit_auth_with_observation_into<const N: usize>(
+        &self,
+        registration: &Registration,
+        control_ctx: Option<ControlAdmissionContext<'_>>,
+        verified: VerifiedDestinationRef,
+        expected_credential_rev: Option<u64>,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<(AdmissionRecord, bool), NexusError> {
+        self.admit_auth_inner(
+            registration,
+            control_ctx,
+            verified,
+            expected_credential_rev,
+            None,
+            out,
+        )
+    }
+
     /// Admits exactly one successful copy for this attempt and orders cancellation at the slot fence.
     /// A missing prepared credential version cannot match a later installed credential.
     pub fn admit_attempt_auth_into<const N: usize>(

@@ -51,6 +51,7 @@ struct PendingProfile {
     label: DisplayLabel,
     settings: Vec<PendingSetting>,
     initial_source_state: SourceIntentState,
+    initial_selection_rev: u64,
 }
 
 /// Result returned by [`NexusBuilder::start_local`].
@@ -122,6 +123,7 @@ impl NexusBuilder {
                 label,
                 settings: Vec::new(),
                 initial_source_state: SourceIntentState::Unselected,
+                initial_selection_rev: 0,
             },
         );
         Ok(profile_id)
@@ -133,11 +135,16 @@ impl NexusBuilder {
     /// - `Active(Existing | NoAuth)` resumes directly without enabling control.
     /// - `Active(Nexus)` and `PendingSwitch` boot into `BlockedPendingConfirmation` so
     ///   managed scopes NEVER silently fall back to `Existing`.
+    /// - Preserves `record.selection_rev` monotonically (rejecting `u64::MAX`).
     pub fn restore_source_intent(&mut self, record: SourceIntentRecord) -> Result<(), NexusError> {
+        if record.selection_rev == u64::MAX {
+            return Err(NexusError::InvalidArgument);
+        }
         let profile = self
             .profiles
             .get_mut(&record.profile_id)
             .ok_or(NexusError::NotFound)?;
+        profile.initial_selection_rev = record.selection_rev;
         profile.initial_source_state = record.into_post_restart_state();
         Ok(())
     }
@@ -256,6 +263,7 @@ impl NexusBuilder {
         let issued_epoch_ids = IssuedIdRegistry::new(MAX_ISSUED_EPOCH_IDS_PER_HOST);
 
         let mut slots = BTreeMap::new();
+        let mut slot_bindings = BTreeMap::new();
         let mut profiles = BTreeMap::new();
         let mut registered_settings = Vec::with_capacity(self.total_slots);
 
@@ -264,6 +272,7 @@ impl NexusBuilder {
             for pending in pending_profile.settings {
                 issued_slot_ids.reserve_explicit(*pending.slot_id.as_bytes())?;
                 issued_setting_ids.reserve_explicit(*pending.setting_id.as_bytes())?;
+                slot_bindings.insert(pending.slot_id, pending.spec.binding.clone());
                 let slot_spec = SlotSpec {
                     profile_id: profile_id.clone(),
                     binding_id: pending.spec.binding.binding_id,
@@ -327,6 +336,7 @@ impl NexusBuilder {
                 pending_profile.label,
                 settings_map,
                 pending_profile.initial_source_state,
+                pending_profile.initial_selection_rev,
             ));
             profiles.insert(profile_id, dir);
         }
@@ -353,6 +363,7 @@ impl NexusBuilder {
             #[cfg(feature = "control")]
             issued_epoch_ids,
             Arc::new(RwLock::new(slots)),
+            Arc::new(RwLock::new(slot_bindings)),
             Arc::new(profiles),
         );
 
