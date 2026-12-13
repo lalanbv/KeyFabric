@@ -19,10 +19,10 @@ use keynexus_types::{
 use crate::clock::{ClockSample, ControlClockGuard};
 use crate::control::{
     ActiveLease, ConfirmationMatch, ExternalSettingGrantContext, ExternalWriteCommand,
-    OperationReceipt, PendingConfirmationInfo, PendingKeyReadApproval, PendingSlotConfirmation,
-    PreparedExternalKeyRead, PreparedGrantApproval, RetiredGrants, SlotControlState,
-    SlotGrantRecord, has_any_current_write_permission, method_permitted_ignoring_pause,
-    validate_lease_ttl_ms,
+    KeyReadConnection, OperationReceipt, PendingConfirmationInfo, PendingKeyReadApproval,
+    PendingSlotConfirmation, PreparedExternalKeyRead, PreparedGrantApproval, RetiredGrants,
+    SlotControlState, SlotGrantRecord, has_any_current_write_permission,
+    method_permitted_ignoring_pause, validate_lease_ttl_ms,
 };
 use crate::crypto::{WriteMethodKind, constant_time_eq_32};
 use crate::gate::{Registration, RuntimeGate, acquire_dual_permits};
@@ -2442,6 +2442,41 @@ impl SlotCore {
         audit_pool_lease: Option<PoolLease>,
         processing_deadline_ms: Option<u64>,
     ) -> Result<(PreparedExternalKeyRead, KeyReadAuditEvent, PoolLease), NexusError> {
+        self.commit_external_key_read_on_connection(
+            host_reg,
+            control_reg,
+            clock,
+            connection_id,
+            peer,
+            grant_id,
+            read_id,
+            expected_credential_rev,
+            read_pool_lease,
+            audit_pool_lease,
+            processing_deadline_ms,
+            None,
+        )
+    }
+
+    /// <summary>在原槽锁内用同一次时钟采样核对连接与批准，成功才消费批准。</summary>
+    /// <remarks>宿主传入绑定约束并持有连接锁。无连接池的旧入口保留原调用约定。
+    /// 连接到期返回 ConnectionClosed，名额不足返回 Busy，两者均不消费有效批准。</remarks>
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_external_key_read_on_connection(
+        &self,
+        host_reg: Registration,
+        control_reg: Registration,
+        clock: &ControlClockGuard,
+        connection_id: u64,
+        peer: VerifiedPeerIdentity,
+        grant_id: GrantId,
+        read_id: ReadId,
+        expected_credential_rev: u64,
+        read_pool_lease: Option<PoolLease>,
+        audit_pool_lease: Option<PoolLease>,
+        processing_deadline_ms: Option<u64>,
+        connection: Option<KeyReadConnection>,
+    ) -> Result<(PreparedExternalKeyRead, KeyReadAuditEvent, PoolLease), NexusError> {
         if expected_credential_rev == 0 || expected_credential_rev == CLOSED_REV {
             return Err(NexusError::InvalidArgument);
         }
@@ -2459,6 +2494,12 @@ impl SlotCore {
                 return Err(NexusError::Forbidden);
             }
             let sample = clock.sample_verified()?;
+            if connection
+                .as_ref()
+                .is_some_and(|c| !sample.is_before(c.deadline_ms))
+            {
+                return Err(NexusError::ConnectionClosed);
+            }
             inner.settle_expired(sample, &mut retired)?;
 
             let Some(grant_idx) = inner
@@ -2492,6 +2533,7 @@ impl SlotCore {
             // Priority 5: temporary buffer / audit quota / processing deadline preserves valid approval!
             if read_pool_lease.is_none()
                 || audit_pool_lease.is_none()
+                || connection.as_ref().is_some_and(|c| c.lease.is_none())
                 || processing_deadline_ms.is_some_and(|dl| !sample.is_before(dl))
             {
                 return Err(NexusError::Busy);
@@ -2515,16 +2557,27 @@ impl SlotCore {
             )
         };
         drop(retired);
+        // 第二次准入仍在槽锁内采样，连接和批准任一先到期都必须拒绝发送。
+        let (original_deadline_ms, request_id, connection_lease) = match connection {
+            Some(c) => (
+                approval.deadline_ms.min(c.deadline_ms),
+                c.request_id,
+                c.lease,
+            ),
+            None => (approval.deadline_ms, None, None),
+        };
         let prepared = PreparedExternalKeyRead {
             control_runtime: peer.control_runtime(),
             slot_id: self.slot_id,
             grant_id,
             read_id,
             connection_id,
+            request_id,
+            connection_lease,
             client_leaf_sha256: peer.client_leaf_sha256,
             policy_rev: approval.policy_rev,
             credential_rev: approval.credential_rev,
-            original_deadline_ms: approval.deadline_ms,
+            original_deadline_ms,
             buffer,
             available: true,
             read_pool_lease: Some(read_lease),

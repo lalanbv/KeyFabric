@@ -290,6 +290,16 @@ impl ExternalWriteCommand {
     }
 }
 
+/// <summary>由宿主在原连接锁内提供的取钥约束，覆盖批准消费和发送准入。</summary>
+pub struct KeyReadConnection {
+    /// <summary>空闲截止与绝对截止中的较早值，后续活动不得延长本次读取。</summary>
+    pub deadline_ms: u64,
+    /// <summary>线协议的原请求编号，直接调用类型化接口时为空。</summary>
+    pub request_id: Option<u64>,
+    /// <summary>原连接预留的读取名额，缺少时在授权核对后拒绝。</summary>
+    pub lease: Option<PoolLease>,
+}
+
 /// Dedicated in-flight external `GetKey` response held between first commit and
 /// second pre-TLS send-admission fence (`Contracts/0/get-key.md`).
 ///
@@ -302,6 +312,8 @@ pub struct PreparedExternalKeyRead {
     pub(crate) grant_id: GrantId,
     pub(crate) read_id: ReadId,
     pub(crate) connection_id: u64,
+    pub(crate) request_id: Option<u64>,
+    pub(crate) connection_lease: Option<PoolLease>,
     pub(crate) client_leaf_sha256: CertFingerprint,
     pub(crate) policy_rev: u64,
     pub(crate) credential_rev: u64,
@@ -323,6 +335,12 @@ impl PreparedExternalKeyRead {
     #[must_use]
     pub const fn connection_id(&self) -> u64 {
         self.connection_id
+    }
+
+    /// <summary>返回本次读取的原请求编号，后续忙碌应答不改变关联。</summary>
+    #[must_use]
+    pub const fn wire_request_id(&self) -> Option<u64> {
+        self.request_id
     }
 
     /// Returns the grant identifier for this in-flight `GetKey`.
@@ -354,6 +372,8 @@ impl PreparedExternalKeyRead {
         self.available = false;
         self.buffer.clear();
         self.read_pool_lease = None;
+        // 先清除明文，再允许下一请求进入。重复清理不会归还其他读取的名额。
+        self.connection_lease = None;
         self.registrations = None;
     }
 }

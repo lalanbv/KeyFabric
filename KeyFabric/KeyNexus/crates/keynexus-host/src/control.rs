@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
+use keynexus_core::control::KeyReadConnection;
 use keynexus_core::{
     BoundedPool, ConfirmationMatch, ControlClockGuard, EpochMacKey, ExternalWriteCommand,
     HostSlotMetadata, MonotonicClock, OperationReceipt, PendingConfirmationInfo, PoolLease,
@@ -123,10 +124,30 @@ struct BoundEntry {
     grant_id: GrantId,
     peer: VerifiedPeerIdentity,
     request_state: RequestState,
+    read_slot: Arc<BoundedPool>,
     bound_max_deadline_ms: u64,
     idle_deadline_ms: u64,
     last_request_id: u64,
     _lease: PoolLease,
+}
+
+impl BoundEntry {
+    /// <summary>只向绑定的原目标和授权返回已经核验的对端。</summary>
+    fn verified_peer(
+        &self,
+        target: &TargetAddress,
+        grant_id: GrantId,
+    ) -> Result<VerifiedPeerIdentity, NexusError> {
+        if self.target != *target || self.grant_id != grant_id {
+            return Err(NexusError::Forbidden);
+        }
+        Ok(self.peer)
+    }
+
+    /// <summary>守卫和读取可能按任意顺序释放。两者都结束后才允许下一次派发。</summary>
+    fn has_in_flight_request(&self) -> bool {
+        self.request_state != RequestState::Idle || self.read_slot.in_use() != 0
+    }
 }
 
 struct PairingCoordinator {
@@ -201,14 +222,10 @@ impl PairingCoordinator {
         target: &TargetAddress,
         grant_id: GrantId,
     ) -> Result<VerifiedPeerIdentity, NexusError> {
-        let entry = self
-            .bound_connections
+        self.bound_connections
             .get(&conn_id)
-            .ok_or(NexusError::Forbidden)?;
-        if entry.target != *target || entry.grant_id != grant_id {
-            return Err(NexusError::Forbidden);
-        }
-        Ok(entry.peer)
+            .ok_or(NexusError::Forbidden)?
+            .verified_peer(target, grant_id)
     }
 
     /// <summary>在连接状态锁内推进请求编号，两条路径返回拒绝或忙碌时仍消耗编号。</summary>
@@ -651,7 +668,7 @@ impl ControlRuntime {
         let in_flight_bound_requests = coord
             .bound_connections
             .values()
-            .filter(|e| e.request_state != RequestState::Idle)
+            .filter(|e| e.has_in_flight_request())
             .count();
         let used_offers = coord.used_offers.len();
         let used_client_leaves = coord.used_client_leaves.len();
@@ -1327,6 +1344,7 @@ impl ControlRuntime {
                 grant_id,
                 peer,
                 request_state: RequestState::Idle,
+                read_slot: BoundedPool::new(1),
                 bound_max_deadline_ms,
                 idle_deadline_ms,
                 last_request_id: initial_id,
@@ -1402,12 +1420,10 @@ impl ControlRuntime {
                 .get_mut(&conn_id)
                 .ok_or(NexusError::Forbidden)?
         };
-        if entry.target != target || entry.grant_id != grant_id {
-            return Err(NexusError::Forbidden);
-        }
+        let peer = entry.verified_peer(&target, grant_id)?;
         // Check processing deadline AFTER verifying bound connection & target/grant (Priority 2/4 -> 5).
         if processing_deadline_ms.is_some_and(|deadline| !sample.is_before(deadline))
-            || entry.request_state != RequestState::Idle
+            || entry.has_in_flight_request()
         {
             return Err(NexusError::Busy);
         }
@@ -1423,7 +1439,6 @@ impl ControlRuntime {
         } else {
             RequestState::Reserved
         };
-        let peer = entry.peer;
         drop(coord);
         Ok(BoundRequestGuard {
             inner: Arc::clone(&self.inner),
@@ -1438,7 +1453,7 @@ impl ControlRuntime {
         })
     }
 
-    /// Returns the number of bound connections currently holding an active [`BoundRequestGuard`].
+    /// Returns the number of bound connections holding a [`BoundRequestGuard`] or a prepared read.
     #[must_use]
     pub fn in_flight_bound_request_count(&self) -> usize {
         self.inner
@@ -1447,7 +1462,7 @@ impl ControlRuntime {
             .map(|c| {
                 c.bound_connections
                     .values()
-                    .filter(|entry| entry.request_state != RequestState::Idle)
+                    .filter(|entry| entry.has_in_flight_request())
                     .count()
             })
             .unwrap_or(0)
@@ -2639,7 +2654,9 @@ impl ControlRuntime {
     ///
     /// Reserves bounded external-read and audit slots lock-outside, checks authorization &
     /// approval BEFORE capacity inside the slot lock, and atomically consumes the approval
-    /// and records the "permitted return" audit event.
+    /// and records the "permitted return" audit event. A successful read retains the
+    /// connection's single request slot until cancelled or dropped after output cleanup.
+    /// An expired connection closes without consuming a still-valid approval.
     pub fn commit_get_key(
         &self,
         conn_id: u64,
@@ -2669,6 +2686,29 @@ impl ControlRuntime {
         expected_credential_rev: u64,
         processing_deadline_ms: Option<u64>,
     ) -> Result<PreparedExternalKeyRead, NexusError> {
+        self.commit_bound_key_read(
+            conn_id,
+            target,
+            grant_id,
+            read_id,
+            expected_credential_rev,
+            processing_deadline_ms,
+            None,
+        )
+    }
+
+    /// <summary>将本次读取关联到原请求，保留类型化入口未指定线协议编号的语义。</summary>
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_bound_key_read(
+        &self,
+        conn_id: u64,
+        target: &TargetAddress,
+        grant_id: GrantId,
+        read_id: ReadId,
+        expected_credential_rev: u64,
+        processing_deadline_ms: Option<u64>,
+        request_id: Option<u64>,
+    ) -> Result<PreparedExternalKeyRead, NexusError> {
         let started = std::time::Instant::now();
         self.inner.require_ready()?;
         // `05-security.md` §4: enforce durable audit policy before consuming approval.
@@ -2688,21 +2728,48 @@ impl ControlRuntime {
                 .coordinator
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?;
-            let peer = coord.bound_peer(conn_id, target, grant_id)?;
-            let (prepared, audit_event, audit_lease) = slot
-                .commit_external_key_read_with_deadline(
-                    host_reg,
-                    control_reg,
-                    &self.inner.clock_guard,
-                    conn_id,
-                    peer,
-                    grant_id,
-                    read_id,
-                    expected_credential_rev,
-                    read_lease,
-                    audit_lease,
-                    processing_deadline_ms,
-                )?;
+            let entry = coord
+                .bound_connections
+                .get_mut(&conn_id)
+                .ok_or(NexusError::Forbidden)?;
+            let peer = entry.verified_peer(target, grant_id)?;
+            // 线请求已取得派发机会。类型化调用只能使用空闲连接或未派发的守卫。
+            // 仍交由槽锁内先核对授权，再报告名额不足，保留有效批准。
+            let lease = if request_id.is_none() && entry.request_state == RequestState::Dispatched {
+                None
+            } else {
+                entry.read_slot.try_reserve().ok()
+            };
+            let result = slot.commit_external_key_read_on_connection(
+                host_reg,
+                control_reg,
+                &self.inner.clock_guard,
+                conn_id,
+                peer,
+                grant_id,
+                read_id,
+                expected_credential_rev,
+                read_lease,
+                audit_lease,
+                processing_deadline_ms,
+                Some(KeyReadConnection {
+                    deadline_ms: entry.idle_deadline_ms.min(entry.bound_max_deadline_ms),
+                    request_id,
+                    lease,
+                }),
+            );
+            let (prepared, audit_event, audit_lease) = match result {
+                Err(NexusError::ConnectionClosed) => {
+                    // 等待槽锁期间也可能到期。此时没有应答可发，立即归还连接。
+                    coord.bound_connections.remove(&conn_id);
+                    coord.bound_timeouts_reaped = coord.bound_timeouts_reaped.saturating_add(1);
+                    return Err(NexusError::ConnectionClosed);
+                }
+                other => other?,
+            };
+            if entry.request_state == RequestState::Reserved {
+                entry.request_state = RequestState::Dispatched;
+            }
             let cred_rev = audit_event.credential_rev;
             coord.record_audit_event(audit_event, audit_lease);
             (prepared, cred_rev)
@@ -3284,7 +3351,8 @@ fn build_approved_material(
 /// (`04-protocol.md` §7, `07-validation.md` G18).
 ///
 /// Holds both host and control runtime registrations for the duration of request handling
-/// and clears the connection's in-flight bit automatically upon drop.
+/// and clears the guard's reservation automatically upon drop. A prepared read
+/// continues to occupy the connection independently until its own cleanup.
 pub struct BoundRequestGuard {
     inner: Arc<ControlRuntimeInner>,
     conn_id: u64,

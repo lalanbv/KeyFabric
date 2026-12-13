@@ -21,11 +21,11 @@ use keynexus_core::{
 };
 use keynexus_host::{
     BindingDisclosureSpec, ControlStartConfig, FrameReadAccumulator, LocalSettingSpec, ModelSpec,
-    NexusBuilder, SecretWireFrameBuffer, SelectionSpec, VerifiedConnection,
-    compile_route_projection, encode_frame_bytes,
+    NexusBuilder, SecretWireFrameBuffer, SelectionSpec, VerifiedConnection, WireDispatchAction,
+    WireMethodRequest, WireRequest, compile_route_projection, encode_frame_bytes,
 };
 use keynexus_types::limits::{
-    MAX_API_KEY_LEN, MAX_MEMBERS_PER_ROUTE_GROUP, MAX_ROUTES_PER_PROFILE,
+    MAX_API_KEY_LEN, MAX_KEY_READ_AUDIT_EVENTS, MAX_MEMBERS_PER_ROUTE_GROUP, MAX_ROUTES_PER_PROFILE,
 };
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
@@ -453,7 +453,7 @@ fn main() -> ExitCode {
                             pair: true,
                             inspect: true,
                             preview_config: true,
-                            get_key: false,
+                            get_key: true,
                             write_credential: true,
                             write_config: false,
                         }
@@ -538,7 +538,7 @@ fn main() -> ExitCode {
                 inspect: true,
                 write: true,
                 renew: true,
-                get_key: false,
+                get_key: true,
                 preview_config: false,
                 edit_own_settings: false,
             },
@@ -587,6 +587,63 @@ fn main() -> ExitCode {
         Some(50_000),
     )
     .unwrap();
+
+    // 每次单独批准并派发。计数从发送复核开始，覆盖编码、清零和名额归还。
+    let snap = admin0.snapshot().unwrap();
+    let mut frame = SecretWireFrameBuffer::new();
+    let mut handoff_counts = AllocCounts::default();
+    let grant_id = mat.approval.grant_id;
+    for id in 1..=MAX_KEY_READ_AUDIT_EVENTS as u64 {
+        let token = ctrl
+            .approve_key_read(
+                &profile_id,
+                target.slot_id,
+                grant_id,
+                snap.policy_rev,
+                snap.credential_rev.unwrap(),
+            )
+            .unwrap();
+        let guard = ctrl
+            .begin_bound_request(conn, target.clone(), grant_id, None)
+            .unwrap();
+        let req = WireRequest {
+            id,
+            target: target.clone(),
+            grant_id,
+            method: WireMethodRequest::GetKey {
+                read_id: token.read_id,
+                expected_credential_rev: token.expected_credential_rev,
+            },
+        };
+        let WireDispatchAction::PreparedGetKey { mut prepared, .. } =
+            ctrl.dispatch_wire_request_with_guard(&guard, req)
+        else {
+            panic!("取钥准备失败");
+        };
+        guard.finish();
+        let (_, counts) = count_window(|| {
+            ctrl.handoff_get_key_wire_frame(id, &target, &mut prepared, &mut frame)
+                .unwrap();
+            black_box(frame.as_bytes());
+            frame.clear();
+            drop(prepared);
+        });
+        handoff_counts.alloc += counts.alloc;
+        handoff_counts.alloc_zeroed += counts.alloc_zeroed;
+        handoff_counts.realloc += counts.realloc;
+    }
+    assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+    assert_eq!(
+        ctrl.drain_key_read_audit_events().unwrap().len(),
+        MAX_KEY_READ_AUDIT_EVENTS
+    );
+    record_row(
+        "GetKey 发送复核、编码与清理",
+        MAX_KEY_READ_AUDIT_EVENTS as u64,
+        handoff_counts,
+        true,
+        &mut failures,
+    );
 
     // Install 64 routes where each route has a 64-member group (per 07-validation.md perf budget).
     let mut installed_route_id = RouteId::from_bytes([1; 16]);

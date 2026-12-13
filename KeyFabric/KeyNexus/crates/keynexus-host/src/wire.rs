@@ -447,7 +447,8 @@ pub enum WireDispatchAction {
     SendFrameAndClose(Vec<u8>),
     /// First `GetKey` fence succeeded. The transport layer MUST call
     /// [`ControlRuntime::handoff_get_key_wire_frame`] right before writing to TLS and
-    /// MUST NOT place the secret into a shared queue.
+    /// MUST NOT place the secret into a shared queue. Retain the prepared read until
+    /// the output has been handed off and cleared, even if the scheduler guard has ended.
     PreparedGetKey {
         request_id: u64,
         target: TargetAddress,
@@ -1732,13 +1733,14 @@ impl ControlRuntime {
             WireMethodRequest::GetKey {
                 read_id,
                 expected_credential_rev,
-            } => match self.commit_get_key_with_deadline(
+            } => match self.commit_bound_key_read(
                 conn_id,
                 target,
                 grant_id,
                 read_id,
                 expected_credential_rev,
                 deadline,
+                Some(request_id),
             ) {
                 Ok(prepared) => WireDispatchAction::PreparedGetKey {
                     request_id,
@@ -1746,6 +1748,7 @@ impl ControlRuntime {
                     prepared: Box::new(prepared),
                     close_after_send: false,
                 },
+                Err(NexusError::ConnectionClosed) => WireDispatchAction::CloseConnection,
                 Err(err) => encode_error_or_close(
                     request_id,
                     map_error_for_method(
@@ -1923,7 +1926,16 @@ impl ControlRuntime {
         out: &mut SecretWireFrameBuffer,
     ) -> Result<usize, NexusError> {
         out.clear();
-        if request_id == 0 {
+        // 只比较本次读取的编号。忙碌应答可能已经推进连接的最新编号。
+        if request_id == 0
+            || prepared
+                .wire_request_id()
+                .is_some_and(|id| id != request_id)
+        {
+            // 连接编号只在原控制期内唯一，不得误关新控制期的同号连接。
+            if prepared.control_runtime_id() == self.control_runtime_id() {
+                self.disconnect(prepared.connection_id());
+            }
             prepared.cancel_and_clear();
             return Err(NexusError::ConnectionClosed);
         }

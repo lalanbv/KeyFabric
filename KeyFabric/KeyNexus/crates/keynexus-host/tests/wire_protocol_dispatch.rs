@@ -837,6 +837,334 @@ fn prebind_clock_failure_releases_connection() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>以合成凭证建立一个允许取钥的已绑定连接。</summary>
+struct ReadSession {
+    runtime: LocalNexusRuntime,
+    control: ControlRuntime,
+    clock: Arc<ManualClock>,
+    target: TargetAddress,
+    grant: GrantId,
+    peer: VerifiedPeerIdentity,
+    conn: u64,
+}
+
+impl ReadSession {
+    /// <summary>用本地基线避免租约到期掩盖连接本身的截止时间。</summary>
+    fn new() -> Self {
+        let (runtime, control, clock, profile, slot, target) =
+            make_host_and_control(SlotAccessPolicy {
+                visibility: SlotVisibility::Public,
+                discover: true,
+                pair: true,
+                inspect: true,
+                write_credential: true,
+                get_key: true,
+                preview_config: true,
+                write_config: true,
+            });
+        runtime
+            .local_admin(slot)
+            .unwrap()
+            .set_local(0, SecretInput::from_bytes(b"synthetic-wire-read").unwrap())
+            .unwrap();
+        let (grant, peer, _) = approve_full_grant(&control, &profile, slot, 3, 4, 5, true);
+        let conn = control.accept_connection().unwrap();
+        let bind = build_request_frame(1, "BindTarget", &target, grant, "{}");
+        assert!(matches!(
+            control.dispatch_wire_frame(conn, Some(peer), &bind),
+            WireDispatchAction::SendFrame(_)
+        ));
+        Self {
+            runtime,
+            control,
+            clock,
+            target,
+            grant,
+            peer,
+            conn,
+        }
+    }
+
+    /// <summary>每次读取使用独立批准，固定凭证版本为一。</summary>
+    fn read_frame(&self, id: u64) -> Vec<u8> {
+        let token = self
+            .control
+            .approve_key_read(
+                &self.target.profile_id,
+                self.target.slot_id,
+                self.grant,
+                0,
+                1,
+            )
+            .unwrap();
+        let params = format!(
+            r#"{{"readId":"{}","expectedCredentialRev":"1"}}"#,
+            token.read_id.to_base64url()
+        );
+        build_request_frame(id, "GetKey", &self.target, self.grant, &params)
+    }
+
+    /// <summary>经原连接和已验证的对端身份派发。</summary>
+    fn dispatch(&self, frame: &[u8]) -> WireDispatchAction {
+        self.control
+            .dispatch_wire_frame(self.conn, Some(self.peer), frame)
+    }
+
+    /// <summary>核对发送失败不留下可用的密钥、缓冲或连接。</summary>
+    fn assert_rejected(&self, id: u64, prepared: &mut keynexus_core::PreparedExternalKeyRead) {
+        let mut out = SecretWireFrameBuffer::new();
+        let mut acc = FrameReadAccumulator::new();
+        acc.push_bytes(&encode_frame_bytes(b"old").unwrap())
+            .unwrap();
+        acc.try_pop_frame_into(&mut out).unwrap();
+        assert!(!out.is_empty());
+        assert_eq!(
+            self.control
+                .handoff_get_key_wire_frame(id, &self.target, prepared, &mut out),
+            Err(keynexus_types::NexusError::ConnectionClosed)
+        );
+        assert!(!prepared.is_available());
+        assert!(out.is_empty());
+        assert_eq!(self.control.bound_connection_count(), 0);
+        assert_eq!(self.control.in_flight_bound_request_count(), 0);
+    }
+}
+
+/// <summary>后续请求即使消耗了编号，也不能替换待交接的原请求。</summary>
+#[test]
+fn wire_read_holds_connection_through_output_cleanup() {
+    let s = ReadSession::new();
+    let WireDispatchAction::PreparedGetKey { mut prepared, .. } = s.dispatch(&s.read_frame(2))
+    else {
+        panic!("取钥准备失败");
+    };
+    let next = |id| build_request_frame(id, "GetSlot", &s.target, s.grant, "{}");
+    assert_eq!(s.control.in_flight_bound_request_count(), 1);
+    let WireDispatchAction::SendFrame(busy) = s.dispatch(&next(3)) else {
+        panic!("未返回忙碌应答");
+    };
+    assert_eq!(
+        unwrap_frame_body(&busy),
+        r#"{"id":"3","error":{"code":"BUSY"}}"#
+    );
+    let mut out = SecretWireFrameBuffer::new();
+    s.control
+        .handoff_get_key_wire_frame(2, &s.target, &mut prepared, &mut out)
+        .unwrap();
+    assert_eq!(s.control.in_flight_bound_request_count(), 1);
+    out.clear();
+    drop(prepared);
+    assert_eq!(s.control.in_flight_bound_request_count(), 0);
+    assert!(matches!(
+        s.dispatch(&next(4)),
+        WireDispatchAction::SendFrame(_)
+    ));
+    s.runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>调度守卫先结束，读取仍占用名额，取消或直接丢弃只释放一次。</summary>
+#[test]
+fn wire_read_survives_guard_finish_and_releases_on_cancel_or_drop() {
+    let s = ReadSession::new();
+    let reserve = || {
+        s.control
+            .begin_bound_request(s.conn, s.target.clone(), s.grant, None)
+    };
+    let guard = reserve().unwrap();
+    let req = decode_wire_request_frame(&s.read_frame(2)).unwrap();
+    let WireDispatchAction::PreparedGetKey { mut prepared, .. } =
+        s.control.dispatch_wire_request_with_guard(&guard, req)
+    else {
+        panic!("调度取钥准备失败");
+    };
+    guard.finish();
+    assert!(matches!(reserve(), Err(keynexus_types::NexusError::Busy)));
+    prepared.cancel_and_clear();
+    let next = s.dispatch(&s.read_frame(3));
+    assert!(matches!(next, WireDispatchAction::PreparedGetKey { .. }));
+    drop(prepared);
+    assert_eq!(s.control.in_flight_bound_request_count(), 1);
+    drop(next);
+    assert_eq!(s.control.in_flight_bound_request_count(), 0);
+    reserve().unwrap().finish();
+    s.runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>应答编号必须与取钥请求一致，错误编号和零都应关闭原连接。</summary>
+#[test]
+fn wire_read_rejects_mismatched_response_ids() {
+    for id in [3, 0] {
+        let s = ReadSession::new();
+        let WireDispatchAction::PreparedGetKey { mut prepared, .. } = s.dispatch(&s.read_frame(2))
+        else {
+            panic!("取钥准备失败");
+        };
+        s.assert_rejected(id, &mut prepared);
+        s.runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>读取先丢弃时守卫继续占位，归还守卫才允许下一次派发。</summary>
+#[test]
+fn wire_read_cleanup_before_guard_keeps_one_in_flight_request() {
+    let s = ReadSession::new();
+    let guard = s
+        .control
+        .begin_bound_request(s.conn, s.target.clone(), s.grant, None)
+        .unwrap();
+    let req = decode_wire_request_frame(&s.read_frame(2)).unwrap();
+    let action = s.control.dispatch_wire_request_with_guard(&guard, req);
+    assert!(matches!(action, WireDispatchAction::PreparedGetKey { .. }));
+    let before = s.control.resource_watermarks().unwrap();
+    assert_eq!(before.in_flight_bound_requests, 1);
+    assert_eq!(before.external_key_reads.in_use, 1);
+    drop(action);
+    let after = s.control.resource_watermarks().unwrap();
+    assert_eq!(after.in_flight_bound_requests, 1);
+    assert_eq!(after.external_key_reads.in_use, 0);
+    guard.finish();
+    assert_eq!(
+        s.control
+            .resource_watermarks()
+            .unwrap()
+            .in_flight_bound_requests,
+        0
+    );
+    s.runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>类型化取钥与线协议共用同一连接，忙碌时不消费下一次批准。</summary>
+#[test]
+fn typed_and_wire_reads_share_one_dispatch_slot() {
+    use keynexus_types::NexusError;
+    let s = ReadSession::new();
+    let guard = s
+        .control
+        .begin_bound_request(s.conn, s.target.clone(), s.grant, None)
+        .unwrap();
+    let next = |id| build_request_frame(id, "GetSlot", &s.target, s.grant, "{}");
+    let req = decode_wire_request_frame(&next(2)).unwrap();
+    assert!(matches!(
+        s.control.dispatch_wire_request_with_guard(&guard, req),
+        WireDispatchAction::SendFrame(_)
+    ));
+    let token = s
+        .control
+        .approve_key_read(&s.target.profile_id, s.target.slot_id, s.grant, 0, 1)
+        .unwrap();
+    let commit = || {
+        s.control
+            .commit_get_key(s.conn, &s.target, s.grant, token.read_id, 1)
+    };
+    assert!(matches!(commit(), Err(NexusError::Busy)));
+    guard.finish();
+    let guard = s
+        .control
+        .begin_bound_request(s.conn, s.target.clone(), s.grant, None)
+        .unwrap();
+    let prepared = commit().unwrap();
+    let WireDispatchAction::SendFrame(busy) = s
+        .control
+        .dispatch_wire_request_with_guard(&guard, decode_wire_request_frame(&next(3)).unwrap())
+    else {
+        panic!("同一守卫不能重复使用");
+    };
+    assert_eq!(
+        unwrap_frame_body(&busy),
+        r#"{"id":"3","error":{"code":"BUSY"}}"#
+    );
+    guard.finish();
+    assert_eq!(s.control.in_flight_bound_request_count(), 1);
+    drop(prepared);
+    assert_eq!(s.control.in_flight_bound_request_count(), 0);
+    s.runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>在第一次准入时到期须回收旧连接，未消费的批准在重连后仍可使用。</summary>
+#[test]
+fn expired_connection_preserves_unconsumed_read_approval() {
+    let s = ReadSession::new();
+    s.clock.advance(CONTROL_BOUND_IDLE_TIMEOUT_MS - 1);
+    let token = s
+        .control
+        .approve_key_read(&s.target.profile_id, s.target.slot_id, s.grant, 0, 1)
+        .unwrap();
+    let commit = |conn| {
+        s.control
+            .commit_get_key(conn, &s.target, s.grant, token.read_id, 1)
+    };
+    s.clock.advance(1);
+    assert!(matches!(
+        commit(s.conn),
+        Err(keynexus_types::NexusError::ConnectionClosed)
+    ));
+    let stats = s.control.resource_watermarks().unwrap();
+    assert_eq!(stats.bound_timeouts_reaped, 1);
+    assert_eq!(stats.bound_connections.in_use, 0);
+    assert_eq!(stats.external_key_reads.in_use, 0);
+    assert_eq!(stats.key_read_audit_events.in_use, 0);
+    let conn = s.control.accept_connection().unwrap();
+    s.control
+        .bind_target(conn, Some(s.peer), s.target.clone(), s.grant)
+        .unwrap();
+    drop(commit(conn).unwrap());
+    assert_eq!(s.control.drain_key_read_audit_events().unwrap().len(), 1);
+    s.runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>其他控制期拒绝错误应答时，不得关闭与来源连接同号的本地连接。</summary>
+#[test]
+fn wire_read_wrong_epoch_never_disconnects_local_connection() {
+    let source = ReadSession::new();
+    let other = ReadSession::new();
+    assert_eq!(source.conn, other.conn);
+    let WireDispatchAction::PreparedGetKey { mut prepared, .. } =
+        source.dispatch(&source.read_frame(2))
+    else {
+        panic!("取钥准备失败");
+    };
+    let mut out = SecretWireFrameBuffer::new();
+    assert_eq!(
+        other
+            .control
+            .handoff_get_key_wire_frame(0, &source.target, &mut prepared, &mut out),
+        Err(keynexus_types::NexusError::ConnectionClosed)
+    );
+    assert!(!prepared.is_available());
+    assert!(out.is_empty());
+    assert_eq!(source.control.in_flight_bound_request_count(), 0);
+    assert_eq!(other.control.bound_connection_count(), 1);
+    source
+        .runtime
+        .stop(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    other
+        .runtime
+        .stop(ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>连接达到绝对截止时，即使没有触发扫描且批准仍有效，也须拒绝发送。</summary>
+#[test]
+fn wire_read_checks_connection_lifetime_at_handoff() {
+    let s = ReadSession::new();
+    for id in [2, 3] {
+        s.clock.advance(25_000);
+        let frame = build_request_frame(id, "GetSlot", &s.target, s.grant, "{}");
+        assert!(matches!(
+            s.dispatch(&frame),
+            WireDispatchAction::SendFrame(_)
+        ));
+    }
+    let WireDispatchAction::PreparedGetKey { mut prepared, .. } = s.dispatch(&s.read_frame(4))
+    else {
+        panic!("取钥准备失败");
+    };
+    s.clock.advance(CONTROL_BOUND_MAX_LIFETIME_MS - 50_000);
+    s.assert_rejected(4, &mut prepared);
+    s.runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>守卫与直接派发共享编号和终态，并在出队后复核时限。</summary>
 #[test]
 fn guarded_dispatch_observes_deadline_and_final_id() {
