@@ -22,6 +22,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `every_write_vector_macs_over_the_contract_canonical_bytes` | `keynexus_core::EpochMacKey` 的 7 个写方法 MAC | 每条预期接受的写向量均须提供 `canonicalHex` 与 `macHex`。按解码字段算出的 MAC 须等于参照实现对规范字节的计算结果 |
 | `single_document_vectors_decode_like_the_contract` | `keynexus_host::wire` 的五个配对材料解码函数 | `pairing-vectors.json` 的单文档向量：有效的须解码成功，无效的须给出同一错误码；`registryName` 与 `expectedTarget` 一并核对 |
 | `every_scripted_response_frame_passes_the_independent_decoder` | `ControlRuntime::dispatch_wire_frame` 与 `handoff_get_key_wire_frame` | 按脚本发出 43 次请求，每帧应答交 `response::evaluate`，须判为契约规定的种类 |
+| `capacity_deadline_and_clock_errors_follow_the_contract` | 同上 | 另起宿主，发出 138 次请求，覆盖取钥审计额度、游标链截止与时钟故障 |
 
 **应答脚本。** 用公开接口搭宿主与控制运行期，批准两个 grant，覆盖全部 14 个方法：
 
@@ -44,6 +45,16 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 - 请求 `id` 取 `u64::MAX` 时的应答。
 
+**容量、期限与时钟脚本。** 依据 [取钥](../../Docs/Contracts/0/get-key.md) 第 5 条、[运行预算](../../Docs/Contracts/0/runtime-budgets.md) 与 [设置](../../Docs/Contracts/0/settings.md)：
+
+| 情形 | 预期 |
+|---|---|
+| 审计额度内（参考配置 128 条）连续 `GetKey` | 每次 `keyRead` |
+| 审计额度用尽后的 `GetKey` | `BUSY`，并保留有效批准 |
+| 排空审计事件后，以同一批准重发 | `keyRead` |
+| 游标链首次签发 30 秒后用旧游标续页 | `CURSOR_STALE`（仍可辨认）或 `FORBIDDEN`（已清理，按未知游标处理），两者契约均允许 |
+| 时钟故障时的请求 | `UNAVAILABLE` |
+
 `BUSY`、`UNAVAILABLE` 等对任何方法都是合法错误码，单靠解码器无法发现错码；脚本按契约给出每步的确切预期，所以错码也会被报出。
 
 脚本里的 `rev` 起点按契约推出：新 slot 的 `rev` 为 0，每次成功批准推进一次。前序步骤失败时，后续步骤照常执行并各自报告，第一条失败即根因。
@@ -58,7 +69,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 ## 未覆盖
 
-- **其余错误路径。** 时钟故障、运行停止、`GetKey` 的硬配额与暂时容量，以及游标 30 秒截止，脚本没有构造。
+- **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
 - **捆绑规则。** 上面只计数的配对向量需要按文档之间的关系判定，归 Scout 侧配对检查（KF-11）与宿主导入流程。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 

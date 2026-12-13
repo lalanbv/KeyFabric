@@ -21,7 +21,7 @@ use keynexus_types::limits::OPERATION_RETENTION_MS;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
     CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, OfferId, OperationKind,
-    OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
+    OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId, ReadId,
     SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress, TlsBoundary,
     VerifiedPeerIdentity, VersionLabel,
 };
@@ -315,6 +315,25 @@ impl<'h> Session<'h> {
         }
     }
 
+    /// 契约允许多种结果时使用：判定须落在 `allowed` 之内。
+    fn record_any(
+        &mut self,
+        step: &'static str,
+        verdict: &Result<Accepted, &'static str>,
+        allowed: &[Accepted],
+    ) {
+        self.checked.push(step);
+        match verdict {
+            Ok(got) if allowed.contains(got) => {}
+            Ok(got) => self.failures.push(format!(
+                "{step}: 预期 {allowed:?} 之一，独立解码器判为 {got:?}"
+            )),
+            Err(code) => self
+                .failures
+                .push(format!("{step}: 预期 {allowed:?} 之一，实际 {code}")),
+        }
+    }
+
     fn expect(
         &mut self,
         step: &'static str,
@@ -330,61 +349,80 @@ impl<'h> Session<'h> {
 
     /// `GetKey`：先由宿主批准一次读取，经两道发送栅栏取得专用应答帧，再交独立解码器。
     fn get_key(&mut self, step: &'static str, credential_rev: u64) {
+        if let Some(read_id) = self.approve_read(step, credential_rev) {
+            self.get_key_with(step, read_id, credential_rev, Accepted::KeyRead);
+        }
+    }
+
+    /// 由可信宿主批准一次读取；被拒时记为本步失败。
+    fn approve_read(&mut self, step: &'static str, credential_rev: u64) -> Option<ReadId> {
         let host = self.host;
-        let Ok(token) = host.control.approve_key_read(
+        match host.control.approve_key_read(
             &host.profile_id,
             host.slot_id,
             self.grant,
             0,
             credential_rev,
-        ) else {
-            self.record(step, &Err("（宿主拒绝批准本次读取）"), &Accepted::KeyRead);
-            return;
-        };
+        ) {
+            Ok(token) => Some(token.read_id),
+            Err(_) => {
+                self.record(step, &Err("（宿主拒绝批准本次读取）"), &Accepted::KeyRead);
+                None
+            }
+        }
+    }
+
+    /// 以给定批准发出 `GetKey`。通过第一道栅栏时经发送栅栏写入专用缓冲再判定；
+    /// 宿主直接回错误帧时按普通应答判定。
+    fn get_key_with(
+        &mut self,
+        step: &'static str,
+        read_id: ReadId,
+        credential_rev: u64,
+        want: Accepted,
+    ) {
+        let host = self.host;
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let params = format!(
             r#"{{"readId":"{}","expectedCredentialRev":"{credential_rev}"}}"#,
-            token.read_id.to_base64url()
+            read_id.to_base64url()
         );
         let frame = self.frame(id, "GetKey", &params);
-        let WireDispatchAction::PreparedGetKey {
-            request_id,
-            target,
-            mut prepared,
-            ..
-        } = host
-            .control
-            .dispatch_wire_frame(self.conn, Some(self.peer), &frame)
-        else {
-            self.record(
-                step,
-                &Err("（GetKey 未通过第一道栅栏）"),
-                &Accepted::KeyRead,
-            );
-            return;
-        };
-        let mut buffer = SecretWireFrameBuffer::new();
-        if host
-            .control
-            .handoff_get_key_wire_frame(request_id, &target, &mut prepared, &mut buffer)
-            .is_err()
-        {
-            self.record(step, &Err("（GetKey 未通过发送栅栏）"), &Accepted::KeyRead);
-            return;
-        }
         let rev = credential_rev.to_string();
         let ctx = Ctx {
             expected_credential_rev: Some(&rev),
             ..Ctx::default()
         };
-        let (prefix, body) = buffer.as_bytes().split_at(4);
-        let verdict = match self.context(id, "GetKey", &ctx) {
-            Some(context) => evaluate(prefix, body, &context).map_err(|r| r.code()),
-            None => Err("（无法构造应答上下文）"),
+        let verdict = match host
+            .control
+            .dispatch_wire_frame(self.conn, Some(self.peer), &frame)
+        {
+            WireDispatchAction::PreparedGetKey {
+                request_id,
+                target,
+                mut prepared,
+                ..
+            } => {
+                let mut buffer = SecretWireFrameBuffer::new();
+                if host
+                    .control
+                    .handoff_get_key_wire_frame(request_id, &target, &mut prepared, &mut buffer)
+                    .is_err()
+                {
+                    Err("（GetKey 未通过发送栅栏）")
+                } else {
+                    let verdict = self.judge(id, "GetKey", &ctx, buffer.as_bytes()).verdict;
+                    buffer.clear();
+                    verdict
+                }
+            }
+            WireDispatchAction::SendFrame(bytes) | WireDispatchAction::SendFrameAndClose(bytes) => {
+                self.judge(id, "GetKey", &ctx, &bytes).verdict
+            }
+            WireDispatchAction::CloseConnection => Err("（宿主未发应答帧）"),
         };
-        buffer.clear();
-        self.record(step, &verdict, &Accepted::KeyRead);
+        self.record(step, &verdict, &want);
     }
 
     /// 从应答正文取后续步骤要用的非秘密字段；缺失时记为本步失败，返回空串让脚本继续。
@@ -830,6 +868,149 @@ fn every_scripted_response_frame_passes_the_independent_decoder() {
 
     println!(
         "KeyNexus wire responses vs independent decoder: {}/{} frames",
+        checked.len() - failures.len(),
+        checked.len()
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// 契约 `runtime-budgets.md`：参考配置 128 条准许返回审计事件。
+const KEY_READ_AUDIT_EVENTS: usize = 128;
+/// 契约 `settings.md`：游标链截止取首次签发后 30 秒（grant 截止更早时取后者）。
+const CURSOR_CHAIN_MS: u64 = 30_000;
+
+#[test]
+fn capacity_deadline_and_clock_errors_follow_the_contract() {
+    assert_eq!(
+        REVISION, "credential-responses-4",
+        "独立应答解码器的修订号已变化"
+    );
+    let mut host = start_host();
+    let (grant, peer) = approve_grant(&host, 0x80);
+    let admin = host.runtime.local_admin(host.slot_id).unwrap();
+    // 新 slot 的 rev 为 0，一次成功批准后为 1。
+    host.rev_after_allow = admin.allow_external(1).unwrap();
+    let host = host;
+    let (mut checked, mut failures) = (Vec::new(), Vec::new());
+    let mut a = Session::connect(&host, grant, peer);
+
+    let rev = host.rev_after_allow;
+    let reply = a.call(
+        "Acquire",
+        &format!(r#"{{"seq":"1","ifRev":"{rev}","mode":"unleased","ttlMs":60000,"apiKey":"{SYNTHETIC_KEY_A}"}}"#),
+        Ctx { seq: Some("1"), ..Ctx::default() },
+    );
+    let lease = match &reply.verdict {
+        Ok(Accepted::Complete {
+            lease_id: Some(id), ..
+        }) => *id,
+        _ => [0; 16],
+    };
+    a.record(
+        "Acquire 写入凭证",
+        &reply.verdict,
+        &complete(rev + 1, Some(lease)),
+    );
+    let rev = rev + 1;
+    let credential_rev = rev;
+
+    // 审计额度内的读取全部成功；额度用尽时 BUSY 且保留有效批准，排空后原批准仍可用（get-key.md 第 5 条）。
+    for _ in 0..KEY_READ_AUDIT_EVENTS {
+        a.get_key("GetKey 审计额度内", credential_rev);
+    }
+    if let Some(read_id) = a.approve_read("GetKey 审计额度用尽", credential_rev) {
+        a.get_key_with(
+            "GetKey 审计额度用尽",
+            read_id,
+            credential_rev,
+            Accepted::Error(ErrorCode::Busy),
+        );
+        let drained = host.control.drain_key_read_audit_events().unwrap();
+        assert_eq!(
+            drained.len(),
+            KEY_READ_AUDIT_EVENTS,
+            "排空的审计事件数与成功读取次数不符"
+        );
+        a.get_key_with(
+            "GetKey 排空后沿用原批准",
+            read_id,
+            credential_rev,
+            Accepted::KeyRead,
+        );
+    }
+
+    // 游标链截止：首次签发 30 秒后，旧游标续页按契约为 CURSOR_STALE（仍可辨认）
+    // 或 FORBIDDEN（已清理，按未知游标处理），两者都允许。
+    a.expect(
+        "CreateSetting 第一个可见设置",
+        "CreateSetting",
+        &format!(r#"{{"seq":"2","ifRev":"{rev}","label":"Interop Cursor Draft"}}"#),
+        Ctx {
+            seq: Some("2"),
+            ..Ctx::default()
+        },
+        Accepted::SettingComplete,
+    );
+    a.expect(
+        "CreateSetting 第二个可见设置",
+        "CreateSetting",
+        &format!(r#"{{"seq":"3","ifRev":"{rev}","label":"Interop Cursor Draft 2"}}"#),
+        Ctx {
+            seq: Some("3"),
+            ..Ctx::default()
+        },
+        Accepted::SettingComplete,
+    );
+    let page = a.expect(
+        "ListSettings 取游标",
+        "ListSettings",
+        r#"{"cursor":null,"limit":1}"#,
+        Ctx {
+            settings: Some(r#"{"limit":1,"cursor":null}"#.to_owned()),
+            ..Ctx::default()
+        },
+        Accepted::SettingsPage,
+    );
+    let cursor = a.field("ListSettings 取游标", &page, &["result", "nextCursor"]);
+    a.finish(&mut checked, &mut failures);
+
+    host.clock.advance(CURSOR_CHAIN_MS + 1);
+    host.control.reap_expired_connections().unwrap();
+    let mut b = Session::connect(&host, grant, peer);
+    let reply = b.call(
+        "ListSettings",
+        &format!(r#"{{"cursor":"{cursor}","limit":1}}"#),
+        Ctx {
+            settings: Some(format!(r#"{{"limit":1,"cursor":"{cursor}"}}"#)),
+            ..Ctx::default()
+        },
+    );
+    b.record_any(
+        "ListSettings 游标链过期",
+        &reply.verdict,
+        &[
+            Accepted::Error(ErrorCode::CursorStale),
+            Accepted::Error(ErrorCode::Forbidden),
+        ],
+    );
+    let stale_outcome = format!("{:?}", reply.verdict);
+
+    // 时钟故障：运行与时钟不可用时，能安全应答则返回 UNAVAILABLE（credential-responses.md 第 2 条、settings.md）。
+    host.clock.set_faulted(true);
+    b.expect(
+        "GetSlot 时钟故障",
+        "GetSlot",
+        "{}",
+        Ctx {
+            target: true,
+            ..Ctx::default()
+        },
+        Accepted::Error(ErrorCode::Unavailable),
+    );
+    b.finish(&mut checked, &mut failures);
+
+    println!(
+        "KeyNexus wire capacity/deadline/clock responses vs independent decoder: {}/{} frames; expired cursor answered {stale_outcome}",
         checked.len() - failures.len(),
         checked.len()
     );
