@@ -1,6 +1,6 @@
 # KeyScout 应用 API
 
-以下是控制器 SDK 草案。当前示例符号待实现和验收。
+以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）与 `keyscout-types` 中的取值类型。
 
 ```rust
 let scout = ScoutBuilder::new().runtime_limits(limits).build()?;

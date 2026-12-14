@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/keyscout-types",
+    "crates/keyscout-core",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+keyscout-types = { path = "crates/keyscout-types" }
+zeroize = { version = "1.8.1", default-features = false }

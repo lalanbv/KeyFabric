@@ -8,8 +8,14 @@
 //! 每步的预期种类由契约文字推出（如成功写为 `complete`、业务 CAS 冲突为
 //! `complete.outcome.error.code=CONFLICT`、同序号不同输入为 `SEQ_REUSE`），
 //! 不取自 KeyNexus 的输出。只打印步骤名称，不打印帧。
+//!
+//! 同一帧另交 KeyScout 的 `ResponseDecoder` 按同一请求上下文判定，两者的判定种类须一致。
 
+use std::cell::RefCell;
 use std::sync::Arc;
+
+#[path = "support/scout_context.rs"]
+mod scout_context;
 
 use keyfabric_contract_check::response::{Accepted, Context, ErrorCode, REVISION, evaluate};
 use keynexus_core::{ManualClock, MonotonicClock};
@@ -25,6 +31,7 @@ use keynexus_types::{
     SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress, TlsBoundary,
     VerifiedPeerIdentity, VersionLabel,
 };
+use keyscout_core::{ResponseDecoder, RevealBuffer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -184,6 +191,74 @@ struct Session<'h> {
     next_id: u64,
     checked: Vec<&'static str>,
     failures: Vec<String>,
+    scout: RefCell<ScoutJudge>,
+}
+
+/// KeyScout 解码器的第二份判定：比较过的帧数与不一致的帧。
+#[derive(Default)]
+struct ScoutJudge {
+    decoder: ResponseDecoder,
+    reveal: RevealBuffer,
+    frames: usize,
+    mismatches: Vec<String>,
+}
+
+/// 独立解码器判定的种类，与 `scout_context::scout_kind` 同一写法。
+fn contract_kind(verdict: &Result<Accepted, &'static str>) -> String {
+    match verdict {
+        Err(code) => format!("invalid {code}"),
+        Ok(Accepted::Bound) => "bound".into(),
+        Ok(Accepted::Slot) => "slot".into(),
+        Ok(Accepted::KeyRead) => "keyRead".into(),
+        Ok(Accepted::SettingsPage) => "settingsPage".into(),
+        Ok(Accepted::Setting) => "setting".into(),
+        Ok(Accepted::SettingModelsPage) => "settingModelsPage".into(),
+        Ok(Accepted::SettingComplete) => "settingComplete".into(),
+        Ok(Accepted::Complete { rev, lease_id }) => {
+            format!("complete rev={rev} lease={lease_id:?}")
+        }
+        Ok(Accepted::Conflict) => "conflict".into(),
+        Ok(Accepted::NotSeen) => "notSeen".into(),
+        Ok(Accepted::OutcomeExpired) => "outcomeExpired".into(),
+        Ok(Accepted::Error(code)) => format!(
+            "error {}",
+            serde_json::to_value(code)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        ),
+    }
+}
+
+impl Totals {
+    /// 打印两份判定的通过数，并在任一失败时让测试失败。
+    fn report(&self, label: &str, extra: &str) {
+        println!(
+            "{label}: {}/{} frames{extra}",
+            self.checked.len() - self.failures.len(),
+            self.checked.len()
+        );
+        println!(
+            "KeyScout decoder agrees with the independent decoder: {}/{} frames",
+            self.scout_frames - self.scout_mismatches.len(),
+            self.scout_frames
+        );
+        assert!(self.failures.is_empty(), "{}", self.failures.join("\n"));
+        assert!(
+            self.scout_mismatches.is_empty(),
+            "{}",
+            self.scout_mismatches.join("\n")
+        );
+    }
+}
+
+/// 汇总两份判定的结果。
+#[derive(Default)]
+struct Totals {
+    checked: Vec<&'static str>,
+    failures: Vec<String>,
+    scout_frames: usize,
+    scout_mismatches: Vec<String>,
 }
 
 /// 一次请求的应答：非秘密正文（供后续步骤取 ID、游标），以及独立解码器的判定。
@@ -203,6 +278,7 @@ impl<'h> Session<'h> {
             next_id: 1,
             checked: Vec::new(),
             failures: Vec::new(),
+            scout: RefCell::default(),
         };
         session.expect(
             "BindTarget",
@@ -290,11 +366,65 @@ impl<'h> Session<'h> {
         }
         let (prefix, body) = response.split_at(4);
         let verdict = match self.context(id, method, ctx) {
-            Some(context) => evaluate(prefix, body, &context).map_err(|r| r.code()),
+            Some(context) => {
+                let verdict = evaluate(prefix, body, &context).map_err(|r| r.code());
+                self.scout_judge(id, method, ctx, response, &verdict);
+                verdict
+            }
             None => Err("（前序步骤缺字段，无法构造应答上下文）"),
         };
         let body = serde_json::from_slice(body).unwrap_or(Value::Null);
         Reply { body, verdict }
+    }
+
+    /// 把同一帧交 KeyScout 按同一上下文判定，种类须与独立解码器一致。
+    fn scout_judge(
+        &self,
+        id: u64,
+        method: &str,
+        ctx: &Ctx<'_>,
+        response: &[u8],
+        verdict: &Result<Accepted, &'static str>,
+    ) {
+        let t = &self.host.target;
+        let mut context = serde_json::json!({"method": method, "id": id.to_string()});
+        if let Some(seq) = ctx.seq {
+            context["seq"] = seq.into();
+        }
+        if let Some(original) = ctx.original_method {
+            context["originalMethod"] = original.into();
+        }
+        if let Some(rev) = ctx.expected_credential_rev {
+            context["expectedCredentialRev"] = rev.into();
+        }
+        if ctx.target {
+            context["target"] = serde_json::json!({
+                "instanceId": t.instance_id.to_base64url(),
+                "epoch": t.epoch.to_base64url(),
+                "profileId": t.profile_id.as_str(),
+                "slotId": t.slot_id.to_base64url(),
+            });
+        }
+        if let Some(settings) = &ctx.settings {
+            context["settings"] = serde_json::from_str(settings).unwrap_or(Value::Null);
+        }
+        let mut scout = self.scout.borrow_mut();
+        let scout = &mut *scout;
+        scout.frames += 1;
+        let got = match scout_context::pending(&context) {
+            Ok(pending) => {
+                let got = scout.decoder.decode(response, &pending, &mut scout.reveal);
+                scout_context::scout_kind(&got)
+            }
+            Err(problem) => format!("（无法构造 KeyScout 待答请求：{problem}）"),
+        };
+        scout.reveal.clear();
+        let want = contract_kind(verdict);
+        if got != want {
+            scout.mismatches.push(format!(
+                "{method} id={id}: 独立解码器 {want}，KeyScout {got}"
+            ));
+        }
     }
 
     fn record(
@@ -437,9 +567,12 @@ impl<'h> Session<'h> {
         })
     }
 
-    fn finish(self, all_checked: &mut Vec<&'static str>, all_failures: &mut Vec<String>) {
-        all_checked.extend(self.checked);
-        all_failures.extend(self.failures);
+    fn finish(self, totals: &mut Totals) {
+        totals.checked.extend(self.checked);
+        totals.failures.extend(self.failures);
+        let scout = self.scout.into_inner();
+        totals.scout_frames += scout.frames;
+        totals.scout_mismatches.extend(scout.mismatches);
     }
 }
 
@@ -464,7 +597,7 @@ fn every_scripted_response_frame_passes_the_independent_decoder() {
     // 新 slot 的 rev 为 0；每次成功批准推进一次 rev（27 §1、配对合同），两次批准后为 2。
     host.rev_after_allow = admin.allow_external(2).unwrap();
     let host = host;
-    let (mut checked, mut failures) = (Vec::new(), Vec::new());
+    let mut totals = Totals::default();
 
     let mut a = Session::connect(&host, grant_a, peer_a);
     let slot = || Ctx {
@@ -590,7 +723,7 @@ fn every_scripted_response_frame_passes_the_independent_decoder() {
     // 另一个 grant 看到他方租约。
     let mut b = Session::connect(&host, grant_b, peer_b);
     b.expect("GetSlot 他方租约", "GetSlot", "{}", slot(), Accepted::Slot);
-    b.finish(&mut checked, &mut failures);
+    b.finish(&mut totals);
 
     // 设置管理。
     let created = a.expect(
@@ -692,7 +825,7 @@ fn every_scripted_response_frame_passes_the_independent_decoder() {
         },
         Accepted::SettingsPage,
     );
-    a.finish(&mut checked, &mut failures);
+    a.finish(&mut totals);
 
     // 回执保留期过后：原序号查询为 outcomeExpired，之后的写入仍可完成。
     host.clock.advance(OPERATION_RETENTION_MS);
@@ -864,14 +997,9 @@ fn every_scripted_response_frame_passes_the_independent_decoder() {
         slot(),
         Accepted::Slot,
     );
-    c.finish(&mut checked, &mut failures);
+    c.finish(&mut totals);
 
-    println!(
-        "KeyNexus wire responses vs independent decoder: {}/{} frames",
-        checked.len() - failures.len(),
-        checked.len()
-    );
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    totals.report("KeyNexus wire responses vs independent decoder", "");
 }
 
 /// 契约 `runtime-budgets.md`：参考配置 128 条准许返回审计事件。
@@ -891,7 +1019,7 @@ fn capacity_deadline_and_clock_errors_follow_the_contract() {
     // 新 slot 的 rev 为 0，一次成功批准后为 1。
     host.rev_after_allow = admin.allow_external(1).unwrap();
     let host = host;
-    let (mut checked, mut failures) = (Vec::new(), Vec::new());
+    let mut totals = Totals::default();
     let mut a = Session::connect(&host, grant, peer);
 
     let rev = host.rev_after_allow;
@@ -972,7 +1100,7 @@ fn capacity_deadline_and_clock_errors_follow_the_contract() {
         Accepted::SettingsPage,
     );
     let cursor = a.field("ListSettings 取游标", &page, &["result", "nextCursor"]);
-    a.finish(&mut checked, &mut failures);
+    a.finish(&mut totals);
 
     host.clock.advance(CURSOR_CHAIN_MS + 1);
     host.control.reap_expired_connections().unwrap();
@@ -1007,12 +1135,10 @@ fn capacity_deadline_and_clock_errors_follow_the_contract() {
         },
         Accepted::Error(ErrorCode::Unavailable),
     );
-    b.finish(&mut checked, &mut failures);
+    b.finish(&mut totals);
 
-    println!(
-        "KeyNexus wire capacity/deadline/clock responses vs independent decoder: {}/{} frames; expired cursor answered {stale_outcome}",
-        checked.len() - failures.len(),
-        checked.len()
+    totals.report(
+        "KeyNexus wire capacity/deadline/clock responses vs independent decoder",
+        &format!("; expired cursor answered {stale_outcome}"),
     );
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
