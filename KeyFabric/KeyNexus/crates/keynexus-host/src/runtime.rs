@@ -1899,7 +1899,9 @@ impl LocalNexusRuntime {
             // Re-verify pinned leaf + route member ID and capture live `prepared_route_rev` under profile lock.
             let candidate = TurnCandidate::pinned(&profile_inner, binding)?;
             let slot = self.prepare_turn_slot(&candidate.target)?;
-            // 叶子解析默认带出工作区版本。回合步骤和同轮续试必须沿用开轮时的对话版本。
+            // 活动或排空回合禁止改选，旧回合尝试会先被回合身份检查拦截。
+            // 叶子解析默认带出工作区版本，回合步骤和同轮续试必须沿用开轮时的对话版本。
+            // 对话选择版本冲突检查是维护该不变量的额外防线，当前测试不能单独触发其缺陷路径。
             let mut resolved = candidate.target.to_owned();
             resolved.selection_rev = binding.conversation_selection_rev;
             let route_rev = candidate.route_rev;
@@ -1921,7 +1923,7 @@ impl LocalNexusRuntime {
                 conv.seal_active_turn(reason);
                 conv_inner
                     .conditional_tickets
-                    .retain(|_, t| t.turn_id != turn_id);
+                    .retain(|t| t.turn_id != turn_id);
                 return Err(err);
             }
         };
@@ -2015,9 +2017,7 @@ impl LocalNexusRuntime {
             }
             Err(err) => {
                 conv.seal_active_turn(reason);
-                inner
-                    .conditional_tickets
-                    .retain(|_, t| t.turn_id != turn_id);
+                inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
                 Err(err)
             }
         }
@@ -2354,6 +2354,12 @@ impl LocalNexusRuntime {
         now_ms: u64,
         ttl_ms: u64,
     ) -> Result<ConditionalTurnTicket, NexusError> {
+        if ttl_ms == 0 {
+            return Err(NexusError::InvalidArgument);
+        }
+        let deadline_ms = now_ms
+            .checked_add(ttl_ms)
+            .ok_or(NexusError::InvalidArgument)?;
         let reg = self.host_gate.register()?;
         let ticket_id = ConditionalTurnTicketId::from_bytes(random_id()?);
         let mut conv_inner = self
@@ -2361,6 +2367,10 @@ impl LocalNexusRuntime {
             .inner
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
+        // 先在對話鎖內清理過期票據，避免把過期項目帶入後續容量判定。
+        conv_inner
+            .conditional_tickets
+            .retain(|ticket| now_ms < ticket.deadline_ms);
         let (profile_id, binding) = {
             let conv = conv_inner
                 .conversations
@@ -2401,6 +2411,28 @@ impl LocalNexusRuntime {
                 return Err(err);
             }
         };
+        // 在槽内短许可前完成票据正文和存储副本，避免短许可内复制字符串或分配容器。
+        let returned_ticket = ConditionalTurnTicket {
+            ticket_id,
+            host_run_id: self.host_run_id,
+            conversation_id,
+            turn_id,
+            profile_id: profile_id.clone(),
+            setting_id: binding.setting_id,
+            model_entry_id: binding.model_entry_id,
+            provider_model_id: binding.provider_model_id.clone(),
+            slot_id: binding.slot_id,
+            binding_id: binding.binding_id,
+            destination: binding.destination.clone(),
+            operation: binding.operation,
+            expected_dispatch_rev: binding.dispatch_rev,
+            expected_credential_rev: binding.credential_rev,
+            route_group_id: binding.route_group_id,
+            expected_route_rev: candidate.route_rev.or(binding.route_rev),
+            route_member_use_id: binding.route_member_use_id,
+            deadline_ms,
+        };
+        let stored_ticket = returned_ticket.clone();
         let guard = match slot.lock(&reg) {
             Ok(guard) => guard,
             Err(err) => {
@@ -2422,17 +2454,13 @@ impl LocalNexusRuntime {
             );
             return Err(NexusError::Conflict);
         }
-        ConversationManager::issue_conditional_ticket_locked(
+        let result = ConversationManager::issue_conditional_ticket_locked(
             &mut conv_inner,
-            self.host_run_id,
-            conversation_id,
-            turn_id,
-            &binding,
-            candidate.route_rev,
+            stored_ticket,
             now_ms,
-            ttl_ms,
-            ticket_id,
-        )
+        );
+        drop(guard);
+        result.map(|()| returned_ticket)
     }
 
     /// <summary>票据签发阶段发现当前回合已失权时，封闭回合并清理其余票据。</summary>
@@ -2447,7 +2475,7 @@ impl LocalNexusRuntime {
                 conv.seal_active_turn(reason);
                 inner
                     .conditional_tickets
-                    .retain(|_, ticket| ticket.turn_id != turn_id);
+                    .retain(|ticket| ticket.turn_id != turn_id);
             }
         }
     }
@@ -2933,7 +2961,7 @@ impl LocalNexusRuntime {
                     if !conv_inner.conditional_tickets.is_empty() {
                         conv_inner
                             .conditional_tickets
-                            .retain(|_, t| t.turn_id != pin.turn_id);
+                            .retain(|t| t.turn_id != pin.turn_id);
                     }
                 }
                 return Err(err);
@@ -2977,7 +3005,7 @@ impl LocalNexusRuntime {
                     if !conv_inner.conditional_tickets.is_empty() {
                         conv_inner
                             .conditional_tickets
-                            .retain(|_, t| t.turn_id != pin.turn_id);
+                            .retain(|t| t.turn_id != pin.turn_id);
                     }
                     return Err(err);
                 }

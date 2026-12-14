@@ -59,6 +59,10 @@
 cargo test --manifest-path ../../Cargo.toml --locked --test controlled_turns tickets:: -- --test-threads=1
 ```
 
+票据表在对话管理器建立时预留固定容量，并以顺序表保存未过期票据。签发和各类回合封闭路径先清理过期或同轮票据，再执行容量或状态变更。票据正文和存储副本在取得槽内短许可前完成，槽内阶段只做凭证核验、票据移动和结果记录。消费时按票据标识定位并移除存储副本，随后再次按完整正文校验，过期或不匹配的票据不能被使用。
+
+本轮还复跑了迁移截止时间、旧路由步骤和条件票据防护的组合回归用例。
+
 ## 回环 HTTPS 交接与流中变更
 
 [可控回合测试](../crates/keynexus-host/tests/controlled_turns.rs)使用[专用夹具](../crates/keynexus-host/tests/controlled_turns/https.rs)在本机启动 A、B 两台假上游。两端都使用本机主机名，端口和测试信任根各自独立。按实际拨号目标验证连接。即使 B 的证书可验证，把 A 的准备交给 B 也会返回 `DestinationMismatch`（目标不匹配）。

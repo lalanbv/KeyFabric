@@ -7,11 +7,10 @@ use keynexus_types::limits::{
     MAX_ACTIVE_TURNS_PER_HOST, MAX_CONDITIONAL_TURN_TICKETS, MAX_CONVERSATIONS_PER_HOST,
 };
 use keynexus_types::{
-    BindingId, ConditionalTurnTicket, ConditionalTurnTicketId, ConversationId,
-    ConversationTargetMode, ConversationUiState, HostRunId, MigrationProposal, MigrationProposalId,
-    ModelEntryId, NexusError, OperationKind, ProfileId, RouteGroupId, RouteMemberUseId, SettingId,
-    SlotId, ToolActionId, ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId,
-    TurnState, UseAuthId,
+    BindingId, ConditionalTurnTicket, ConversationId, ConversationTargetMode, ConversationUiState,
+    MigrationProposal, MigrationProposalId, ModelEntryId, NexusError, OperationKind, ProfileId,
+    RouteGroupId, RouteMemberUseId, SettingId, SlotId, ToolActionId, ToolActionOutcome,
+    TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState, UseAuthId,
 };
 
 /// Identity of the last target/credential that committed a completed turn in a conversation.
@@ -172,7 +171,8 @@ impl ConversationRecord {
 
 pub(crate) struct ConversationManagerInner {
     pub(crate) conversations: BTreeMap<ConversationId, ConversationRecord>,
-    pub(crate) conditional_tickets: BTreeMap<ConditionalTurnTicketId, ConditionalTurnTicket>,
+    /// 固定容量票據表。容量在管理器建立時預留，短許可內只能移動已構造的票據。
+    pub(crate) conditional_tickets: Vec<ConditionalTurnTicket>,
 }
 
 /// Bounded host conversation manager.
@@ -186,7 +186,7 @@ impl ConversationManager {
     pub(crate) fn new() -> Arc<Self> {
         let inner = Mutex::new(ConversationManagerInner {
             conversations: BTreeMap::new(),
-            conditional_tickets: BTreeMap::new(),
+            conditional_tickets: Vec::with_capacity(MAX_CONDITIONAL_TURN_TICKETS),
         });
         drop(inner.lock());
         Arc::new(Self { inner })
@@ -297,9 +297,7 @@ impl ConversationManager {
         let registration = tool.registration.take();
         let state = if outcome == ToolActionOutcome::Unknown {
             let state = conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown);
-            inner
-                .conditional_tickets
-                .retain(|_, t| t.turn_id != turn_id);
+            inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
             state
         } else {
             conv.maybe_finish_drain();
@@ -328,9 +326,7 @@ impl ConversationManager {
             return Err(NexusError::Forbidden);
         }
         let state = conv.seal_active_turn(TurnBlockedReason::Cancelled);
-        inner
-            .conditional_tickets
-            .retain(|_, t| t.turn_id != turn_id);
+        inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
         Ok(state)
     }
 
@@ -352,9 +348,7 @@ impl ConversationManager {
             return Err(NexusError::Forbidden);
         }
         let state = conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown);
-        inner
-            .conditional_tickets
-            .retain(|_, t| t.turn_id != turn_id);
+        inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
         Ok(state)
     }
 
@@ -400,9 +394,7 @@ impl ConversationManager {
         conv.last_committed_target = Some(committed);
         conv.approved_next_recipient = None;
         let settled = conv.settled_history_rev;
-        inner
-            .conditional_tickets
-            .retain(|_, t| t.turn_id != turn_id);
+        inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
         Ok(settled)
     }
 
@@ -447,7 +439,7 @@ impl ConversationManager {
         let rev = conv.selection_rev;
         inner
             .conditional_tickets
-            .retain(|_, t| t.conversation_id != conversation_id);
+            .retain(|t| t.conversation_id != conversation_id);
         Ok(rev)
     }
 
@@ -481,67 +473,52 @@ impl ConversationManager {
     ///
     /// 调用方必须先完成目标、使用权和凭证的实时核验。容量检查放在这些核验之后，
     /// 因此容量耗尽不会掩盖回合已经失权或换钥的结果。
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn issue_conditional_ticket_locked(
         inner: &mut ConversationManagerInner,
-        host_run_id: HostRunId,
-        conversation_id: ConversationId,
-        turn_id: TurnId,
-        binding: &TurnBindingSnapshot,
-        expected_route_rev: Option<u64>,
+        ticket: ConditionalTurnTicket,
         now_ms: u64,
-        ttl_ms: u64,
-        ticket_id: ConditionalTurnTicketId,
-    ) -> Result<ConditionalTurnTicket, NexusError> {
-        if ttl_ms == 0 {
-            return Err(NexusError::InvalidArgument);
-        }
-        let deadline_ms = now_ms
-            .checked_add(ttl_ms)
-            .ok_or(NexusError::InvalidArgument)?;
+    ) -> Result<(), NexusError> {
         // Prune expired tickets first before checking bounded capacity.
-        inner
-            .conditional_tickets
-            .retain(|_, t| now_ms < t.deadline_ms);
-        if inner.conditional_tickets.len() >= MAX_CONDITIONAL_TURN_TICKETS {
-            return Err(NexusError::CapacityExhausted);
-        }
+        inner.conditional_tickets.retain(|t| now_ms < t.deadline_ms);
         let conv = inner
             .conversations
-            .get(&conversation_id)
+            .get(&ticket.conversation_id)
             .ok_or(NexusError::NotFound)?;
-        if conv.turn_state != (TurnState::Active { turn_id }) {
+        if conv.turn_state
+            != (TurnState::Active {
+                turn_id: ticket.turn_id,
+            })
+        {
             return Err(NexusError::Forbidden);
         }
         let active = conv.active_turn.as_ref().ok_or(NexusError::Forbidden)?;
-        if active.binding.turn_id != turn_id || active.sealed_reason.is_some() {
+        if active.binding.host_run_id != ticket.host_run_id
+            || active.binding.conversation_id != ticket.conversation_id
+            || active.binding.turn_id != ticket.turn_id
+            || active.sealed_reason.is_some()
+        {
             return Err(NexusError::Forbidden);
         }
-        if active.binding != *binding {
+        if active.binding.profile_id != ticket.profile_id
+            || active.binding.setting_id != ticket.setting_id
+            || active.binding.model_entry_id != ticket.model_entry_id
+            || active.binding.provider_model_id != ticket.provider_model_id
+            || active.binding.slot_id != ticket.slot_id
+            || active.binding.binding_id != ticket.binding_id
+            || active.binding.destination != ticket.destination
+            || active.binding.operation != ticket.operation
+            || active.binding.dispatch_rev != ticket.expected_dispatch_rev
+            || active.binding.credential_rev != ticket.expected_credential_rev
+            || active.binding.route_group_id != ticket.route_group_id
+            || active.binding.route_member_use_id != ticket.route_member_use_id
+        {
             return Err(NexusError::Conflict);
         }
-        let ticket = ConditionalTurnTicket {
-            ticket_id,
-            host_run_id,
-            conversation_id,
-            turn_id,
-            profile_id: conv.profile_id.clone(),
-            setting_id: active.binding.setting_id,
-            model_entry_id: active.binding.model_entry_id,
-            provider_model_id: active.binding.provider_model_id.clone(),
-            slot_id: active.binding.slot_id,
-            binding_id: active.binding.binding_id,
-            destination: active.binding.destination.clone(),
-            operation: active.binding.operation,
-            expected_dispatch_rev: active.binding.dispatch_rev,
-            expected_credential_rev: active.binding.credential_rev,
-            route_group_id: active.binding.route_group_id,
-            expected_route_rev: expected_route_rev.or(active.binding.route_rev),
-            route_member_use_id: active.binding.route_member_use_id,
-            deadline_ms,
-        };
-        inner.conditional_tickets.insert(ticket_id, ticket.clone());
-        Ok(ticket)
+        if inner.conditional_tickets.len() >= MAX_CONDITIONAL_TURN_TICKETS {
+            return Err(NexusError::CapacityExhausted);
+        }
+        inner.conditional_tickets.push(ticket);
+        Ok(())
     }
 
     /// Seals all active turns and drops all pending conditional tickets on host shutdown.
@@ -565,10 +542,12 @@ impl ConversationManager {
         now_ms: u64,
     ) -> Result<ConditionalTurnTicket, NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let stored = inner
+        let index = inner
             .conditional_tickets
-            .remove(&ticket.ticket_id)
+            .iter()
+            .position(|stored| stored.ticket_id == ticket.ticket_id)
             .ok_or(NexusError::Forbidden)?;
+        let stored = inner.conditional_tickets.remove(index);
         if stored != *ticket || now_ms >= stored.deadline_ms {
             return Err(NexusError::Forbidden);
         }
@@ -637,7 +616,7 @@ impl ConversationManager {
         inner.conversations.remove(&conversation_id);
         inner
             .conditional_tickets
-            .retain(|_, t| t.conversation_id != conversation_id);
+            .retain(|t| t.conversation_id != conversation_id);
         Ok(())
     }
 
