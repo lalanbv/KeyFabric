@@ -200,6 +200,9 @@ impl FakeHttpsUpstream {
                     Exchange::TlsOnly(confirmed) => {
                         // 只接受正常 TLS 关闭。任何一个应用字节、超时或解析错误都不能算作零收件。
                         assert_eq!(stream.read(&mut [0u8; 1]).unwrap(), 0);
+                        // 回送关闭通知后再等测试线程确认，客户端无需提前释放仍有未读数据的连接。
+                        stream.conn.send_close_notify();
+                        stream.flush().unwrap();
                         confirmed.wait();
                         continue;
                     }
@@ -412,8 +415,7 @@ pub(super) fn exchange_turn_step(
         Err(error) => {
             // 用 TLS 正常关闭区分准入拒绝和连接中断，拒绝分支不构造 HTTP 报文。
             assert!(auth.as_bytes().is_empty());
-            stream.conn.send_close_notify();
-            stream.flush().map_err(|_| NexusError::Unavailable)?;
+            close_without_request(stream)?;
             return Err(error);
         }
     };
@@ -426,8 +428,7 @@ pub(super) fn exchange_turn_step(
     if attempt.is_cancelled() {
         auth.clear();
         assert!(auth.as_bytes().is_empty());
-        stream.conn.send_close_notify();
-        stream.flush().map_err(|_| NexusError::Unavailable)?;
+        close_without_request(stream)?;
         return Ok((
             admitted.admission.credential_rev,
             TurnReply::CancelledBeforeWrite,
@@ -469,6 +470,20 @@ pub(super) fn exchange_turn_step(
     write_result.map_err(|_| NexusError::Unavailable)?;
     let reply = read_turn_reply(stream)?;
     Ok((admitted.admission.credential_rev, reply))
+}
+
+/// <summary>双向确认 TLS 关闭，防止客户端过早丢弃连接导致 Windows 接收端报告连接中止。</summary>
+fn close_without_request(
+    mut stream: StreamOwned<ClientConnection, TcpStream>,
+) -> Result<(), NexusError> {
+    stream.conn.send_close_notify();
+    stream.flush().map_err(|_| NexusError::Unavailable)?;
+    // 保留原连接，直至消费完握手后消息并收到对端关闭通知。超时、重置及应用数据均不能算成功。
+    let count = stream
+        .read(&mut [0u8; 1])
+        .map_err(|_| NexusError::Unavailable)?;
+    assert_eq!(count, 0, "未交接请求却收到应用数据");
+    Ok(())
 }
 
 /// <summary>讀取並解碼假上游回傳的 HTTP chunked SSE 正文。分别报告无状态行、限流和流中截断。</summary>
