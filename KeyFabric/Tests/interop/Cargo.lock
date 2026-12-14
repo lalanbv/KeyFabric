@@ -117,6 +117,8 @@ dependencies = [
  "keynexus-core",
  "keynexus-host",
  "keynexus-types",
+ "keyscout-core",
+ "keyscout-types",
  "serde_json",
  "sha2",
 ]
@@ -149,6 +151,18 @@ dependencies = [
 
 [[package]]
 name = "keynexus-types"
+version = "0.0.0"
+
+[[package]]
+name = "keyscout-core"
+version = "0.0.0"
+dependencies = [
+ "keyscout-types",
+ "zeroize",
+]
+
+[[package]]
+name = "keyscout-types"
 version = "0.0.0"
 
 [[package]]

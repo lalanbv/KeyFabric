@@ -1,6 +1,6 @@
 # 跨 SDK 向量对照
 
-用公共契约向量和 B 侧独立应答解码器核对 KeyNexus 的公开线协议接口，属于 KF-04 独立互操作对照。A 线检查页 [I7 线协议桥接](../../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 与 [I7 应答核对](../../KeyNexus/Docs/i7-subscription-policy-impact-and-wire-response-checks.md) 记录的“请求向量 197/197、配对单文档 108/108、真实线帧 20/20”是线下核对结果。本目录把这些核对，以及写入 MAC 的对照，放进 CI，每个 PR 都会复跑。
+用公共契约向量和 B 侧独立解码器核对 KeyNexus 与 KeyScout 的公开线协议接口，属于 KF-04 独立互操作对照和 KF-11 的 Scout 侧验收。A 线检查页 [I7 线协议桥接](../../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 与 [I7 应答核对](../../KeyNexus/Docs/i7-subscription-policy-impact-and-wire-response-checks.md) 记录的“请求向量 197/197、配对单文档 108/108、真实线帧 20/20”是线下核对结果。本目录把这些核对，以及写入 MAC 的对照，放进 CI，每个 PR 都会复跑。
 
 请求与配对材料的预期取自 `KeyFabric/Contracts/keyfabric/0/` 的向量文件。向量集不能为空，每条配对向量至少包含一份文档。应答帧由 `KeyFabric/Tests/contract` 的独立解码器按 `credential-responses-4` 判定，每步的预期种类由契约文字推出。两者都不从 KeyNexus 的输出反推。输出只打印向量或步骤名称，不打印帧、规范字节、MAC 或密钥。
 
@@ -12,7 +12,7 @@
 cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --nocapture
 ```
 
-本目录依赖 `KeyFabric/KeyNexus/` 子树中的 crate，只在总仓运行，不随 SDK 镜像发布。
+本目录依赖 `KeyFabric/KeyNexus/` 和 `KeyFabric/KeyScout/` 子树中的 crate，只在总仓运行，不随 SDK 镜像发布。
 
 ## 覆盖
 
@@ -23,6 +23,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `single_document_vectors_decode_like_the_contract` | `keynexus_host::wire` 的五个配对材料解码函数 | `pairing-vectors.json` 的单文档向量：有效的须解码成功，无效的须给出同一错误码；`registryName` 与 `expectedTarget` 一并核对 |
 | `every_scripted_response_frame_passes_the_independent_decoder` | `ControlRuntime::dispatch_wire_frame` 与 `handoff_get_key_wire_frame` | 按脚本发出 43 次请求，每帧应答交 `response::evaluate`，须判为契约规定的种类 |
 | `capacity_deadline_and_clock_errors_follow_the_contract` | 同上 | 另起宿主，发出 138 次请求，覆盖取钥审计额度、游标链截止与时钟故障 |
+| `every_accepted_request_vector_is_reproduced_by_the_scout_encoder` | `keyscout_core::encode_request` | 见下方“KeyScout 请求编码” |
 
 **应答脚本。** 用公开接口搭宿主与控制运行期，批准两个 grant，覆盖全部 14 个方法：
 
@@ -67,10 +68,19 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 - 多文档有效向量，整组有效意味着每份文档单独有效，逐份须解码成功。按组统计通过数，按文档报告失败原因。
 - 其余向量（`FORBIDDEN`，或多文档无效）取决于文档之间、或文档与可信目标之间的关系，属于捆绑检查，不在单文档解码范围内，只计数。
 
+**KeyScout 请求编码。** `request-vectors.json` 中 48 条预期接受的向量覆盖全部 14 个方法，其中 33 条是写入。每条向量的字段先经 KeyScout 的公开类型重建成请求，任何字段被 KeyScout 拒绝都算失败。编码后的帧逐条核对：
+
+- 正文解析后的值与向量正文相同，不比较成员顺序、空白和转义写法。`operations` 按集合比较，因为契约允许任意顺序，而 KeyScout 固定按 tag 顺序写出。
+- B 侧独立请求解码器 `keyfabric_contract_check::evaluate` 接受该帧，方法相同；写入的规范字节等于向量的 `canonicalHex`。
+- KeyNexus 的 `decode_wire_request_frame` 接受该帧，方法相同。
+
+预期拒绝的 149 条向量考的是解码方，不适用于编码器。值层面的拒绝（ID 尾位、标签控制字符、`ttlMs` 与 `limit` 范围等）由 KeyScout 自己的单元测试覆盖。
+
 ## 未覆盖
 
 - **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
 - **捆绑规则。** 上面只计数的配对向量需要按文档之间的关系判定，归 Scout 侧配对检查（KF-11）与宿主导入流程。
+- **KeyScout 应答解码与会话。** KeyScout 目前只有请求编码，应答解码、`TargetSession` 和未知写入恢复尚未实现。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 
 ## 修订号
