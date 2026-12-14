@@ -47,6 +47,18 @@
 
 每个成功登记的工具占用一个宿主登记，直到调用方按原对话、回合和动作报告终态。重复结算不会归还其他动作的登记。已结算动作仍计入本轮累计上限，第 33 个动作返回 `LimitExceeded`（超过上限）。停止请求立即封闭新工作并清退条件票据，尚有未结算动作时限时等待返回 `ShutdownTimeout`（关停超时）。调用方应继续结算并再次等待。未知结果优先于取消，排空后保持阻断，禁止自动重放。
 
+## 条件票据签发复核
+
+`LocalNexusRuntime::issue_conditional_turn_ticket` 在持有对话锁和槽内回合提交守卫时，按活动回合的固定绑定重新核验目标、模型、设置投影、使用权身份与实时授权、路由组成员身份及槽内凭证版本。偏好重排后仍按原成员签发，并把当前路由版本写入新票据。核验发现目标失效或授权撤销时封闭该轮并清除该轮既有票据；凭证版本变化时以 `Conflict`（版本冲突）封闭该轮并清除票据。
+
+票据容量检查发生在上述核验之后。有效回合遇到容量耗尽时返回 `CapacityExhausted`（容量耗尽），保留活动回合及其已有票据；容量限制不会掩盖失权或换钥。移除后重加的路由成员不能为旧轮续发票据。
+
+在 `KeyFabric/KeyNexus/crates/keynexus-host/` 目录复跑签发边界用例：
+
+```bash
+cargo test --manifest-path ../../Cargo.toml --locked --test controlled_turns tickets:: -- --test-threads=1
+```
+
 ## 回环 HTTPS 交接与流中变更
 
 [可控回合测试](../crates/keynexus-host/tests/controlled_turns.rs)使用[专用夹具](../crates/keynexus-host/tests/controlled_turns/https.rs)在本机启动 A、B 两台假上游。两端都使用本机主机名，端口和测试信任根各自独立。按实际拨号目标验证连接。即使 B 的证书可验证，把 A 的准备交给 B 也会返回 `DestinationMismatch`（目标不匹配）。

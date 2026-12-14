@@ -16,18 +16,18 @@ use keynexus_types::{
     AdmissionRecord, ApplicationId, AttemptId, AuthGeneration, BlockedConfirmationReason,
     CanonicalDestination, CatalogCompleteness, CatalogEvidence, CatalogIsolationKey,
     CatalogPageDraft, CatalogQueryScope, CatalogSnapshot, CatalogSourceKind, CatalogSourceRef,
-    CatalogTaskId, ConditionalTurnTicket, ControlRuntimeId, ConversationId, ConversationLeaf,
-    ConversationTargetMode, ConversationUiState, DisplayLabel, EgressNetworkPolicy, GrantId,
-    GrantPolicyImpact, GrantSummary, HostAuditAction, HostAuditActor, HostAuditEvent,
-    HostAuditOutcome, HostResourceWatermarks, HostRunId, MigrationContextPolicy, MigrationProposal,
-    MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId, PolicyChangeImpact,
-    PreparedRouteProjection, ProbeEvidence, ProbeKind, ProbeResultCode, ProbeTaskId, ProfileId,
-    ProjectionApplyState, ProviderBinding, ProviderModelId, RouteDraft, RouteEntryState,
-    RouteGroupId, RouteGroupSnapshot, RouteId, RouteInstallReceipt, RouteLeafTarget,
-    RouteMemberUseId, RouteProjectionSnapshot, RouteProjectionTicket, RouteTicketId,
-    RuntimeLifecycleState, SelectedSource, SettingId, SettingObjectAcl, SettingOwner,
-    SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy, SlotDependencySummary, SlotId,
-    SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SourceIntentState, SwitchId,
+    CatalogTaskId, ConditionalTurnTicket, ConditionalTurnTicketId, ControlRuntimeId,
+    ConversationId, ConversationLeaf, ConversationTargetMode, ConversationUiState, DisplayLabel,
+    EgressNetworkPolicy, GrantId, GrantPolicyImpact, GrantSummary, HostAuditAction, HostAuditActor,
+    HostAuditEvent, HostAuditOutcome, HostResourceWatermarks, HostRunId, MigrationContextPolicy,
+    MigrationProposal, MigrationProposalId, ModelEntryId, NexusError, OperationKind, OwnerId,
+    PolicyChangeImpact, PreparedRouteProjection, ProbeEvidence, ProbeKind, ProbeResultCode,
+    ProbeTaskId, ProfileId, ProjectionApplyState, ProviderBinding, ProviderModelId, RouteDraft,
+    RouteEntryState, RouteGroupId, RouteGroupSnapshot, RouteId, RouteInstallReceipt,
+    RouteLeafTarget, RouteMemberUseId, RouteProjectionSnapshot, RouteProjectionTicket,
+    RouteTicketId, RuntimeLifecycleState, SelectedSource, SettingId, SettingObjectAcl,
+    SettingOwner, SettingUseAuthority, ShutdownDeadline, SlotAccessPolicy, SlotDependencySummary,
+    SlotId, SlotSnapshot, SlotSpec, SlotStateKind, SourceIntentRecord, SourceIntentState, SwitchId,
     ToolActionId, ToolActionOutcome, TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState,
     UpstreamPageToken, UseAuthId, VersionLabel,
 };
@@ -43,8 +43,8 @@ use crate::catalog::{
 #[cfg(feature = "control")]
 use crate::control::{ControlRuntime, ControlRuntimeInner, ControlStartConfig};
 use crate::conversation::{
-    ActiveTurnState, CommittedTargetIdentity, ConversationManager, TurnRecipient, TurnStepPin,
-    TurnStepToken, TurnTool,
+    ActiveTurnState, CommittedTargetIdentity, ConversationManager, ConversationManagerInner,
+    TurnRecipient, TurnStepPin, TurnStepToken, TurnTool,
 };
 use crate::directory::{
     ModelEntry, ModelSpec, ProfileDirectory, ProfileInner, ResolvedDispatchRef, SelectionSnapshot,
@@ -2345,8 +2345,8 @@ impl LocalNexusRuntime {
         Ok(next_sel_rev)
     }
 
-    /// Mints a short-lived, single-use conditional-send ticket bound to the active turn's
-    /// exact target, versions, and member identity (`21-conversation-continuity.md` §2).
+    /// <summary>签发前复核回合固定目标、当前权限和槽内凭证版本，核验通过后才占用有界票据容量。</summary>
+    /// <remarks>失权或换钥会封闭回合并清除该轮票据。容量耗尽只拒绝新票据，并保留仍有效的活动回合。</remarks>
     pub fn issue_conditional_turn_ticket(
         &self,
         conversation_id: ConversationId,
@@ -2355,27 +2355,101 @@ impl LocalNexusRuntime {
         ttl_ms: u64,
     ) -> Result<ConditionalTurnTicket, NexusError> {
         let reg = self.host_gate.register()?;
-        let state = self.conversations.conversation_state(conversation_id)?;
-        let current_route_rev = if let Some(active) = state.active_turn {
-            if let Some(gid) = active.route_group_id {
-                let profile = self.profile(&state.profile_id)?;
-                let pi = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-                pi.route_groups.get(&gid).map(|g| g.route_rev)
-            } else {
-                None
+        let ticket_id = ConditionalTurnTicketId::from_bytes(random_id()?);
+        let mut conv_inner = self
+            .conversations
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let (profile_id, binding) = {
+            let conv = conv_inner
+                .conversations
+                .get(&conversation_id)
+                .ok_or(NexusError::NotFound)?;
+            if conv.turn_state != (TurnState::Active { turn_id }) {
+                return Err(NexusError::Forbidden);
             }
-        } else {
-            None
+            let active = conv.active_turn.as_ref().ok_or(NexusError::Forbidden)?;
+            if active.binding.turn_id != turn_id || active.sealed_reason.is_some() {
+                return Err(NexusError::Forbidden);
+            }
+            (conv.profile_id.clone(), active.binding.clone())
         };
-        self.conversations.issue_conditional_ticket(
-            &reg,
+        let profile = self.profile(&profile_id)?;
+        let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let candidate = match TurnCandidate::pinned(&profile_inner, &binding) {
+            Ok(candidate) => candidate,
+            Err(err) => {
+                Self::seal_conditional_ticket_turn(
+                    &mut conv_inner,
+                    conversation_id,
+                    turn_id,
+                    TurnBlockedReason::AuthorityRevoked,
+                );
+                return Err(err);
+            }
+        };
+        let slot = match self.prepare_turn_slot(&candidate.target) {
+            Ok(slot) => slot,
+            Err(err) => {
+                Self::seal_conditional_ticket_turn(
+                    &mut conv_inner,
+                    conversation_id,
+                    turn_id,
+                    TurnBlockedReason::AuthorityRevoked,
+                );
+                return Err(err);
+            }
+        };
+        let guard = match slot.lock(&reg) {
+            Ok(guard) => guard,
+            Err(err) => {
+                Self::seal_conditional_ticket_turn(
+                    &mut conv_inner,
+                    conversation_id,
+                    turn_id,
+                    TurnBlockedReason::AuthorityRevoked,
+                );
+                return Err(err);
+            }
+        };
+        if guard.credential_rev() != binding.credential_rev {
+            Self::seal_conditional_ticket_turn(
+                &mut conv_inner,
+                conversation_id,
+                turn_id,
+                TurnBlockedReason::KeyRotated,
+            );
+            return Err(NexusError::Conflict);
+        }
+        ConversationManager::issue_conditional_ticket_locked(
+            &mut conv_inner,
             self.host_run_id,
             conversation_id,
             turn_id,
-            current_route_rev,
+            &binding,
+            candidate.route_rev,
             now_ms,
             ttl_ms,
+            ticket_id,
         )
+    }
+
+    /// <summary>票据签发阶段发现当前回合已失权时，封闭回合并清理其余票据。</summary>
+    fn seal_conditional_ticket_turn(
+        inner: &mut ConversationManagerInner,
+        conversation_id: ConversationId,
+        turn_id: TurnId,
+        reason: TurnBlockedReason,
+    ) {
+        if let Some(conv) = inner.conversations.get_mut(&conversation_id) {
+            if conv.turn_state == (TurnState::Active { turn_id }) {
+                conv.seal_active_turn(reason);
+                inner
+                    .conditional_tickets
+                    .retain(|_, ticket| ticket.turn_id != turn_id);
+            }
+        }
     }
 
     /// Atomically consumes a single-use [`ConditionalTurnTicket`] at the real egress boundary,

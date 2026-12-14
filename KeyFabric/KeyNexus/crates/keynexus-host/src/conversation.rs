@@ -14,8 +14,6 @@ use keynexus_types::{
     TurnState, UseAuthId,
 };
 
-use crate::id_gen::random_id;
-
 /// Identity of the last target/credential that committed a completed turn in a conversation.
 ///
 /// Used to enforce key-rotation and cross-recipient data-migration boundaries (`21` §3.5, §4).
@@ -479,18 +477,21 @@ impl ConversationManager {
         })
     }
 
-    /// Mints a short-lived, single-use conditional-send ticket bound to the active turn's
-    /// exact target, versions, and member identity (`21-conversation-continuity.md` §2).
+    /// 在已持有对话锁和回合提交守卫时登记短期单次票据。
+    ///
+    /// 调用方必须先完成目标、使用权和凭证的实时核验。容量检查放在这些核验之后，
+    /// 因此容量耗尽不会掩盖回合已经失权或换钥的结果。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn issue_conditional_ticket(
-        &self,
-        reg: &keynexus_core::Registration,
+    pub(crate) fn issue_conditional_ticket_locked(
+        inner: &mut ConversationManagerInner,
         host_run_id: HostRunId,
         conversation_id: ConversationId,
         turn_id: TurnId,
-        current_route_rev: Option<u64>,
+        binding: &TurnBindingSnapshot,
+        expected_route_rev: Option<u64>,
         now_ms: u64,
         ttl_ms: u64,
+        ticket_id: ConditionalTurnTicketId,
     ) -> Result<ConditionalTurnTicket, NexusError> {
         if ttl_ms == 0 {
             return Err(NexusError::InvalidArgument);
@@ -498,9 +499,6 @@ impl ConversationManager {
         let deadline_ms = now_ms
             .checked_add(ttl_ms)
             .ok_or(NexusError::InvalidArgument)?;
-        let ticket_id = ConditionalTurnTicketId::from_bytes(random_id()?);
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
         // Prune expired tickets first before checking bounded capacity.
         inner
             .conditional_tickets
@@ -519,6 +517,9 @@ impl ConversationManager {
         if active.binding.turn_id != turn_id || active.sealed_reason.is_some() {
             return Err(NexusError::Forbidden);
         }
+        if active.binding != *binding {
+            return Err(NexusError::Conflict);
+        }
         let ticket = ConditionalTurnTicket {
             ticket_id,
             host_run_id,
@@ -535,7 +536,7 @@ impl ConversationManager {
             expected_dispatch_rev: active.binding.dispatch_rev,
             expected_credential_rev: active.binding.credential_rev,
             route_group_id: active.binding.route_group_id,
-            expected_route_rev: current_route_rev.or(active.binding.route_rev),
+            expected_route_rev: expected_route_rev.or(active.binding.route_rev),
             route_member_use_id: active.binding.route_member_use_id,
             deadline_ms,
         };
