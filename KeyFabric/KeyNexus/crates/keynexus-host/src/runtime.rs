@@ -2902,6 +2902,8 @@ impl LocalNexusRuntime {
                 if active.binding.turn_id != pin.turn_id || active.sealed_reason.is_some() {
                     return Err(NexusError::Forbidden);
                 }
+                // 活动或排空回合内禁止改选，且前面已核对 turn_id，正常状态下版本应保持一致。
+                // 保留比较作为防御检查，在状态不变量失配时拒绝准入。
                 // 只比较所属对话及原轮的选择，工作区改选不影响已固定的回合。
                 if conv.selection_rev != attempt.selection_rev
                     || active.binding.conversation_selection_rev != attempt.selection_rev
