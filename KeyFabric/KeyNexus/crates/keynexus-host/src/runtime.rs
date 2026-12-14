@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "control")]
 use std::sync::{Mutex, TryLockError};
@@ -1707,6 +1707,9 @@ impl LocalNexusRuntime {
             .try_reserve_exact(MAX_TOOL_ACTIONS_PER_TURN)
             .map_err(|_| NexusError::CapacityExhausted)?;
 
+        // 开轮时预留独立信号，避免在准入或封闭路径分配。新轮不复用旧信号。
+        let sealed = Arc::new(AtomicBool::new(false));
+
         // Step 1: Peek profile & target under ConversationManager lock. Keep it through publication.
         let mut conv_inner = self
             .conversations
@@ -1785,6 +1788,7 @@ impl LocalNexusRuntime {
             in_flight_steps: 0,
             tool_actions: tools,
             sealed_reason: None,
+            sealed,
         });
         Ok(binding)
     }
@@ -1869,6 +1873,7 @@ impl LocalNexusRuntime {
             route_group_id: binding.route_group_id,
             prepared_route_rev,
             route_member_use_id: binding.route_member_use_id,
+            sealed: Arc::clone(&active.sealed),
             _step_token: TurnStepToken::new(
                 Arc::clone(&self.conversations),
                 conversation_id,
@@ -1971,6 +1976,7 @@ impl LocalNexusRuntime {
 
     /// Cancels an active turn: immediately seals entry and transitions to `Draining` (or directly
     /// to `Blocked(Cancelled)` once all steps and tools settle). Never marks the turn complete.
+    /// <summary>封闭原轮并通知该轮已准备或已准入的尝试。调用方仍需清理并结算已交接的工作。</summary>
     pub fn cancel_conversation_turn(
         &self,
         conversation_id: ConversationId,
@@ -2682,7 +2688,8 @@ impl LocalNexusRuntime {
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmissionRecord, NexusError> {
         out.clear();
-        if attempt.is_cancelled() {
+        // 保持单次取消的拒绝顺序。回合状态由下方对话锁核验，已准入尝试重放仍返回已存在。
+        if attempt.admission.is_cancelled() {
             return Err(NexusError::Forbidden);
         }
         if attempt.host_run_id != self.host_run_id
@@ -5360,7 +5367,7 @@ impl LocalNexusRuntime {
             level,
             auth_mode,
             admitted,
-            &attempt.admission,
+            AttemptCancellationProbe::Dispatch(attempt),
             &mut auth_buf,
         )
     }
@@ -5385,18 +5392,19 @@ impl LocalNexusRuntime {
             level,
             auth_mode,
             admitted,
-            &attempt.admission,
+            AttemptCancellationProbe::Route(attempt),
             &mut auth_buf,
         )
     }
 
+    /// <summary>仅向插件借出当前尝试的只读取消信号和临时认证，返回后立即清理。</summary>
     fn invoke_plugin_with_admitted<const N: usize>(
         &self,
         plugin: &dyn HostPluginAdapter,
         level: keynexus_types::IntegrationLevel,
         auth_mode: keynexus_types::AuthMode,
         admitted: AdmittedDispatch,
-        admission: &keynexus_core::AttemptAdmission,
+        probe: AttemptCancellationProbe<'_>,
         auth_buf: &mut AuthBuffer<N>,
     ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
         let request = PluginAdmissionRequest {
@@ -5407,7 +5415,6 @@ impl LocalNexusRuntime {
             credential_rev: admitted.admission.credential_rev,
             integration_level: level,
         };
-        let probe = AttemptCancellationProbe::new(admission);
         let cancel = PluginCancellationToken::from_probe(&probe);
         let result = self.enter_callback_scope(|| {
             plugin.send_with_admitted_auth(&request, auth_buf.as_bytes(), &cancel)

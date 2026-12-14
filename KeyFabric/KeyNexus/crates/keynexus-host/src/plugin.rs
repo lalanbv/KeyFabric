@@ -2,9 +2,7 @@ use std::sync::Arc;
 #[cfg(feature = "control")]
 use std::sync::Mutex;
 
-use keynexus_core::{
-    AttemptAdmission, AuthBuffer, Registration, RuntimeGate, SlotCore, VerifiedDestinationRef,
-};
+use keynexus_core::{AuthBuffer, Registration, RuntimeGate, SlotCore, VerifiedDestinationRef};
 #[cfg(feature = "control")]
 use keynexus_core::{ControlAdmissionContext, PoolLease};
 pub use keynexus_plugin_api::{
@@ -19,6 +17,8 @@ use keynexus_types::{
 
 #[cfg(feature = "control")]
 use crate::control::{ControlRuntime, ControlRuntimeInner};
+use crate::dispatch::PreparedAttempt;
+use crate::routing::PreparedRouteAttempt;
 use crate::runtime::LocalNexusRuntime;
 use crate::subscription::SubscriptionHub;
 
@@ -31,21 +31,21 @@ pub struct AdmittedSlotGuard {
     _control_reg: Option<(Registration, PoolLease)>,
 }
 
-/// Bridges [`AttemptAdmission`] cancellation state into [`CancellationProbe`] without
+/// Bridges [`keynexus_core::AttemptAdmission`] cancellation state into [`CancellationProbe`] without
 /// exposing `keynexus-core` internals across `keynexus-plugin-api`.
-pub(crate) struct AttemptCancellationProbe<'a> {
-    admission: &'a AttemptAdmission,
-}
-
-impl<'a> AttemptCancellationProbe<'a> {
-    pub(crate) const fn new(admission: &'a AttemptAdmission) -> Self {
-        Self { admission }
-    }
+/// <summary>将原尝试的实时取消状态交给插件，不暴露核心准入对象或宿主回合句柄。</summary>
+pub(crate) enum AttemptCancellationProbe<'a> {
+    Dispatch(&'a PreparedAttempt),
+    Route(&'a PreparedRouteAttempt),
 }
 
 impl CancellationProbe for AttemptCancellationProbe<'_> {
+    /// <summary>直接复用两种发送句柄的检查，回调中发生的回合封闭也能被观察到。</summary>
     fn is_cancelled(&self) -> bool {
-        self.admission.is_cancelled()
+        match self {
+            Self::Dispatch(attempt) => attempt.is_cancelled(),
+            Self::Route(attempt) => attempt.is_cancelled(),
+        }
     }
 }
 

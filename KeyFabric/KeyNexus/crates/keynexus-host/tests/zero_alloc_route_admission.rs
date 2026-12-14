@@ -108,6 +108,67 @@ fn check_probe_commits(
     }
 }
 
+/// <summary>分别量测回合准入、封闭与拒绝，开轮和准备时的预留不计入热路径。</summary>
+fn check_turn_cancellation(
+    runtime: &keynexus_host::LocalNexusRuntime,
+    setting: &keynexus_host::RegisteredLocalSetting,
+) {
+    use keynexus_types::{ConversationLeaf, ConversationTargetMode, TurnState};
+
+    let leaf = ConversationLeaf {
+        setting_id: setting.setting_id,
+        model_entry_id: setting.model_entry_ids[0],
+        operation: OperationKind::OpenAiResponses,
+    };
+    let id = runtime
+        .create_conversation(&setting.profile_id, ConversationTargetMode::FixedLeaf(leaf))
+        .unwrap();
+    let turn_id = runtime.open_conversation_turn(id).unwrap().turn_id;
+    let first = runtime.prepare_turn_step(id, turn_id).unwrap();
+    let pending = runtime.prepare_turn_step(id, turn_id).unwrap();
+    let verify = |attempt: &keynexus_host::PreparedAttempt| {
+        VerifiedConnection::verify(
+            attempt,
+            attempt.destination().clone(),
+            "route-perf.example.com",
+            true,
+        )
+        .unwrap()
+    };
+    let first_conn = verify(&first);
+    let pending_conn = verify(&pending);
+    let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    let admitted = measure_allocs(|| {
+        runtime
+            .admit_prepared_auth_record_into(&first, &first_conn, &mut buf)
+            .unwrap();
+        assert!(!first.is_cancelled());
+    });
+    assert_eq!(admitted, 0, "回合准入时发生分配");
+    assert!(!buf.is_empty());
+    let cancelled = measure_allocs(|| {
+        assert_eq!(
+            runtime.cancel_conversation_turn(id, turn_id),
+            Ok(TurnState::Draining { turn_id })
+        );
+        assert!(first.is_cancelled());
+        assert!(pending.is_cancelled());
+        buf.clear();
+    });
+    assert_eq!(cancelled, 0, "回合封闭、读取消信号或清理时发生分配");
+    let rejected = measure_allocs(|| {
+        assert_eq!(
+            runtime.admit_prepared_auth_record_into(&pending, &pending_conn, &mut buf),
+            Err(NexusError::Forbidden)
+        );
+    });
+    assert_eq!(rejected, 0, "拒绝同轮待发请求时发生分配");
+    assert!(buf.is_empty());
+    first.finish();
+    pending.finish();
+    runtime.close_conversation(id).unwrap();
+}
+
 #[test]
 fn route_attempt_hot_path_admission_performs_zero_heap_allocations_on_64_member_group() {
     let mut builder = NexusBuilder::new(ApplicationId::new("route-zero-alloc").unwrap());
@@ -158,6 +219,7 @@ fn route_attempt_hot_path_admission_performs_zero_heap_allocations_on_64_member_
         .unwrap();
 
     check_probe_commits(&runtime, &reg);
+    check_turn_cancellation(&runtime, &reg);
 
     let route_id = RouteId::from_bytes([0x88; 16]);
     let adapter_id = RouteAdapterId::from_bytes([0x89; 16]);

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use keynexus_core::Registration;
@@ -68,6 +69,8 @@ pub(crate) struct ActiveTurnState {
     pub(crate) in_flight_steps: usize,
     pub(crate) tool_actions: Vec<TurnTool>,
     pub(crate) sealed_reason: Option<TurnBlockedReason>,
+    /// 只供原轮的交接方读取。封闭原因和排空状态仍由对话锁保护。
+    pub(crate) sealed: Arc<AtomicBool>,
 }
 
 impl ActiveTurnState {
@@ -128,6 +131,8 @@ impl ConversationRecord {
             if active.sealed_reason.is_none() || reason == TurnBlockedReason::DeliveryUnknown {
                 active.sealed_reason = Some(reason);
             }
+            // 发布一次性停止信号，不在对话锁内遍历尝试、执行回调或等待传输。
+            active.sealed.store(true, Ordering::Release);
             let effective_reason = if active.has_unknown_tools() {
                 TurnBlockedReason::DeliveryUnknown
             } else {
@@ -697,5 +702,6 @@ pub(crate) struct TurnStepPin {
     pub(crate) route_group_id: Option<RouteGroupId>,
     pub(crate) prepared_route_rev: Option<u64>,
     pub(crate) route_member_use_id: Option<RouteMemberUseId>,
+    pub(crate) sealed: Arc<AtomicBool>,
     pub(crate) _step_token: TurnStepToken,
 }
