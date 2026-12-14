@@ -91,6 +91,12 @@ struct FakeHttpsUpstream {
 impl FakeHttpsUpstream {
     /// <summary>啟動可記錄一筆回合請求並逐段回傳 SSE 事件的 loopback HTTPS 上游。</summary>
     fn start(label: &str) -> Self {
+        Self::start_with_response_labels(label, vec![label.to_owned()])
+    }
+
+    /// <summary>啟動可按序處理多個回合步驟並回傳對應 SSE 標記的 loopback HTTPS 上游。</summary>
+    fn start_with_response_labels(label: &str, response_labels: Vec<String>) -> Self {
+        assert!(!response_labels.is_empty());
         let tls = generate_tls_material(label);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -100,9 +106,12 @@ impl FakeHttpsUpstream {
         let records_worker = Arc::clone(&records);
         let stop_worker = Arc::clone(&stop);
         let server_config = Arc::clone(&tls.server_config);
-        let response_label = label.to_owned();
         let worker = thread::spawn(move || {
-            while !stop_worker.load(Ordering::Acquire) {
+            let mut response_index = 0;
+            while response_index < response_labels.len() {
+                if stop_worker.load(Ordering::Acquire) {
+                    break;
+                }
                 match listener.accept() {
                     Ok((tcp, _)) => {
                         if stop_worker.load(Ordering::Acquire) {
@@ -118,9 +127,11 @@ impl FakeHttpsUpstream {
                         let mut stream = StreamOwned::new(connection, tcp);
                         if let Some(request) = read_https_request(&mut stream) {
                             records_worker.lock().unwrap().push(request);
-                            write_sse_response(&mut stream, &response_label);
+                            write_sse_response(&mut stream, &response_labels[response_index]);
+                            response_index += 1;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -228,7 +239,7 @@ fn send_turn_step_over_https(
     attempt: &keynexus_host::PreparedAttempt,
     dial_addr: SocketAddr,
     trusted_ca: &CertificateDer<'static>,
-    body_sentinel: &str,
+    body: &str,
     start_gate: &Barrier,
 ) -> Result<(u64, String), NexusError> {
     let mut roots = RootCertStore::empty();
@@ -257,32 +268,22 @@ fn send_turn_step_over_https(
             .map_err(|_| NexusError::DestinationMismatch)?;
     }
 
-    // Both client streams finish TLS before either sends a request, making dispatch overlap explicit.
+    // 等待測試呼叫方確認 TLS 握手完成，再允許請求越過准入交接點。
     start_gate.wait();
     let verified =
         VerifiedConnection::verify(attempt, attempt.destination().clone(), &server_name, true)?;
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let admitted = runtime.admit_prepared_auth_into(attempt, &verified, &mut auth)?;
-    let (path, header_name, header_value, body) = match admitted.operation {
+    let (path, header_name, header_value) = match admitted.operation {
         OperationKind::OpenAiResponses => (
             "responses",
             "authorization",
             format!("Bearer {}", String::from_utf8_lossy(auth.as_bytes())),
-            format!(
-                "{{\"model\":\"{}\",\"input\":\"{}\"}}",
-                admitted.provider_model_id.as_str(),
-                body_sentinel
-            ),
         ),
         OperationKind::AnthropicMessages => (
             "messages",
             "x-api-key",
             String::from_utf8_lossy(auth.as_bytes()).into_owned(),
-            format!(
-                "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
-                admitted.provider_model_id.as_str(),
-                body_sentinel
-            ),
         ),
         _ => {
             auth.clear();
@@ -1630,7 +1631,7 @@ fn concurrent_https_turns_keep_received_requests_and_sse_streams_separate() {
                 &step_a,
                 upstream_a_ref.addr,
                 &upstream_a_ref.ca_der,
-                "turn-sentinel-a",
+                r#"{"model":"model-a","input":"turn-sentinel-a"}"#,
                 &gate_a,
             );
             step_a.finish();
@@ -1642,7 +1643,7 @@ fn concurrent_https_turns_keep_received_requests_and_sse_streams_separate() {
                 &step_b,
                 upstream_b_ref.addr,
                 &upstream_b_ref.ca_der,
-                "turn-sentinel-b",
+                r#"{"model":"model-b","messages":[{"role":"user","content":"turn-sentinel-b"}]}"#,
                 &gate_b,
             );
             step_b.finish();
@@ -1704,6 +1705,181 @@ fn concurrent_https_turns_keep_received_requests_and_sse_streams_separate() {
     assert_eq!(
         runtime.complete_conversation_turn(conversation_b, turn_b.turn_id),
         Ok(1)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>以假 HTTPS 收件核對工具往返期間固定在原路由，並只在獲得新輪同意後跟隨新首選。</summary>
+#[test]
+fn https_tool_roundtrip_pins_current_route_and_follows_only_after_next_turn_consent() {
+    let upstream_a = FakeHttpsUpstream::start_with_response_labels(
+        "tool-roundtrip-a",
+        vec!["tool-call".to_owned(), "tool-final".to_owned()],
+    );
+    let upstream_b = FakeHttpsUpstream::start("route-b");
+    let (runtime, profile, _, reg_b, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let member_a = group.members[0].member_use_id;
+    let member_b = group.members[1].member_use_id;
+    let conversation = runtime
+        .create_conversation(
+            &profile,
+            ConversationTargetMode::FollowRouteGroup {
+                group_id: group.group_id,
+            },
+        )
+        .unwrap();
+    let first_turn = runtime.open_conversation_turn(conversation).unwrap();
+    assert_eq!(first_turn.setting_id, leaf_a.setting_id);
+
+    let start_gate = Barrier::new(1);
+    let first_step = runtime
+        .prepare_turn_step(conversation, first_turn.turn_id)
+        .unwrap();
+    let first_send = send_turn_step_over_https(
+        &runtime,
+        &first_step,
+        upstream_a.addr,
+        &upstream_a.ca_der,
+        r#"{"model":"model-a","input":"tool-roundtrip-user-sentinel"}"#,
+        &start_gate,
+    );
+    first_step.finish();
+    let (first_credential_rev, first_stream) = first_send.unwrap();
+    assert_eq!(first_credential_rev, 1);
+    assert_eq!(
+        first_stream,
+        "data: tool-call-first\n\ndata: tool-call-last\n\ndata: [DONE]\n\n"
+    );
+
+    // 測試夾具模擬工具呼叫解析與執行，再向宿主結算一項工具動作。
+    let tool_action = runtime
+        .register_turn_tool_action(conversation, first_turn.turn_id)
+        .unwrap();
+    let tool_execution_count = AtomicUsize::new(0);
+    assert!(first_stream.contains("tool-call"));
+    assert_eq!(tool_execution_count.fetch_add(1, Ordering::SeqCst), 0);
+    runtime
+        .reorder_route_group_preferences(&profile, group.group_id, &[member_b, member_a])
+        .unwrap();
+    runtime
+        .settle_turn_tool_action(
+            conversation,
+            first_turn.turn_id,
+            tool_action,
+            ToolActionOutcome::Succeeded,
+        )
+        .unwrap();
+
+    let follow_up_step = runtime
+        .prepare_turn_step(conversation, first_turn.turn_id)
+        .unwrap();
+    assert_eq!(follow_up_step.setting_id(), leaf_a.setting_id);
+    let follow_up_send = send_turn_step_over_https(
+        &runtime,
+        &follow_up_step,
+        upstream_a.addr,
+        &upstream_a.ca_der,
+        r#"{"model":"model-a","input":[{"type":"function_call","call_id":"tool-call-sentinel","name":"fixture_tool","arguments":"{}"},{"type":"function_call_output","call_id":"tool-call-sentinel","output":"tool-result-sentinel"}]}"#,
+        &start_gate,
+    );
+    follow_up_step.finish();
+    let (follow_up_credential_rev, follow_up_stream) = follow_up_send.unwrap();
+    assert_eq!(follow_up_credential_rev, 1);
+    assert_eq!(
+        follow_up_stream,
+        "data: tool-final-first\n\ndata: tool-final-last\n\ndata: [DONE]\n\n"
+    );
+    assert_eq!(tool_execution_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, first_turn.turn_id),
+        Ok(1)
+    );
+
+    assert_eq!(
+        runtime.open_conversation_turn(conversation),
+        Err(NexusError::Forbidden)
+    );
+    assert!(upstream_b.recorded().is_empty());
+    let binding_b = runtime
+        .setting_snapshot(&profile, reg_b.setting_id)
+        .unwrap()
+        .binding
+        .unwrap()
+        .binding_id;
+    runtime
+        .approve_next_turn_recipient_consent(
+            conversation,
+            leaf_b.setting_id,
+            leaf_b.model_entry_id,
+            binding_b,
+            leaf_b.operation,
+        )
+        .unwrap();
+    let second_turn = runtime.open_conversation_turn(conversation).unwrap();
+    assert_eq!(second_turn.setting_id, leaf_b.setting_id);
+    let second_step = runtime
+        .prepare_turn_step(conversation, second_turn.turn_id)
+        .unwrap();
+    let second_send = send_turn_step_over_https(
+        &runtime,
+        &second_step,
+        upstream_b.addr,
+        &upstream_b.ca_der,
+        r#"{"model":"model-b","messages":[{"role":"user","content":"new-turn-sentinel"}]}"#,
+        &start_gate,
+    );
+    second_step.finish();
+    assert_eq!(
+        second_send.unwrap(),
+        (
+            1,
+            "data: route-b-first\n\ndata: route-b-last\n\ndata: [DONE]\n\n".to_owned()
+        )
+    );
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, second_turn.turn_id),
+        Ok(2)
+    );
+
+    let requests_a = upstream_a.recorded();
+    assert_eq!(requests_a.len(), 2);
+    for request in &requests_a {
+        assert_eq!(request.path, "/v1/responses");
+        assert_eq!(
+            request.credential_header_name.as_deref(),
+            Some("authorization")
+        );
+        assert_eq!(
+            request.credential_header_value.as_deref(),
+            Some("Bearer synthetic-key-a-v1")
+        );
+    }
+    assert_eq!(
+        requests_a[0].body,
+        r#"{"model":"model-a","input":"tool-roundtrip-user-sentinel"}"#
+    );
+    assert_eq!(
+        requests_a[1].body,
+        r#"{"model":"model-a","input":[{"type":"function_call","call_id":"tool-call-sentinel","name":"fixture_tool","arguments":"{}"},{"type":"function_call_output","call_id":"tool-call-sentinel","output":"tool-result-sentinel"}]}"#
+    );
+    let requests_b = upstream_b.recorded();
+    assert_eq!(requests_b.len(), 1);
+    assert_eq!(requests_b[0].path, "/v1/messages");
+    assert_eq!(
+        requests_b[0].credential_header_name.as_deref(),
+        Some("x-api-key")
+    );
+    assert_eq!(
+        requests_b[0].credential_header_value.as_deref(),
+        Some("synthetic-key-b-v1")
+    );
+    assert_eq!(
+        requests_b[0].body,
+        r#"{"model":"model-b","messages":[{"role":"user","content":"new-turn-sentinel"}]}"#
     );
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
