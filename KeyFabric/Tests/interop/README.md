@@ -26,6 +26,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `every_accepted_request_vector_is_reproduced_by_the_scout_encoder` | `keyscout_core::encode_request` | 见下方“KeyScout 请求编码” |
 | `every_response_vector_is_judged_like_the_contract` | `keyscout_core::ResponseDecoder` | 见下方“KeyScout 应答解码” |
 | `two_target_sessions_against_the_keynexus_control_runtime` | `keyscout_core::TargetSession` 对 `ControlRuntime::dispatch_wire_frame` | 见下方“KeyScout 会话” |
+| `target_session_recovery_against_the_keynexus_control_runtime` | 同上，未知写恢复 | 见下方“KeyScout 恢复” |
 
 **应答脚本。** 用公开接口搭宿主与控制运行期，批准两个 grant，覆盖全部 14 个方法：
 
@@ -94,15 +95,28 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 7. 写从未送达也按未知处理，宿主对原序号答 `notSeen`。
 8. 关闭会话后，宿主上的 grant 仍可绑定查询，lease 仍在。
 
-`GetOperation` 查询在会话之外进行，只用来证明宿主一侧的事实；会话自身的恢复属于 KF-11 下一部分。
+这里的 `GetOperation` 查询在会话之外进行，只用来证明宿主一侧的事实；会话自身的恢复见下一节。
+
+**KeyScout 恢复。** 依据 [未知写入恢复](../../Docs/Contracts/0/write-recovery.md)（`write-recovery-2`）与 [协议](../../Docs/04-protocol.md#5-版本时钟和幂等) §5。另批准四个 grant，每个场景用一个会话。应答丢失由测试丢弃应答帧并断开连接来模拟，未送达则不投递请求帧。控制方时钟与宿主时钟各自独立。共 7 步：
+
+1. 写已送达、应答丢失：在新连接上绑定即算一次查询尝试。查询原 `seq` 得原 `Acquire` 回执并结算，下一写用序号 2。
+2. 写未送达：查询得 `notSeen`，在同一连接上原样重发一次。重发的请求体去掉 `id` 后与原写相同，请求 `id` 为 3；宿主受理。
+3. 重发的应答丢失：输入已随重发交出。再开一次尝试查询，得重发的回执。
+4. 宿主暂停外写时，查询照常得 `notSeen`；凭证写的重发得 `UNAVAILABLE`，会话仍为未知。再次查询仍是 `notSeen`，但输入已交出，不能再重发，写保持阻断。
+5. 宿主时钟越过 60 秒结果保留期：查询得 `outcomeExpired`，原序号算作已用。须先读到新快照、再确认新意图；下一写用序号 2，宿主受理。
+6. 三次尝试都在绑定后断线：重连不补额度。第四条连接不能查询，保留的输入已清除，写保持阻断。
+7. 控制方时钟越过 10 秒窗口：此后绑定不再算尝试，不能查询，写保持阻断。
+
+查询被拒（`FORBIDDEN`）、应答关联失败、时钟不可信、关闭会话等情形，由 KeyScout 自己的 `write_recovery` 测试用手写应答覆盖。
 
 ## 未覆盖
 
 - **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
 - **捆绑规则。** 上面只计数的配对向量需要按文档之间的关系判定，归 Scout 侧配对检查（KF-11）与宿主导入流程。
-- **KeyScout 恢复与配对。** `TargetSession` 尚无按 `write-recovery-2` 预算的恢复、`GetKey` 交付与取消，配对捆绑规则也未实现；对应对照随后续部分补上。
+- **KeyScout 配对与取钥。** `TargetSession` 尚无 `GetKey` 交付与取消，配对捆绑规则也未实现；对应对照随后续部分补上。
+- **原写与重发都到达宿主。** 宿主对每个 grant 只允许一条已绑定连接，单线程脚本无法让原写在查询之后才到达。同一输入只生效一次，由契约恢复测试 `Tests/contract/tests/recovery.rs` 覆盖。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 
 ## 修订号
 
-本对照依据 `credential-requests-4`、`credential-responses-4` 与 `pairing-materials-1`。向量文件的 `revision`，或独立应答解码器声明的修订号（`response::REVISION`）变化时，测试直接失败，需按新契约重新核对本目录的判定方式。
+本对照依据 `credential-requests-4`、`credential-responses-4`、`pairing-materials-1` 与 `write-recovery-2`。向量文件的 `revision`，或独立应答解码器声明的修订号（`response::REVISION`）变化时，测试直接失败，需按新契约重新核对本目录的判定方式。

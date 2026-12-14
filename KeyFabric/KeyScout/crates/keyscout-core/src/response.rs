@@ -157,6 +157,11 @@ impl Pending {
     pub const fn id(&self) -> RequestId {
         self.id
     }
+
+    /// The same expectation for a request sent with another `id`.
+    pub(crate) const fn with_id(self, id: RequestId) -> Self {
+        Self { id, ..self }
+    }
 }
 
 fn write_kind(request: &Request<'_>) -> Option<(WriteKind, Seq)> {

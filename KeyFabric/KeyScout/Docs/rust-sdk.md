@@ -1,6 +1,6 @@
 # KeyScout 应用 API
 
-以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写与快照，见下文“当前实现”）与 `keyscout-types` 中的取值类型。
+以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复与快照，见下文“当前实现”）与 `keyscout-types` 中的取值类型。
 
 ```rust
 let scout = ScoutBuilder::new().runtime_limits(limits).build()?;
@@ -38,11 +38,20 @@ let committed = session.acquire(AcquireRequest {
 
 - 每条连接先 `bind`，同一时刻只有一项未完成请求；请求 `id` 每连接从 1 起，用到 `u64::MAX` 后须重连。连接句柄在进程内唯一，旧连接或其他会话的应答返回 `StaleConnection`，不改状态。
 - 序号从 1 起，凭证写与设置写共用。宿主决定（含 `complete` 中的 `CONFLICT`）后推进；未受理的顶层拒绝不占序号，下一写沿用同一序号。重连只重置请求 `id`。
-- 写帧交给调用方即视为可能已发出。断线、关闭或应答无法验证时转为“结果未知”，新写保持阻断；新快照和重连都不能解除。新写收到 `SEQ_GAP`、`SEQ_REUSE` 或 `OUTCOME_EXPIRED` 说明会话的序号记录与宿主不符，同样阻断新写，交可信宿主核实。
+- 写帧交给调用方即视为可能已发出。断线、关闭或应答无法验证时转为“结果未知”，新写保持阻断；新快照和重连都不能解除，只有下面的恢复能结算。新写收到 `SEQ_GAP`、`SEQ_REUSE` 或 `OUTCOME_EXPIRED` 说明会话的序号记录与宿主不符，同样阻断新写，交可信宿主核实。
 - 缓存最近一次核对通过的快照；本会话的写受理或转为未知后丢弃。同一 epoch 内 `rev` 不回退：快照的 `rev` 低于已见快照或凭证回执时按无法验证处理并断开连接。
 - `close` 后不再发请求，迟到应答只丢弃；未知写仍保持未知，宿主上的 grant 与 lease 不受影响。
 
-尚未实现：按 `write-recovery-2` 预算的 `GetOperation` 查询与原样重发（在此之前未知写一直阻断本会话），`GetKey` 交付与取消，配对材料核对，以及传输。
+未知写的恢复按 [`write-recovery-2`](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/write-recovery.md) 实现：
+
+- **时钟。** 调用方在创建会话时提供 `RecoveryClock`。它须在休眠期间继续计时，读不到时返回 `None`。读数不可用或倒退时，自动恢复关闭。
+- **窗口。** 从写帧编码时起算 `RECOVERY_WINDOW_MS`（10 000 ms）。写入时同时保留原写输入：Key 放在会话自己的固定缓冲里，交出、放弃、窗口关闭或会话关闭时清零。
+- **查询额度。** 每个窗口最多 `MAX_RECOVERY_QUERIES`（3）次尝试。写处于未知状态时，每次在新连接上 `bind` 就算一次尝试，绑定被拒或断线也扣额；每次尝试只能 `query` 一次。重连、迟到应答都不补额度，也不延长窗口。
+- **重发。** 只有当前连接上一条应答是 `notSeen`、输入仍在且窗口未到期时，`resend` 才能把原输入原样再发一次（同 `seq`、新请求 `id`），中间不能夹其他请求。重发即交出输入，每个写最多一次。
+- **决定。** 查询或重发得到 `complete`（含 `CONFLICT`）即结算。`outcomeExpired` 使原序号算作已用，之后须读到新快照，并调用 `confirm_new_intent` 确认新意图，才能用下一序号。`notSeen` 保持未知。重发被拒保持未知，在剩余额度内仍可再查询。查询得 `FORBIDDEN` 即失去查询权。
+- **结束。** 额度用尽、窗口到期或失去查询权后，清除输入，未知写一直阻断本会话，交可信宿主核实。窗口到期后到达的应答只返回 `WindowClosed`，不作决定。`abandon_input` 撤掉重发资格，但不影响查询。
+
+尚未实现：`GetKey` 交付与取消，配对材料核对，以及传输。
 
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 

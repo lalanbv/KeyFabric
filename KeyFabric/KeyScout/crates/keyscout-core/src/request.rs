@@ -24,6 +24,15 @@ impl<'a> ApiKeyRef<'a> {
         }
         Ok(Self(key))
     }
+
+    /// Rebuilds a key that already passed [`Self::new`].
+    pub(crate) const fn from_checked(key: &'a [u8]) -> Self {
+        Self(key)
+    }
+
+    pub(crate) const fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
 }
 
 impl core::fmt::Debug for ApiKeyRef<'_> {

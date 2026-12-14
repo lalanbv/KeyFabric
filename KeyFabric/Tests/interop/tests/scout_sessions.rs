@@ -15,175 +15,49 @@
 
 #[path = "support/nexus_host.rs"]
 mod nexus_host;
+#[path = "support/scout_controller.rs"]
+mod scout_controller;
 
-use keynexus_host::WireDispatchAction;
-use keynexus_types::{GrantId, VerifiedPeerIdentity};
 use keyscout_core::{
-    ApiKeyRef, Connection, FrameBuffer, LeaseView, Outcome, Pending, ReadIntent, Reply, Request,
-    Response, ResponseDecoder, RevealBuffer, SessionError, SlotSnapshot, TargetSession,
-    WriteIntent, WriteState, WriteStatus, encode_request,
+    ApiKeyRef, FrameBuffer, LeaseView, Outcome, Pending, Reply, Request, Response, ResponseDecoder,
+    RevealBuffer, SessionError, WriteIntent, WriteState, WriteStatus, encode_request,
 };
-use keyscout_types::{
-    AcquireMode, Id16, LeaseTtl, ProfileId, RequestId, Rev, Seq, SettingLabel, SettingRev, Target,
-};
-use nexus_host::{Host, approve_grant, start_host};
+use keyscout_types::{AcquireMode, Id16, LeaseTtl, RequestId, Rev, Seq, SettingLabel, SettingRev};
+use nexus_host::{approve_grant, start_host};
+use scout_controller::{Controller, reply_bytes, seq};
 
 /// 合成 API key，只出现在请求帧里，从不打印。
 const SYNTHETIC_KEY_ONE: &[u8] = b"kf-session-synthetic-key-one";
 const SYNTHETIC_KEY_TWO: &[u8] = b"kf-session-synthetic-key-two";
 
-fn seq(n: u64) -> Seq {
-    Seq::new(n).unwrap()
-}
-
 fn ttl() -> LeaseTtl {
     LeaseTtl::from_millis(60_000).unwrap()
 }
 
-fn scout_target(host: &Host, grant: GrantId) -> Target {
-    let t = &host.target;
-    Target {
-        instance_id: Id16::from_bytes(*t.instance_id.as_bytes()),
-        epoch: Id16::from_bytes(*t.epoch.as_bytes()),
-        profile_id: ProfileId::new(t.profile_id.as_str()).unwrap(),
-        slot_id: Id16::from_bytes(*t.slot_id.as_bytes()),
-        grant_id: Id16::from_bytes(*grant.as_bytes()),
-    }
-}
-
-fn reply_bytes(action: WireDispatchAction) -> Vec<u8> {
-    match action {
-        WireDispatchAction::SendFrame(bytes) | WireDispatchAction::SendFrameAndClose(bytes) => {
-            bytes
-        }
-        _ => panic!("宿主未发应答帧"),
-    }
-}
-
-/// 一个控制方：一个 `TargetSession`，加上把它的帧交给宿主的那一段“传输”。
-struct Controller<'h> {
-    name: &'static str,
-    host: &'h Host,
-    peer: VerifiedPeerIdentity,
-    session: TargetSession,
-    out: FrameBuffer,
-    /// 会话的连接句柄与宿主侧的连接号。
-    link: Option<(Connection, u64)>,
-    /// 当前连接上最近一次请求的 `id`。
-    last_id: u64,
-}
-
-impl<'h> Controller<'h> {
-    fn new(name: &'static str, host: &'h Host, grant: GrantId, peer: VerifiedPeerIdentity) -> Self {
-        Self {
-            name,
-            host,
-            peer,
-            session: TargetSession::new(scout_target(host, grant)),
-            out: FrameBuffer::new(),
-            link: None,
-            last_id: 0,
-        }
-    }
-
-    fn conn(&self) -> Connection {
-        self.link.expect("未连接").0
-    }
-
-    /// 新连接并绑定；返回 `BindTarget` 的请求 `id` 与应答。
-    fn connect(&mut self) -> (u64, Reply) {
-        let conn = self.session.connect().unwrap();
-        let host_conn = self.host.control.accept_connection().unwrap();
-        self.link = Some((conn, host_conn));
-        let id = self.session.bind(conn, &mut self.out).unwrap().get();
-        self.last_id = id;
-        let reply = self.exchange();
-        (id, reply)
-    }
-
-    /// 把缓冲里的帧交宿主，返回应答帧（不交回会话）。
-    fn deliver(&mut self) -> Vec<u8> {
-        let (_, host_conn) = self.link.expect("未连接");
-        reply_bytes(self.host.control.dispatch_wire_frame(
+/// 会话之外另开一条连接，按原写查询 `GetOperation`，独立于会话核对宿主上的结果。
+fn query(c: &Controller<'_>, original: &Request<'_>) -> Response {
+    let target = c.session.target();
+    let host_conn = c.host.control.accept_connection().unwrap();
+    let mut decoder = ResponseDecoder::new();
+    let mut reveal = RevealBuffer::new();
+    let mut out = FrameBuffer::new();
+    let mut call = |id: u64, request: &Request<'_>, pending: Pending| {
+        let id = RequestId::new(id).unwrap();
+        encode_request(id, target, request, &mut out).unwrap();
+        let frame = reply_bytes(c.host.control.dispatch_wire_frame(
             host_conn,
-            Some(self.peer),
-            self.out.as_bytes(),
-        ))
-    }
-
-    fn receive(&mut self, frame: &[u8]) -> Reply {
-        self.session.receive(self.conn(), frame).unwrap()
-    }
-
-    fn exchange(&mut self) -> Reply {
-        let frame = self.deliver();
-        self.receive(&frame)
-    }
-
-    fn slot(&mut self) -> Box<SlotSnapshot> {
-        self.last_id = self
-            .session
-            .read(self.conn(), ReadIntent::GetSlot, &mut self.out)
-            .unwrap()
-            .get();
-        match self.exchange() {
-            Reply::Slot(slot) => slot,
-            other => panic!("{}: GetSlot 应得快照，实得 {other:?}", self.name),
-        }
-    }
-
-    /// 只编码，不发送；返回会话分配的序号。
-    fn encode_write(&mut self, intent: WriteIntent<'_>) -> Seq {
-        let seq = self
-            .session
-            .write(self.conn(), intent, &mut self.out)
-            .unwrap();
-        assert_eq!(
-            self.session.write_state(),
-            WriteState::InFlight { seq },
-            "{}",
-            self.name
-        );
-        seq
-    }
-
-    fn write(&mut self, intent: WriteIntent<'_>) -> Reply {
-        self.encode_write(intent);
-        self.exchange()
-    }
-
-    /// 传输断开：会话与宿主两侧都丢掉这条连接。
-    fn lose(&mut self) {
-        let (conn, host_conn) = self.link.take().expect("未连接");
-        self.session.connection_lost(conn);
-        self.host.control.disconnect(host_conn);
-    }
-
-    /// 会话之外另开一条连接，按原写查询 `GetOperation`（恢复流程属于下一部分）。
-    fn query(&self, original: &Request<'_>) -> Response {
-        let target = self.session.target();
-        let host_conn = self.host.control.accept_connection().unwrap();
-        let mut decoder = ResponseDecoder::new();
-        let mut reveal = RevealBuffer::new();
-        let mut out = FrameBuffer::new();
-        let mut call = |id: u64, request: &Request<'_>, pending: Pending| {
-            let id = RequestId::new(id).unwrap();
-            encode_request(id, target, request, &mut out).unwrap();
-            let frame = reply_bytes(self.host.control.dispatch_wire_frame(
-                host_conn,
-                Some(self.peer),
-                out.as_bytes(),
-            ));
-            decoder.decode(&frame, &pending, &mut reveal).unwrap()
-        };
-        let bind = Pending::new(RequestId::new(1).unwrap(), target, &Request::BindTarget).unwrap();
-        assert_eq!(call(1, &Request::BindTarget, bind), Response::Bound);
-        let seq = original.seq().unwrap();
-        let pending = Pending::for_query(RequestId::new(2).unwrap(), original).unwrap();
-        let got = call(2, &Request::GetOperation { seq }, pending);
-        self.host.control.disconnect(host_conn);
-        got
-    }
+            Some(c.peer),
+            out.as_bytes(),
+        ));
+        decoder.decode(&frame, &pending, &mut reveal).unwrap()
+    };
+    let bind = Pending::new(RequestId::new(1).unwrap(), target, &Request::BindTarget).unwrap();
+    assert_eq!(call(1, &Request::BindTarget, bind), Response::Bound);
+    let seq = original.seq().unwrap();
+    let pending = Pending::for_query(RequestId::new(2).unwrap(), original).unwrap();
+    let got = call(2, &Request::GetOperation { seq }, pending);
+    c.host.control.disconnect(host_conn);
+    got
 }
 
 fn acquire(if_rev: u64, key: &[u8]) -> WriteIntent<'_> {
@@ -330,7 +204,8 @@ fn two_target_sessions_against_the_keynexus_control_runtime() {
         lease_id,
         ttl: ttl(),
     };
-    let Response::Write(WriteStatus::Complete(Outcome::Revised { rev: r4 })) = one.query(&original)
+    let Response::Write(WriteStatus::Complete(Outcome::Revised { rev: r4 })) =
+        query(&one, &original)
     else {
         panic!("one: 原写应已提交");
     };
@@ -376,7 +251,10 @@ fn two_target_sessions_against_the_keynexus_control_runtime() {
         if_rev: Rev(r4),
         label: &draft,
     };
-    assert_eq!(two.query(&original), Response::Write(WriteStatus::NotSeen));
+    assert_eq!(
+        query(&two, &original),
+        Response::Write(WriteStatus::NotSeen)
+    );
     assert_eq!(two.connect(), (1, Reply::Bound));
     assert_eq!(
         two.session.write(two.conn(), never, &mut two.out),
@@ -397,7 +275,7 @@ fn two_target_sessions_against_the_keynexus_control_runtime() {
         ttl: ttl(),
     };
     assert!(matches!(
-        one.query(&still),
+        query(&one, &still),
         Response::Write(WriteStatus::Complete(_))
     ));
     let theirs = two.slot();

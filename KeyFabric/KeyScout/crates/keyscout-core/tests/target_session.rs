@@ -1,108 +1,19 @@
 //! `TargetSession` rules, derived from `04-protocol.md` §2 and §5, `write-recovery.md` and
 //! `KeyScout/Docs/rust-sdk.md`. Replies are written by hand; IDs and keys are synthetic.
 
+#[path = "support/session.rs"]
+mod support;
+
 use keyscout_core::{
-    ApiKeyRef, Connection, FrameBuffer, Outcome, ReadIntent, Reply, SessionError, TargetSession,
-    WriteIntent, WriteState,
+    ApiKeyRef, FrameBuffer, Outcome, ReadIntent, Reply, SessionError, TargetSession, WriteIntent,
+    WriteState,
 };
-use keyscout_types::{
-    AcquireMode, ErrorCode, Id16, LeaseTtl, PageLimit, ProfileId, Rev, Seq, SettingLabel, Target,
-};
-
-const A: &str = "AQEBAQEBAQEBAQEBAQEBAQ"; // [1; 16]
-const B: &str = "AgICAgICAgICAgICAgICAg"; // [2; 16]
-const C: &str = "AwMDAwMDAwMDAwMDAwMDAw"; // [3; 16]
-
-fn target(grant: u8) -> Target {
-    Target {
-        instance_id: Id16::from_bytes([1; 16]),
-        epoch: Id16::from_bytes([2; 16]),
-        profile_id: ProfileId::new("prod.main").unwrap(),
-        slot_id: Id16::from_bytes([3; 16]),
-        grant_id: Id16::from_bytes([grant; 16]),
-    }
-}
-
-fn frame(body: &str) -> Vec<u8> {
-    let mut f = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
-    f.extend_from_slice(body.as_bytes());
-    f
-}
-
-fn seq(n: u64) -> Seq {
-    Seq::new(n).unwrap()
-}
-
-/// The sent request's `id`, `seq` (if any) and `method`, read back from the frame.
-fn sent(out: &FrameBuffer) -> (String, Option<String>, String) {
-    let body = std::str::from_utf8(&out.as_bytes()[4..]).unwrap();
-    let field = |name: &str| {
-        let start = body.find(&format!("\"{name}\":\""))? + name.len() + 4;
-        let len = body[start..].find('"')?;
-        Some(body[start..start + len].to_owned())
-    };
-    (field("id").unwrap(), field("seq"), field("method").unwrap())
-}
-
-fn release(if_rev: u64) -> WriteIntent<'static> {
-    WriteIntent::Release {
-        if_rev: Rev(if_rev),
-        lease_id: Id16::from_bytes([1; 16]),
-    }
-}
-
-fn slot_reply(id: u64, rev: u64) -> Vec<u8> {
-    frame(&format!(
-        concat!(
-            r#"{{"id":"{id}","result":{{"instanceId":"{A}","epoch":"{B}","profileId":"prod.main","#,
-            r#""slotId":"{C}","applicationId":"app","displayName":"","applicationVersion":null,"#,
-            r#""keynexusSdkVersion":null,"slotLabel":null,"providerId":"openai","endpointId":"primary","#,
-            r#""authMode":"api-key","state":"leased","rev":"{rev}","policyRev":"7","credentialRev":"6","#,
-            r#""lastAdmittedCredentialRev":"5","capabilities":["inspect","write"],"#,
-            r#""externalWritesAllowed":true,"lease":{{"relation":"other","remainingMs":1000}}}}}}"#
-        ),
-        id = id,
-        A = A,
-        B = B,
-        C = C,
-        rev = rev,
-    ))
-}
-
-fn revised(id: u64, seq: u64, rev: u64) -> Vec<u8> {
-    frame(&format!(
-        r#"{{"id":"{id}","result":{{"status":"complete","seq":"{seq}","outcome":{{"result":{{"rev":"{rev}"}}}}}}}}"#
-    ))
-}
-
-fn conflict(id: u64, seq: u64) -> Vec<u8> {
-    frame(&format!(
-        r#"{{"id":"{id}","result":{{"status":"complete","seq":"{seq}","outcome":{{"error":{{"code":"CONFLICT"}}}}}}}}"#
-    ))
-}
-
-fn error(id: u64, code: ErrorCode) -> Vec<u8> {
-    frame(&format!(
-        r#"{{"id":"{id}","error":{{"code":"{}"}}}}"#,
-        code.wire_name()
-    ))
-}
-
-fn bound(id: u64) -> Vec<u8> {
-    frame(&format!(r#"{{"id":"{id}","result":{{}}}}"#))
-}
-
-/// Opens and binds a connection.
-fn open(session: &mut TargetSession, out: &mut FrameBuffer) -> Connection {
-    let conn = session.connect().unwrap();
-    session.bind(conn, out).unwrap();
-    assert_eq!(session.receive(conn, &bound(1)), Ok(Reply::Bound));
-    conn
-}
+use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, PageLimit, Rev, SettingLabel};
+use support::*;
 
 #[test]
 fn bind_first_one_request_at_a_time() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = s.connect().unwrap();
     assert_eq!(s.connect(), Err(SessionError::ConnectionOpen));
@@ -141,7 +52,7 @@ fn bind_first_one_request_at_a_time() {
 
 #[test]
 fn refused_bind_drops_the_connection() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = s.connect().unwrap();
     s.bind(conn, &mut out).unwrap();
@@ -157,7 +68,7 @@ fn refused_bind_drops_the_connection() {
 
 #[test]
 fn seq_advances_only_on_a_decided_write() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = open(&mut s, &mut out);
     assert_eq!(s.write_state(), WriteState::Ready { next: seq(1) });
@@ -200,7 +111,7 @@ fn seq_advances_only_on_a_decided_write() {
 
 #[test]
 fn credential_and_setting_writes_share_one_seq() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = open(&mut s, &mut out);
     let label = SettingLabel::new("Draft").unwrap();
@@ -240,7 +151,7 @@ fn ledger_mismatch_blocks_writes() {
         ErrorCode::SeqReuse,
         ErrorCode::OutcomeExpired,
     ] {
-        let mut s = TargetSession::new(target(4));
+        let mut s = TargetSession::new(target(4), clock());
         let mut out = FrameBuffer::new();
         let conn = open(&mut s, &mut out);
         s.write(conn, release(7), &mut out).unwrap();
@@ -261,7 +172,7 @@ fn ledger_mismatch_blocks_writes() {
 
 #[test]
 fn lost_write_is_unknown_and_survives_reconnect() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let first = open(&mut s, &mut out);
     s.read(first, ReadIntent::GetSlot, &mut out).unwrap();
@@ -323,7 +234,7 @@ fn unverifiable_reply_makes_the_write_unknown() {
         error(2, ErrorCode::CursorStale),   // not allowed for a write
     ];
     for reply in bad {
-        let mut s = TargetSession::new(target(4));
+        let mut s = TargetSession::new(target(4), clock());
         let mut out = FrameBuffer::new();
         let conn = open(&mut s, &mut out);
         s.write(conn, release(7), &mut out).unwrap();
@@ -338,7 +249,7 @@ fn unverifiable_reply_makes_the_write_unknown() {
 
 #[test]
 fn unverifiable_read_reply_drops_only_the_connection() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = open(&mut s, &mut out);
     s.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
@@ -350,7 +261,7 @@ fn unverifiable_read_reply_drops_only_the_connection() {
 
 #[test]
 fn unsolicited_frame_drops_the_connection() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = open(&mut s, &mut out);
     assert_eq!(s.receive(conn, &bound(2)), Ok(Reply::Invalid));
@@ -362,7 +273,7 @@ fn unsolicited_frame_drops_the_connection() {
 
 #[test]
 fn refused_read_keeps_the_connection() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = open(&mut s, &mut out);
     let list = ReadIntent::ListSettings {
@@ -384,7 +295,7 @@ fn refused_read_keeps_the_connection() {
 /// <summary>连续读取复用会话缓存，已交付的应答仍保留读取时的独立快照。</summary>
 #[test]
 fn snapshot_refresh_reuses_cache_and_preserves_previous_reply() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = open(&mut s, &mut out);
     s.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
@@ -402,7 +313,7 @@ fn snapshot_refresh_reuses_cache_and_preserves_previous_reply() {
 
 #[test]
 fn snapshot_rev_never_goes_back() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = open(&mut s, &mut out);
     s.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
@@ -439,7 +350,7 @@ fn snapshot_rev_never_goes_back() {
 
 #[test]
 fn close_keeps_the_unknown_write_and_ignores_late_replies() {
-    let mut s = TargetSession::new(target(4));
+    let mut s = TargetSession::new(target(4), clock());
     let mut out = FrameBuffer::new();
     let conn = open(&mut s, &mut out);
     s.write(conn, release(7), &mut out).unwrap();
@@ -459,8 +370,8 @@ fn close_keeps_the_unknown_write_and_ignores_late_replies() {
 #[test]
 fn sessions_share_nothing_in_either_order() {
     for first_answers_first in [true, false] {
-        let mut one = TargetSession::new(target(4));
-        let mut two = TargetSession::new(target(5));
+        let mut one = TargetSession::new(target(4), clock());
+        let mut two = TargetSession::new(target(5), clock());
         let (mut out_one, mut out_two) = (FrameBuffer::new(), FrameBuffer::new());
         let c1 = open(&mut one, &mut out_one);
         let c2 = open(&mut two, &mut out_two);
