@@ -8,6 +8,8 @@ mod handoff;
 mod https;
 #[path = "controlled_turns/recovery.rs"]
 mod recovery;
+#[path = "controlled_turns/tickets.rs"]
+mod tickets;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
