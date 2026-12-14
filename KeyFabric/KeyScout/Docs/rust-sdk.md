@@ -1,6 +1,6 @@
 # KeyScout 应用 API
 
-以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）与 `keyscout-types` 中的取值类型。
+以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写与快照，见下文“当前实现”）与 `keyscout-types` 中的取值类型。
 
 ```rust
 let scout = ScoutBuilder::new().runtime_limits(limits).build()?;
@@ -31,6 +31,18 @@ let committed = session.acquire(AcquireRequest {
 - 独立的连接状态和提交结果；当前凭证是否曾准入按快照判断，不用连接状态或写入回执代替。
 
 多个 session 不共享这些资源。即使面向同一 slot，客户端缓存和 `seq` 也各自独立；它们观察同一个服务端 `rev`，不是每个会话维护自己的目标版本。`BatchController` 如需批量操作，只是有界调度器，每项以一个 `TargetSession` 提交，不实现跨目标事务、全局回滚或共用秘密缓冲区。
+
+## `TargetSession` 当前实现
+
+`TargetSession` 本身不做 I/O。调用方建立传输连接，经 `connect` 取得连接句柄；会话把下一条请求编码进 `FrameBuffer`，调用方发送后把唯一的应答帧交回 `receive`。已实现的规则：
+
+- 每条连接先 `bind`，同一时刻只有一项未完成请求；请求 `id` 每连接从 1 起，用到 `u64::MAX` 后须重连。连接句柄在进程内唯一，旧连接或其他会话的应答返回 `StaleConnection`，不改状态。
+- 序号从 1 起，凭证写与设置写共用。宿主决定（含 `complete` 中的 `CONFLICT`）后推进；未受理的顶层拒绝不占序号，下一写沿用同一序号。重连只重置请求 `id`。
+- 写帧交给调用方即视为可能已发出。断线、关闭或应答无法验证时转为“结果未知”，新写保持阻断；新快照和重连都不能解除。新写收到 `SEQ_GAP`、`SEQ_REUSE` 或 `OUTCOME_EXPIRED` 说明会话的序号记录与宿主不符，同样阻断新写，交可信宿主核实。
+- 缓存最近一次核对通过的快照；本会话的写受理或转为未知后丢弃。同一 epoch 内 `rev` 不回退：快照的 `rev` 低于已见快照或凭证回执时按无法验证处理并断开连接。
+- `close` 后不再发请求，迟到应答只丢弃；未知写仍保持未知，宿主上的 grant 与 lease 不受影响。
+
+尚未实现：按 `write-recovery-2` 预算的 `GetOperation` 查询与原样重发（在此之前未知写一直阻断本会话），`GetKey` 交付与取消，配对材料核对，以及传输。
 
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 

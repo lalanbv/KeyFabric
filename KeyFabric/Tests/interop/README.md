@@ -25,6 +25,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `capacity_deadline_and_clock_errors_follow_the_contract` | 同上 | 另起宿主，发出 138 次请求，覆盖取钥审计额度、游标链截止与时钟故障 |
 | `every_accepted_request_vector_is_reproduced_by_the_scout_encoder` | `keyscout_core::encode_request` | 见下方“KeyScout 请求编码” |
 | `every_response_vector_is_judged_like_the_contract` | `keyscout_core::ResponseDecoder` | 见下方“KeyScout 应答解码” |
+| `two_target_sessions_against_the_keynexus_control_runtime` | `keyscout_core::TargetSession` 对 `ControlRuntime::dispatch_wire_frame` | 见下方“KeyScout 会话” |
 
 **应答脚本。** 用公开接口搭宿主与控制运行期，批准两个 grant，覆盖全部 14 个方法：
 
@@ -82,11 +83,24 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 - **公共向量。** `response-vectors.json` 共 363 条。每条的 `context` 先换成 KeyScout 的待答请求（`Pending`）：`GetOperation` 经 `Pending::for_query` 带上原写方法，设置写带上原设置 ID 和变更种类。KeyScout 对每条的判定都须与 `expect` 一致，包括种类、错误码、`rev` 与 `leaseId`；预期 `BAD_REQUEST` 的须判为 `Invalid`，预期 `LIMIT_EXCEEDED` 的须判为 `TooLarge`。另核对：取钥以外的判定之后，`RevealBuffer` 必须为空。
 - **真实宿主应答。** 上面两个应答脚本共 181 帧（43 + 138）。每帧除交独立解码器外，还按同一请求上下文交 KeyScout 判定，两者的种类、`rev` 与 `leaseId` 须一致。
 
+**KeyScout 会话。** 同一 slot 上批准两个 grant，各由一个 `TargetSession` 驱动。请求帧全部由会话编码，经 `dispatch_wire_frame` 处理后把应答交回会话，共 8 步：
+
+1. 两个会话各自绑定，读到同一 `rev`。
+2. 顺序一：一方的 `Acquire` 先到宿主，另一方的应答先交回。先到者受理，后到者因 `ifRev` 过时得到已受理的 `CONFLICT`；两边都推进到序号 2，快照中一方为自有 lease、另一方为他人 lease。
+3. 顺序二：反过来，另一方的 `CreateSetting` 先到宿主，一方的 `Renew` 应答先交回；设置写与凭证写各在自己的序号 2 结算。
+4. 外写暂停时 `Renew` 得到 `UNAVAILABLE`，序号 3 不被占用；恢复外写后宿主按同一序号 3 受理。
+5. 写已送达但应答丢失：会话转为结果未知并阻断新写。另开连接按原写 `GetOperation` 查到宿主已提交；重连后请求 `id` 从 1 起，新快照不结算未知写。
+6. 另一会话不受阻断，继续在自己的序号 3 写入。
+7. 写从未送达也按未知处理，宿主对原序号答 `notSeen`。
+8. 关闭会话后，宿主上的 grant 仍可绑定查询，lease 仍在。
+
+`GetOperation` 查询在会话之外进行，只用来证明宿主一侧的事实；会话自身的恢复属于 KF-11 下一部分。
+
 ## 未覆盖
 
 - **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
 - **捆绑规则。** 上面只计数的配对向量需要按文档之间的关系判定，归 Scout 侧配对检查（KF-11）与宿主导入流程。
-- **KeyScout 会话。** KeyScout 目前只有请求编码和应答解码，`TargetSession`、未知写入恢复和配对捆绑规则尚未实现。
+- **KeyScout 恢复与配对。** `TargetSession` 尚无按 `write-recovery-2` 预算的恢复、`GetKey` 交付与取消，配对捆绑规则也未实现；对应对照随后续部分补上。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 
 ## 修订号

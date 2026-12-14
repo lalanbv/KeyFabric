@@ -1,6 +1,6 @@
 [package]
 name = "keyscout-core"
-description = "KeyScout keyfabric/0 request encoding into bounded, zeroized frame buffers."
+description = "KeyScout keyfabric/0 request encoding, correlated reply decoding and a sans-I/O TargetSession."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
