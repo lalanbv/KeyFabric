@@ -1,7 +1,18 @@
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[path = "controlled_turns/fixed.rs"]
+mod fixed;
+#[path = "controlled_turns/handoff.rs"]
+mod handoff;
+#[path = "controlled_turns/https.rs"]
+mod https;
+#[path = "controlled_turns/recovery.rs"]
+mod recovery;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use https::{Exchange, FakeHttpsUpstream, HttpsGate, send_turn_step_over_https};
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
@@ -57,14 +68,34 @@ impl FakeUpstream {
     }
 }
 
-fn setup_two_model_runtime() -> (
+/// <summary>两种模型配置共用宿主和工作区，保留各自的登记与对话叶子。</summary>
+type ModelPair = (
     LocalNexusRuntime,
     ProfileId,
     RegisteredLocalSetting,
     RegisteredLocalSetting,
     ConversationLeaf,
     ConversationLeaf,
-) {
+);
+
+/// <summary>建立无需真实网络的两模型测试环境。</summary>
+fn setup_two_model_runtime() -> ModelPair {
+    setup_two_model_runtime_with_destinations(
+        "https://up-a.example.test/v1",
+        "https://up-b.example.test/v1",
+    )
+}
+
+/// <summary>以可指定目的地建立兩模型回合測試執行期，讓 HTTPS 測試使用臨時 loopback 埠。</summary>
+fn setup_two_model_runtime_with_destinations(
+    destination_a: &str,
+    destination_b: &str,
+) -> ModelPair {
+    setup_model_pair(destination_a, destination_b, "model-b")
+}
+
+/// <summary>允许两个不同协议的上游提供同名模型，迁移时必须依靠实际接收方身份区分。</summary>
+fn setup_model_pair(destination_a: &str, destination_b: &str, model_b: &str) -> ModelPair {
     let mut builder = NexusBuilder::new(ApplicationId::new("com.example.kf16").unwrap());
     let profile = builder
         .register_profile(
@@ -83,8 +114,7 @@ fn setup_two_model_runtime() -> (
                     binding_id: BindingId::from_bytes([0xa1; 16]),
                     provider_id: ProviderId::new("openai").unwrap(),
                     endpoint_id: EndpointId::new("endpoint-a").unwrap(),
-                    destination: CanonicalDestination::parse_https("https://up-a.example.test/v1")
-                        .unwrap(),
+                    destination: CanonicalDestination::parse_https(destination_a).unwrap(),
                     auth_mode: AuthMode::ApiKey,
                     allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
                 },
@@ -109,14 +139,13 @@ fn setup_two_model_runtime() -> (
                     binding_id: BindingId::from_bytes([0xb2; 16]),
                     provider_id: ProviderId::new("anthropic").unwrap(),
                     endpoint_id: EndpointId::new("endpoint-b").unwrap(),
-                    destination: CanonicalDestination::parse_https("https://up-b.example.test/v1")
-                        .unwrap(),
+                    destination: CanonicalDestination::parse_https(destination_b).unwrap(),
                     auth_mode: AuthMode::ApiKey,
                     allowed_operations: AllowedOperations::single(OperationKind::AnthropicMessages),
                 },
                 access_policy: SlotAccessPolicy::private(),
                 initial_models: vec![ModelSpec {
-                    provider_model_id: ProviderModelId::new("model-b").unwrap(),
+                    provider_model_id: ProviderModelId::new(model_b).unwrap(),
                     label: DisplayLabel::new("Model B").unwrap(),
                     operations: AllowedOperations::single(OperationKind::AnthropicMessages),
                     enabled: true,
@@ -373,6 +402,366 @@ fn replacing_or_expiring_a_switch_does_not_restore_recipient_consent() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>核对 A 唯一收到的请求及其合成认证、正文，防止仅靠请求次数掩盖误发。</summary>
+fn assert_single_a_request(upstream: &FakeHttpsUpstream, body: &str) {
+    let requests = upstream.recorded();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/responses");
+    assert_eq!(
+        requests[0].credential_header_name.as_deref(),
+        Some("authorization")
+    );
+    assert_eq!(
+        requests[0].credential_header_value.as_deref(),
+        Some("Bearer synthetic-key-a-v1")
+    );
+    assert_eq!(requests[0].body, body);
+}
+
+/// <summary>同为 localhost 且证书可信时，拨到 B 的端口也不能交付 A 的请求。</summary>
+#[test]
+fn verified_localhost_on_another_port_cannot_receive_the_pinned_turn() {
+    let upstream_a = FakeHttpsUpstream::start("port-a");
+    let (tls_only, confirmed) = HttpsGate::pair();
+    let upstream_b =
+        FakeHttpsUpstream::start_controlled("port-b", vec![Exchange::TlsOnly(tls_only)]);
+    let (runtime, profile, _, _, leaf_a, _) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let conversation = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let attempt = runtime
+        .prepare_turn_step(conversation, turn.turn_id)
+        .unwrap();
+    let result = send_turn_step_over_https(
+        &runtime,
+        &attempt,
+        &upstream_b,
+        r#"{"model":"model-a","input":"wrong-port"}"#,
+        None,
+    );
+    assert_eq!(result, Err(NexusError::DestinationMismatch));
+    confirmed.wait();
+    assert!(upstream_a.recorded().is_empty());
+    assert!(upstream_b.recorded().is_empty());
+    attempt.finish();
+    runtime
+        .cancel_conversation_turn(conversation, turn.turn_id)
+        .unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>路由偏好在 TLS 握手後重排時拒絕舊准入，且重新準備仍只向本輪固定葉子發送。</summary>
+#[test]
+fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_reprepares_same_leaf() {
+    let (tls_only, confirmed) = HttpsGate::pair();
+    let upstream_a = FakeHttpsUpstream::start_controlled(
+        "preference-race-a",
+        vec![
+            Exchange::TlsOnly(tls_only),
+            Exchange::Stream("preference-race-a", None),
+        ],
+    );
+    let upstream_b = FakeHttpsUpstream::start("preference-race-b");
+    let (runtime, profile, _, _, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let member_a = group.members[0].member_use_id;
+    let member_b = group.members[1].member_use_id;
+    let conversation = runtime
+        .create_conversation(
+            &profile,
+            ConversationTargetMode::FollowRouteGroup {
+                group_id: group.group_id,
+            },
+        )
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    assert_eq!(turn.setting_id, leaf_a.setting_id);
+    let stale_attempt = runtime
+        .prepare_turn_step(conversation, turn.turn_id)
+        .unwrap();
+    let stale_id = stale_attempt.attempt_id();
+    assert_eq!(turn.route_rev, Some(group.route_rev));
+    assert_eq!(turn.route_member_use_id, Some(member_a));
+    let (handshake_gate, admission_gate) = HttpsGate::pair();
+
+    let stale_result = thread::scope(|scope| {
+        let send = scope.spawn(|| {
+            let result = send_turn_step_over_https(
+                &runtime,
+                &stale_attempt,
+                &upstream_a,
+                r#"{"model":"model-a","input":"stale-route-preparation"}"#,
+                Some(handshake_gate),
+            );
+            stale_attempt.finish();
+            result
+        });
+        admission_gate.while_paused(|| {
+            let reordered = runtime
+                .reorder_route_group_preferences(&profile, group.group_id, &[member_b, member_a])
+                .unwrap();
+            assert_eq!(reordered.route_rev, group.route_rev + 1);
+            assert_eq!(reordered.members[0].member_use_id, member_b);
+        });
+        send.join().unwrap()
+    });
+
+    assert_eq!(stale_result, Err(NexusError::Conflict));
+    confirmed.wait();
+    assert_eq!(
+        runtime.conversation_state(conversation).unwrap().turn_state,
+        TurnState::Active {
+            turn_id: turn.turn_id
+        }
+    );
+    assert!(upstream_a.recorded().is_empty());
+    assert!(upstream_b.recorded().is_empty());
+
+    // 纯偏好变化使旧准备过时，但本轮仍可在同一获准叶子上重新准备。
+    let fresh_attempt = runtime
+        .prepare_turn_step(conversation, turn.turn_id)
+        .unwrap();
+    assert_ne!(fresh_attempt.attempt_id(), stale_id);
+    assert_eq!(fresh_attempt.setting_id(), turn.setting_id);
+    assert_eq!(fresh_attempt.dispatch_rev(), turn.dispatch_rev);
+    assert_eq!(fresh_attempt.credential_rev(), Some(turn.credential_rev));
+    let body = r#"{"model":"model-a","input":"reprepared-same-leaf"}"#;
+    let fresh_result = send_turn_step_over_https(&runtime, &fresh_attempt, &upstream_a, body, None);
+    fresh_attempt.finish();
+    assert_eq!(
+        fresh_result,
+        Ok((
+            turn.credential_rev,
+            "data: preference-race-a-first\n\ndata: preference-race-a-last\n\ndata: [DONE]\n\n"
+                .to_owned()
+        ))
+    );
+    assert_single_a_request(&upstream_a, body);
+    assert!(upstream_b.recorded().is_empty());
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, turn.turn_id),
+        Ok(1)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>在實際准入交接前移除固定葉子的路由授權，驗證撤權後兩條假上游均無收件。</summary>
+#[test]
+fn removing_pinned_member_between_tls_and_admission_blocks_the_turn_without_egress() {
+    check_interrupted_turn(Interruption::RemoveMember, PauseAt::Handshake);
+}
+
+/// <summary>撤权后只能收尾已交接的响应，重加同名成员不能复活旧回合。</summary>
+#[test]
+fn removing_pinned_member_during_sse_drains_the_admitted_attempt() {
+    check_interrupted_turn(Interruption::RemoveMember, PauseAt::FirstEvent);
+}
+
+/// <summary>握手后换钥不得送出任一版本的凭证。</summary>
+#[test]
+fn rotating_key_between_tls_and_admission_rejects_the_original_turn() {
+    check_interrupted_turn(Interruption::RotateKey, PauseAt::Handshake);
+}
+
+/// <summary>流中换钥时只有原请求使用旧版本，后续动作不得采用新版本继续。</summary>
+#[test]
+fn rotating_key_during_sse_drains_the_admitted_attempt() {
+    check_interrupted_turn(Interruption::RotateKey, PauseAt::FirstEvent);
+}
+
+/// <summary>握手后取消阻止 HTTP 交接。</summary>
+#[test]
+fn cancelling_between_tls_and_admission_prevents_handoff() {
+    check_interrupted_turn(Interruption::Cancel, PauseAt::Handshake);
+}
+
+/// <summary>流中取消即使收到完整尾段也不能推进历史。</summary>
+#[test]
+fn cancelling_during_sse_drains_without_completing_the_turn() {
+    check_interrupted_turn(Interruption::Cancel, PauseAt::FirstEvent);
+}
+
+/// <summary>由宿主发起、会封闭当前回合入口的变更。</summary>
+enum Interruption {
+    RemoveMember,
+    RotateKey,
+    Cancel,
+}
+
+/// <summary>在客户端握手后、准入后或上游首段写出后交错同一项变更。</summary>
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseAt {
+    Handshake,
+    Admitted,
+    FirstEvent,
+}
+
+/// <summary>检查变更与发送三种顺序的收件差异，以及尾段到达前后回合的封闭和排空。</summary>
+fn check_interrupted_turn(change: Interruption, pause: PauseAt) {
+    let (transport, host) = HttpsGate::pair();
+    let (client, exchange, confirmed) = match pause {
+        PauseAt::Handshake | PauseAt::Admitted => {
+            let (tls_only, confirmed) = HttpsGate::pair();
+            let client = if pause == PauseAt::Handshake {
+                https::ClientPause::Handshake(transport)
+            } else {
+                https::ClientPause::Admitted(transport)
+            };
+            (Some(client), Exchange::TlsOnly(tls_only), Some(confirmed))
+        }
+        PauseAt::FirstEvent => (None, Exchange::Stream("interrupt-a", Some(transport)), None),
+    };
+    let upstream_a = FakeHttpsUpstream::start_controlled("interrupt-a", vec![exchange]);
+    let upstream_b = FakeHttpsUpstream::start("interrupt-b");
+    let (runtime, profile, reg_a, _, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let member_a = group.members[0].member_use_id;
+    let conversation = runtime
+        .create_conversation(
+            &profile,
+            ConversationTargetMode::FollowRouteGroup {
+                group_id: group.group_id,
+            },
+        )
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let attempt = runtime
+        .prepare_turn_step(conversation, turn.turn_id)
+        .unwrap();
+    assert_eq!(turn.conversation_id, conversation);
+    assert_eq!(turn.route_rev, Some(group.route_rev));
+    assert_eq!(turn.route_member_use_id, Some(member_a));
+    assert_eq!(turn.setting_id, leaf_a.setting_id);
+    assert_eq!(attempt.dispatch_rev(), turn.dispatch_rev);
+    assert_eq!(attempt.credential_rev(), Some(turn.credential_rev));
+    let body = r#"{"model":"model-a","input":"interrupt-sentinel"}"#;
+    let (first_error, reason) = match change {
+        Interruption::RemoveMember => (NexusError::Forbidden, TurnBlockedReason::AuthorityRevoked),
+        Interruption::RotateKey => (NexusError::Conflict, TurnBlockedReason::KeyRotated),
+        Interruption::Cancel => (NexusError::Forbidden, TurnBlockedReason::Cancelled),
+    };
+    let draining = TurnState::Draining {
+        turn_id: turn.turn_id,
+    };
+
+    let send_result = thread::scope(|scope| {
+        let send = scope
+            .spawn(|| https::exchange_turn_step(&runtime, &attempt, &upstream_a, body, client));
+        host.while_paused(|| {
+            assert!(!attempt.is_cancelled());
+            assert_eq!(
+                runtime.complete_conversation_turn(conversation, turn.turn_id),
+                Err(NexusError::Busy)
+            );
+            if pause == PauseAt::FirstEvent {
+                assert_single_a_request(&upstream_a, body);
+            }
+            match change {
+                Interruption::RemoveMember => {
+                    runtime
+                        .remove_route_group_member(&profile, group.group_id, member_a)
+                        .unwrap();
+                    if pause == PauseAt::FirstEvent {
+                        let (fresh, _) = runtime
+                            .add_route_group_member(&profile, group.group_id, leaf_a, 0)
+                            .unwrap();
+                        assert_ne!(fresh, member_a);
+                    }
+                }
+                Interruption::RotateKey => {
+                    runtime
+                        .local_admin(reg_a.slot_id)
+                        .unwrap()
+                        .set_local(
+                            turn.credential_rev,
+                            SecretInput::from_bytes(b"synthetic-key-a-v2").unwrap(),
+                        )
+                        .unwrap();
+                }
+                Interruption::Cancel => {
+                    assert_eq!(
+                        runtime.cancel_conversation_turn(conversation, turn.turn_id),
+                        Ok(draining)
+                    );
+                }
+            }
+            // 准入后（含首段已发时）由工具登记先复核资格。握手后尚未准入时则由原请求先复核。
+            if pause != PauseAt::Handshake {
+                assert_eq!(
+                    runtime.register_turn_tool_action(conversation, turn.turn_id),
+                    Err(first_error)
+                );
+                assert!(attempt.is_cancelled());
+                assert_eq!(
+                    runtime.conversation_state(conversation).unwrap().turn_state,
+                    draining
+                );
+                assert_eq!(
+                    runtime.prepare_turn_step(conversation, turn.turn_id).err(),
+                    Some(NexusError::Forbidden)
+                );
+            }
+        });
+        send.join().unwrap()
+    });
+
+    match confirmed {
+        Some(confirmed) => {
+            if pause == PauseAt::Handshake {
+                assert_eq!(send_result, Err(first_error));
+            } else {
+                assert_eq!(
+                    send_result,
+                    Ok((turn.credential_rev, https::TurnReply::CancelledBeforeWrite))
+                );
+            }
+            confirmed.wait();
+            assert!(upstream_a.recorded().is_empty());
+        }
+        None => {
+            assert_eq!(
+                send_result,
+                Ok((
+                    turn.credential_rev,
+                    https::TurnReply::Complete(
+                        "data: interrupt-a-first\n\ndata: interrupt-a-last\n\ndata: [DONE]\n\n"
+                            .to_owned()
+                    )
+                ))
+            );
+            assert_single_a_request(&upstream_a, body);
+        }
+    }
+    // 已有响应只能结算原尝试，不能派生工具或把中断的轮次变成可迁移历史。
+    assert_eq!(
+        runtime.conversation_state(conversation).unwrap().turn_state,
+        draining
+    );
+    assert_eq!(
+        runtime.register_turn_tool_action(conversation, turn.turn_id),
+        Err(NexusError::Forbidden)
+    );
+    attempt.finish();
+    let state = runtime.conversation_state(conversation).unwrap();
+    assert_eq!(state.turn_state, TurnState::Blocked { reason });
+    assert_eq!(state.selection_rev, turn.conversation_selection_rev);
+    assert_eq!(state.settled_history_rev, 0);
+    assert_eq!(
+        runtime.open_conversation_turn(conversation),
+        Err(NexusError::Forbidden)
+    );
+    assert!(upstream_b.recorded().is_empty());
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>目标在应用前被停用时清除旧提议，原对话仍可继续，恢复目标也不能复用提议。</summary>
 #[test]
 fn rejected_switch_releases_the_original_conversation() {
@@ -626,8 +1015,12 @@ fn shutdown_drains_registered_tools_and_preserves_unknown_outcome() {
     let turn = runtime.open_conversation_turn(conv).unwrap().turn_id;
     let first = runtime.register_turn_tool_action(conv, turn).unwrap();
     let last = runtime.register_turn_tool_action(conv, turn).unwrap();
+    let step = runtime.prepare_turn_step(conv, turn).unwrap();
+    assert!(!step.is_cancelled());
     let timeout = ShutdownDeadline::from_millis(1);
     assert_eq!(runtime.stop(timeout), Err(NexusError::ShutdownTimeout));
+    assert!(step.is_cancelled());
+    step.finish();
     assert_eq!(
         runtime.conversation_state(conv).unwrap().turn_state,
         TurnState::Draining { turn_id: turn }
@@ -1220,5 +1613,355 @@ fn unknown_tool_outcome_immediately_drains_active_turn_until_sibling_tool_settle
     );
 
     runtime.close_conversation(conv).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>並發執行固定於不同供應商的兩個回合，驗證實際 HTTPS 收件與分離的 SSE 回應流。</summary>
+#[test]
+fn concurrent_https_turns_keep_received_requests_and_sse_streams_separate() {
+    let upstream_a = FakeHttpsUpstream::start("route-a");
+    let upstream_b = FakeHttpsUpstream::start("route-b");
+    let (runtime, profile, _, _, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let conversation_a = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let conversation_b = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_b))
+        .unwrap();
+    let turn_a = runtime.open_conversation_turn(conversation_a).unwrap();
+    let turn_b = runtime.open_conversation_turn(conversation_b).unwrap();
+    let step_a = runtime
+        .prepare_turn_step(conversation_a, turn_a.turn_id)
+        .unwrap();
+    let step_b = runtime
+        .prepare_turn_step(conversation_b, turn_b.turn_id)
+        .unwrap();
+    let (gate_a, gate_b) = HttpsGate::pair();
+    let upstream_a_ref = &upstream_a;
+    let upstream_b_ref = &upstream_b;
+    let runtime_ref = &runtime;
+
+    let (result_a, result_b) = thread::scope(|scope| {
+        let send_a = scope.spawn(move || {
+            let result = send_turn_step_over_https(
+                runtime_ref,
+                &step_a,
+                upstream_a_ref,
+                r#"{"model":"model-a","input":"turn-sentinel-a"}"#,
+                Some(gate_a),
+            );
+            step_a.finish();
+            result
+        });
+        let send_b = scope.spawn(move || {
+            let result = send_turn_step_over_https(
+                runtime_ref,
+                &step_b,
+                upstream_b_ref,
+                r#"{"model":"model-b","messages":[{"role":"user","content":"turn-sentinel-b"}]}"#,
+                Some(gate_b),
+            );
+            step_b.finish();
+            result
+        });
+        (send_a.join().unwrap(), send_b.join().unwrap())
+    });
+    assert_eq!(
+        result_a,
+        Ok((
+            1,
+            "data: route-a-first\n\ndata: route-a-last\n\ndata: [DONE]\n\n".to_owned()
+        ))
+    );
+    assert_eq!(
+        result_b,
+        Ok((
+            1,
+            "data: route-b-first\n\ndata: route-b-last\n\ndata: [DONE]\n\n".to_owned()
+        ))
+    );
+
+    let requests_a = upstream_a.recorded();
+    assert_eq!(requests_a.len(), 1);
+    assert_eq!(requests_a[0].path, "/v1/responses");
+    assert_eq!(
+        requests_a[0].credential_header_name.as_deref(),
+        Some("authorization")
+    );
+    assert_eq!(
+        requests_a[0].credential_header_value.as_deref(),
+        Some("Bearer synthetic-key-a-v1")
+    );
+    assert_eq!(
+        requests_a[0].body,
+        r#"{"model":"model-a","input":"turn-sentinel-a"}"#
+    );
+
+    let requests_b = upstream_b.recorded();
+    assert_eq!(requests_b.len(), 1);
+    assert_eq!(requests_b[0].path, "/v1/messages");
+    assert_eq!(
+        requests_b[0].credential_header_name.as_deref(),
+        Some("x-api-key")
+    );
+    assert_eq!(
+        requests_b[0].credential_header_value.as_deref(),
+        Some("synthetic-key-b-v1")
+    );
+    assert_eq!(
+        requests_b[0].body,
+        r#"{"model":"model-b","messages":[{"role":"user","content":"turn-sentinel-b"}]}"#
+    );
+
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation_a, turn_a.turn_id),
+        Ok(1)
+    );
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation_b, turn_b.turn_id),
+        Ok(1)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>以假 HTTPS 收件核對工具往返期間固定在原路由，並只在獲得新輪同意後跟隨新首選。</summary>
+#[test]
+fn https_tool_roundtrip_pins_current_route_and_follows_only_after_next_turn_consent() {
+    check_tool_roundtrip(ReorderAt::ToolExecution);
+}
+
+/// <summary>首段输出后发布新首选，原流、工具与续派仍属于 A，获准的新轮才切换至 B。</summary>
+#[test]
+fn preference_reorder_during_sse_keeps_tool_roundtrip_on_the_admitted_leaf() {
+    check_tool_roundtrip(ReorderAt::FirstEvent);
+}
+
+/// <summary>分别在准入后、首段流输出和工具结算前改变路由偏好。</summary>
+enum ReorderAt {
+    Admitted,
+    FirstEvent,
+    ToolExecution,
+}
+
+/// <summary>三种发布时机共用相同的收件、工具计数和跨接收方同意断言。</summary>
+fn check_tool_roundtrip(reorder_at: ReorderAt) {
+    let (client, stream_gate, host_gate) = match reorder_at {
+        ReorderAt::Admitted => {
+            let (sender, host) = HttpsGate::pair();
+            (Some(https::ClientPause::Admitted(sender)), None, Some(host))
+        }
+        ReorderAt::FirstEvent => {
+            let (stream, host) = HttpsGate::pair();
+            (None, Some(stream), Some(host))
+        }
+        ReorderAt::ToolExecution => (None, None, None),
+    };
+    let upstream_a = FakeHttpsUpstream::start_controlled(
+        "tool-roundtrip-a",
+        vec![
+            Exchange::Stream("tool-call", stream_gate),
+            Exchange::Stream("tool-final", None),
+        ],
+    );
+    let upstream_b = FakeHttpsUpstream::start("route-b");
+    let (runtime, profile, _, reg_b, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let member_a = group.members[0].member_use_id;
+    let member_b = group.members[1].member_use_id;
+    let conversation = runtime
+        .create_conversation(
+            &profile,
+            ConversationTargetMode::FollowRouteGroup {
+                group_id: group.group_id,
+            },
+        )
+        .unwrap();
+    let first_turn = runtime.open_conversation_turn(conversation).unwrap();
+    assert_eq!(first_turn.setting_id, leaf_a.setting_id);
+    assert_eq!(first_turn.route_rev, Some(group.route_rev));
+    assert_eq!(first_turn.route_member_use_id, Some(member_a));
+    let reorder = || {
+        let updated = runtime
+            .reorder_route_group_preferences(&profile, group.group_id, &[member_b, member_a])
+            .unwrap();
+        assert_eq!(updated.route_rev, group.route_rev + 1);
+        assert_eq!(updated.members[0].member_use_id, member_b);
+        assert_eq!(updated.members[1].member_use_id, member_a);
+    };
+
+    let first_step = runtime
+        .prepare_turn_step(conversation, first_turn.turn_id)
+        .unwrap();
+    let first_id = first_step.attempt_id();
+    let body = r#"{"model":"model-a","input":"tool-roundtrip-user-sentinel"}"#;
+    let first_send = thread::scope(|scope| {
+        let send = scope
+            .spawn(|| https::exchange_turn_step(&runtime, &first_step, &upstream_a, body, client));
+        if let Some(gate) = host_gate {
+            gate.while_paused(|| {
+                if matches!(reorder_at, ReorderAt::Admitted) {
+                    assert!(upstream_a.recorded().is_empty());
+                } else {
+                    assert_single_a_request(&upstream_a, body);
+                }
+                reorder();
+                assert!(!first_step.is_cancelled());
+                assert_eq!(
+                    runtime.complete_conversation_turn(conversation, first_turn.turn_id),
+                    Err(NexusError::Busy)
+                );
+                assert!(upstream_b.recorded().is_empty());
+            });
+        }
+        send.join().unwrap()
+    });
+    first_step.finish();
+    let (first_credential_rev, reply) = first_send.unwrap();
+    let https::TurnReply::Complete(first_stream) = reply else {
+        panic!("仅改变偏好时原请求仍应收到完整响应");
+    };
+    assert_eq!(first_credential_rev, 1);
+    assert_eq!(
+        first_stream,
+        "data: tool-call-first\n\ndata: tool-call-last\n\ndata: [DONE]\n\n"
+    );
+
+    // 測試夾具模擬工具呼叫解析與執行，再向宿主結算一項工具動作。
+    let tool_action = runtime
+        .register_turn_tool_action(conversation, first_turn.turn_id)
+        .unwrap();
+    let tool_execution_count = AtomicUsize::new(0);
+    assert!(first_stream.contains("tool-call"));
+    assert_eq!(tool_execution_count.fetch_add(1, Ordering::SeqCst), 0);
+    if matches!(reorder_at, ReorderAt::ToolExecution) {
+        reorder();
+    }
+    runtime
+        .settle_turn_tool_action(
+            conversation,
+            first_turn.turn_id,
+            tool_action,
+            ToolActionOutcome::Succeeded,
+        )
+        .unwrap();
+
+    let follow_up_step = runtime
+        .prepare_turn_step(conversation, first_turn.turn_id)
+        .unwrap();
+    assert_eq!(follow_up_step.setting_id(), leaf_a.setting_id);
+    assert_ne!(follow_up_step.attempt_id(), first_id);
+    assert_eq!(follow_up_step.dispatch_rev(), first_turn.dispatch_rev);
+    assert_eq!(
+        follow_up_step.credential_rev(),
+        Some(first_turn.credential_rev)
+    );
+    let follow_up_send = send_turn_step_over_https(
+        &runtime,
+        &follow_up_step,
+        &upstream_a,
+        r#"{"model":"model-a","input":[{"type":"function_call","call_id":"tool-call-sentinel","name":"fixture_tool","arguments":"{}"},{"type":"function_call_output","call_id":"tool-call-sentinel","output":"tool-result-sentinel"}]}"#,
+        None,
+    );
+    follow_up_step.finish();
+    let (follow_up_credential_rev, follow_up_stream) = follow_up_send.unwrap();
+    assert_eq!(follow_up_credential_rev, 1);
+    assert_eq!(
+        follow_up_stream,
+        "data: tool-final-first\n\ndata: tool-final-last\n\ndata: [DONE]\n\n"
+    );
+    assert_eq!(tool_execution_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, first_turn.turn_id),
+        Ok(1)
+    );
+
+    assert_eq!(
+        runtime.open_conversation_turn(conversation),
+        Err(NexusError::Forbidden)
+    );
+    assert!(upstream_b.recorded().is_empty());
+    let binding_b = runtime
+        .setting_snapshot(&profile, reg_b.setting_id)
+        .unwrap()
+        .binding
+        .unwrap()
+        .binding_id;
+    runtime
+        .approve_next_turn_recipient_consent(
+            conversation,
+            leaf_b.setting_id,
+            leaf_b.model_entry_id,
+            binding_b,
+            leaf_b.operation,
+        )
+        .unwrap();
+    let second_turn = runtime.open_conversation_turn(conversation).unwrap();
+    assert_eq!(second_turn.setting_id, leaf_b.setting_id);
+    assert_ne!(second_turn.turn_id, first_turn.turn_id);
+    assert_eq!(second_turn.route_rev, Some(group.route_rev + 1));
+    assert_eq!(second_turn.route_member_use_id, Some(member_b));
+    let second_step = runtime
+        .prepare_turn_step(conversation, second_turn.turn_id)
+        .unwrap();
+    let second_send = send_turn_step_over_https(
+        &runtime,
+        &second_step,
+        &upstream_b,
+        r#"{"model":"model-b","messages":[{"role":"user","content":"new-turn-sentinel"}]}"#,
+        None,
+    );
+    second_step.finish();
+    assert_eq!(
+        second_send.unwrap(),
+        (
+            1,
+            "data: route-b-first\n\ndata: route-b-last\n\ndata: [DONE]\n\n".to_owned()
+        )
+    );
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, second_turn.turn_id),
+        Ok(2)
+    );
+
+    let requests_a = upstream_a.recorded();
+    assert_eq!(requests_a.len(), 2);
+    for request in &requests_a {
+        assert_eq!(request.path, "/v1/responses");
+        assert_eq!(
+            request.credential_header_name.as_deref(),
+            Some("authorization")
+        );
+        assert_eq!(
+            request.credential_header_value.as_deref(),
+            Some("Bearer synthetic-key-a-v1")
+        );
+    }
+    assert_eq!(
+        requests_a[0].body,
+        r#"{"model":"model-a","input":"tool-roundtrip-user-sentinel"}"#
+    );
+    assert_eq!(
+        requests_a[1].body,
+        r#"{"model":"model-a","input":[{"type":"function_call","call_id":"tool-call-sentinel","name":"fixture_tool","arguments":"{}"},{"type":"function_call_output","call_id":"tool-call-sentinel","output":"tool-result-sentinel"}]}"#
+    );
+    let requests_b = upstream_b.recorded();
+    assert_eq!(requests_b.len(), 1);
+    assert_eq!(requests_b[0].path, "/v1/messages");
+    assert_eq!(
+        requests_b[0].credential_header_name.as_deref(),
+        Some("x-api-key")
+    );
+    assert_eq!(
+        requests_b[0].credential_header_value.as_deref(),
+        Some("synthetic-key-b-v1")
+    );
+    assert_eq!(
+        requests_b[0].body,
+        r#"{"model":"model-b","messages":[{"role":"user","content":"new-turn-sentinel"}]}"#
+    );
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
