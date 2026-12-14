@@ -202,14 +202,14 @@ impl ConversationManager {
             .count()
     }
 
-    pub(crate) fn create_conversation(
-        &self,
+    /// <summary>调用方持有对话与配置锁，已核验目标并预留运行期内不复用的对话标识。</summary>
+    pub(crate) fn insert_conversation(
+        inner: &mut ConversationManagerInner,
         reg: &keynexus_core::Registration,
+        conversation_id: ConversationId,
         profile_id: ProfileId,
         target_mode: ConversationTargetMode,
     ) -> Result<ConversationId, NexusError> {
-        let conversation_id = ConversationId::from_bytes(random_id()?);
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let _permit = reg.try_permit()?;
         if inner.conversations.len() >= MAX_CONVERSATIONS_PER_HOST {
             return Err(NexusError::CapacityExhausted);

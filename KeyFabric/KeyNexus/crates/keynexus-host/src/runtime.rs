@@ -69,6 +69,12 @@ use crate::routing::{
 use crate::shutdown::ShutdownCompletion;
 use crate::subscription::{Subscription, SubscriptionHub};
 
+/// <summary>显式指定目标与采用工作区默认值有不同的版本约束。</summary>
+enum ConversationSource<'a> {
+    Explicit(ConversationTargetMode),
+    Workspace(&'a SelectionSnapshot),
+}
+
 /// <summary>在同一配置锁下解析本次候选和已应用的组版本。组首选只影响新一轮。</summary>
 struct TurnCandidate<'a> {
     target: ResolvedDispatchRef<'a>,
@@ -1669,14 +1675,68 @@ impl LocalNexusRuntime {
         profile_id: &ProfileId,
         target_mode: ConversationTargetMode,
     ) -> Result<ConversationId, NexusError> {
+        self.create_conversation_inner(profile_id, ConversationSource::Explicit(target_mode))
+    }
+
+    /// <summary>按当前工作区的受管选择创建固定对话。借用本运行期的选择快照，
+    /// 成功后对话独立持有目标，调用方在结清后调用 [`Self::close_conversation`] 释放名额。</summary>
+    /// <remarks>运行期不符返回 WrongTarget，来源切换中返回 Busy，选择版本或目标不符返回 Conflict。
+    /// 没有受管选择时返回 NoModelSelected。目标不可用时返回当前核验错误，失败不登记对话。
+    /// 快照不授权发送，开轮与每次准入仍需复核。</remarks>
+    pub fn create_conversation_from_selection(
+        &self,
+        selection: &SelectionSnapshot,
+    ) -> Result<ConversationId, NexusError> {
+        if selection.host_run_id != self.host_run_id {
+            return Err(NexusError::WrongTarget);
+        }
+        self.create_conversation_inner(
+            &selection.profile_id,
+            ConversationSource::Workspace(selection),
+        )
+    }
+
+    /// <summary>按对话、配置、宿主短许可的顺序，在目标核验和登记之间保持配置锁。</summary>
+    fn create_conversation_inner(
+        &self,
+        profile_id: &ProfileId,
+        source: ConversationSource<'_>,
+    ) -> Result<ConversationId, NexusError> {
         let profile = self.profile(profile_id)?;
         let reg = self.host_gate.register()?;
-        {
-            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            TurnCandidate::resolve(&profile_inner, target_mode)?;
-        }
-        self.conversations
-            .create_conversation(&reg, profile_id.clone(), target_mode)
+        let id = ConversationId::from_bytes(next_attempt_bytes(self.host_run_id)?);
+        let mut conversations = self
+            .conversations
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let current = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let mode = match source {
+            ConversationSource::Explicit(mode) => mode,
+            ConversationSource::Workspace(expected) => {
+                current.ensure_source_idle()?;
+                // 即使默认目标从 A 改成 B 又改回 A，也不能用第一次的快照创建对话。
+                let selected = current.selected_nexus_target();
+                if current.selection_rev != expected.selection_rev || selected != expected.selected
+                {
+                    return Err(NexusError::Conflict);
+                }
+                let selected = selected.ok_or(NexusError::NoModelSelected)?;
+                ConversationTargetMode::FixedLeaf(ConversationLeaf {
+                    setting_id: selected.setting_id,
+                    model_entry_id: selected.model_entry_id,
+                    operation: selected.operation,
+                })
+            }
+        };
+        TurnCandidate::resolve(&current, mode)?;
+        ConversationManager::insert_conversation(
+            &mut conversations,
+            &reg,
+            id,
+            profile_id.clone(),
+            mode,
+        )
     }
 
     /// Closes a settled conversation and frees its bounded table entry.
@@ -1839,7 +1899,9 @@ impl LocalNexusRuntime {
             // Re-verify pinned leaf + route member ID and capture live `prepared_route_rev` under profile lock.
             let candidate = TurnCandidate::pinned(&profile_inner, binding)?;
             let slot = self.prepare_turn_slot(&candidate.target)?;
-            let resolved = candidate.target.to_owned();
+            // 叶子解析默认带出工作区版本。回合步骤和同轮续试必须沿用开轮时的对话版本。
+            let mut resolved = candidate.target.to_owned();
+            resolved.selection_rev = binding.conversation_selection_rev;
             let route_rev = candidate.route_rev;
             // Verify slot credential has NOT rotated or been revoked before handing out PreparedAttempt.
             let guard = slot.lock(&registration)?;
@@ -2738,6 +2800,12 @@ impl LocalNexusRuntime {
                 let active = conv.active_turn.as_ref().ok_or(NexusError::Forbidden)?;
                 if active.binding.turn_id != pin.turn_id || active.sealed_reason.is_some() {
                     return Err(NexusError::Forbidden);
+                }
+                // 只比较所属对话及原轮的选择，工作区改选不影响已固定的回合。
+                if conv.selection_rev != attempt.selection_rev
+                    || active.binding.conversation_selection_rev != attempt.selection_rev
+                {
+                    return Err(NexusError::Conflict);
                 }
             }
 

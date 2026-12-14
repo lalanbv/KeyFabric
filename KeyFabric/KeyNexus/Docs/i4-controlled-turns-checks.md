@@ -17,6 +17,19 @@
     - 回合内换 Key 立即阻断后续模型步骤与工具登记（含已准备但未准入的步骤），进入 `Blocked(KeyRotated)`，下一回合须经宿主明确确认。
     - 取消与投递未知先封闭入口进入 `Draining`，仅结算已登记工具且拒绝重复结算，完成后落入 `Blocked(Cancelled | DeliveryUnknown)` 而非已完成或可迁移检查点。
 
+## 工作区默认与固定对话
+
+[固定对话用例](../crates/keynexus-host/tests/controlled_turns/fixed.rs)覆盖新增的宿主 Rust 入口 `LocalNexusRuntime::create_conversation_from_selection`（从工作区选择快照创建固定对话）。沿用原显式创建入口、线协议、插件与 C 接口。两种创建路径都先取得运行期内不复用的对话标识，按对话锁、配置锁、宿主短许可的顺序登记。关闭后用相同默认值重建，旧标识和迟到取消都不能作用于新轮。
+
+| 场景 | 复核结果 |
+|---|---|
+| 无受管选择、跨运行期、改动快照内的操作、来源切换中、目标停用 | 分别拒绝为空选择、错误目标、版本冲突、忙和模型已停用。失败不占用对话名额。 |
+| 两个对话先采用 A，默认改 B 后创建第三个对话 | 前两个对话各在 A 完成两轮，期间修改设置与模型显示名。第一条对话以空上下文改选 B 后，第二条仍留在 A，第三条两轮都用 B。A、B 各收到 5、3 次请求，按序核对路径、合成认证、完整正文和分块响应。 |
+| 工作区独立请求在握手后经历 A → B → A | 最初的选择快照不能建对话，旧准备与续试均返回版本冲突。A 确认零应用字节，只有从最新快照建立的对话成功交接。 |
+| 回合请求握手后重建设置的请求投影 | 尚未发布时返回不可用，已发布时返回版本冲突。A 均未收到应用字节，原轮排空后阻断且历史不变。B 的独立对话正常发送，A 在发布并明确确认检查点后重新开轮。 |
+
+原实现用工作区版本填充回合尝试，工作区改选后同轮续试曾把对话版本 0 报成 1。现在回合步骤与续试的 `selection_rev()`（选择版本）取自开轮绑定，最终准入按所属对话复核。工作区独立派发仍使用工作区版本。选择快照只指明用户选择，不能固定旧投影或充当发送许可。
+
 ## 迁移与确认的有效范围
 
 宿主为回合、工具动作和提议分配带运行期前缀的单调序号，耗尽后拒绝继续签发。调用者仍须核对所属对话和回合。提议的公开字段保持原样，宿主另存设置、模型、操作、绑定、槽、凭证版本、派发版本、使用权身份及适用的路由组、版本和成员身份。
@@ -85,6 +98,8 @@ cargo test --manifest-path Cargo.toml --locked --workspace
 cargo test --manifest-path Cargo.toml --locked --workspace --all-features
 cargo test --manifest-path Cargo.toml --locked -p keynexus-core turn_commit_guard
 cargo test --manifest-path Cargo.toml --locked --test controlled_turns
+# 单独复核默认快照、多轮固定、单个改选和请求投影更新
+cargo test --manifest-path Cargo.toml --locked --test controlled_turns fixed:: -- --test-threads=1
 # 单独复核交接取消、插件回调、作用域隔离及仅改变偏好的正向路径
 cargo test --manifest-path Cargo.toml --locked --test controlled_turns handoff:: -- --test-threads=1
 # 单独复核故障、工具结算和切换确认

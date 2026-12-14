@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "controlled_turns/fixed.rs"]
+mod fixed;
 #[path = "controlled_turns/handoff.rs"]
 mod handoff;
 #[path = "controlled_turns/https.rs"]

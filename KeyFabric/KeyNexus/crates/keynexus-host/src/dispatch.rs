@@ -133,6 +133,8 @@ impl PreparedAttempt {
     }
 
     /// Returns the `selection_rev` captured at preparation time.
+    /// <summary>独立派发返回工作区选择版本，回合步骤及其续试返回开轮时的对话选择版本。
+    /// 不同选择范围的版本不能相互比较。</summary>
     #[must_use]
     pub const fn selection_rev(&self) -> u64 {
         self.selection_rev
