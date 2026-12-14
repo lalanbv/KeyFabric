@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+#[path = "controlled_turns/https.rs"]
+mod https;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use https::{Exchange, FakeHttpsUpstream, HttpsGate, send_turn_step_over_https};
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
@@ -19,386 +19,6 @@ use keynexus_types::{
     OperationKind, ProfileId, ProviderBinding, ProviderId, ProviderModelId, ShutdownDeadline,
     SlotAccessPolicy, ToolActionOutcome, TurnBlockedReason, TurnState,
 };
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
-};
-
-/// <summary>保存假 HTTPS 上游实际读取到的路径、凭证标头与正文。</summary>
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct RecordedHttpsRequest {
-    path: String,
-    credential_header_name: Option<String>,
-    credential_header_value: Option<String>,
-    body: String,
-}
-
-/// <summary>保存 loopback HTTPS 测试使用的信任根与服务器 TLS 配置。</summary>
-struct EphemeralTlsMaterial {
-    ca_der: CertificateDer<'static>,
-    server_config: Arc<ServerConfig>,
-}
-
-#[allow(deprecated)]
-/// <summary>建立測試專用的 rustls 加密提供者。</summary>
-fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
-/// <summary>建立僅供本機 TLS 假上游使用的短效 CA 與 localhost 憑證。</summary>
-fn generate_tls_material(label: &str) -> EphemeralTlsMaterial {
-    let provider = test_crypto_provider();
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, format!("KeyFabric KF-16 {label} CA"));
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
-    let mut leaf_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    leaf_params
-        .distinguished_name
-        .push(DnType::CommonName, "localhost");
-    let leaf_key = KeyPair::generate().unwrap();
-    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
-    let server_config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![leaf_cert.der().clone(), ca_cert.der().clone()],
-            PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
-        )
-        .unwrap();
-
-    EphemeralTlsMaterial {
-        ca_der: ca_cert.der().clone(),
-        server_config: Arc::new(server_config),
-    }
-}
-
-/// <summary>承载合成请求并逐段回传带有上游身份的 SSE 事件。</summary>
-struct FakeHttpsUpstream {
-    addr: SocketAddr,
-    ca_der: CertificateDer<'static>,
-    records: Arc<Mutex<Vec<RecordedHttpsRequest>>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl FakeHttpsUpstream {
-    /// <summary>啟動可記錄一筆回合請求並逐段回傳 SSE 事件的 loopback HTTPS 上游。</summary>
-    fn start(label: &str) -> Self {
-        Self::start_with_response_labels(label, vec![label.to_owned()])
-    }
-
-    /// <summary>啟動可按序處理多個回合步驟並回傳對應 SSE 標記的 loopback HTTPS 上游。</summary>
-    fn start_with_response_labels(label: &str, response_labels: Vec<String>) -> Self {
-        Self::start_with_response_labels_and_rejected_connections(label, response_labels, 0)
-    }
-
-    /// <summary>允許指定數量只完成 TLS、但在 HTTP 請求前遭准入拒絕的連線後繼續接收。</summary>
-    fn start_with_response_labels_and_rejected_connections(
-        label: &str,
-        response_labels: Vec<String>,
-        rejected_connection_limit: usize,
-    ) -> Self {
-        assert!(!response_labels.is_empty());
-        let tls = generate_tls_material(label);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let records = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let records_worker = Arc::clone(&records);
-        let stop_worker = Arc::clone(&stop);
-        let server_config = Arc::clone(&tls.server_config);
-        let worker = thread::spawn(move || {
-            let mut response_index = 0;
-            let mut rejected_connections = 0;
-            while response_index < response_labels.len() {
-                if stop_worker.load(Ordering::Acquire) {
-                    break;
-                }
-                match listener.accept() {
-                    Ok((tcp, _)) => {
-                        if stop_worker.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let _ = tcp.set_nonblocking(false);
-                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
-                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
-                        let Ok(connection) = ServerConnection::new(Arc::clone(&server_config))
-                        else {
-                            break;
-                        };
-                        let mut stream = StreamOwned::new(connection, tcp);
-                        if let Some(request) = read_https_request(&mut stream) {
-                            records_worker.lock().unwrap().push(request);
-                            write_sse_response(&mut stream, &response_labels[response_index]);
-                            response_index += 1;
-                        } else if rejected_connections < rejected_connection_limit {
-                            rejected_connections += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            addr,
-            ca_der: tls.ca_der,
-            records,
-            stop,
-            worker: Some(worker),
-        }
-    }
-
-    /// <summary>回傳測試用 HTTPS 目的地，保留 localhost 憑證名稱並指向上游專屬埠。</summary>
-    fn base_url(&self) -> String {
-        format!("https://localhost:{}/v1", self.addr.port())
-    }
-
-    /// <summary>回傳上游實際收到的合成 HTTPS 請求副本。</summary>
-    fn recorded(&self) -> Vec<RecordedHttpsRequest> {
-        self.records.lock().unwrap().clone()
-    }
-}
-
-impl Drop for FakeHttpsUpstream {
-    /// <summary>停止 loopback 接收器並等待其工作執行緒完成清理。</summary>
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-/// <summary>讀取假上游的一筆 HTTP 請求並保留認證標頭與正文供測試斷言。</summary>
-fn read_https_request(
-    stream: &mut StreamOwned<ServerConnection, TcpStream>,
-) -> Option<RecordedHttpsRequest> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).ok()? == 0 {
-        return None;
-    }
-    let path = request_line.split_whitespace().nth(1)?.to_owned();
-    let mut credential_header_name = None;
-    let mut credential_header_value = None;
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
-            {
-                credential_header_name = Some(name.to_ascii_lowercase());
-                credential_header_value = Some(value.trim().to_owned());
-            } else if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().ok()?;
-            }
-        }
-    }
-    let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body).ok()?;
-    Some(RecordedHttpsRequest {
-        path,
-        credential_header_name,
-        credential_header_value,
-        body: String::from_utf8(body).ok()?,
-    })
-}
-
-/// <summary>透過分塊傳輸回傳兩個帶有上游標記的 SSE 事件。</summary>
-fn write_sse_response(stream: &mut StreamOwned<ServerConnection, TcpStream>, label: &str) {
-    let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-    if stream.write_all(headers).is_err() || stream.flush().is_err() {
-        return;
-    }
-    for event in [
-        format!("data: {label}-first\n\n"),
-        format!("data: {label}-last\n\ndata: [DONE]\n\n"),
-    ] {
-        let chunk = format!("{:x}\r\n{}\r\n", event.len(), event);
-        if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    let _ = stream.write_all(b"0\r\n\r\n");
-    let _ = stream.flush();
-}
-
-/// <summary>在已驗證的 loopback TLS 連線上執行准入、送出單輪請求並收集 SSE 正文。</summary>
-fn send_turn_step_over_https(
-    runtime: &LocalNexusRuntime,
-    attempt: &keynexus_host::PreparedAttempt,
-    dial_addr: SocketAddr,
-    trusted_ca: &CertificateDer<'static>,
-    body: &str,
-    start_gate: &Barrier,
-) -> Result<(u64, String), NexusError> {
-    send_turn_step_over_https_with_pre_admission(
-        runtime, attempt, dial_addr, trusted_ca, body, start_gate, start_gate,
-    )
-}
-
-/// <summary>分開 TLS 完成與准入交接屏障，讓測試可在真實發送前確定性交錯宿主狀態變更。</summary>
-fn send_turn_step_over_https_with_pre_admission(
-    runtime: &LocalNexusRuntime,
-    attempt: &keynexus_host::PreparedAttempt,
-    dial_addr: SocketAddr,
-    trusted_ca: &CertificateDer<'static>,
-    body: &str,
-    handshake_gate: &Barrier,
-    admission_gate: &Barrier,
-) -> Result<(u64, String), NexusError> {
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(trusted_ca.clone())
-        .map_err(|_| NexusError::DestinationMismatch)?;
-    let client_config = ClientConfig::builder_with_provider(test_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|_| NexusError::Unavailable)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let server_name = attempt.destination().tls_server_name().to_owned();
-    let server_name_for_tls =
-        ServerName::try_from(server_name.clone()).map_err(|_| NexusError::DestinationMismatch)?;
-    let tcp = TcpStream::connect_timeout(&dial_addr, Duration::from_secs(3))
-        .map_err(|_| NexusError::Unavailable)?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
-    let connection = ClientConnection::new(Arc::new(client_config), server_name_for_tls)
-        .map_err(|_| NexusError::Unavailable)?;
-    let mut stream = StreamOwned::new(connection, tcp);
-    while stream.conn.is_handshaking() {
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
-            .map_err(|_| NexusError::DestinationMismatch)?;
-    }
-
-    // 先報告 TLS 握手完成，再等待測試呼叫方完成准入前的狀態交錯。
-    handshake_gate.wait();
-    admission_gate.wait();
-    let verified =
-        VerifiedConnection::verify(attempt, attempt.destination().clone(), &server_name, true)?;
-    let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
-    let admitted = runtime.admit_prepared_auth_into(attempt, &verified, &mut auth)?;
-    let (path, header_name, header_value) = match admitted.operation {
-        OperationKind::OpenAiResponses => (
-            "responses",
-            "authorization",
-            format!("Bearer {}", String::from_utf8_lossy(auth.as_bytes())),
-        ),
-        OperationKind::AnthropicMessages => (
-            "messages",
-            "x-api-key",
-            String::from_utf8_lossy(auth.as_bytes()).into_owned(),
-        ),
-        _ => {
-            auth.clear();
-            return Err(NexusError::OperationNotAllowed);
-        }
-    };
-    let request_path = match admitted.destination.join_operation_path(path) {
-        Ok(path) => path,
-        Err(error) => {
-            auth.clear();
-            return Err(error);
-        }
-    };
-    let request = format!(
-        "POST {request_path} HTTP/1.1\r\nHost: {}:{}\r\n{header_name}: {header_value}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        admitted.destination.host(),
-        admitted.destination.port(),
-        body.len()
-    );
-    let write_result = stream
-        .write_all(request.as_bytes())
-        .and_then(|()| stream.flush());
-    auth.clear();
-    write_result.map_err(|_| NexusError::Unavailable)?;
-    let stream_body = read_chunked_sse_response(stream)?;
-    Ok((admitted.admission.credential_rev, stream_body))
-}
-
-/// <summary>讀取並解碼假上游回傳的 HTTP chunked SSE 正文。</summary>
-fn read_chunked_sse_response(
-    stream: StreamOwned<ClientConnection, TcpStream>,
-) -> Result<String, NexusError> {
-    let mut reader = BufReader::new(stream);
-    let mut status = String::new();
-    reader
-        .read_line(&mut status)
-        .map_err(|_| NexusError::Unavailable)?;
-    if !status.starts_with("HTTP/1.1 200") {
-        return Err(NexusError::Unavailable);
-    }
-    loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|_| NexusError::Unavailable)?;
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        if line.is_empty() {
-            return Err(NexusError::Unavailable);
-        }
-    }
-    let mut body = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .map_err(|_| NexusError::Unavailable)?;
-        let size =
-            usize::from_str_radix(size_line.trim(), 16).map_err(|_| NexusError::Unavailable)?;
-        if size == 0 {
-            loop {
-                let mut trailer = String::new();
-                reader
-                    .read_line(&mut trailer)
-                    .map_err(|_| NexusError::Unavailable)?;
-                if trailer == "\r\n" || trailer == "\n" {
-                    break;
-                }
-            }
-            break;
-        }
-        let old_len = body.len();
-        body.resize(old_len + size, 0);
-        reader
-            .read_exact(&mut body[old_len..])
-            .map_err(|_| NexusError::Unavailable)?;
-        let mut chunk_end = [0u8; 2];
-        reader
-            .read_exact(&mut chunk_end)
-            .map_err(|_| NexusError::Unavailable)?;
-        if chunk_end != *b"\r\n" {
-            return Err(NexusError::Unavailable);
-        }
-    }
-    String::from_utf8(body).map_err(|_| NexusError::Unavailable)
-}
 
 struct FakeUpstream {
     destination: CanonicalDestination,
@@ -774,13 +394,66 @@ fn replacing_or_expiring_a_switch_does_not_restore_recipient_consent() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>核对 A 唯一收到的请求及其合成认证、正文，防止仅靠请求次数掩盖误发。</summary>
+fn assert_single_a_request(upstream: &FakeHttpsUpstream, body: &str) {
+    let requests = upstream.recorded();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/responses");
+    assert_eq!(
+        requests[0].credential_header_name.as_deref(),
+        Some("authorization")
+    );
+    assert_eq!(
+        requests[0].credential_header_value.as_deref(),
+        Some("Bearer synthetic-key-a-v1")
+    );
+    assert_eq!(requests[0].body, body);
+}
+
+/// <summary>同为 localhost 且证书可信时，拨到 B 的端口也不能交付 A 的请求。</summary>
+#[test]
+fn verified_localhost_on_another_port_cannot_receive_the_pinned_turn() {
+    let upstream_a = FakeHttpsUpstream::start("port-a");
+    let (tls_only, confirmed) = HttpsGate::pair();
+    let upstream_b =
+        FakeHttpsUpstream::start_controlled("port-b", vec![Exchange::TlsOnly(tls_only)]);
+    let (runtime, profile, _, _, leaf_a, _) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let conversation = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let attempt = runtime
+        .prepare_turn_step(conversation, turn.turn_id)
+        .unwrap();
+    let result = send_turn_step_over_https(
+        &runtime,
+        &attempt,
+        &upstream_b,
+        r#"{"model":"model-a","input":"wrong-port"}"#,
+        None,
+    );
+    assert_eq!(result, Err(NexusError::DestinationMismatch));
+    confirmed.wait();
+    assert!(upstream_a.recorded().is_empty());
+    assert!(upstream_b.recorded().is_empty());
+    attempt.finish();
+    runtime
+        .cancel_conversation_turn(conversation, turn.turn_id)
+        .unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>路由偏好在 TLS 握手後重排時拒絕舊准入，且重新準備仍只向本輪固定葉子發送。</summary>
 #[test]
 fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_reprepares_same_leaf() {
-    let upstream_a = FakeHttpsUpstream::start_with_response_labels_and_rejected_connections(
+    let (tls_only, confirmed) = HttpsGate::pair();
+    let upstream_a = FakeHttpsUpstream::start_controlled(
         "preference-race-a",
-        vec!["preference-race-a".to_owned()],
-        1,
+        vec![
+            Exchange::TlsOnly(tls_only),
+            Exchange::Stream("preference-race-a", None),
+        ],
     );
     let upstream_b = FakeHttpsUpstream::start("preference-race-b");
     let (runtime, profile, _, _, leaf_a, leaf_b) =
@@ -803,32 +476,35 @@ fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_repre
     let stale_attempt = runtime
         .prepare_turn_step(conversation, turn.turn_id)
         .unwrap();
-    let handshake_gate = Barrier::new(2);
-    let admission_gate = Barrier::new(2);
+    let stale_id = stale_attempt.attempt_id();
+    assert_eq!(turn.route_rev, Some(group.route_rev));
+    assert_eq!(turn.route_member_use_id, Some(member_a));
+    let (handshake_gate, admission_gate) = HttpsGate::pair();
 
     let stale_result = thread::scope(|scope| {
         let send = scope.spawn(|| {
-            let result = send_turn_step_over_https_with_pre_admission(
+            let result = send_turn_step_over_https(
                 &runtime,
                 &stale_attempt,
-                upstream_a.addr,
-                &upstream_a.ca_der,
+                &upstream_a,
                 r#"{"model":"model-a","input":"stale-route-preparation"}"#,
-                &handshake_gate,
-                &admission_gate,
+                Some(handshake_gate),
             );
             stale_attempt.finish();
             result
         });
-        handshake_gate.wait();
-        runtime
-            .reorder_route_group_preferences(&profile, group.group_id, &[member_b, member_a])
-            .unwrap();
-        admission_gate.wait();
+        admission_gate.while_paused(|| {
+            let reordered = runtime
+                .reorder_route_group_preferences(&profile, group.group_id, &[member_b, member_a])
+                .unwrap();
+            assert_eq!(reordered.route_rev, group.route_rev + 1);
+            assert_eq!(reordered.members[0].member_use_id, member_b);
+        });
         send.join().unwrap()
     });
 
     assert_eq!(stale_result, Err(NexusError::Conflict));
+    confirmed.wait();
     assert_eq!(
         runtime.conversation_state(conversation).unwrap().turn_state,
         TurnState::Active {
@@ -842,21 +518,22 @@ fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_repre
     let fresh_attempt = runtime
         .prepare_turn_step(conversation, turn.turn_id)
         .unwrap();
-    let single_party_gate = Barrier::new(1);
-    let fresh_result = send_turn_step_over_https(
-        &runtime,
-        &fresh_attempt,
-        upstream_a.addr,
-        &upstream_a.ca_der,
-        r#"{"model":"model-a","input":"reprepared-same-leaf"}"#,
-        &single_party_gate,
-    );
+    assert_ne!(fresh_attempt.attempt_id(), stale_id);
+    assert_eq!(fresh_attempt.setting_id(), turn.setting_id);
+    assert_eq!(fresh_attempt.dispatch_rev(), turn.dispatch_rev);
+    assert_eq!(fresh_attempt.credential_rev(), Some(turn.credential_rev));
+    let body = r#"{"model":"model-a","input":"reprepared-same-leaf"}"#;
+    let fresh_result = send_turn_step_over_https(&runtime, &fresh_attempt, &upstream_a, body, None);
     fresh_attempt.finish();
-    assert!(
-        fresh_result.is_ok(),
-        "fresh HTTPS send failed: {fresh_result:?}"
+    assert_eq!(
+        fresh_result,
+        Ok((
+            turn.credential_rev,
+            "data: preference-race-a-first\n\ndata: preference-race-a-last\n\ndata: [DONE]\n\n"
+                .to_owned()
+        ))
     );
-    assert_eq!(upstream_a.recorded().len(), 1);
+    assert_single_a_request(&upstream_a, body);
     assert!(upstream_b.recorded().is_empty());
     assert_eq!(
         runtime.complete_conversation_turn(conversation, turn.turn_id),
@@ -868,9 +545,70 @@ fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_repre
 /// <summary>在實際准入交接前移除固定葉子的路由授權，驗證撤權後兩條假上游均無收件。</summary>
 #[test]
 fn removing_pinned_member_between_tls_and_admission_blocks_the_turn_without_egress() {
-    let upstream_a = FakeHttpsUpstream::start("revocation-race-a");
-    let upstream_b = FakeHttpsUpstream::start("revocation-race-b");
-    let (runtime, profile, _, _, leaf_a, leaf_b) =
+    check_interrupted_turn(Interruption::RemoveMember, PauseAt::Handshake);
+}
+
+/// <summary>撤权后只能收尾已交接的响应，重加同名成员不能复活旧回合。</summary>
+#[test]
+fn removing_pinned_member_during_sse_drains_the_admitted_attempt() {
+    check_interrupted_turn(Interruption::RemoveMember, PauseAt::FirstEvent);
+}
+
+/// <summary>握手后换钥不得送出任一版本的凭证。</summary>
+#[test]
+fn rotating_key_between_tls_and_admission_rejects_the_original_turn() {
+    check_interrupted_turn(Interruption::RotateKey, PauseAt::Handshake);
+}
+
+/// <summary>流中换钥时只有原请求使用旧版本，后续动作不得采用新版本继续。</summary>
+#[test]
+fn rotating_key_during_sse_drains_the_admitted_attempt() {
+    check_interrupted_turn(Interruption::RotateKey, PauseAt::FirstEvent);
+}
+
+/// <summary>握手后取消阻止 HTTP 交接。</summary>
+#[test]
+fn cancelling_between_tls_and_admission_prevents_handoff() {
+    check_interrupted_turn(Interruption::Cancel, PauseAt::Handshake);
+}
+
+/// <summary>流中取消即使收到完整尾段也不能推进历史。</summary>
+#[test]
+fn cancelling_during_sse_drains_without_completing_the_turn() {
+    check_interrupted_turn(Interruption::Cancel, PauseAt::FirstEvent);
+}
+
+/// <summary>由宿主发起、会封闭当前回合入口的变更。</summary>
+enum Interruption {
+    RemoveMember,
+    RotateKey,
+    Cancel,
+}
+
+/// <summary>在客户端握手后或上游首段写出后交错同一项变更。</summary>
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseAt {
+    Handshake,
+    FirstEvent,
+}
+
+/// <summary>检查变更与发送两种顺序的收件差异，以及尾段到达前后回合的封闭和排空。</summary>
+fn check_interrupted_turn(change: Interruption, pause: PauseAt) {
+    let (transport, host) = HttpsGate::pair();
+    let (handshake, exchange, confirmed) = match pause {
+        PauseAt::Handshake => {
+            let (tls_only, confirmed) = HttpsGate::pair();
+            (
+                Some(transport),
+                Exchange::TlsOnly(tls_only),
+                Some(confirmed),
+            )
+        }
+        PauseAt::FirstEvent => (None, Exchange::Stream("interrupt-a", Some(transport)), None),
+    };
+    let upstream_a = FakeHttpsUpstream::start_controlled("interrupt-a", vec![exchange]);
+    let upstream_b = FakeHttpsUpstream::start("interrupt-b");
+    let (runtime, profile, reg_a, _, leaf_a, leaf_b) =
         setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
     let group = runtime
         .register_route_group(&profile, vec![leaf_a, leaf_b])
@@ -888,39 +626,113 @@ fn removing_pinned_member_between_tls_and_admission_blocks_the_turn_without_egre
     let attempt = runtime
         .prepare_turn_step(conversation, turn.turn_id)
         .unwrap();
-    let handshake_gate = Barrier::new(2);
-    let admission_gate = Barrier::new(2);
+    assert_eq!(turn.conversation_id, conversation);
+    assert_eq!(turn.route_rev, Some(group.route_rev));
+    assert_eq!(turn.route_member_use_id, Some(member_a));
+    assert_eq!(turn.setting_id, leaf_a.setting_id);
+    assert_eq!(attempt.dispatch_rev(), turn.dispatch_rev);
+    assert_eq!(attempt.credential_rev(), Some(turn.credential_rev));
+    let body = r#"{"model":"model-a","input":"interrupt-sentinel"}"#;
+    let (first_error, reason) = match change {
+        Interruption::RemoveMember => (NexusError::Forbidden, TurnBlockedReason::AuthorityRevoked),
+        Interruption::RotateKey => (NexusError::Conflict, TurnBlockedReason::KeyRotated),
+        Interruption::Cancel => (NexusError::Forbidden, TurnBlockedReason::Cancelled),
+    };
+    let draining = TurnState::Draining {
+        turn_id: turn.turn_id,
+    };
 
     let send_result = thread::scope(|scope| {
-        let send = scope.spawn(|| {
-            let result = send_turn_step_over_https_with_pre_admission(
-                &runtime,
-                &attempt,
-                upstream_a.addr,
-                &upstream_a.ca_der,
-                r#"{"model":"model-a","input":"revoked-route-member"}"#,
-                &handshake_gate,
-                &admission_gate,
-            );
-            attempt.finish();
-            result
+        let send = scope
+            .spawn(|| send_turn_step_over_https(&runtime, &attempt, &upstream_a, body, handshake));
+        host.while_paused(|| {
+            if pause == PauseAt::FirstEvent {
+                assert_single_a_request(&upstream_a, body);
+            }
+            match change {
+                Interruption::RemoveMember => {
+                    runtime
+                        .remove_route_group_member(&profile, group.group_id, member_a)
+                        .unwrap();
+                    if pause == PauseAt::FirstEvent {
+                        let (fresh, _) = runtime
+                            .add_route_group_member(&profile, group.group_id, leaf_a, 0)
+                            .unwrap();
+                        assert_ne!(fresh, member_a);
+                    }
+                }
+                Interruption::RotateKey => {
+                    runtime
+                        .local_admin(reg_a.slot_id)
+                        .unwrap()
+                        .set_local(
+                            turn.credential_rev,
+                            SecretInput::from_bytes(b"synthetic-key-a-v2").unwrap(),
+                        )
+                        .unwrap();
+                }
+                Interruption::Cancel => {
+                    assert_eq!(
+                        runtime.cancel_conversation_turn(conversation, turn.turn_id),
+                        Ok(draining)
+                    );
+                }
+            }
+            // 首段已发时，工具登记先复核资格。握手后尚未准入时则由原请求先复核。
+            if pause == PauseAt::FirstEvent {
+                assert_eq!(
+                    runtime.register_turn_tool_action(conversation, turn.turn_id),
+                    Err(first_error)
+                );
+                assert_eq!(
+                    runtime.conversation_state(conversation).unwrap().turn_state,
+                    draining
+                );
+                assert_eq!(
+                    runtime.prepare_turn_step(conversation, turn.turn_id).err(),
+                    Some(NexusError::Forbidden)
+                );
+            }
         });
-        handshake_gate.wait();
-        runtime
-            .remove_route_group_member(&profile, group.group_id, member_a)
-            .unwrap();
-        admission_gate.wait();
         send.join().unwrap()
     });
 
-    assert_eq!(send_result, Err(NexusError::Forbidden));
+    match confirmed {
+        Some(confirmed) => {
+            assert_eq!(send_result, Err(first_error));
+            confirmed.wait();
+            assert!(upstream_a.recorded().is_empty());
+        }
+        None => {
+            assert_eq!(
+                send_result,
+                Ok((
+                    turn.credential_rev,
+                    "data: interrupt-a-first\n\ndata: interrupt-a-last\n\ndata: [DONE]\n\n"
+                        .to_owned()
+                ))
+            );
+            assert_single_a_request(&upstream_a, body);
+        }
+    }
+    // 已有响应只能结算原尝试，不能派生工具或把中断的轮次变成可迁移历史。
     assert_eq!(
         runtime.conversation_state(conversation).unwrap().turn_state,
-        TurnState::Blocked {
-            reason: TurnBlockedReason::AuthorityRevoked,
-        }
+        draining
     );
-    assert!(upstream_a.recorded().is_empty());
+    assert_eq!(
+        runtime.register_turn_tool_action(conversation, turn.turn_id),
+        Err(NexusError::Forbidden)
+    );
+    attempt.finish();
+    let state = runtime.conversation_state(conversation).unwrap();
+    assert_eq!(state.turn_state, TurnState::Blocked { reason });
+    assert_eq!(state.selection_rev, turn.conversation_selection_rev);
+    assert_eq!(state.settled_history_rev, 0);
+    assert_eq!(
+        runtime.open_conversation_turn(conversation),
+        Err(NexusError::Forbidden)
+    );
     assert!(upstream_b.recorded().is_empty());
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
@@ -1796,22 +1608,19 @@ fn concurrent_https_turns_keep_received_requests_and_sse_streams_separate() {
     let step_b = runtime
         .prepare_turn_step(conversation_b, turn_b.turn_id)
         .unwrap();
-    let start_gate = Arc::new(Barrier::new(2));
+    let (gate_a, gate_b) = HttpsGate::pair();
     let upstream_a_ref = &upstream_a;
     let upstream_b_ref = &upstream_b;
     let runtime_ref = &runtime;
-    let gate_a = Arc::clone(&start_gate);
-    let gate_b = Arc::clone(&start_gate);
 
     let (result_a, result_b) = thread::scope(|scope| {
         let send_a = scope.spawn(move || {
             let result = send_turn_step_over_https(
                 runtime_ref,
                 &step_a,
-                upstream_a_ref.addr,
-                &upstream_a_ref.ca_der,
+                upstream_a_ref,
                 r#"{"model":"model-a","input":"turn-sentinel-a"}"#,
-                &gate_a,
+                Some(gate_a),
             );
             step_a.finish();
             result
@@ -1820,10 +1629,9 @@ fn concurrent_https_turns_keep_received_requests_and_sse_streams_separate() {
             let result = send_turn_step_over_https(
                 runtime_ref,
                 &step_b,
-                upstream_b_ref.addr,
-                &upstream_b_ref.ca_der,
+                upstream_b_ref,
                 r#"{"model":"model-b","messages":[{"role":"user","content":"turn-sentinel-b"}]}"#,
-                &gate_b,
+                Some(gate_b),
             );
             step_b.finish();
             result
@@ -1891,9 +1699,36 @@ fn concurrent_https_turns_keep_received_requests_and_sse_streams_separate() {
 /// <summary>以假 HTTPS 收件核對工具往返期間固定在原路由，並只在獲得新輪同意後跟隨新首選。</summary>
 #[test]
 fn https_tool_roundtrip_pins_current_route_and_follows_only_after_next_turn_consent() {
-    let upstream_a = FakeHttpsUpstream::start_with_response_labels(
+    check_tool_roundtrip(ReorderAt::ToolExecution);
+}
+
+/// <summary>首段输出后发布新首选，原流、工具与续派仍属于 A，获准的新轮才切换至 B。</summary>
+#[test]
+fn preference_reorder_during_sse_keeps_tool_roundtrip_on_the_admitted_leaf() {
+    check_tool_roundtrip(ReorderAt::FirstEvent);
+}
+
+/// <summary>分别在首段流输出和工具结算前改变路由偏好。</summary>
+enum ReorderAt {
+    FirstEvent,
+    ToolExecution,
+}
+
+/// <summary>两种发布时机共用相同的收件、工具计数和跨接收方同意断言。</summary>
+fn check_tool_roundtrip(reorder_at: ReorderAt) {
+    let (stream_gate, host_gate) = match reorder_at {
+        ReorderAt::FirstEvent => {
+            let (stream, host) = HttpsGate::pair();
+            (Some(stream), Some(host))
+        }
+        ReorderAt::ToolExecution => (None, None),
+    };
+    let upstream_a = FakeHttpsUpstream::start_controlled(
         "tool-roundtrip-a",
-        vec!["tool-call".to_owned(), "tool-final".to_owned()],
+        vec![
+            Exchange::Stream("tool-call", stream_gate),
+            Exchange::Stream("tool-final", None),
+        ],
     );
     let upstream_b = FakeHttpsUpstream::start("route-b");
     let (runtime, profile, _, reg_b, leaf_a, leaf_b) =
@@ -1913,19 +1748,38 @@ fn https_tool_roundtrip_pins_current_route_and_follows_only_after_next_turn_cons
         .unwrap();
     let first_turn = runtime.open_conversation_turn(conversation).unwrap();
     assert_eq!(first_turn.setting_id, leaf_a.setting_id);
+    assert_eq!(first_turn.route_rev, Some(group.route_rev));
+    assert_eq!(first_turn.route_member_use_id, Some(member_a));
+    let reorder = || {
+        let updated = runtime
+            .reorder_route_group_preferences(&profile, group.group_id, &[member_b, member_a])
+            .unwrap();
+        assert_eq!(updated.route_rev, group.route_rev + 1);
+        assert_eq!(updated.members[0].member_use_id, member_b);
+        assert_eq!(updated.members[1].member_use_id, member_a);
+    };
 
-    let start_gate = Barrier::new(1);
     let first_step = runtime
         .prepare_turn_step(conversation, first_turn.turn_id)
         .unwrap();
-    let first_send = send_turn_step_over_https(
-        &runtime,
-        &first_step,
-        upstream_a.addr,
-        &upstream_a.ca_der,
-        r#"{"model":"model-a","input":"tool-roundtrip-user-sentinel"}"#,
-        &start_gate,
-    );
+    let first_id = first_step.attempt_id();
+    let body = r#"{"model":"model-a","input":"tool-roundtrip-user-sentinel"}"#;
+    let first_send = thread::scope(|scope| {
+        let send = scope
+            .spawn(|| send_turn_step_over_https(&runtime, &first_step, &upstream_a, body, None));
+        if let Some(gate) = host_gate {
+            gate.while_paused(|| {
+                assert_single_a_request(&upstream_a, body);
+                reorder();
+                assert_eq!(
+                    runtime.complete_conversation_turn(conversation, first_turn.turn_id),
+                    Err(NexusError::Busy)
+                );
+                assert!(upstream_b.recorded().is_empty());
+            });
+        }
+        send.join().unwrap()
+    });
     first_step.finish();
     let (first_credential_rev, first_stream) = first_send.unwrap();
     assert_eq!(first_credential_rev, 1);
@@ -1941,9 +1795,9 @@ fn https_tool_roundtrip_pins_current_route_and_follows_only_after_next_turn_cons
     let tool_execution_count = AtomicUsize::new(0);
     assert!(first_stream.contains("tool-call"));
     assert_eq!(tool_execution_count.fetch_add(1, Ordering::SeqCst), 0);
-    runtime
-        .reorder_route_group_preferences(&profile, group.group_id, &[member_b, member_a])
-        .unwrap();
+    if matches!(reorder_at, ReorderAt::ToolExecution) {
+        reorder();
+    }
     runtime
         .settle_turn_tool_action(
             conversation,
@@ -1957,13 +1811,18 @@ fn https_tool_roundtrip_pins_current_route_and_follows_only_after_next_turn_cons
         .prepare_turn_step(conversation, first_turn.turn_id)
         .unwrap();
     assert_eq!(follow_up_step.setting_id(), leaf_a.setting_id);
+    assert_ne!(follow_up_step.attempt_id(), first_id);
+    assert_eq!(follow_up_step.dispatch_rev(), first_turn.dispatch_rev);
+    assert_eq!(
+        follow_up_step.credential_rev(),
+        Some(first_turn.credential_rev)
+    );
     let follow_up_send = send_turn_step_over_https(
         &runtime,
         &follow_up_step,
-        upstream_a.addr,
-        &upstream_a.ca_der,
+        &upstream_a,
         r#"{"model":"model-a","input":[{"type":"function_call","call_id":"tool-call-sentinel","name":"fixture_tool","arguments":"{}"},{"type":"function_call_output","call_id":"tool-call-sentinel","output":"tool-result-sentinel"}]}"#,
-        &start_gate,
+        None,
     );
     follow_up_step.finish();
     let (follow_up_credential_rev, follow_up_stream) = follow_up_send.unwrap();
@@ -2000,16 +1859,18 @@ fn https_tool_roundtrip_pins_current_route_and_follows_only_after_next_turn_cons
         .unwrap();
     let second_turn = runtime.open_conversation_turn(conversation).unwrap();
     assert_eq!(second_turn.setting_id, leaf_b.setting_id);
+    assert_ne!(second_turn.turn_id, first_turn.turn_id);
+    assert_eq!(second_turn.route_rev, Some(group.route_rev + 1));
+    assert_eq!(second_turn.route_member_use_id, Some(member_b));
     let second_step = runtime
         .prepare_turn_step(conversation, second_turn.turn_id)
         .unwrap();
     let second_send = send_turn_step_over_https(
         &runtime,
         &second_step,
-        upstream_b.addr,
-        &upstream_b.ca_der,
+        &upstream_b,
         r#"{"model":"model-b","messages":[{"role":"user","content":"new-turn-sentinel"}]}"#,
-        &start_gate,
+        None,
     );
     second_step.finish();
     assert_eq!(
