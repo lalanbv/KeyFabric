@@ -189,6 +189,85 @@ fn complete_first_turn(runtime: &LocalNexusRuntime, id: keynexus_types::Conversa
     assert_eq!(runtime.complete_conversation_turn(id, turn.turn_id), Ok(1));
 }
 
+/// <summary>未显式完成的活动回合即使没有在途步骤，也不能随对话一起删除。</summary>
+#[test]
+fn close_conversation_requires_completed_turn() {
+    let (runtime, profile, _, _, leaf_a, _) = setup_two_model_runtime();
+    let conversation = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+
+    assert_eq!(
+        runtime.close_conversation(conversation),
+        Err(NexusError::Busy)
+    );
+    assert_eq!(
+        runtime.conversation_state(conversation).unwrap().turn_state,
+        TurnState::Active {
+            turn_id: turn.turn_id
+        }
+    );
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, turn.turn_id),
+        Ok(1)
+    );
+    runtime.close_conversation(conversation).unwrap();
+    assert_eq!(
+        runtime.close_conversation(conversation),
+        Err(NexusError::NotFound)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>拒绝关闭时保留原轮票据。取消后须等步骤和工具都退出，才可关闭已阻断的对话。</summary>
+#[test]
+fn close_conversation_preserves_tickets_and_waits_for_drain() {
+    let (runtime, profile, _, _, leaf_a, _) = setup_two_model_runtime();
+    let id = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn_id = runtime.open_conversation_turn(id).unwrap().turn_id;
+    let ticket = runtime
+        .issue_conditional_turn_ticket(id, turn_id, 100, 500)
+        .unwrap();
+    assert_eq!(runtime.close_conversation(id), Err(NexusError::Busy));
+
+    // 实际消费原票据，确认失败的关闭操作没有提前清退它。
+    let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    let (step, _) = runtime
+        .admit_conditional_turn_ticket_guarded_into(
+            &ticket,
+            ticket.destination.clone(),
+            ticket.destination.tls_server_name(),
+            true,
+            101,
+            &mut auth,
+        )
+        .unwrap();
+    auth.clear();
+    let tool = runtime.register_turn_tool_action(id, turn_id).unwrap();
+    assert_eq!(
+        runtime.cancel_conversation_turn(id, turn_id),
+        Ok(TurnState::Draining { turn_id })
+    );
+    assert_eq!(runtime.close_conversation(id), Err(NexusError::Busy));
+    step.finish();
+    assert_eq!(runtime.close_conversation(id), Err(NexusError::Busy));
+    assert_eq!(
+        runtime.settle_turn_tool_action(id, turn_id, tool, ToolActionOutcome::NotExecuted),
+        Ok(TurnState::Blocked {
+            reason: TurnBlockedReason::Cancelled
+        })
+    );
+    assert_eq!(
+        runtime.conversation_state(id).unwrap().settled_history_rev,
+        0
+    );
+    runtime.close_conversation(id).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>组首选成员的同意不能跨越凭证、派发或成员代际，重新确认后才允许打开下一轮。</summary>
 #[test]
 fn recipient_consent_is_bound_to_the_exact_candidate_at_approval() {
