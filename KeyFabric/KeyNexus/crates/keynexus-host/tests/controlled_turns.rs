@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
@@ -14,6 +19,357 @@ use keynexus_types::{
     OperationKind, ProfileId, ProviderBinding, ProviderId, ProviderModelId, ShutdownDeadline,
     SlotAccessPolicy, ToolActionOutcome, TurnBlockedReason, TurnState,
 };
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+};
+
+/// <summary>保存假 HTTPS 上游实际读取到的路径、凭证标头与正文。</summary>
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RecordedHttpsRequest {
+    path: String,
+    credential_header_name: Option<String>,
+    credential_header_value: Option<String>,
+    body: String,
+}
+
+/// <summary>保存 loopback HTTPS 测试使用的信任根与服务器 TLS 配置。</summary>
+struct EphemeralTlsMaterial {
+    ca_der: CertificateDer<'static>,
+    server_config: Arc<ServerConfig>,
+}
+
+#[allow(deprecated)]
+/// <summary>建立測試專用的 rustls 加密提供者。</summary>
+fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// <summary>建立僅供本機 TLS 假上游使用的短效 CA 與 localhost 憑證。</summary>
+fn generate_tls_material(label: &str) -> EphemeralTlsMaterial {
+    let provider = test_crypto_provider();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, format!("KeyFabric KF-16 {label} CA"));
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let mut leaf_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, "localhost");
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+    let server_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone(), ca_cert.der().clone()],
+            PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+
+    EphemeralTlsMaterial {
+        ca_der: ca_cert.der().clone(),
+        server_config: Arc::new(server_config),
+    }
+}
+
+/// <summary>承载合成请求并逐段回传带有上游身份的 SSE 事件。</summary>
+struct FakeHttpsUpstream {
+    addr: SocketAddr,
+    ca_der: CertificateDer<'static>,
+    records: Arc<Mutex<Vec<RecordedHttpsRequest>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl FakeHttpsUpstream {
+    /// <summary>啟動可記錄一筆回合請求並逐段回傳 SSE 事件的 loopback HTTPS 上游。</summary>
+    fn start(label: &str) -> Self {
+        let tls = generate_tls_material(label);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let records_worker = Arc::clone(&records);
+        let stop_worker = Arc::clone(&stop);
+        let server_config = Arc::clone(&tls.server_config);
+        let response_label = label.to_owned();
+        let worker = thread::spawn(move || {
+            while !stop_worker.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        if stop_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+                        let Ok(connection) = ServerConnection::new(Arc::clone(&server_config))
+                        else {
+                            break;
+                        };
+                        let mut stream = StreamOwned::new(connection, tcp);
+                        if let Some(request) = read_https_request(&mut stream) {
+                            records_worker.lock().unwrap().push(request);
+                            write_sse_response(&mut stream, &response_label);
+                        }
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            ca_der: tls.ca_der,
+            records,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    /// <summary>回傳測試用 HTTPS 目的地，保留 localhost 憑證名稱並指向上游專屬埠。</summary>
+    fn base_url(&self) -> String {
+        format!("https://localhost:{}/v1", self.addr.port())
+    }
+
+    /// <summary>回傳上游實際收到的合成 HTTPS 請求副本。</summary>
+    fn recorded(&self) -> Vec<RecordedHttpsRequest> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakeHttpsUpstream {
+    /// <summary>停止 loopback 接收器並等待其工作執行緒完成清理。</summary>
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// <summary>讀取假上游的一筆 HTTP 請求並保留認證標頭與正文供測試斷言。</summary>
+fn read_https_request(
+    stream: &mut StreamOwned<ServerConnection, TcpStream>,
+) -> Option<RecordedHttpsRequest> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None;
+    }
+    let path = request_line.split_whitespace().nth(1)?.to_owned();
+    let mut credential_header_name = None;
+    let mut credential_header_value = None;
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
+            {
+                credential_header_name = Some(name.to_ascii_lowercase());
+                credential_header_value = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().ok()?;
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body).ok()?;
+    Some(RecordedHttpsRequest {
+        path,
+        credential_header_name,
+        credential_header_value,
+        body: String::from_utf8(body).ok()?,
+    })
+}
+
+/// <summary>透過分塊傳輸回傳兩個帶有上游標記的 SSE 事件。</summary>
+fn write_sse_response(stream: &mut StreamOwned<ServerConnection, TcpStream>, label: &str) {
+    let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    if stream.write_all(headers).is_err() || stream.flush().is_err() {
+        return;
+    }
+    for event in [
+        format!("data: {label}-first\n\n"),
+        format!("data: {label}-last\n\ndata: [DONE]\n\n"),
+    ] {
+        let chunk = format!("{:x}\r\n{}\r\n", event.len(), event);
+        if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = stream.write_all(b"0\r\n\r\n");
+    let _ = stream.flush();
+}
+
+/// <summary>在已驗證的 loopback TLS 連線上執行准入、送出單輪請求並收集 SSE 正文。</summary>
+fn send_turn_step_over_https(
+    runtime: &LocalNexusRuntime,
+    attempt: &keynexus_host::PreparedAttempt,
+    dial_addr: SocketAddr,
+    trusted_ca: &CertificateDer<'static>,
+    body_sentinel: &str,
+    start_gate: &Barrier,
+) -> Result<(u64, String), NexusError> {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(trusted_ca.clone())
+        .map_err(|_| NexusError::DestinationMismatch)?;
+    let client_config = ClientConfig::builder_with_provider(test_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| NexusError::Unavailable)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = attempt.destination().tls_server_name().to_owned();
+    let server_name_for_tls =
+        ServerName::try_from(server_name.clone()).map_err(|_| NexusError::DestinationMismatch)?;
+    let tcp = TcpStream::connect_timeout(&dial_addr, Duration::from_secs(3))
+        .map_err(|_| NexusError::Unavailable)?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+    let connection = ClientConnection::new(Arc::new(client_config), server_name_for_tls)
+        .map_err(|_| NexusError::Unavailable)?;
+    let mut stream = StreamOwned::new(connection, tcp);
+    while stream.conn.is_handshaking() {
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .map_err(|_| NexusError::DestinationMismatch)?;
+    }
+
+    // Both client streams finish TLS before either sends a request, making dispatch overlap explicit.
+    start_gate.wait();
+    let verified =
+        VerifiedConnection::verify(attempt, attempt.destination().clone(), &server_name, true)?;
+    let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    let admitted = runtime.admit_prepared_auth_into(attempt, &verified, &mut auth)?;
+    let (path, header_name, header_value, body) = match admitted.operation {
+        OperationKind::OpenAiResponses => (
+            "responses",
+            "authorization",
+            format!("Bearer {}", String::from_utf8_lossy(auth.as_bytes())),
+            format!(
+                "{{\"model\":\"{}\",\"input\":\"{}\"}}",
+                admitted.provider_model_id.as_str(),
+                body_sentinel
+            ),
+        ),
+        OperationKind::AnthropicMessages => (
+            "messages",
+            "x-api-key",
+            String::from_utf8_lossy(auth.as_bytes()).into_owned(),
+            format!(
+                "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+                admitted.provider_model_id.as_str(),
+                body_sentinel
+            ),
+        ),
+        _ => {
+            auth.clear();
+            return Err(NexusError::OperationNotAllowed);
+        }
+    };
+    let request_path = match admitted.destination.join_operation_path(path) {
+        Ok(path) => path,
+        Err(error) => {
+            auth.clear();
+            return Err(error);
+        }
+    };
+    let request = format!(
+        "POST {request_path} HTTP/1.1\r\nHost: {}:{}\r\n{header_name}: {header_value}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        admitted.destination.host(),
+        admitted.destination.port(),
+        body.len()
+    );
+    let write_result = stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.flush());
+    auth.clear();
+    write_result.map_err(|_| NexusError::Unavailable)?;
+    let stream_body = read_chunked_sse_response(stream)?;
+    Ok((admitted.admission.credential_rev, stream_body))
+}
+
+/// <summary>讀取並解碼假上游回傳的 HTTP chunked SSE 正文。</summary>
+fn read_chunked_sse_response(
+    stream: StreamOwned<ClientConnection, TcpStream>,
+) -> Result<String, NexusError> {
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader
+        .read_line(&mut status)
+        .map_err(|_| NexusError::Unavailable)?;
+    if !status.starts_with("HTTP/1.1 200") {
+        return Err(NexusError::Unavailable);
+    }
+    loop {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|_| NexusError::Unavailable)?;
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if line.is_empty() {
+            return Err(NexusError::Unavailable);
+        }
+    }
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        reader
+            .read_line(&mut size_line)
+            .map_err(|_| NexusError::Unavailable)?;
+        let size =
+            usize::from_str_radix(size_line.trim(), 16).map_err(|_| NexusError::Unavailable)?;
+        if size == 0 {
+            loop {
+                let mut trailer = String::new();
+                reader
+                    .read_line(&mut trailer)
+                    .map_err(|_| NexusError::Unavailable)?;
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        let old_len = body.len();
+        body.resize(old_len + size, 0);
+        reader
+            .read_exact(&mut body[old_len..])
+            .map_err(|_| NexusError::Unavailable)?;
+        let mut chunk_end = [0u8; 2];
+        reader
+            .read_exact(&mut chunk_end)
+            .map_err(|_| NexusError::Unavailable)?;
+        if chunk_end != *b"\r\n" {
+            return Err(NexusError::Unavailable);
+        }
+    }
+    String::from_utf8(body).map_err(|_| NexusError::Unavailable)
+}
 
 struct FakeUpstream {
     destination: CanonicalDestination,
@@ -65,6 +421,24 @@ fn setup_two_model_runtime() -> (
     ConversationLeaf,
     ConversationLeaf,
 ) {
+    setup_two_model_runtime_with_destinations(
+        "https://up-a.example.test/v1",
+        "https://up-b.example.test/v1",
+    )
+}
+
+/// <summary>以可指定目的地建立兩模型回合測試執行期，讓 HTTPS 測試使用臨時 loopback 埠。</summary>
+fn setup_two_model_runtime_with_destinations(
+    destination_a: &str,
+    destination_b: &str,
+) -> (
+    LocalNexusRuntime,
+    ProfileId,
+    RegisteredLocalSetting,
+    RegisteredLocalSetting,
+    ConversationLeaf,
+    ConversationLeaf,
+) {
     let mut builder = NexusBuilder::new(ApplicationId::new("com.example.kf16").unwrap());
     let profile = builder
         .register_profile(
@@ -83,8 +457,7 @@ fn setup_two_model_runtime() -> (
                     binding_id: BindingId::from_bytes([0xa1; 16]),
                     provider_id: ProviderId::new("openai").unwrap(),
                     endpoint_id: EndpointId::new("endpoint-a").unwrap(),
-                    destination: CanonicalDestination::parse_https("https://up-a.example.test/v1")
-                        .unwrap(),
+                    destination: CanonicalDestination::parse_https(destination_a).unwrap(),
                     auth_mode: AuthMode::ApiKey,
                     allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
                 },
@@ -109,8 +482,7 @@ fn setup_two_model_runtime() -> (
                     binding_id: BindingId::from_bytes([0xb2; 16]),
                     provider_id: ProviderId::new("anthropic").unwrap(),
                     endpoint_id: EndpointId::new("endpoint-b").unwrap(),
-                    destination: CanonicalDestination::parse_https("https://up-b.example.test/v1")
-                        .unwrap(),
+                    destination: CanonicalDestination::parse_https(destination_b).unwrap(),
                     auth_mode: AuthMode::ApiKey,
                     allowed_operations: AllowedOperations::single(OperationKind::AnthropicMessages),
                 },
@@ -1220,5 +1592,118 @@ fn unknown_tool_outcome_immediately_drains_active_turn_until_sibling_tool_settle
     );
 
     runtime.close_conversation(conv).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>並發執行固定於不同供應商的兩個回合，驗證實際 HTTPS 收件與分離的 SSE 回應流。</summary>
+#[test]
+fn concurrent_https_turns_keep_received_requests_and_sse_streams_separate() {
+    let upstream_a = FakeHttpsUpstream::start("route-a");
+    let upstream_b = FakeHttpsUpstream::start("route-b");
+    let (runtime, profile, _, _, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let conversation_a = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let conversation_b = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_b))
+        .unwrap();
+    let turn_a = runtime.open_conversation_turn(conversation_a).unwrap();
+    let turn_b = runtime.open_conversation_turn(conversation_b).unwrap();
+    let step_a = runtime
+        .prepare_turn_step(conversation_a, turn_a.turn_id)
+        .unwrap();
+    let step_b = runtime
+        .prepare_turn_step(conversation_b, turn_b.turn_id)
+        .unwrap();
+    let start_gate = Arc::new(Barrier::new(2));
+    let upstream_a_ref = &upstream_a;
+    let upstream_b_ref = &upstream_b;
+    let runtime_ref = &runtime;
+    let gate_a = Arc::clone(&start_gate);
+    let gate_b = Arc::clone(&start_gate);
+
+    let (result_a, result_b) = thread::scope(|scope| {
+        let send_a = scope.spawn(move || {
+            let result = send_turn_step_over_https(
+                runtime_ref,
+                &step_a,
+                upstream_a_ref.addr,
+                &upstream_a_ref.ca_der,
+                "turn-sentinel-a",
+                &gate_a,
+            );
+            step_a.finish();
+            result
+        });
+        let send_b = scope.spawn(move || {
+            let result = send_turn_step_over_https(
+                runtime_ref,
+                &step_b,
+                upstream_b_ref.addr,
+                &upstream_b_ref.ca_der,
+                "turn-sentinel-b",
+                &gate_b,
+            );
+            step_b.finish();
+            result
+        });
+        (send_a.join().unwrap(), send_b.join().unwrap())
+    });
+    assert_eq!(
+        result_a,
+        Ok((
+            1,
+            "data: route-a-first\n\ndata: route-a-last\n\ndata: [DONE]\n\n".to_owned()
+        ))
+    );
+    assert_eq!(
+        result_b,
+        Ok((
+            1,
+            "data: route-b-first\n\ndata: route-b-last\n\ndata: [DONE]\n\n".to_owned()
+        ))
+    );
+
+    let requests_a = upstream_a.recorded();
+    assert_eq!(requests_a.len(), 1);
+    assert_eq!(requests_a[0].path, "/v1/responses");
+    assert_eq!(
+        requests_a[0].credential_header_name.as_deref(),
+        Some("authorization")
+    );
+    assert_eq!(
+        requests_a[0].credential_header_value.as_deref(),
+        Some("Bearer synthetic-key-a-v1")
+    );
+    assert_eq!(
+        requests_a[0].body,
+        r#"{"model":"model-a","input":"turn-sentinel-a"}"#
+    );
+
+    let requests_b = upstream_b.recorded();
+    assert_eq!(requests_b.len(), 1);
+    assert_eq!(requests_b[0].path, "/v1/messages");
+    assert_eq!(
+        requests_b[0].credential_header_name.as_deref(),
+        Some("x-api-key")
+    );
+    assert_eq!(
+        requests_b[0].credential_header_value.as_deref(),
+        Some("synthetic-key-b-v1")
+    );
+    assert_eq!(
+        requests_b[0].body,
+        r#"{"model":"model-b","messages":[{"role":"user","content":"turn-sentinel-b"}]}"#
+    );
+
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation_a, turn_a.turn_id),
+        Ok(1)
+    );
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation_b, turn_b.turn_id),
+        Ok(1)
+    );
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
