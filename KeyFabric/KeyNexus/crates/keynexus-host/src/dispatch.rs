@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use keynexus_core::{
     AttemptAdmission, ControlAdmissionContext, ControlClockGuard, PoolLease, Registration,
@@ -161,9 +162,15 @@ impl PreparedAttempt {
     }
 
     /// Returns true if [`Self::cancel`] has been called on this attempt.
+    /// <summary>本次尝试已显式取消，或所属回合已封闭时返回真。
+    /// 适配器应在交接前复读，仍可停止时清理认证缓冲。该信号不证明上游未收件。</summary>
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.admission.is_cancelled()
+            || self
+                .turn_pin
+                .as_ref()
+                .is_some_and(|pin| pin.sealed.load(Ordering::Acquire))
     }
 
     /// Releases any control-epoch registration and dispatch pool slot held by this attempt

@@ -89,6 +89,8 @@ fn check_delivery(exchange: Exchange, expected: TurnReply) {
     let reason = match reply {
         TurnReply::NoStatus => {
             unknown();
+            assert!(first.is_cancelled());
+            assert!(pending.is_cancelled());
             assert_eq!(
                 runtime.register_turn_tool_action(id, turn),
                 Err(NexusError::Forbidden)
@@ -106,7 +108,10 @@ fn check_delivery(exchange: Exchange, expected: TurnReply) {
             TurnBlockedReason::Cancelled
         }
         TurnReply::Complete(_) => panic!("故障用例意外收到完整事件流"),
+        TurnReply::CancelledBeforeWrite => panic!("故障用例须先交接请求"),
     };
+    assert!(first.is_cancelled());
+    assert!(pending.is_cancelled());
     // 分别挑战已准入的原尝试和仍未准入的同轮准备。两次握手均不得再产生应用数据。
     assert_eq!(
         exchange_turn_step(&runtime, &first, &a, body, None),

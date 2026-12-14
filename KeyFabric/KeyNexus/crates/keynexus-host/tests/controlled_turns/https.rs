@@ -122,10 +122,17 @@ pub(super) enum Exchange {
     RateLimit,
 }
 
+/// <summary>客户端单次暂停的位置。握手和准入成功代表不同的交接条件。</summary>
+pub(super) enum ClientPause {
+    Handshake(HttpsGate),
+    Admitted(HttpsGate),
+}
+
 /// <summary>客户端实际读到的结果。准入拒绝、读超时或格式错误均不能替代指定的故障。</summary>
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum TurnReply {
     Complete(String),
+    CancelledBeforeWrite,
     NoStatus,
     Interrupted(String),
     MissingDone(String),
@@ -337,7 +344,13 @@ pub(super) fn send_turn_step_over_https(
     body: &str,
     handshake_gate: Option<HttpsGate>,
 ) -> Result<(u64, String), NexusError> {
-    let (revision, reply) = exchange_turn_step(runtime, attempt, upstream, body, handshake_gate)?;
+    let (revision, reply) = exchange_turn_step(
+        runtime,
+        attempt,
+        upstream,
+        body,
+        handshake_gate.map(ClientPause::Handshake),
+    )?;
     match reply {
         TurnReply::Complete(events) => Ok((revision, events)),
         other => panic!("预期完整事件流，实际收到 {other:?}"),
@@ -350,7 +363,7 @@ pub(super) fn exchange_turn_step(
     attempt: &keynexus_host::PreparedAttempt,
     upstream: &FakeHttpsUpstream,
     body: &str,
-    handshake_gate: Option<HttpsGate>,
+    pause: Option<ClientPause>,
 ) -> Result<(u64, TurnReply), NexusError> {
     let mut roots = RootCertStore::empty();
     roots
@@ -381,9 +394,14 @@ pub(super) fn exchange_turn_step(
     }
 
     // 先報告 TLS 握手完成，再等待測試呼叫方完成准入前的狀態交錯。
-    if let Some(gate) = handshake_gate {
-        gate.wait();
-    }
+    let admitted_gate = match pause {
+        Some(ClientPause::Handshake(gate)) => {
+            gate.wait();
+            None
+        }
+        Some(ClientPause::Admitted(gate)) => Some(gate),
+        None => None,
+    };
     // 两台上游都使用 localhost 证书，须用实际拨号端口验证目标，不能把准备的地址当作连接证据。
     let destination = CanonicalDestination::parse_https(&upstream.base_url())?;
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -399,6 +417,22 @@ pub(super) fn exchange_turn_step(
             return Err(error);
         }
     };
+    if let Some(gate) = admitted_gate {
+        assert!(!auth.as_bytes().is_empty());
+        assert!(!attempt.is_cancelled());
+        gate.wait();
+    }
+    // 在构造任何认证标头和 HTTP 字节前处理可见取消。准入记录保留，不能以此推断网络可撤回。
+    if attempt.is_cancelled() {
+        auth.clear();
+        assert!(auth.as_bytes().is_empty());
+        stream.conn.send_close_notify();
+        stream.flush().map_err(|_| NexusError::Unavailable)?;
+        return Ok((
+            admitted.admission.credential_rev,
+            TurnReply::CancelledBeforeWrite,
+        ));
+    }
     let (path, header_name, header_value) = match admitted.operation {
         OperationKind::OpenAiResponses => (
             "responses",

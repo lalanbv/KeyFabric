@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "controlled_turns/handoff.rs"]
+mod handoff;
 #[path = "controlled_turns/https.rs"]
 mod https;
 #[path = "controlled_turns/recovery.rs"]
@@ -589,24 +591,26 @@ enum Interruption {
     Cancel,
 }
 
-/// <summary>在客户端握手后或上游首段写出后交错同一项变更。</summary>
+/// <summary>在客户端握手后、准入后或上游首段写出后交错同一项变更。</summary>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PauseAt {
     Handshake,
+    Admitted,
     FirstEvent,
 }
 
-/// <summary>检查变更与发送两种顺序的收件差异，以及尾段到达前后回合的封闭和排空。</summary>
+/// <summary>检查变更与发送三种顺序的收件差异，以及尾段到达前后回合的封闭和排空。</summary>
 fn check_interrupted_turn(change: Interruption, pause: PauseAt) {
     let (transport, host) = HttpsGate::pair();
-    let (handshake, exchange, confirmed) = match pause {
-        PauseAt::Handshake => {
+    let (client, exchange, confirmed) = match pause {
+        PauseAt::Handshake | PauseAt::Admitted => {
             let (tls_only, confirmed) = HttpsGate::pair();
-            (
-                Some(transport),
-                Exchange::TlsOnly(tls_only),
-                Some(confirmed),
-            )
+            let client = if pause == PauseAt::Handshake {
+                https::ClientPause::Handshake(transport)
+            } else {
+                https::ClientPause::Admitted(transport)
+            };
+            (Some(client), Exchange::TlsOnly(tls_only), Some(confirmed))
         }
         PauseAt::FirstEvent => (None, Exchange::Stream("interrupt-a", Some(transport)), None),
     };
@@ -648,8 +652,13 @@ fn check_interrupted_turn(change: Interruption, pause: PauseAt) {
 
     let send_result = thread::scope(|scope| {
         let send = scope
-            .spawn(|| send_turn_step_over_https(&runtime, &attempt, &upstream_a, body, handshake));
+            .spawn(|| https::exchange_turn_step(&runtime, &attempt, &upstream_a, body, client));
         host.while_paused(|| {
+            assert!(!attempt.is_cancelled());
+            assert_eq!(
+                runtime.complete_conversation_turn(conversation, turn.turn_id),
+                Err(NexusError::Busy)
+            );
             if pause == PauseAt::FirstEvent {
                 assert_single_a_request(&upstream_a, body);
             }
@@ -682,12 +691,13 @@ fn check_interrupted_turn(change: Interruption, pause: PauseAt) {
                     );
                 }
             }
-            // 首段已发时，工具登记先复核资格。握手后尚未准入时则由原请求先复核。
-            if pause == PauseAt::FirstEvent {
+            // 准入后（含首段已发时）由工具登记先复核资格。握手后尚未准入时则由原请求先复核。
+            if pause != PauseAt::Handshake {
                 assert_eq!(
                     runtime.register_turn_tool_action(conversation, turn.turn_id),
                     Err(first_error)
                 );
+                assert!(attempt.is_cancelled());
                 assert_eq!(
                     runtime.conversation_state(conversation).unwrap().turn_state,
                     draining
@@ -703,7 +713,14 @@ fn check_interrupted_turn(change: Interruption, pause: PauseAt) {
 
     match confirmed {
         Some(confirmed) => {
-            assert_eq!(send_result, Err(first_error));
+            if pause == PauseAt::Handshake {
+                assert_eq!(send_result, Err(first_error));
+            } else {
+                assert_eq!(
+                    send_result,
+                    Ok((turn.credential_rev, https::TurnReply::CancelledBeforeWrite))
+                );
+            }
             confirmed.wait();
             assert!(upstream_a.recorded().is_empty());
         }
@@ -712,8 +729,10 @@ fn check_interrupted_turn(change: Interruption, pause: PauseAt) {
                 send_result,
                 Ok((
                     turn.credential_rev,
-                    "data: interrupt-a-first\n\ndata: interrupt-a-last\n\ndata: [DONE]\n\n"
-                        .to_owned()
+                    https::TurnReply::Complete(
+                        "data: interrupt-a-first\n\ndata: interrupt-a-last\n\ndata: [DONE]\n\n"
+                            .to_owned()
+                    )
                 ))
             );
             assert_single_a_request(&upstream_a, body);
@@ -994,8 +1013,12 @@ fn shutdown_drains_registered_tools_and_preserves_unknown_outcome() {
     let turn = runtime.open_conversation_turn(conv).unwrap().turn_id;
     let first = runtime.register_turn_tool_action(conv, turn).unwrap();
     let last = runtime.register_turn_tool_action(conv, turn).unwrap();
+    let step = runtime.prepare_turn_step(conv, turn).unwrap();
+    assert!(!step.is_cancelled());
     let timeout = ShutdownDeadline::from_millis(1);
     assert_eq!(runtime.stop(timeout), Err(NexusError::ShutdownTimeout));
+    assert!(step.is_cancelled());
+    step.finish();
     assert_eq!(
         runtime.conversation_state(conv).unwrap().turn_state,
         TurnState::Draining { turn_id: turn }
@@ -1712,20 +1735,25 @@ fn preference_reorder_during_sse_keeps_tool_roundtrip_on_the_admitted_leaf() {
     check_tool_roundtrip(ReorderAt::FirstEvent);
 }
 
-/// <summary>分别在首段流输出和工具结算前改变路由偏好。</summary>
+/// <summary>分别在准入后、首段流输出和工具结算前改变路由偏好。</summary>
 enum ReorderAt {
+    Admitted,
     FirstEvent,
     ToolExecution,
 }
 
-/// <summary>两种发布时机共用相同的收件、工具计数和跨接收方同意断言。</summary>
+/// <summary>三种发布时机共用相同的收件、工具计数和跨接收方同意断言。</summary>
 fn check_tool_roundtrip(reorder_at: ReorderAt) {
-    let (stream_gate, host_gate) = match reorder_at {
+    let (client, stream_gate, host_gate) = match reorder_at {
+        ReorderAt::Admitted => {
+            let (sender, host) = HttpsGate::pair();
+            (Some(https::ClientPause::Admitted(sender)), None, Some(host))
+        }
         ReorderAt::FirstEvent => {
             let (stream, host) = HttpsGate::pair();
-            (Some(stream), Some(host))
+            (None, Some(stream), Some(host))
         }
-        ReorderAt::ToolExecution => (None, None),
+        ReorderAt::ToolExecution => (None, None, None),
     };
     let upstream_a = FakeHttpsUpstream::start_controlled(
         "tool-roundtrip-a",
@@ -1770,11 +1798,16 @@ fn check_tool_roundtrip(reorder_at: ReorderAt) {
     let body = r#"{"model":"model-a","input":"tool-roundtrip-user-sentinel"}"#;
     let first_send = thread::scope(|scope| {
         let send = scope
-            .spawn(|| send_turn_step_over_https(&runtime, &first_step, &upstream_a, body, None));
+            .spawn(|| https::exchange_turn_step(&runtime, &first_step, &upstream_a, body, client));
         if let Some(gate) = host_gate {
             gate.while_paused(|| {
-                assert_single_a_request(&upstream_a, body);
+                if matches!(reorder_at, ReorderAt::Admitted) {
+                    assert!(upstream_a.recorded().is_empty());
+                } else {
+                    assert_single_a_request(&upstream_a, body);
+                }
                 reorder();
+                assert!(!first_step.is_cancelled());
                 assert_eq!(
                     runtime.complete_conversation_turn(conversation, first_turn.turn_id),
                     Err(NexusError::Busy)
@@ -1785,7 +1818,10 @@ fn check_tool_roundtrip(reorder_at: ReorderAt) {
         send.join().unwrap()
     });
     first_step.finish();
-    let (first_credential_rev, first_stream) = first_send.unwrap();
+    let (first_credential_rev, reply) = first_send.unwrap();
+    let https::TurnReply::Complete(first_stream) = reply else {
+        panic!("仅改变偏好时原请求仍应收到完整响应");
+    };
     assert_eq!(first_credential_rev, 1);
     assert_eq!(
         first_stream,
