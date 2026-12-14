@@ -96,6 +96,15 @@ impl FakeHttpsUpstream {
 
     /// <summary>啟動可按序處理多個回合步驟並回傳對應 SSE 標記的 loopback HTTPS 上游。</summary>
     fn start_with_response_labels(label: &str, response_labels: Vec<String>) -> Self {
+        Self::start_with_response_labels_and_rejected_connections(label, response_labels, 0)
+    }
+
+    /// <summary>允許指定數量只完成 TLS、但在 HTTP 請求前遭准入拒絕的連線後繼續接收。</summary>
+    fn start_with_response_labels_and_rejected_connections(
+        label: &str,
+        response_labels: Vec<String>,
+        rejected_connection_limit: usize,
+    ) -> Self {
         assert!(!response_labels.is_empty());
         let tls = generate_tls_material(label);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -108,6 +117,7 @@ impl FakeHttpsUpstream {
         let server_config = Arc::clone(&tls.server_config);
         let worker = thread::spawn(move || {
             let mut response_index = 0;
+            let mut rejected_connections = 0;
             while response_index < response_labels.len() {
                 if stop_worker.load(Ordering::Acquire) {
                     break;
@@ -129,6 +139,8 @@ impl FakeHttpsUpstream {
                             records_worker.lock().unwrap().push(request);
                             write_sse_response(&mut stream, &response_labels[response_index]);
                             response_index += 1;
+                        } else if rejected_connections < rejected_connection_limit {
+                            rejected_connections += 1;
                         } else {
                             break;
                         }
@@ -242,6 +254,21 @@ fn send_turn_step_over_https(
     body: &str,
     start_gate: &Barrier,
 ) -> Result<(u64, String), NexusError> {
+    send_turn_step_over_https_with_pre_admission(
+        runtime, attempt, dial_addr, trusted_ca, body, start_gate, start_gate,
+    )
+}
+
+/// <summary>分開 TLS 完成與准入交接屏障，讓測試可在真實發送前確定性交錯宿主狀態變更。</summary>
+fn send_turn_step_over_https_with_pre_admission(
+    runtime: &LocalNexusRuntime,
+    attempt: &keynexus_host::PreparedAttempt,
+    dial_addr: SocketAddr,
+    trusted_ca: &CertificateDer<'static>,
+    body: &str,
+    handshake_gate: &Barrier,
+    admission_gate: &Barrier,
+) -> Result<(u64, String), NexusError> {
     let mut roots = RootCertStore::empty();
     roots
         .add(trusted_ca.clone())
@@ -268,8 +295,9 @@ fn send_turn_step_over_https(
             .map_err(|_| NexusError::DestinationMismatch)?;
     }
 
-    // 等待測試呼叫方確認 TLS 握手完成，再允許請求越過准入交接點。
-    start_gate.wait();
+    // 先報告 TLS 握手完成，再等待測試呼叫方完成准入前的狀態交錯。
+    handshake_gate.wait();
+    admission_gate.wait();
     let verified =
         VerifiedConnection::verify(attempt, attempt.destination().clone(), &server_name, true)?;
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -743,6 +771,157 @@ fn replacing_or_expiring_a_switch_does_not_restore_recipient_consent() {
         runtime.open_conversation_turn(conv),
         Err(NexusError::Forbidden)
     );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>路由偏好在 TLS 握手後重排時拒絕舊准入，且重新準備仍只向本輪固定葉子發送。</summary>
+#[test]
+fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_reprepares_same_leaf() {
+    let upstream_a = FakeHttpsUpstream::start_with_response_labels_and_rejected_connections(
+        "preference-race-a",
+        vec!["preference-race-a".to_owned()],
+        1,
+    );
+    let upstream_b = FakeHttpsUpstream::start("preference-race-b");
+    let (runtime, profile, _, _, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let member_a = group.members[0].member_use_id;
+    let member_b = group.members[1].member_use_id;
+    let conversation = runtime
+        .create_conversation(
+            &profile,
+            ConversationTargetMode::FollowRouteGroup {
+                group_id: group.group_id,
+            },
+        )
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    assert_eq!(turn.setting_id, leaf_a.setting_id);
+    let stale_attempt = runtime
+        .prepare_turn_step(conversation, turn.turn_id)
+        .unwrap();
+    let handshake_gate = Barrier::new(2);
+    let admission_gate = Barrier::new(2);
+
+    let stale_result = thread::scope(|scope| {
+        let send = scope.spawn(|| {
+            let result = send_turn_step_over_https_with_pre_admission(
+                &runtime,
+                &stale_attempt,
+                upstream_a.addr,
+                &upstream_a.ca_der,
+                r#"{"model":"model-a","input":"stale-route-preparation"}"#,
+                &handshake_gate,
+                &admission_gate,
+            );
+            stale_attempt.finish();
+            result
+        });
+        handshake_gate.wait();
+        runtime
+            .reorder_route_group_preferences(&profile, group.group_id, &[member_b, member_a])
+            .unwrap();
+        admission_gate.wait();
+        send.join().unwrap()
+    });
+
+    assert_eq!(stale_result, Err(NexusError::Conflict));
+    assert_eq!(
+        runtime.conversation_state(conversation).unwrap().turn_state,
+        TurnState::Active {
+            turn_id: turn.turn_id
+        }
+    );
+    assert!(upstream_a.recorded().is_empty());
+    assert!(upstream_b.recorded().is_empty());
+
+    // 纯偏好变化使旧准备过时，但本轮仍可在同一获准叶子上重新准备。
+    let fresh_attempt = runtime
+        .prepare_turn_step(conversation, turn.turn_id)
+        .unwrap();
+    let single_party_gate = Barrier::new(1);
+    let fresh_result = send_turn_step_over_https(
+        &runtime,
+        &fresh_attempt,
+        upstream_a.addr,
+        &upstream_a.ca_der,
+        r#"{"model":"model-a","input":"reprepared-same-leaf"}"#,
+        &single_party_gate,
+    );
+    fresh_attempt.finish();
+    assert!(
+        fresh_result.is_ok(),
+        "fresh HTTPS send failed: {fresh_result:?}"
+    );
+    assert_eq!(upstream_a.recorded().len(), 1);
+    assert!(upstream_b.recorded().is_empty());
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, turn.turn_id),
+        Ok(1)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>在實際准入交接前移除固定葉子的路由授權，驗證撤權後兩條假上游均無收件。</summary>
+#[test]
+fn removing_pinned_member_between_tls_and_admission_blocks_the_turn_without_egress() {
+    let upstream_a = FakeHttpsUpstream::start("revocation-race-a");
+    let upstream_b = FakeHttpsUpstream::start("revocation-race-b");
+    let (runtime, profile, _, _, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let member_a = group.members[0].member_use_id;
+    let conversation = runtime
+        .create_conversation(
+            &profile,
+            ConversationTargetMode::FollowRouteGroup {
+                group_id: group.group_id,
+            },
+        )
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let attempt = runtime
+        .prepare_turn_step(conversation, turn.turn_id)
+        .unwrap();
+    let handshake_gate = Barrier::new(2);
+    let admission_gate = Barrier::new(2);
+
+    let send_result = thread::scope(|scope| {
+        let send = scope.spawn(|| {
+            let result = send_turn_step_over_https_with_pre_admission(
+                &runtime,
+                &attempt,
+                upstream_a.addr,
+                &upstream_a.ca_der,
+                r#"{"model":"model-a","input":"revoked-route-member"}"#,
+                &handshake_gate,
+                &admission_gate,
+            );
+            attempt.finish();
+            result
+        });
+        handshake_gate.wait();
+        runtime
+            .remove_route_group_member(&profile, group.group_id, member_a)
+            .unwrap();
+        admission_gate.wait();
+        send.join().unwrap()
+    });
+
+    assert_eq!(send_result, Err(NexusError::Forbidden));
+    assert_eq!(
+        runtime.conversation_state(conversation).unwrap().turn_state,
+        TurnState::Blocked {
+            reason: TurnBlockedReason::AuthorityRevoked,
+        }
+    );
+    assert!(upstream_a.recorded().is_empty());
+    assert!(upstream_b.recorded().is_empty());
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
