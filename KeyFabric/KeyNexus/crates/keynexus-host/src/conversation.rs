@@ -597,6 +597,7 @@ impl ConversationManager {
     }
 
     /// Closes a conversation, releasing its slot in the bounded conversation table.
+    /// <summary>仅在对话空闲或已排空阻断时回收对话及其票据。</summary>
     pub(crate) fn close_conversation(
         &self,
         conversation_id: ConversationId,
@@ -606,7 +607,10 @@ impl ConversationManager {
             .conversations
             .get(&conversation_id)
             .ok_or(NexusError::NotFound)?;
-        if conv.active_turn.as_ref().is_some_and(|t| !t.is_settled()) {
+        // 两个步骤之间也可能没有在途工作。显式完成或封闭并排空后，宿主才会移除回合记录。
+        if conv.active_turn.is_some()
+            || !matches!(conv.turn_state, TurnState::Idle | TurnState::Blocked { .. })
+        {
             return Err(NexusError::Busy);
         }
         inner.conversations.remove(&conversation_id);
