@@ -1740,6 +1740,8 @@ impl LocalNexusRuntime {
     }
 
     /// Closes a settled conversation and frees its bounded table entry.
+    /// <summary>仅可关闭空闲或已阻断的对话。活动或排空中的回合返回 [`NexusError::Busy`]，保留对话及其票据。</summary>
+    /// <remarks>请先完成回合，或取消回合并结清所有步骤和工具。对话不存在时返回 [`NexusError::NotFound`]。</remarks>
     pub fn close_conversation(&self, conversation_id: ConversationId) -> Result<(), NexusError> {
         self.conversations.close_conversation(conversation_id)
     }
