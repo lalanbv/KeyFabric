@@ -184,20 +184,17 @@ impl<'a> ReadIntent<'a> {
 
 /// Connection generations are unique within the process, so a handle from one session
 /// never matches a connection of another.
-static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Takes the next generation; `None` once `u64::MAX` was handed out.
-fn next_generation() -> Option<u64> {
-    let mut current = NEXT_GENERATION.load(Ordering::Relaxed);
+/// <summary>从 1 开始分配连接代次，耗尽后永久拒绝分配，避免旧句柄再次生效。</summary>
+fn next_generation(last: &AtomicU64) -> Option<u64> {
+    // 保存已发出的最大值，最后一次成功更新可以发出 u64::MAX，无需表示它的后继。
+    let mut current = last.load(Ordering::Relaxed);
     loop {
         let next = current.checked_add(1)?;
-        match NEXT_GENERATION.compare_exchange_weak(
-            current,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return Some(current),
+        match last.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
             Err(seen) => current = seen,
         }
     }
@@ -402,7 +399,8 @@ impl TargetSession {
         if self.link.is_some() {
             return Err(SessionError::ConnectionOpen);
         }
-        let generation = next_generation().ok_or(SessionError::ConnectionsExhausted)?;
+        let generation =
+            next_generation(&LAST_GENERATION).ok_or(SessionError::ConnectionsExhausted)?;
         self.link = Some(Link {
             generation,
             bound: false,
@@ -507,7 +505,12 @@ impl TargetSession {
                     return Ok(Reply::Invalid);
                 }
                 self.rev_floor = slot.rev;
-                self.snapshot = Some(slot.clone());
+                // 回执独立持有解码结果。已有缓存时原位更新，避免轮询时为缓存重复分配。
+                if let Some(cached) = self.snapshot.as_deref_mut() {
+                    *cached = *slot;
+                } else {
+                    self.snapshot = Some(slot.clone());
+                }
                 Reply::Slot(slot)
             }
             (Sent::Read, Ok(Response::SettingsPage(page))) => Reply::SettingsPage(page),
@@ -655,6 +658,19 @@ mod tests {
             Ok(Reply::Bound)
         );
         conn
+    }
+
+    /// <summary>独立计数器允许核对最后一个连接代次，避免改动其他测试使用的进程计数器。</summary>
+    #[test]
+    fn last_connection_generation_is_issued_once_without_wraparound() {
+        let fresh = AtomicU64::new(0);
+        assert_eq!(next_generation(&fresh), Some(1));
+        assert_eq!(next_generation(&fresh), Some(2));
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_generation(&counter), Some(u64::MAX));
+        assert_eq!(next_generation(&counter), None);
+        assert_eq!(next_generation(&counter), None);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]

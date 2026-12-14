@@ -381,6 +381,25 @@ fn refused_read_keeps_the_connection() {
     );
 }
 
+/// <summary>连续读取复用会话缓存，已交付的应答仍保留读取时的独立快照。</summary>
+#[test]
+fn snapshot_refresh_reuses_cache_and_preserves_previous_reply() {
+    let mut s = TargetSession::new(target(4));
+    let mut out = FrameBuffer::new();
+    let conn = open(&mut s, &mut out);
+    s.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
+    let first = s.receive(conn, &slot_reply(2, 9)).unwrap();
+    let cache = s.snapshot().unwrap() as *const _;
+
+    s.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
+    let second = s.receive(conn, &slot_reply(3, 10)).unwrap();
+    assert!(matches!(first, Reply::Slot(slot) if slot.rev == 9));
+    assert!(matches!(second, Reply::Slot(slot) if slot.rev == 10));
+    let updated = s.snapshot().unwrap();
+    assert_eq!(updated.rev, 10);
+    assert_eq!(updated as *const _, cache);
+}
+
 #[test]
 fn snapshot_rev_never_goes_back() {
     let mut s = TargetSession::new(target(4));
