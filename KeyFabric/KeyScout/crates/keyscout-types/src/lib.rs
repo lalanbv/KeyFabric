@@ -7,12 +7,19 @@
 
 mod id;
 mod method;
+mod reply;
 mod text;
 mod value;
 
 pub use id::{ID16_WIRE_LEN, Id16};
 pub use method::Method;
-pub use text::{ProfileId, ProviderModelId, SettingLabel, SettingsCursor};
+pub use reply::{
+    Capabilities, Capability, CatalogEvidence, CredentialRelation, ErrorCode, OwnerRelation,
+    SlotState,
+};
+pub use text::{
+    DisplayText, ProfileId, ProviderModelId, SettingLabel, SettingsCursor, VersionLabel,
+};
 pub use value::{
     AcquireMode, CredentialRev, LeaseTtl, ModelOperation, ModelOperations, PageLimit, RequestId,
     Rev, Seq, SettingRev, Target,

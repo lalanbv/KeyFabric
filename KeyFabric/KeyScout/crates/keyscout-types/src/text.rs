@@ -9,7 +9,14 @@ struct Bounded<const N: usize> {
 
 impl<const N: usize> Bounded<N> {
     fn new(text: &[u8]) -> Result<Self, ValueError> {
-        if text.is_empty() || text.len() > N {
+        if text.is_empty() {
+            return Err(ValueError::Invalid);
+        }
+        Self::new_or_empty(text)
+    }
+
+    fn new_or_empty(text: &[u8]) -> Result<Self, ValueError> {
+        if text.len() > N {
             return Err(ValueError::Invalid);
         }
         let mut bytes = [0u8; N];
@@ -45,6 +52,48 @@ impl ProfileId {
             return Err(ValueError::Invalid);
         }
         Bounded::new(text.as_bytes()).map(Self)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// A protocol or SDK version label: 1–64 ASCII letters, digits, `.`, `_`, `+` or `-`.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct VersionLabel(Bounded<64>);
+
+impl VersionLabel {
+    /// # Errors
+    /// [`ValueError::Invalid`] outside `[A-Za-z0-9._+-]{1,64}`.
+    pub fn new(text: &str) -> Result<Self, ValueError> {
+        if !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        {
+            return Err(ValueError::Invalid);
+        }
+        Bounded::new(text.as_bytes()).map(Self)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// Host display text (`displayName`, `slotLabel`): 0–64 UTF-8 bytes, same character rules
+/// as labels. Empty text is kept as given.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct DisplayText(Bounded<64>);
+
+impl DisplayText {
+    /// # Errors
+    /// [`ValueError::Invalid`] when longer than 64 bytes or containing a forbidden character.
+    pub fn new(text: &str) -> Result<Self, ValueError> {
+        check_display_text(text)?;
+        Bounded::new_or_empty(text.as_bytes()).map(Self)
     }
 
     #[must_use]
@@ -133,7 +182,13 @@ macro_rules! debug_as_text {
     )*};
 }
 
-debug_as_text!(ProfileId, SettingLabel, ProviderModelId);
+debug_as_text!(
+    ProfileId,
+    VersionLabel,
+    DisplayText,
+    SettingLabel,
+    ProviderModelId
+);
 
 impl core::fmt::Debug for SettingsCursor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -183,6 +238,17 @@ mod tests {
             ProviderModelId::new(&"m".repeat(257)),
             Err(ValueError::Invalid)
         );
+    }
+
+    #[test]
+    fn version_and_display_text() {
+        assert!(VersionLabel::new("1.2.3+build-4_x").is_ok());
+        assert!(VersionLabel::new("").is_err());
+        assert!(VersionLabel::new("1 2").is_err());
+        assert_eq!(DisplayText::new("").map(|t| t.as_str().len()), Ok(0));
+        assert!(DisplayText::new(&"界".repeat(21)).is_ok());
+        assert!(DisplayText::new(&"界".repeat(22)).is_err());
+        assert!(DisplayText::new("a\u{2066}").is_err());
     }
 
     #[test]

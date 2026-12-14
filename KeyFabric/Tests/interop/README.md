@@ -24,6 +24,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `every_scripted_response_frame_passes_the_independent_decoder` | `ControlRuntime::dispatch_wire_frame` 与 `handoff_get_key_wire_frame` | 按脚本发出 43 次请求，每帧应答交 `response::evaluate`，须判为契约规定的种类 |
 | `capacity_deadline_and_clock_errors_follow_the_contract` | 同上 | 另起宿主，发出 138 次请求，覆盖取钥审计额度、游标链截止与时钟故障 |
 | `every_accepted_request_vector_is_reproduced_by_the_scout_encoder` | `keyscout_core::encode_request` | 见下方“KeyScout 请求编码” |
+| `every_response_vector_is_judged_like_the_contract` | `keyscout_core::ResponseDecoder` | 见下方“KeyScout 应答解码” |
 
 **应答脚本。** 用公开接口搭宿主与控制运行期，批准两个 grant，覆盖全部 14 个方法：
 
@@ -76,11 +77,16 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 预期拒绝的 149 条向量考的是解码方，不适用于编码器。值层面的拒绝（ID 尾位、标签控制字符、`ttlMs` 与 `limit` 范围等）由 KeyScout 自己的单元测试覆盖。
 
+**KeyScout 应答解码。** 两种对照：
+
+- **公共向量。** `response-vectors.json` 共 363 条。每条的 `context` 先换成 KeyScout 的待答请求（`Pending`）：`GetOperation` 经 `Pending::for_query` 带上原写方法，设置写带上原设置 ID 和变更种类。KeyScout 对每条的判定都须与 `expect` 一致，包括种类、错误码、`rev` 与 `leaseId`；预期 `BAD_REQUEST` 的须判为 `Invalid`，预期 `LIMIT_EXCEEDED` 的须判为 `TooLarge`。另核对：取钥以外的判定之后，`RevealBuffer` 必须为空。
+- **真实宿主应答。** 上面两个应答脚本共 181 帧（43 + 138）。每帧除交独立解码器外，还按同一请求上下文交 KeyScout 判定，两者的种类、`rev` 与 `leaseId` 须一致。
+
 ## 未覆盖
 
 - **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
 - **捆绑规则。** 上面只计数的配对向量需要按文档之间的关系判定，归 Scout 侧配对检查（KF-11）与宿主导入流程。
-- **KeyScout 应答解码与会话。** KeyScout 目前只有请求编码，应答解码、`TargetSession` 和未知写入恢复尚未实现。
+- **KeyScout 会话。** KeyScout 目前只有请求编码和应答解码，`TargetSession`、未知写入恢复和配对捆绑规则尚未实现。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 
 ## 修订号
