@@ -2,6 +2,8 @@
 
 #[path = "controlled_turns/https.rs"]
 mod https;
+#[path = "controlled_turns/recovery.rs"]
+mod recovery;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -62,14 +64,18 @@ impl FakeUpstream {
     }
 }
 
-fn setup_two_model_runtime() -> (
+/// <summary>两种模型配置共用宿主和工作区，保留各自的登记与对话叶子。</summary>
+type ModelPair = (
     LocalNexusRuntime,
     ProfileId,
     RegisteredLocalSetting,
     RegisteredLocalSetting,
     ConversationLeaf,
     ConversationLeaf,
-) {
+);
+
+/// <summary>建立无需真实网络的两模型测试环境。</summary>
+fn setup_two_model_runtime() -> ModelPair {
     setup_two_model_runtime_with_destinations(
         "https://up-a.example.test/v1",
         "https://up-b.example.test/v1",
@@ -80,14 +86,12 @@ fn setup_two_model_runtime() -> (
 fn setup_two_model_runtime_with_destinations(
     destination_a: &str,
     destination_b: &str,
-) -> (
-    LocalNexusRuntime,
-    ProfileId,
-    RegisteredLocalSetting,
-    RegisteredLocalSetting,
-    ConversationLeaf,
-    ConversationLeaf,
-) {
+) -> ModelPair {
+    setup_model_pair(destination_a, destination_b, "model-b")
+}
+
+/// <summary>允许两个不同协议的上游提供同名模型，迁移时必须依靠实际接收方身份区分。</summary>
+fn setup_model_pair(destination_a: &str, destination_b: &str, model_b: &str) -> ModelPair {
     let mut builder = NexusBuilder::new(ApplicationId::new("com.example.kf16").unwrap());
     let profile = builder
         .register_profile(
@@ -137,7 +141,7 @@ fn setup_two_model_runtime_with_destinations(
                 },
                 access_policy: SlotAccessPolicy::private(),
                 initial_models: vec![ModelSpec {
-                    provider_model_id: ProviderModelId::new("model-b").unwrap(),
+                    provider_model_id: ProviderModelId::new(model_b).unwrap(),
                     label: DisplayLabel::new("Model B").unwrap(),
                     operations: AllowedOperations::single(OperationKind::AnthropicMessages),
                     enabled: true,

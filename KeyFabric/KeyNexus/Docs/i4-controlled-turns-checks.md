@@ -49,6 +49,23 @@
 
 准入前拒绝时，客户端核对认证缓冲为空并正常关闭 TLS。上游确认没有读到应用数据后才放行断言，超时或断流均视为失败。握手已发生。流中移除、换钥或取消时，测试故意让旧流返回完整尾段，核对它只能结算原尝试，不能派生新工具、推进历史或直接开新轮。B 在这三类场景中均无收件。
 
+## 投递结果与迁移确认
+
+[故障与恢复用例](../crates/keynexus-host/tests/controlled_turns/recovery.rs)先核对 A 收到一次完整请求，再按客户端实际读到的内容区分四种结果。夹具用正常的 TLS 关闭固定截断位置，读超时、握手失败和报文格式错误不能代替预期的中断。
+
+| 客户端观测 | 调用方在清理原尝试前的处理 | 排空后 |
+|---|---|---|
+| 未收到状态行 | 先报告投递未知，再取消 | 保留投递未知 |
+| 收到首段，缺少传输结束块 | 先取消，再报告投递未知 | 保留投递未知 |
+| 收到传输结束块，但缺少夹具约定的 `[DONE]`（事件流结束标记） | 先取消，再报告投递未知 | 保留投递未知 |
+| 收到完整的 429（限流）空响应 | 由夹具明确取消，不推断上游未收到请求 | 保留取消 |
+
+四种情况下都在原路由版本再次尝试准入。已准入的原尝试返回 `AlreadyExists`（已存在），同轮未准入的另一个准备返回 `Forbidden`（拒绝）。A 逐次验证两次握手后均无应用数据。排空前不能确认检查点，排空后把 B 排首也不能自动开轮，历史版本保持不变，B 没有收件。
+
+工具回调和切换确认按两种顺序执行，每种顺序都覆盖成功和未知结果。确认先到时，仍在执行的工具使切换返回忙，提议保留。工具成功并完成原轮后，历史版本已变化，旧提议发生冲突。工具结果未知时，原轮阻断，不能迁移。重新开轮后，旧工具回调不能改变新轮状态。
+
+同名模型用例在 A 的请求中放入合成的远端状态标识、工具标识与私有结果。缺少同意时拒绝摘要迁移，首选从 B 改成 A 再改回 B 后也拒绝旧确认。新提议生效后，夹具根据空上下文或已批准摘要重建正文，B 只收到自己的认证、新消息及适用的摘要。若在握手后移除再重加 B，旧请求不会交接。测试按独立预期比对完整正文，并拒绝重复或混用两种认证标头。
+
 ## 复跑命令
 
 ```bash
@@ -60,6 +77,8 @@ cargo test --manifest-path Cargo.toml --locked --workspace
 cargo test --manifest-path Cargo.toml --locked --workspace --all-features
 cargo test --manifest-path Cargo.toml --locked -p keynexus-core turn_commit_guard
 cargo test --manifest-path Cargo.toml --locked --test controlled_turns
+# 单独复核故障、工具结算和切换确认
+cargo test --manifest-path Cargo.toml --locked --test controlled_turns recovery:: -- --test-threads=1
 cargo test --manifest-path Cargo.toml --locked --workspace --release --all-features \
   --test controlled_turns --test zero_alloc_admission --test zero_alloc_route_admission \
   --test runtime_barriers_g16_g17 --test persistence_projection_route_turn_hardening \
@@ -70,6 +89,6 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 
 ## 边界说明
 
-- 并发固定对话分别向 A、B 发送一次，核对实收路径、合成认证、正文哨兵和分块响应隔离。工具往返用例核对 A 两次、B 一次收件及一次模拟执行。请求正文由测试传入，工具解析、执行计数和结算由夹具驱动。
+- 并发固定对话分别向 A、B 发送一次，核对实收路径、合成认证、正文哨兵和分块响应隔离。工具往返用例核对 A 两次、B 一次收件及一次模拟执行。请求正文由测试传入，工具解析、执行计数和结算由夹具驱动。投递结果由调用方在释放尝试前显式报告。摘要选择和正文重建仅示范可信调用方的职责，宿主不读取或过滤正文。
 - 现有宿主调用签名、`keyfabric/0` 线协议、固定向量和 C 接口不变。调用者需适配更严格的目标核验与工具排空，升级前确认所有工具退出路径都会报告终态。准入零分配用例另验租约与依赖授权下的两级许可归还和守卫取用分配。开轮准备和工具表预留不在零分配承诺内。
 - G19 仍待完整验收。本组用例没有覆盖准入后至传输写入前的取消、产品 HTTP 适配器、真实工具副作用及结果生成的续派、跨进程条件发送或全部迁移竞态。[回环交接测试](i0-runtime-checks.md#rt-02--https-准入与交接)单独核对传输交接窗口。第三方网关（magpie / CC Switch）的真实版本接线仍由 B 线及后续联调验收。

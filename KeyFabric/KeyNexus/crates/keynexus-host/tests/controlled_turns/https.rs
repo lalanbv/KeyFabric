@@ -116,6 +116,20 @@ fn generate_tls_material(label: &str) -> EphemeralTlsMaterial {
 pub(super) enum Exchange {
     TlsOnly(HttpsGate),
     Stream(&'static str, Option<HttpsGate>),
+    LoseReply,
+    CutStream,
+    MissingDone,
+    RateLimit,
+}
+
+/// <summary>客户端实际读到的结果。准入拒绝、读超时或格式错误均不能替代指定的故障。</summary>
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum TurnReply {
+    Complete(String),
+    NoStatus,
+    Interrupted(String),
+    MissingDone(String),
+    RateLimited,
 }
 
 /// <summary>承载合成请求并逐段回传带有上游身份的 SSE 事件。</summary>
@@ -170,19 +184,38 @@ impl FakeHttpsUpstream {
                 tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
                 let connection = ServerConnection::new(Arc::clone(&server_config)).unwrap();
                 let mut stream = StreamOwned::new(connection, tcp);
+                if !matches!(exchange, Exchange::TlsOnly(_)) {
+                    // 即使丢失整份回复，也先由接收端独立确认请求已经到达。
+                    let request = read_https_request(&mut stream).expect("未收到完整 HTTP 请求");
+                    records_worker.lock().unwrap().push(request);
+                }
                 match exchange {
                     Exchange::TlsOnly(confirmed) => {
                         // 只接受正常 TLS 关闭。任何一个应用字节、超时或解析错误都不能算作零收件。
                         assert_eq!(stream.read(&mut [0u8; 1]).unwrap(), 0);
                         confirmed.wait();
+                        continue;
                     }
                     Exchange::Stream(label, gate) => {
-                        let request =
-                            read_https_request(&mut stream).expect("未收到完整 HTTP 请求");
-                        records_worker.lock().unwrap().push(request);
                         write_sse_response(&mut stream, label, gate);
+                        continue;
+                    }
+                    Exchange::LoseReply => {}
+                    Exchange::CutStream | Exchange::MissingDone => {
+                        stream.write_all(SSE_HEADERS).unwrap();
+                        write_sse_chunk(&mut stream, "data: partial-a\n\n");
+                        // HTTP 已完整结束时，缺少业务结束事件仍不能当成本轮成功。
+                        if matches!(exchange, Exchange::MissingDone) {
+                            stream.write_all(b"0\r\n\r\n").unwrap();
+                        }
+                    }
+                    Exchange::RateLimit => {
+                        stream.write_all(RATE_LIMIT_REPLY).unwrap();
                     }
                 }
+                // 用正常的 TLS 结束通知控制 HTTP 截断点，避免把平台相关的连接重置当成证据。
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
             }
         });
 
@@ -244,6 +277,8 @@ fn read_https_request(
         if let Some((name, value)) = trimmed.split_once(':') {
             if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
             {
+                // 重复或混用两种认证标头都应失败，不能只保留最后一个值。
+                assert!(credential_header_name.is_none(), "收到多份认证标头");
                 credential_header_name = Some(name.to_ascii_lowercase());
                 credential_header_value = Some(value.trim().to_owned());
             } else if name.eq_ignore_ascii_case("content-length") {
@@ -261,31 +296,36 @@ fn read_https_request(
     })
 }
 
+const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+const RATE_LIMIT_REPLY: &[u8] =
+    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// <summary>整块写出并刷新，确保正常响应和断流样例的首段具有相同的分块格式。</summary>
+fn write_sse_chunk(stream: &mut StreamOwned<ServerConnection, TcpStream>, event: &str) {
+    let chunk = format!("{:x}\r\n{}\r\n", event.len(), event);
+    stream.write_all(chunk.as_bytes()).unwrap();
+    stream.flush().unwrap();
+}
+
 /// <summary>透過分塊傳輸回傳兩個帶有上游標記的 SSE 事件。</summary>
 fn write_sse_response(
     stream: &mut StreamOwned<ServerConnection, TcpStream>,
     label: &str,
     mut first_event_gate: Option<HttpsGate>,
 ) {
-    let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-    if stream.write_all(headers).is_err() || stream.flush().is_err() {
-        return;
-    }
+    stream.write_all(SSE_HEADERS).unwrap();
     for event in [
         format!("data: {label}-first\n\n"),
         format!("data: {label}-last\n\ndata: [DONE]\n\n"),
     ] {
-        let chunk = format!("{:x}\r\n{}\r\n", event.len(), event);
-        if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
-            return;
-        }
+        write_sse_chunk(stream, &event);
         // 首段已写入传输，尾段尚未产生。操作顺序不依赖调度速度或固定延时。
         if let Some(gate) = first_event_gate.take() {
             gate.wait();
         }
     }
-    let _ = stream.write_all(b"0\r\n\r\n");
-    let _ = stream.flush();
+    stream.write_all(b"0\r\n\r\n").unwrap();
+    stream.flush().unwrap();
 }
 
 /// <summary>在已驗證的 loopback TLS 連線上執行准入、送出單輪請求並收集 SSE 正文。
@@ -297,6 +337,21 @@ pub(super) fn send_turn_step_over_https(
     body: &str,
     handshake_gate: Option<HttpsGate>,
 ) -> Result<(u64, String), NexusError> {
+    let (revision, reply) = exchange_turn_step(runtime, attempt, upstream, body, handshake_gate)?;
+    match reply {
+        TurnReply::Complete(events) => Ok((revision, events)),
+        other => panic!("预期完整事件流，实际收到 {other:?}"),
+    }
+}
+
+/// <summary>执行一次交接，保留响应中断的位置，由持有原尝试的调用方在清理前报告终态。</summary>
+pub(super) fn exchange_turn_step(
+    runtime: &LocalNexusRuntime,
+    attempt: &keynexus_host::PreparedAttempt,
+    upstream: &FakeHttpsUpstream,
+    body: &str,
+    handshake_gate: Option<HttpsGate>,
+) -> Result<(u64, TurnReply), NexusError> {
     let mut roots = RootCertStore::empty();
     roots
         .add(upstream.ca_der.clone())
@@ -378,22 +433,27 @@ pub(super) fn send_turn_step_over_https(
         .and_then(|()| stream.flush());
     auth.clear();
     write_result.map_err(|_| NexusError::Unavailable)?;
-    let stream_body = read_chunked_sse_response(stream)?;
-    Ok((admitted.admission.credential_rev, stream_body))
+    let reply = read_turn_reply(stream)?;
+    Ok((admitted.admission.credential_rev, reply))
 }
 
-/// <summary>讀取並解碼假上游回傳的 HTTP chunked SSE 正文。</summary>
-fn read_chunked_sse_response(
+/// <summary>讀取並解碼假上游回傳的 HTTP chunked SSE 正文。分别报告无状态行、限流和流中截断。</summary>
+fn read_turn_reply(
     stream: StreamOwned<ClientConnection, TcpStream>,
-) -> Result<String, NexusError> {
+) -> Result<TurnReply, NexusError> {
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
-    reader
+    let count = reader
         .read_line(&mut status)
         .map_err(|_| NexusError::Unavailable)?;
-    if !status.starts_with("HTTP/1.1 200") {
+    if count == 0 {
+        return Ok(TurnReply::NoStatus);
+    }
+    let rate_limited = status == "HTTP/1.1 429 Too Many Requests\r\n";
+    if !rate_limited && status != "HTTP/1.1 200 OK\r\n" {
         return Err(NexusError::Unavailable);
     }
+    let mut empty_body = false;
     loop {
         let mut line = String::new();
         reader
@@ -405,13 +465,25 @@ fn read_chunked_sse_response(
         if line.is_empty() {
             return Err(NexusError::Unavailable);
         }
+        if line == "Content-Length: 0\r\n" {
+            empty_body = true;
+        }
+    }
+    if rate_limited {
+        assert!(empty_body);
+        assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0);
+        return Ok(TurnReply::RateLimited);
     }
     let mut body = Vec::new();
     loop {
         let mut size_line = String::new();
-        reader
+        let count = reader
             .read_line(&mut size_line)
             .map_err(|_| NexusError::Unavailable)?;
+        if count == 0 {
+            let partial = String::from_utf8(body).map_err(|_| NexusError::Unavailable)?;
+            return Ok(TurnReply::Interrupted(partial));
+        }
         let size =
             usize::from_str_radix(size_line.trim(), 16).map_err(|_| NexusError::Unavailable)?;
         if size == 0 {
@@ -442,5 +514,9 @@ fn read_chunked_sse_response(
             return Err(NexusError::Unavailable);
         }
     }
-    String::from_utf8(body).map_err(|_| NexusError::Unavailable)
+    let events = String::from_utf8(body).map_err(|_| NexusError::Unavailable)?;
+    if !events.ends_with("data: [DONE]\n\n") {
+        return Ok(TurnReply::MissingDone(events));
+    }
+    Ok(TurnReply::Complete(events))
 }
