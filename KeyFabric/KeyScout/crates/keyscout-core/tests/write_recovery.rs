@@ -392,6 +392,91 @@ fn an_untrusted_clock_closes_recovery() {
     assert_eq!(s.receive(conn, &not_seen(2, 1)), Ok(Reply::WindowClosed));
 }
 
+/// <summary>轮询在途写入也要关窗；丢失应答后不能因时钟恢复而重新取得查询或重发资格。</summary>
+#[test]
+fn polling_an_inflight_write_observes_clock_failure() {
+    let clock = TestClock::at(START);
+    let mut session = TargetSession::new(target(4), clock.clone());
+    let mut out = FrameBuffer::new();
+    let conn = open(&mut session, &mut out);
+    session.write(conn, release(7), &mut out).unwrap();
+    clock.fail();
+    assert_eq!(session.recovery(), None);
+    assert_eq!(session.write_state(), WriteState::InFlight { seq: seq(1) });
+    clock.set(START + 1);
+    session.connection_lost(conn);
+    let closed = status(&mut session);
+    assert!(!closed.window_open && !closed.input_retained);
+    let next = open(&mut session, &mut out);
+    assert_eq!(
+        session.query(next, &mut out),
+        Err(SessionError::RecoveryClosed)
+    );
+    assert_eq!(status(&mut session).queries_left, MAX_RECOVERY_QUERIES);
+}
+
+/// <summary>断线和无效应答在截止点结束恢复；后续读数回退到窗口内也不能复活原输入。</summary>
+#[test]
+fn losing_the_original_at_the_deadline_closes_recovery() {
+    for invalid_reply in [false, true] {
+        let clock = TestClock::at(START);
+        let mut session = TargetSession::new(target(4), clock.clone());
+        let mut out = FrameBuffer::new();
+        let conn = open(&mut session, &mut out);
+        session.write(conn, release(7), &mut out).unwrap();
+        clock.advance(RECOVERY_WINDOW_MS);
+        if invalid_reply {
+            assert_eq!(session.receive(conn, &revised(3, 1, 8)), Ok(Reply::Invalid));
+        } else {
+            session.connection_lost(conn);
+        }
+        clock.set(START + 1);
+        let closed = status(&mut session);
+        assert!(!closed.window_open && !closed.input_retained);
+        assert_eq!(session.write_state(), WriteState::Unknown { seq: seq(1) });
+    }
+}
+
+/// <summary>重连、绑定及普通读取均不能跳过失效时钟，也不因关窗而中断普通读取。</summary>
+#[test]
+fn binding_and_reading_observe_clock_failure_without_blocking_reads() {
+    for failed_step in ["connect", "bind", "bind_reply", "read", "read_reply"] {
+        let (mut session, clock, mut out) = lost_release();
+        let enter = |step: &str| {
+            if step == failed_step {
+                clock.fail();
+            } else {
+                clock.set(START);
+            }
+        };
+        enter("connect");
+        let conn = session.connect().unwrap();
+        enter("bind");
+        session.bind(conn, &mut out).unwrap();
+        enter("bind_reply");
+        assert_eq!(session.receive(conn, &bound(1)), Ok(Reply::Bound));
+        enter("read");
+        session.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
+        enter("read_reply");
+        assert!(matches!(
+            session.receive(conn, &slot_reply(2, 7)),
+            Ok(Reply::Slot(_))
+        ));
+        clock.set(START + 1);
+        let closed = status(&mut session);
+        assert!(
+            !closed.window_open && !closed.input_retained,
+            "{failed_step}"
+        );
+        let attempts = u8::from(!matches!(failed_step, "connect" | "bind"));
+        assert_eq!(closed.queries_left, MAX_RECOVERY_QUERIES - attempts);
+        assert_eq!(
+            session.query(conn, &mut out),
+            Err(SessionError::RecoveryClosed)
+        );
+    }
+}
+
 /// Decision table, row 2: `outcomeExpired` uses the `seq`, then needs a fresh read and a
 /// confirmed new intent before the next `seq`.
 #[test]
