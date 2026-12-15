@@ -15,30 +15,42 @@
 有失效链接时以非零状态退出，并逐条列出「文件:行 → 目标」。仅用标准库。
 """
 
-import posixpath
+import os
 import re
 import subprocess
 import sys
 import unicodedata
 from pathlib import Path
+from typing import Iterator
 from urllib.parse import unquote
 
 REPO_URL = re.compile(r"^https://github\.com/lalanbv/KeyFabric/(?:blob|tree)/main/([^#?]*)(?:#(.*))?$")
 LINK = re.compile(r"(?<!!)\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 
 
 def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
+    """<summary>按字面路径枚举指定范围内及更深层级的已跟踪 Markdown 文件。</summary>
+
+    <remarks>使用 NUL 分隔原始路径，避免 Git 转义中文文件名。按目录字面量递归匹配零层或多层目录。</remarks>
+    """
     out = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--", f":(glob){scope}/**/*.md", f":(glob){scope}/*.md"]
-        if scope != "."
-        else ["git", "-C", str(root), "ls-files", "*.md"],
+        ["git", "-C", str(root), "--literal-pathspecs", "ls-files", "-z", "--", scope],
         check=True,
         capture_output=True,
-        text=True,
     ).stdout
-    return [root / line for line in out.splitlines() if line]
+    return [root / os.fsdecode(name) for name in out.split(b"\0") if name.endswith(b".md")]
+
+
+def configure_standard_streams() -> None:
+    """<summary>把诊断输出切换为 UTF-8 并保留不可编码字符。</summary>
+
+    <remarks>Windows 重定向输出可能使用 cp1252，不能编码箭头或中文。内存文本流无需重设编码。</remarks>
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 def strip_inline(text: str) -> str:
@@ -59,37 +71,55 @@ def slug(text: str) -> str:
     return "".join(kept).replace(" ", "-")
 
 
-def lines_outside_fences(path: Path):
-    in_fence = False
-    for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if FENCE.match(line):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
-            yield no, line
+def lines_outside_fences(path: Path) -> Iterator[tuple[int, str]]:
+    """<summary>逐行读取正文，保留原始行号，不缓存整篇文档。</summary>
+
+    <remarks>结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。</remarks>
+    """
+    fence = ""
+    with path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            match = FENCE.match(line)
+            if fence:
+                if match and match.group(1).startswith(fence) and not line[match.end():].strip():
+                    fence = ""
+            elif match and (match.group(1)[0] == "~" or "`" not in line[match.end():]):
+                fence = match.group(1)
+            else:
+                yield line_number, line.rstrip("\n")
 
 
-def anchors_of(path: Path, cache: dict) -> set[str]:
+def anchors_of(path: Path, cache: dict[Path, set[str]]) -> set[str]:
+    """<summary>生成 GitHub 兼容的标题锚点集合。</summary>
+
+    <remarks>显式标题和自动编号共用已占用集合；每个基础名从上次编号继续，避免重复扫描。</remarks>
+    """
     if path not in cache:
-        seen: dict[str, int] = {}
+        suffixes: dict[str, int] = {}
         result = set()
         for _, line in lines_outside_fences(path):
-            m = HEADING.match(line)
-            if not m:
+            match = HEADING.match(line)
+            if not match:
                 continue
-            base = slug(m.group(2))
-            n = seen.get(base, 0)
-            seen[base] = n + 1
-            result.add(base if n == 0 else f"{base}-{n}")
+            base = slug(match.group(2))
+            anchor = base
+            if anchor in result:
+                suffix = suffixes.get(base, 0)
+                while anchor in result:
+                    suffix += 1
+                    anchor = f"{base}-{suffix}"
+                suffixes[base] = suffix
+            result.add(anchor)
         cache[path] = result
     return cache[path]
 
 
-def links_in(path: Path):
-    for no, line in lines_outside_fences(path):
+def links_in(path: Path) -> Iterator[tuple[int, str]]:
+    """<summary>枚举正文链接，跳过行内代码。</summary>"""
+    for line_number, line in lines_outside_fences(path):
         code_free = re.sub(r"`[^`]*`", "", line)
-        for m in LINK.finditer(code_free):
-            yield no, m.group(1)
+        for match in LINK.finditer(code_free):
+            yield line_number, match.group(1)
 
 
 def resolve(root: Path, src: Path, target: str):
@@ -136,6 +166,7 @@ def leaves_mirror(src: Path, target: str, mirror: Path) -> bool:
 
 
 def main() -> int:
+    """<summary>检查 Markdown 链接并返回 CI 退出码。</summary>"""
     args = sys.argv[1:]
     scope = None
     if args[:1] == ["--mirror"]:
@@ -155,28 +186,35 @@ def main() -> int:
             return 2
     cache: dict = {}
     checked = 0
-    broken = []
+    broken = 0
     for md in tracked_markdown(root, scope or "."):
+        rel = md.relative_to(root).as_posix()
         for no, target in links_in(md):
-            r = resolve(root, md, target)
-            if r is None:
+            resolved = resolve(root, md, target)
+            if resolved is None:
                 continue
-            dest, anchor = r
+            dest, anchor = resolved
             checked += 1
-            rel = md.relative_to(root).as_posix()
             if mirror is not None and not REPO_URL.match(target) and leaves_mirror(md, target, mirror):
-                broken.append(f"{rel}:{no} → {target}（在镜像中失效：目标在 {scope} 之外，须用绝对链接）")
+                reason = f"在镜像中失效：目标在 {scope} 之外，须用绝对链接"
             elif not dest.exists():
-                broken.append(f"{rel}:{no} → {target}（目标不存在）")
-            elif anchor is not None and dest.is_file() and dest.suffix.lower() == ".md":
-                if anchor.lower() not in anchors_of(dest.resolve(), cache):
-                    broken.append(f"{rel}:{no} → {target}（锚点不存在）")
-    for b in broken:
-        print(b)
+                reason = "目标不存在"
+            elif (
+                anchor is not None
+                and dest.suffix.lower() == ".md"
+                and dest.is_file()
+                and anchor.lower() not in anchors_of(dest.resolve(), cache)
+            ):
+                reason = "锚点不存在"
+            else:
+                continue
+            print(f"{rel}:{no} → {target}（{reason}）")
+            broken += 1
     label = f"Docs ({scope} mirror)" if scope else "Docs"
-    print(f"{label}: {checked - len(broken)}/{checked} links resolved")
+    print(f"{label}: {checked - broken}/{checked} links resolved")
     return 1 if broken else 0
 
 
 if __name__ == "__main__":
+    configure_standard_streams()
     sys.exit(main())
