@@ -21,26 +21,26 @@ import subprocess
 import sys
 import unicodedata
 from pathlib import Path
+from typing import Iterator
 from urllib.parse import unquote
 
 REPO_URL = re.compile(r"^https://github\.com/lalanbv/KeyFabric/(?:blob|tree)/main/([^#?]*)(?:#(.*))?$")
 LINK = re.compile(r"(?<!!)\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 
 
 def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
-    """<summary>枚举指定范围内的已跟踪 Markdown 文件。</summary>
+    """<summary>按字面路径枚举指定范围内及更深层级的已跟踪 Markdown 文件。</summary>
 
-    <remarks>使用 NUL 分隔原始路径，避免 Git 转义中文文件名。/**/ 匹配零层或多层目录。</remarks>
+    <remarks>使用 NUL 分隔原始路径，避免 Git 转义中文文件名。按目录字面量递归匹配零层或多层目录。</remarks>
     """
-    pattern = "*.md" if scope == "." else f":(glob){scope}/**/*.md"
     out = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z", "--", pattern],
+        ["git", "-C", str(root), "--literal-pathspecs", "ls-files", "-z", "--", scope],
         check=True,
         capture_output=True,
     ).stdout
-    return [root / os.fsdecode(name) for name in out.split(b"\0") if name]
+    return [root / os.fsdecode(name) for name in out.split(b"\0") if name.endswith(b".md")]
 
 
 def configure_standard_streams() -> None:
@@ -71,37 +71,55 @@ def slug(text: str) -> str:
     return "".join(kept).replace(" ", "-")
 
 
-def lines_outside_fences(path: Path):
-    in_fence = False
-    for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if FENCE.match(line):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
-            yield no, line
+def lines_outside_fences(path: Path) -> Iterator[tuple[int, str]]:
+    """<summary>逐行读取正文，保留原始行号，不缓存整篇文档。</summary>
+
+    <remarks>结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。</remarks>
+    """
+    fence = ""
+    with path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            match = FENCE.match(line)
+            if fence:
+                if match and match.group(1).startswith(fence) and not line[match.end():].strip():
+                    fence = ""
+            elif match and (match.group(1)[0] == "~" or "`" not in line[match.end():]):
+                fence = match.group(1)
+            else:
+                yield line_number, line.rstrip("\n")
 
 
-def anchors_of(path: Path, cache: dict) -> set[str]:
+def anchors_of(path: Path, cache: dict[Path, set[str]]) -> set[str]:
+    """<summary>生成 GitHub 兼容的标题锚点集合。</summary>
+
+    <remarks>显式标题和自动编号共用已占用集合；每个基础名从上次编号继续，避免重复扫描。</remarks>
+    """
     if path not in cache:
-        seen: dict[str, int] = {}
+        suffixes: dict[str, int] = {}
         result = set()
         for _, line in lines_outside_fences(path):
-            m = HEADING.match(line)
-            if not m:
+            match = HEADING.match(line)
+            if not match:
                 continue
-            base = slug(m.group(2))
-            n = seen.get(base, 0)
-            seen[base] = n + 1
-            result.add(base if n == 0 else f"{base}-{n}")
+            base = slug(match.group(2))
+            anchor = base
+            if anchor in result:
+                suffix = suffixes.get(base, 0)
+                while anchor in result:
+                    suffix += 1
+                    anchor = f"{base}-{suffix}"
+                suffixes[base] = suffix
+            result.add(anchor)
         cache[path] = result
     return cache[path]
 
 
-def links_in(path: Path):
-    for no, line in lines_outside_fences(path):
+def links_in(path: Path) -> Iterator[tuple[int, str]]:
+    """<summary>枚举正文链接，跳过行内代码。</summary>"""
+    for line_number, line in lines_outside_fences(path):
         code_free = re.sub(r"`[^`]*`", "", line)
-        for m in LINK.finditer(code_free):
-            yield no, m.group(1)
+        for match in LINK.finditer(code_free):
+            yield line_number, match.group(1)
 
 
 def resolve(root: Path, src: Path, target: str):
