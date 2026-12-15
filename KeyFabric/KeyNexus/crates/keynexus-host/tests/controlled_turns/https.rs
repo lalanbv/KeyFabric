@@ -113,7 +113,7 @@ fn generate_tls_material(label: &str) -> EphemeralTlsMaterial {
     }
 }
 
-/// <summary>每个连接按顺序验证一次正常关闭或一次完整请求，拒绝与成功不能互相顶替。</summary>
+/// <summary>按顺序验证正常关闭或完整请求；票据争用一次接收两个连接，不预设胜出顺序。</summary>
 pub(super) enum Exchange {
     TlsOnly(HttpsGate),
     TlsOnlyPaused {
@@ -121,6 +121,7 @@ pub(super) enum Exchange {
         confirmed: HttpsGate,
     },
     Stream(&'static str, Option<HttpsGate>),
+    TicketRace(HttpsGate),
     LoseReply,
     CutStream,
     MissingDone,
@@ -174,10 +175,10 @@ impl FakeHttpsUpstream {
         let stop_worker = Arc::clone(&stop);
         let server_config = Arc::clone(&tls.server_config);
         let worker = thread::spawn(move || {
-            for exchange in exchanges {
+            let accept = || {
                 let tcp = loop {
                     if stop_worker.load(Ordering::Acquire) {
-                        return;
+                        return None;
                     }
                     match listener.accept() {
                         Ok((tcp, _)) => {
@@ -195,16 +196,29 @@ impl FakeHttpsUpstream {
                 tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
                 let connection = ServerConnection::new(Arc::clone(&server_config)).unwrap();
-                let mut stream = StreamOwned::new(connection, tcp);
+                Some(StreamOwned::new(connection, tcp))
+            };
+            for exchange in exchanges {
+                let Some(mut stream) = accept() else {
+                    return;
+                };
                 if !matches!(
                     exchange,
-                    Exchange::TlsOnly(_) | Exchange::TlsOnlyPaused { .. }
+                    Exchange::TlsOnly(_) | Exchange::TlsOnlyPaused { .. } | Exchange::TicketRace(_)
                 ) {
                     // 即使丢失整份回复，也先由接收端独立确认请求已经到达。
-                    let request = read_https_request(&mut stream).expect("未收到完整 HTTP 请求");
+                    let request = read_https_request(BufReader::new(&mut stream))
+                        .expect("未收到完整 HTTP 请求");
                     records_worker.lock().unwrap().push(request);
                 }
                 match exchange {
+                    Exchange::TicketRace(gate) => {
+                        let Some(other) = accept() else {
+                            return;
+                        };
+                        serve_ticket_race([stream, other], &records_worker, gate);
+                        continue;
+                    }
                     tls_only @ (Exchange::TlsOnly(_) | Exchange::TlsOnlyPaused { .. }) => {
                         // 只接受正常 TLS 关闭。任何一个应用字节、超时或解析错误都不能算作零收件。
                         assert_eq!(stream.read(&mut [0u8; 1]).unwrap(), 0);
@@ -281,11 +295,37 @@ impl Drop for FakeHttpsUpstream {
     }
 }
 
+/// <summary>两端都握手后才读应用数据；确认一端正常关闭且另一端完整交接后才回送首段。</summary>
+fn serve_ticket_race(
+    mut streams: [StreamOwned<ServerConnection, TcpStream>; 2],
+    records: &Mutex<Vec<RecordedHttpsRequest>>,
+    first_event: HttpsGate,
+) {
+    for stream in &mut streams {
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+        }
+    }
+    let mut winner = None;
+    for mut stream in streams {
+        let mut reader = BufReader::new(&mut stream);
+        // 保留首字节交给同一个解析器。截断、超时和缺少关闭通知都不能算作零收件。
+        if reader.fill_buf().unwrap().is_empty() {
+            stream.conn.send_close_notify();
+            stream.flush().unwrap();
+        } else {
+            assert!(winner.is_none(), "同一张票据在两条连接上都发出了应用数据");
+            let request = read_https_request(reader).expect("票据请求不完整");
+            records.lock().unwrap().push(request);
+            winner = Some(stream);
+        }
+    }
+    let mut stream = winner.expect("两条连接均未交接票据请求");
+    write_sse_response(&mut stream, "ticket-race", Some(first_event));
+}
+
 /// <summary>讀取假上游的一筆 HTTP 請求並保留認證標頭與正文供測試斷言。</summary>
-fn read_https_request(
-    stream: &mut StreamOwned<ServerConnection, TcpStream>,
-) -> Option<RecordedHttpsRequest> {
-    let mut reader = BufReader::new(stream);
+fn read_https_request(mut reader: impl BufRead) -> Option<RecordedHttpsRequest> {
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).ok()? == 0 {
         return None;
