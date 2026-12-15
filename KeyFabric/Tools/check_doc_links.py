@@ -15,7 +15,6 @@
 有失效链接时以非零状态退出，并逐条列出「文件:行 → 目标」。仅用标准库。
 """
 
-import posixpath
 import os
 import re
 import subprocess
@@ -33,24 +32,13 @@ FENCE = re.compile(r"^\s*(```|~~~)")
 def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
     """<summary>枚举指定范围内的已跟踪 Markdown 文件。</summary>
 
-    <remarks>使用 NUL 分隔的 Git 输出，避免 Windows 默认对中文路径加引号。</remarks>
+    <remarks>使用 NUL 分隔原始路径，避免 Git 转义中文文件名。/**/ 匹配零层或多层目录。</remarks>
     """
+    pattern = "*.md" if scope == "." else f":(glob){scope}/**/*.md"
     out = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "ls-files",
-            "-z",
-            "--",
-            f":(glob){scope}/**/*.md",
-            f":(glob){scope}/*.md",
-        ]
-        if scope != "."
-        else ["git", "-C", str(root), "ls-files", "-z", "--", ":(glob)**/*.md", ":(glob)*.md"],
+        ["git", "-C", str(root), "ls-files", "-z", "--", pattern],
         check=True,
         capture_output=True,
-        text=False,
     ).stdout
     return [root / os.fsdecode(name) for name in out.split(b"\0") if name]
 
@@ -58,18 +46,11 @@ def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
 def configure_standard_streams() -> None:
     """<summary>把诊断输出切换为 UTF-8 并保留不可编码字符。</summary>
 
-    <remarks>GitHub Windows 运行器可能把重定向的 stdout 绑定到 cp1252。这里不吞掉
-    UnicodeEncodeError，而是先输出诊断本身；如果流不支持 reconfigure，则退回只降低
-    错误处理的严格度，保证链接检查结果始终完整。</remarks>
+    <remarks>Windows 重定向输出可能使用 cp1252，不能编码箭头或中文。内存文本流无需重设编码。</remarks>
     """
     for stream in (sys.stdout, sys.stderr):
-        try:
+        if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-        except (AttributeError, ValueError, OSError):
-            try:
-                stream.errors = "backslashreplace"
-            except (AttributeError, ValueError, OSError):
-                pass
 
 
 def strip_inline(text: str) -> str:
@@ -168,7 +149,6 @@ def leaves_mirror(src: Path, target: str, mirror: Path) -> bool:
 
 def main() -> int:
     """<summary>检查 Markdown 链接并返回 CI 退出码。</summary>"""
-    configure_standard_streams()
     args = sys.argv[1:]
     scope = None
     if args[:1] == ["--mirror"]:
@@ -188,28 +168,35 @@ def main() -> int:
             return 2
     cache: dict = {}
     checked = 0
-    broken = []
+    broken = 0
     for md in tracked_markdown(root, scope or "."):
+        rel = md.relative_to(root).as_posix()
         for no, target in links_in(md):
-            r = resolve(root, md, target)
-            if r is None:
+            resolved = resolve(root, md, target)
+            if resolved is None:
                 continue
-            dest, anchor = r
+            dest, anchor = resolved
             checked += 1
-            rel = md.relative_to(root).as_posix()
             if mirror is not None and not REPO_URL.match(target) and leaves_mirror(md, target, mirror):
-                broken.append(f"{rel}:{no} → {target}（在镜像中失效：目标在 {scope} 之外，须用绝对链接）")
+                reason = f"在镜像中失效：目标在 {scope} 之外，须用绝对链接"
             elif not dest.exists():
-                broken.append(f"{rel}:{no} → {target}（目标不存在）")
-            elif anchor is not None and dest.is_file() and dest.suffix.lower() == ".md":
-                if anchor.lower() not in anchors_of(dest.resolve(), cache):
-                    broken.append(f"{rel}:{no} → {target}（锚点不存在）")
-    for b in broken:
-        print(b)
+                reason = "目标不存在"
+            elif (
+                anchor is not None
+                and dest.suffix.lower() == ".md"
+                and dest.is_file()
+                and anchor.lower() not in anchors_of(dest.resolve(), cache)
+            ):
+                reason = "锚点不存在"
+            else:
+                continue
+            print(f"{rel}:{no} → {target}（{reason}）")
+            broken += 1
     label = f"Docs ({scope} mirror)" if scope else "Docs"
-    print(f"{label}: {checked - len(broken)}/{checked} links resolved")
+    print(f"{label}: {checked - broken}/{checked} links resolved")
     return 1 if broken else 0
 
 
 if __name__ == "__main__":
+    configure_standard_streams()
     sys.exit(main())
