@@ -4,17 +4,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use keynexus_core::SecretInput;
+use keynexus_core::{SecretBuffer, SecretInput};
 use keynexus_host::{
     InMemoryPersistenceBackend, LocalNexusRuntime, LocalPersistenceManager, LocalSettingSpec,
-    MetadataStoreBackend, NexusBuilder,
+    MetadataStoreBackend, NexusBuilder, SecretVaultBackend,
 };
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, CleanExitMarker,
     DisplayLabel, EndpointId, EntryRecoveryOutcome, HostRunId, NexusError, OperationKind,
     PendingStorageIntent, PendingStorageOpKind, PersistedEntryState, PersistedMetadataRecord,
-    PersistenceStageOutcome, ProfileId, ProviderBinding, ProviderId, SettingId, ShutdownDeadline,
-    SlotAccessPolicy, SlotId, StorageError, StorageTaskId,
+    PersistenceStageOutcome, ProfileId, ProviderBinding, ProviderId, SecretRefId, SettingId,
+    ShutdownDeadline, SlotAccessPolicy, SlotId, StorageError, StorageTaskId, VaultRecordMetadata,
 };
 
 /// <summary>按写入次数模拟提交前失败和已提交但丢失确认。只在测试侧跟踪写入位置。</summary>
@@ -92,6 +92,98 @@ impl MetadataStoreBackend for Store {
 
 type Manager = LocalPersistenceManager<Arc<InMemoryPersistenceBackend>, Store>;
 
+const DEFERRED_SECRET: &[u8] = b"synthetic-deferred-replacement";
+
+/// <summary>独立假密钥库服务的操作进度，不随宿主协调器重建而重置。</summary>
+enum VaultPhase {
+    AwaitingWrite,
+    WriteInFlight(SecretRefId, VaultRecordMetadata),
+    Written(SecretRefId),
+    DeleteUnconfirmed(SecretRefId),
+    DeleteConfirmed(SecretRefId),
+}
+
+/// <summary>由测试推进迟到写入及删除确认，不依赖线程调度、系统密钥库或真实凭证。</summary>
+struct DeferredVault {
+    backend: Arc<InMemoryPersistenceBackend>,
+    phase: Mutex<VaultPhase>,
+}
+
+impl DeferredVault {
+    /// <summary>让已经交接的合成写入生效，保留其原始绑定和版本。</summary>
+    fn finish_write(&self) {
+        let mut phase = self.phase.lock().unwrap();
+        let VaultPhase::WriteInFlight(reference, metadata) = &*phase else {
+            panic!("应当有尚未终结的合成写入");
+        };
+        self.backend
+            .put_secret(
+                *reference,
+                metadata,
+                SecretInput::from_bytes(DEFERRED_SECRET).unwrap(),
+            )
+            .unwrap();
+        *phase = VaultPhase::Written(*reference);
+    }
+
+    /// <summary>模拟收到删除终结证据，并在同一范围确认精确引用已经不存在。</summary>
+    fn confirm_delete(&self) {
+        let mut phase = self.phase.lock().unwrap();
+        let VaultPhase::DeleteUnconfirmed(reference) = *phase else {
+            panic!("应当有尚未确认的删除");
+        };
+        assert!(!self.backend.vault_contains(reference));
+        *phase = VaultPhase::DeleteConfirmed(reference);
+    }
+}
+
+impl SecretVaultBackend for DeferredVault {
+    /// <summary>接收一个预设合成写入，只登记引用和绑定，不立即发布。</summary>
+    fn put_secret(
+        &self,
+        reference: SecretRefId,
+        metadata: &VaultRecordMetadata,
+        _secret: SecretInput<'_>,
+    ) -> Result<(), StorageError> {
+        let mut phase = self.phase.lock().unwrap();
+        assert!(matches!(*phase, VaultPhase::AwaitingWrite));
+        *phase = VaultPhase::WriteInFlight(reference, metadata.clone());
+        Err(StorageError::WriteOutcomeUnknown)
+    }
+
+    /// <summary>精确查询只看已提交的值，不证明此前的写入已终结。</summary>
+    fn get_secret_into(
+        &self,
+        reference: SecretRefId,
+        metadata: &VaultRecordMetadata,
+        out: &mut SecretBuffer,
+    ) -> Result<(), StorageError> {
+        self.backend.get_secret_into(reference, metadata, out)
+    }
+
+    /// <summary>只处理原待办引用；旧写仍在途或删除未获确认时不返回成功。</summary>
+    fn delete_secret(&self, reference: SecretRefId) -> Result<(), StorageError> {
+        let mut phase = self.phase.lock().unwrap();
+        match *phase {
+            VaultPhase::WriteInFlight(pending, _) | VaultPhase::DeleteUnconfirmed(pending) => {
+                assert_eq!(reference, pending);
+                Err(StorageError::WriteOutcomeUnknown)
+            }
+            VaultPhase::Written(pending) => {
+                assert_eq!(reference, pending);
+                self.backend.delete_secret(reference)?;
+                *phase = VaultPhase::DeleteUnconfirmed(reference);
+                Err(StorageError::WriteOutcomeUnknown)
+            }
+            VaultPhase::DeleteConfirmed(pending) => {
+                assert_eq!(reference, pending);
+                Ok(())
+            }
+            VaultPhase::AwaitingWrite => panic!("没有收到待清理的合成写入"),
+        }
+    }
+}
+
 /// <summary>建立使用独立引用的两个条目。重建时沿用目录身份，不继承运行状态。</summary>
 fn runtime() -> (LocalNexusRuntime, ProfileId, [SettingId; 2]) {
     let mut builder = NexusBuilder::new(ApplicationId::new("com.example.cleanup").unwrap());
@@ -138,8 +230,16 @@ fn runtime() -> (LocalNexusRuntime, ProfileId, [SettingId; 2]) {
 
 /// <summary>每次创建新的协调器，重启测试只保留后端已提交的状态。</summary>
 fn manager(backend: &Arc<InMemoryPersistenceBackend>) -> Manager {
+    manager_with_vault(backend, Arc::clone(backend))
+}
+
+/// <summary>复用同一持久元数据，在重启前后按需连接可控的假密钥库。</summary>
+fn manager_with_vault<V: SecretVaultBackend>(
+    backend: &Arc<InMemoryPersistenceBackend>,
+    vault: V,
+) -> LocalPersistenceManager<V, Store> {
     LocalPersistenceManager::new(
-        Arc::clone(backend),
+        vault,
         Store {
             backend: Arc::clone(backend),
             fault: Mutex::new(None),
@@ -616,6 +716,98 @@ fn unknown_cleanup_is_preserved_until_confirmed() {
     assert_eq!(backend.vault_entry_count(), 0);
     store
         .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>宿主重开后，即使暂时查不到引用，也必须保留原待办直至旧写终结且删除得到确认。</summary>
+#[test]
+fn late_vault_write_after_restart_keeps_intent_until_delete_is_confirmed() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let vault = Arc::new(DeferredVault {
+        backend: Arc::clone(&backend),
+        phase: Mutex::new(VaultPhase::AwaitingWrite),
+    });
+    let (host, profile, [id, _]) = runtime();
+    let original = save(&manager(&backend), &host, &profile, id);
+    let store = manager_with_vault(&backend, Arc::clone(&vault));
+    assert_eq!(
+        store.save_local_credential(
+            &host,
+            &profile,
+            id,
+            SecretInput::from_bytes(DEFERRED_SECRET).unwrap(),
+        ),
+        Err(StorageError::WriteOutcomeUnknown)
+    );
+    drop(store);
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+    let pending = backend.get_entry(id).unwrap().unwrap();
+    let intent = pending.pending_intent.unwrap();
+    let PendingStorageOpKind::SaveNewVersion { new_secret_ref, .. } = intent.kind else {
+        panic!("应当保留原保存待办");
+    };
+    assert!(intent.outcome_unknown);
+    assert_eq!(pending.active_secret_ref, original.active_secret_ref);
+    assert_eq!(pending.storage_rev, original.storage_rev);
+
+    let (fresh, _, _) = runtime();
+    let restarted = manager_with_vault(&backend, Arc::clone(&vault));
+    assert!(
+        !restarted
+            .recover_on_startup(&fresh)
+            .unwrap()
+            .clean_previous_exit
+    );
+    let expected = VaultRecordMetadata {
+        profile_id: profile.clone(),
+        setting_id: id,
+        binding_id: pending.binding_id,
+        destination: pending.destination.clone(),
+        storage_rev: intent.expected_storage_rev,
+    };
+    assert_eq!(
+        vault.get_secret_into(new_secret_ref, &expected, &mut SecretBuffer::empty()),
+        Err(StorageError::NotFound)
+    );
+    assert_eq!(
+        restarted.reconcile_pending_cleanups(),
+        Err(StorageError::WriteOutcomeUnknown)
+    );
+    assert_eq!(backend.get_entry(id).unwrap().as_ref(), Some(&pending));
+    assert_eq!(
+        restarted.apply_saved_credential(&fresh, &profile, id, original.storage_rev, 0),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        restarted.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+
+    vault.finish_write();
+    assert!(backend.vault_contains(new_secret_ref));
+    assert_eq!(
+        restarted.reconcile_pending_cleanups(),
+        Err(StorageError::WriteOutcomeUnknown)
+    );
+    assert!(!backend.vault_contains(new_secret_ref));
+    assert_eq!(
+        restarted.reconcile_pending_cleanups(),
+        Err(StorageError::WriteOutcomeUnknown)
+    );
+    assert_eq!(backend.get_entry(id).unwrap().as_ref(), Some(&pending));
+
+    vault.confirm_delete();
+    assert_eq!(restarted.reconcile_pending_cleanups(), Ok(1));
+    assert_eq!(restarted.reconcile_pending_cleanups(), Ok(0));
+    assert_eq!(backend.get_entry(id).unwrap(), Some(original.clone()));
+    assert!(backend.vault_contains(original.active_secret_ref.unwrap()));
+    assert_eq!(
+        restarted.apply_saved_credential(&fresh, &profile, id, original.storage_rev, 0),
+        Ok(1)
+    );
+    restarted
+        .mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500))
         .unwrap();
 }
 
