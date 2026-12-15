@@ -15,6 +15,8 @@
   - `NexusBuilder::register_restored_local_setting` 支持跨宿主重启按已保存的 `(settingId, slotId)` 恢复非秘密目录，slot 初始仍为 `Blocked` / `rev = 0`。
 - **本地回归证据（参考后端）**
   - `local_persistence` 覆盖保存/应用 CAS、配额、保存写入未知、运行优先停用、删除待清理、共享槽保护、自动恢复、崩溃/备份恢复、持久停用/删除待办的重放、未知 schema，以及停用/删除耐久结果未知时对应用、启用和 `CleanExit` 的 fail-closed 行为。
+  - `local_persistence` 验证停用再启用后，应用和批准要求当前 `storageRev`（例：3），显式应用与重启恢复仍按 `activeSecretStorageRev`（原写入版本，例：1）读取并核对完整绑定。
+  - 原写入版本缺失时显式应用返回 `NotFound`（未找到），为零或晚于当前版本时返回 `DestinationMismatch`（绑定不符），均不读取安全存储。新批准或复用批准返回 `Conflict`（冲突）。完整退场后重启遇到这类异常时，旧批准不能自动恢复；再次完整退场前须撤销旧批准并推进元数据版本。
   - 运行态阻断与设置 `dispatchRev` 在同一宿主登记下提交；持久化失败不会重新开放条目，已确认的重试按当前记录和当前绑定复核，不覆盖未决意图。
   - `persistence_cleanup` 在元数据提交前注入失败，在提交后模拟回执丢失。它还覆盖部分删除后重启、空记录、重复及跨条目引用、旧快照、清理重入、恢复和退场互斥。所有凭证均为合成输入。
 
