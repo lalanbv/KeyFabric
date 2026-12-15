@@ -505,11 +505,12 @@ impl TargetSession {
 
     /// Recovery of the unknown write, after checking the clock; `None` if no write is
     /// unknown. A closed window wipes the retained input here.
+    /// <summary>等待原写应答时也可轮询清理到期输入，此时仍返回 `None`，不改变在途写状态。</summary>
     pub fn recovery(&mut self) -> Option<RecoveryStatus> {
+        let window_open = self.window_open();
         let Ledger::Unknown(seq) = self.ledger else {
             return None;
         };
-        let window_open = self.window_open();
         let current = self.link.as_ref().map(|link| link.generation);
         Some(RecoveryStatus {
             seq,
@@ -536,6 +537,7 @@ impl TargetSession {
         }
         let generation =
             next_generation(&LAST_GENERATION).ok_or(SessionError::ConnectionsExhausted)?;
+        self.window_open();
         self.link = Some(Link {
             generation,
             bound: false,
@@ -587,6 +589,8 @@ impl TargetSession {
         if !self.ready_link(conn)?.bound {
             return Err(SessionError::NotBound);
         }
+        // 普通读取不依赖恢复权限，但不能让过期的重试输入一直留在活跃连接中。
+        self.window_open();
         self.send(conn, &intent.request(), Sent::Read, out)
     }
 
@@ -834,6 +838,9 @@ impl TargetSession {
         if last_id == u64::MAX {
             // The host closes after answering the last representable id.
             self.drop_link(None);
+        } else if matches!(sent, Sent::Bind | Sent::Read) && self.link.is_some() {
+            // 绑定或读取期间也可能跨过截止点。关窗只影响恢复，已经核实的普通应答仍然交付。
+            self.window_open();
         }
         Ok(reply)
     }
@@ -859,13 +866,14 @@ impl TargetSession {
     /// stays unknown: closing does not show it was not committed, and nothing on the host
     /// is revoked.
     pub fn close(&mut self) {
+        // 关闭不再调用外部时钟；断开连接仍须把在途写转为未知。
+        self.recovery.deadline = None;
+        self.drop_input();
         if let Some(link) = self.link.as_ref() {
             self.connection_lost(Connection {
                 generation: link.generation,
             });
         }
-        self.recovery.deadline = None;
-        self.drop_input();
         self.closed = true;
     }
 
@@ -928,15 +936,16 @@ impl TargetSession {
 
     /// Whether the recovery window is still open. Closing it wipes the retained input.
     fn window_open(&mut self) -> bool {
-        let open = match self.recovery.deadline {
-            Some(deadline) => self.read_clock().is_some_and(|now| now < deadline),
-            None => false,
+        // 未建立窗口或窗口已关闭时，不取时、不重复清理；只有新写才能建立下一窗口。
+        let Some(deadline) = self.recovery.deadline else {
+            return false;
         };
-        if !open {
-            self.recovery.deadline = None;
-            self.drop_input();
+        if self.read_clock().is_some_and(|now| now < deadline) {
+            return true;
         }
-        open
+        self.recovery.deadline = None;
+        self.drop_input();
+        false
     }
 
     fn settle(&mut self, seq: Seq, outcome: Outcome) -> Reply {
@@ -981,7 +990,7 @@ impl TargetSession {
             Some(Sent::Resend(_)) => self.snapshot = None,
             _ => {}
         }
-        if matches!(self.ledger, Ledger::Unknown(_)) {
+        if matches!(self.ledger, Ledger::Unknown(_)) && self.window_open() {
             self.after_attempt();
         }
     }
@@ -1158,6 +1167,36 @@ mod tests {
         s.write(conn, acquire, &mut out).unwrap();
         assert!(s.recovery.input.is_none() && s.recovery.deadline.is_none());
         assert!(s.key.is_empty());
+    }
+
+    /// <summary>在途关窗立即清除会话副本，但原连接的有效写入回执仍能结算。</summary>
+    #[test]
+    fn inflight_expiry_wipes_key_without_discarding_the_original_reply() {
+        let mut session = session();
+        let mut out = FrameBuffer::new();
+        let conn = bound(&mut session, &mut out);
+        let acquire = WriteIntent::Acquire {
+            if_rev: Rev(7),
+            mode: AcquireMode::Unleased,
+            ttl: LeaseTtl::from_millis(60_000).unwrap(),
+            api_key: ApiKeyRef::new(b"kf-unit-synthetic-key").unwrap(),
+        };
+        let seq = session.write(conn, acquire, &mut out).unwrap();
+        assert!(!session.key.is_empty());
+        session.recovery.deadline = Some(0);
+        assert_eq!(session.recovery(), None);
+        assert!(session.key.is_empty() && session.recovery.input.is_none());
+        assert_eq!(session.write_state(), WriteState::InFlight { seq });
+        let reply = frame(
+            r#"{"id":"2","result":{"status":"complete","seq":"1","outcome":{"error":{"code":"CONFLICT"}}}}"#,
+        );
+        assert_eq!(
+            session.receive(conn, &reply),
+            Ok(Reply::Settled {
+                seq,
+                outcome: Outcome::Conflict
+            })
+        );
     }
 
     #[test]

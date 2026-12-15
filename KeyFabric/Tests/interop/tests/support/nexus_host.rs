@@ -1,6 +1,8 @@
 //! 共用的 KeyNexus 宿主夹具：注册一个合成 profile 与 slot，开启控制运行期，并按配对流程批准
 //! 全能力 grant。只用合成 ID 与证书指纹。
 
+#![allow(dead_code)]
+
 use std::sync::Arc;
 
 use keynexus_core::{ManualClock, MonotonicClock};

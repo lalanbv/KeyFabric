@@ -80,12 +80,22 @@ impl<'h> Controller<'h> {
         grant: GrantId,
         peer: VerifiedPeerIdentity,
     ) -> Self {
+        Self::with_target(name, host, scout_target(host, grant), peer)
+    }
+
+    /// 用给定目标（例如配对导入得到的目标）建控制方。
+    pub fn with_target(
+        name: &'static str,
+        host: &'h Host,
+        target: Target,
+        peer: VerifiedPeerIdentity,
+    ) -> Self {
         let clock = ScoutClock::at(100_000);
         Self {
             name,
             host,
             peer,
-            session: TargetSession::new(scout_target(host, grant), clock.clone()),
+            session: TargetSession::new(target, clock.clone()),
             clock,
             out: FrameBuffer::new(),
             link: None,

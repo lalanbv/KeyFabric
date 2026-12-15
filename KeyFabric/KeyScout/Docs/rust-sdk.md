@@ -1,6 +1,6 @@
 # KeyScout 应用 API
 
-以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复与快照，见下文“当前实现”）与 `keyscout-types` 中的取值类型。
+以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复与快照，见下文“当前实现”）、配对材料核对（`PendingOffer` 等，见下文“配对材料当前实现”）与 `keyscout-types` 中的取值类型。
 
 ```rust
 let scout = ScoutBuilder::new().runtime_limits(limits).build()?;
@@ -46,12 +46,33 @@ let committed = session.acquire(AcquireRequest {
 
 - **时钟。** 调用方在创建会话时提供 `RecoveryClock`。它须在休眠期间继续计时，读不到时返回 `None`。读数不可用或倒退时，自动恢复关闭。
 - **窗口。** 从写帧编码时起算 `RECOVERY_WINDOW_MS`（10 000 ms）。写入时同时保留原写输入：Key 放在会话自己的固定缓冲里，交出、放弃、窗口关闭或会话关闭时清零。
+- **到期清理。** 会话没有后台计时器。即使还在等待原写应答或连接空闲，调用方也须在截止点调用 `recovery()`。原写在途时它仍返回 `None`，但会核对窗口并清理到期输入。断线、重连、恢复绑定和普通读取也会核对窗口。关窗后时钟恢复或回退都不能重开本次窗口；原写的有效应答仍可结算，普通读取不受影响。
 - **查询额度。** 每个窗口最多 `MAX_RECOVERY_QUERIES`（3）次尝试。写处于未知状态时，每次在新连接上 `bind` 就算一次尝试，绑定被拒或断线也扣额；每次尝试只能 `query` 一次。重连、迟到应答都不补额度，也不延长窗口。
 - **重发。** 只有当前连接上一条应答是 `notSeen`、输入仍在且窗口未到期时，`resend` 才能把原输入原样再发一次（同 `seq`、新请求 `id`），中间不能夹其他请求。查询用完连接的最后一个 `id` 时，`notSeen` 不提供重发机会。若最后一次查询后改发读请求，读请求成功编码时就清除已无法重发的输入。重发即交出输入，每个写最多一次。
 - **决定。** 查询或重发得到 `complete`（含 `CONFLICT`）即结算。`outcomeExpired` 使原序号算作已用，之后须读到新快照，并调用 `confirm_new_intent` 确认新意图，才能用下一序号。`notSeen` 保持未知。重发被拒保持未知，在剩余额度内仍可再查询。查询得 `FORBIDDEN` 即失去查询权。
 - **结束。** 额度用尽、窗口到期或失去查询权后，清除输入，未知写一直阻断本会话，交可信宿主核实。窗口到期后到达的应答只返回 `WindowClosed`，不作决定。`abandon_input` 撤掉重发资格，但不影响查询。会话关闭后 `confirm_new_intent` 返回 `false`，不改变已记录的写入状态。
 
-尚未实现：`GetKey` 交付与取消，配对材料核对，以及传输。
+## 配对材料当前实现
+
+按 [`pairing-materials-1`](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md) 实现，不含 I/O，也不读写文件：
+
+```rust
+let candidate = decode_registry(file_name, &registry_bytes)?; // 只作候选
+let runtime = decode_directed_target(&locator_bytes)?;         // 可信宿主交付
+let target = TrustedTarget { runtime, profile_id, slot_id };   // 用户在可信界面选定
+let offer = PendingOffer::new(target, offer_id, CertificatePin::new(&client_ca_der, client_leaf_sha256)?);
+let offer_bytes = offer.encode();                              // 交可信宿主导入
+let paired = offer.import(&approval_bytes, binding_bytes.as_deref())?;
+let session = TargetSession::new(paired.target, clock);
+```
+
+- **登记只是候选。** `decode_registry` 核对文件名须为 `instanceId` 的 32 位小写十六进制加 `.json`，标签按纯文本规则检查。它不参与任何信任判断，登记与定向材料的 epoch 不同也不影响导入。
+- **可信目标。** `TrustedTarget` 由定向材料的 `(instanceId, epoch)` 与用户选定的 profile、slot 组成。另一份定向材料可用 `check_locator` 核对，指向别的实例或 epoch 时返回 `FORBIDDEN`。
+- **提议。** `offerId` 由调用方用 CSPRNG 生成且不重复。根证书只检查 1 至 4 096 字节；是否为合规 X.509 CA，留给信任导入和握手判断。存下的提议可用 `PendingOffer::restore` 载入，提议的实例或 epoch 与可信目标不同时返回 `FORBIDDEN`。
+- **导入。** 两份材料先各自解码，超限为 `LIMIT_EXCEEDED`，不合规为 `BAD_REQUEST`。之后才核对关联：批准须与可信目标的实例、epoch、profile、slot 以及当前提议的 `offerId` 一致；绑定说明须与批准的上述各项及 `grantId` 一致。批准含 `write` 或 `get_key` 时必须有绑定说明。不一致或缺少时为 `FORBIDDEN`。绑定说明须经可信渠道取得，`import` 只核对它与批准是否对应。
+- **结果。** 导入得到 `PairedGrant`：会话目标 `Target`、能力、期限、服务端证书固定值（根证书与 leaf 的 SHA-256，供握手使用），以及绑定说明。导入成功后由调用方丢弃提议；失败时提议保留，可改用正确的材料再导入。错误不带材料内容，证书的 `Debug` 只显示长度。
+
+尚未实现：`GetKey` 交付与取消；传输、证书生成与 TLS；登记目录扫描与运行目录核验（KF-12）；提议的持久保存与过期清理。
 
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 
