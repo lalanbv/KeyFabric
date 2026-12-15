@@ -787,7 +787,7 @@ where
         record: &PersistedMetadataRecord,
         approval: AutoRecoveryApproval,
     ) -> Result<bool, NexusError> {
-        if !approval_matches_record(approval, record) || record.pending_intent.is_some() {
+        if approved_secret_revision(approval, record).is_none() {
             return Ok(false);
         }
         let (slot, dispatch_rev) = {
@@ -1077,9 +1077,7 @@ where
             return Err(NexusError::Conflict);
         }
         let secret_ref = record.active_secret_ref.ok_or(NexusError::NotFound)?;
-        let secret_storage_rev = record
-            .active_secret_storage_rev
-            .ok_or(NexusError::NotFound)?;
+        let secret_storage_rev = secret_storage_revision(&record)?;
 
         // Verify current runtime setting binding still matches the saved scope.
         let dispatch_rev = runtime.with_saved_setting(&record, None, Ok)?;
@@ -1633,7 +1631,7 @@ where
             };
         }
         let secret_ref_id = record.active_secret_ref.ok_or(NexusError::NotFound)?;
-        if record.active_secret_storage_rev.is_none() {
+        if secret_storage_revision(&record).is_err() {
             return Err(NexusError::Conflict);
         }
         let slot = runtime.slot(record.slot_id)?;
@@ -2047,16 +2045,15 @@ where
                         });
                         continue;
                     };
-                    let matches_exact_version = approval_matches_record(approval, &record)
-                        && record.pending_intent.is_none();
-                    if !matches_exact_version {
+                    let Some(secret_storage_rev) = approved_secret_revision(approval, &record)
+                    else {
                         outcomes.push(EntryRecoveryOutcome::WaitingExplicitUserApply {
                             setting_id: record.setting_id,
                             storage_rev: record.storage_rev,
                             reason: RecoveryHoldReason::ApprovalRevokedOrStale,
                         });
                         continue;
-                    }
+                    };
 
                     // Verify setting exists in the new runtime with identical binding and slot.
                     let dispatch_rev = match runtime.with_saved_setting(&record, None, Ok) {
@@ -2078,15 +2075,6 @@ where
                             continue;
                         }
                     };
-                    let Some(secret_storage_rev) = record.active_secret_storage_rev else {
-                        outcomes.push(EntryRecoveryOutcome::BlockedError {
-                            setting_id: record.setting_id,
-                            storage_error: Some(StorageError::CorruptedOrUnknownSchema),
-                            runtime_error: None,
-                        });
-                        continue;
-                    };
-
                     // Load exact secret version from vault and apply into fresh slot (`if_rev = 0`).
                     let expected_meta = VaultRecordMetadata {
                         profile_id: record.profile_id.clone(),
@@ -2462,15 +2450,32 @@ fn pending_block_intent_matches(
     }
 }
 
-fn approval_matches_record(
+/// <summary>原写入版本从 1 起算，停用、启用和撤销批准只推进元数据版本。</summary>
+/// <remarks>读取前先排除不可能的版本；安全存储仍须按原版本核对完整绑定。</remarks>
+fn secret_storage_revision(record: &PersistedMetadataRecord) -> Result<u64, NexusError> {
+    let revision = record
+        .active_secret_storage_rev
+        .ok_or(NexusError::NotFound)?;
+    if revision == 0 || revision > record.storage_rev {
+        return Err(NexusError::DestinationMismatch);
+    }
+    Ok(revision)
+}
+
+/// <summary>复用批准、启动恢复与完整退场均须核对当前批准，再取原写入版本。</summary>
+fn approved_secret_revision(
     approval: AutoRecoveryApproval,
     record: &PersistedMetadataRecord,
-) -> bool {
-    record.state == PersistedEntryState::SavedAndApplied
-        && record.active_secret_storage_rev.is_some()
-        && approval.setting_id == record.setting_id
-        && approval.slot_id == record.slot_id
-        && approval.binding_id == record.binding_id
-        && Some(approval.secret_ref_id) == record.active_secret_ref
-        && approval.storage_rev == record.storage_rev
+) -> Option<u64> {
+    if record.state != PersistedEntryState::SavedAndApplied
+        || record.pending_intent.is_some()
+        || approval.setting_id != record.setting_id
+        || approval.slot_id != record.slot_id
+        || approval.binding_id != record.binding_id
+        || Some(approval.secret_ref_id) != record.active_secret_ref
+        || approval.storage_rev != record.storage_rev
+    {
+        return None;
+    }
+    secret_storage_revision(record).ok()
 }
