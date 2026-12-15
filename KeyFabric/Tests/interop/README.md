@@ -27,6 +27,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `every_response_vector_is_judged_like_the_contract` | `keyscout_core::ResponseDecoder` | 见下方“KeyScout 应答解码” |
 | `two_target_sessions_against_the_keynexus_control_runtime` | `keyscout_core::TargetSession` 对 `ControlRuntime::dispatch_wire_frame` | 见下方“KeyScout 会话” |
 | `target_session_recovery_against_the_keynexus_control_runtime` | 同上，未知写恢复 | 见下方“KeyScout 恢复” |
+| `recovery_poll_and_final_disconnect_do_not_allocate` | `TargetSession` 恢复轮询与最后一次断线 | 使用运行期夹具的线程分配计数器，分别核对已初始化的开窗轮询 1 024 次、额度耗尽断线清理 1 次、关窗轮询 1 024 次。每次均不得分配，不含连接、编解码、宿主处理和传输。 |
 | `every_pairing_vector_is_judged_like_the_contract` | `keyscout_core` 的配对材料解码、`TrustedTarget` 与 `PendingOffer` | 见下方“KeyScout 配对” |
 | `scout_offer_to_host_approval_to_bound_session` 等 2 项 | 同上，对 `ControlRuntime` 的配对导入与批准 | 见下方“KeyScout 配对” |
 

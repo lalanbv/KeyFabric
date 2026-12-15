@@ -17,6 +17,7 @@ serde_json = "1.0"
 keyfabric-contract-check = { path = "../contract" }
 keynexus-core = { path = "../../KeyNexus/crates/keynexus-core" }
 keynexus-host = { path = "../../KeyNexus/crates/keynexus-host", features = ["control"] }
+keynexus-runtime-check = { path = "../../KeyNexus/Tests/runtime" }
 keynexus-types = { path = "../../KeyNexus/crates/keynexus-types" }
 keyscout-core = { path = "../../KeyScout/crates/keyscout-core" }
 keyscout-types = { path = "../../KeyScout/crates/keyscout-types" }

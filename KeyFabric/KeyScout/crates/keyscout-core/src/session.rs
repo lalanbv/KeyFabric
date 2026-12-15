@@ -254,6 +254,7 @@ pub enum WriteState {
 pub struct RecoveryStatus {
     pub seq: Seq,
     /// The window has not closed. Once closed it stays closed for this write.
+    /// <summary>最后一次已扣额的尝试仍可完成；额度用尽且尝试结束后立即关窗。</summary>
     pub window_open: bool,
     /// Query attempts left; each bind on a new connection uses one.
     pub queries_left: u8,
@@ -711,13 +712,21 @@ impl TargetSession {
             out,
         );
         self.drop_input();
+        if sent.is_err() {
+            self.after_attempt();
+        }
         sent
     }
 
     /// The intent was cancelled or its input lost: wipe the retained input. The write stays
     /// unknown and can still be queried within the budget, but never resent.
+    /// <summary>仅撤销尚未交出的重发机会，不中断等待中的查询或重发应答。</summary>
     pub fn abandon_input(&mut self) {
+        let pending_resend = self.recovery.resend_on.is_some();
         self.drop_input();
+        if pending_resend {
+            self.after_attempt();
+        }
     }
 
     /// After `outcomeExpired` and a fresh snapshot, the user confirmed a new intent: the
@@ -815,6 +824,8 @@ impl TargetSession {
                 let resend = last_id != u64::MAX && self.recovery.input.is_some();
                 if resend {
                     self.recovery.resend_on = Some(conn.generation);
+                } else {
+                    self.after_attempt();
                 }
                 Reply::NotSeen { seq, resend }
             }
@@ -867,8 +878,7 @@ impl TargetSession {
     /// is revoked.
     pub fn close(&mut self) {
         // 关闭不再调用外部时钟；断开连接仍须把在途写转为未知。
-        self.recovery.deadline = None;
-        self.drop_input();
+        self.close_window();
         if let Some(link) = self.link.as_ref() {
             self.connection_lost(Connection {
                 generation: link.generation,
@@ -943,9 +953,15 @@ impl TargetSession {
         if self.read_clock().is_some_and(|now| now < deadline) {
             return true;
         }
-        self.recovery.deadline = None;
-        self.drop_input();
+        self.close_window();
         false
+    }
+
+    /// <summary>结束自动恢复并清除重试数据，保留查询计数和未知写状态，不再读取外部时钟。</summary>
+    fn close_window(&mut self) {
+        self.recovery.deadline = None;
+        self.recovery.query = None;
+        self.drop_input();
     }
 
     fn settle(&mut self, seq: Seq, outcome: Outcome) -> Reply {
@@ -960,9 +976,10 @@ impl TargetSession {
     }
 
     /// An attempt ended without a decision; with no attempt left, the input is useless.
+    /// <summary>绑定时已扣额，只有当前尝试和对应的重发机会都结束才按额度关窗。</summary>
     fn after_attempt(&mut self) {
         if self.recovery.queries >= MAX_RECOVERY_QUERIES && self.recovery.resend_on.is_none() {
-            self.drop_input();
+            self.close_window();
         }
     }
 
@@ -1148,6 +1165,42 @@ mod tests {
         fn now_ms(&self) -> Option<u64> {
             None
         }
+    }
+
+    /// <summary>用完最后一次尝试后，轮询、重连和关闭都不再向外部时钟取时。</summary>
+    #[test]
+    fn spent_recovery_never_reads_the_clock_again() {
+        struct UnexpectedClock;
+
+        impl RecoveryClock for UnexpectedClock {
+            /// <summary>已结束的恢复窗口不能再触发调用方代码。</summary>
+            fn now_ms(&self) -> Option<u64> {
+                panic!("恢复已结束，不能再取时")
+            }
+        }
+
+        let mut session = session();
+        let mut out = FrameBuffer::new();
+        let original = bound(&mut session, &mut out);
+        let release = WriteIntent::Release {
+            if_rev: Rev(7),
+            lease_id: Id16::from_bytes([1; 16]),
+        };
+        let seq = session.write(original, release, &mut out).unwrap();
+        session.connection_lost(original);
+        for _ in 0..MAX_RECOVERY_QUERIES {
+            let conn = bound(&mut session, &mut out);
+            session.connection_lost(conn);
+        }
+        session.clock = Arc::new(UnexpectedClock);
+        assert!(!session.recovery().unwrap().window_open);
+        let conn = bound(&mut session, &mut out);
+        assert_eq!(
+            session.query(conn, &mut out),
+            Err(SessionError::RecoveryClosed)
+        );
+        session.close();
+        assert_eq!(session.write_state(), WriteState::Unknown { seq });
     }
 
     /// Without a trusted reading no window opens, so the key is never copied at all.

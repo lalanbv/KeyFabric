@@ -116,6 +116,7 @@ dependencies = [
  "keyfabric-contract-check",
  "keynexus-core",
  "keynexus-host",
+ "keynexus-runtime-check",
  "keynexus-types",
  "keyscout-core",
  "keyscout-types",
@@ -148,6 +149,10 @@ version = "0.0.0"
 dependencies = [
  "keynexus-types",
 ]
+
+[[package]]
+name = "keynexus-runtime-check"
+version = "0.0.0"
 
 [[package]]
 name = "keynexus-types"

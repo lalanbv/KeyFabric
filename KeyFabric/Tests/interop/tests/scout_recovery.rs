@@ -19,12 +19,17 @@ mod nexus_host;
 #[path = "support/scout_controller.rs"]
 mod scout_controller;
 
+use keynexus_runtime_check::alloc_count::{CountingAllocator, count_per_op, counter_installed};
 use keyscout_core::{
-    ApiKeyRef, Outcome, RECOVERY_WINDOW_MS, Reply, SessionError, WriteIntent, WriteState,
+    ApiKeyRef, MAX_RECOVERY_QUERIES, Outcome, RECOVERY_WINDOW_MS, Reply, SessionError, WriteIntent,
+    WriteState,
 };
 use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, Rev, SettingLabel};
 use nexus_host::{approve_grant, start_host};
 use scout_controller::{Controller, seq};
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 /// 合成 API key，只出现在请求帧里，从不打印。
 const SYNTHETIC_KEY: &[u8] = b"kf-recovery-synthetic-key";
@@ -48,6 +53,45 @@ fn created(reply: &Reply, want: u64) -> Id16 {
         } if *s == seq(want) => *setting_id,
         other => panic!("应为 seq {want} 的设置创建回执，实得 {other:?}"),
     }
+}
+
+/// <summary>在控制器线程分别计量有效轮询、最后一次断线清理和关窗后的轮询。</summary>
+/// <remarks>只测已初始化的会话；批准、连接、帧编码以及宿主处理都在计量窗口外。</remarks>
+#[test]
+fn recovery_poll_and_final_disconnect_do_not_allocate() {
+    assert!(counter_installed());
+    let host = start_host();
+    let (grant, peer) = approve_grant(&host, 0x65);
+    let mut controller = Controller::new("budget", &host, grant, peer);
+    controller.connect();
+    let revision = controller.slot().rev;
+    controller.encode_write(WriteIntent::Acquire {
+        if_rev: Rev(revision),
+        mode: AcquireMode::Unleased,
+        ttl: LeaseTtl::from_millis(60_000).unwrap(),
+        api_key: ApiKeyRef::new(SYNTHETIC_KEY).unwrap(),
+    });
+    controller.lose();
+    for _ in 1..MAX_RECOVERY_QUERIES {
+        controller.connect();
+        controller.lose();
+    }
+    controller.connect();
+    let conn = controller.conn();
+    let session = &mut controller.session;
+    let active = count_per_op(1, 1024, || {
+        let status = session.recovery().unwrap();
+        assert!(status.window_open && status.input_retained);
+    });
+    let cleanup = count_per_op(0, 1, || session.connection_lost(conn));
+    let closed = count_per_op(0, 1024, || {
+        let status = session.recovery().unwrap();
+        assert!(!status.window_open && !status.input_retained);
+    });
+    for counts in [active, cleanup, closed] {
+        assert!(counts.passes(), "{counts:?}");
+    }
+    controller.lose();
 }
 
 #[test]
@@ -213,15 +257,19 @@ fn target_session_recovery_against_the_keynexus_control_runtime() {
     c.lose();
     for left in [2, 1, 0] {
         assert_eq!(c.connect(), (1, Reply::Bound));
-        assert_eq!(c.session.recovery().unwrap().queries_left, left);
+        let active = c.session.recovery().unwrap();
+        assert_eq!(active.queries_left, left);
+        assert!(active.window_open);
         c.lose();
+        assert_eq!(c.session.recovery().unwrap().window_open, left != 0);
     }
     c.connect();
     assert_eq!(
         c.session.query(c.conn(), &mut c.out),
         Err(SessionError::RecoveryClosed)
     );
-    assert!(!c.session.recovery().unwrap().input_retained);
+    let spent = c.session.recovery().unwrap();
+    assert!(!spent.window_open && !spent.input_retained);
     assert_eq!(c.session.write_state(), WriteState::Unknown { seq: seq(1) });
     steps.push("三次尝试用尽后重连不补额度，不能再查询，写保持阻断");
 

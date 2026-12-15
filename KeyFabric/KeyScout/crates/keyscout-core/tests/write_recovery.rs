@@ -254,6 +254,7 @@ fn three_attempts_per_window_whatever_happens_to_them() {
     );
     let spent = status(&mut s);
     assert_eq!((spent.queries_left, spent.input_retained), (0, false));
+    assert!(!spent.window_open);
 
     s.connection_lost(conn);
     let conn = open(&mut s, &mut out);
@@ -283,17 +284,83 @@ fn the_last_attempt_keeps_its_resend_until_the_connection_goes() {
     s.connection_lost(conn);
     let spent = status(&mut s);
     assert_eq!((spent.queries_left, spent.input_retained), (0, false));
+    assert!(!spent.window_open);
+}
+
+/// <summary>用完前两次尝试，最后一次绑定扣额但仍应能完成查询。</summary>
+fn last_attempt(session: &mut TargetSession, out: &mut FrameBuffer) -> Connection {
+    for _ in 1..MAX_RECOVERY_QUERIES {
+        let conn = attempt(session, out);
+        session.connection_lost(conn);
+    }
+    let conn = attempt(session, out);
+    let active = status(session);
+    assert_eq!(active.queries_left, 0);
+    assert!(active.window_open);
+    conn
+}
+
+/// <summary>放弃输入不取消已经扣额的查询；最后的重发机会消失后才结束窗口。</summary>
+#[test]
+fn final_not_seen_closes_when_resend_is_abandoned() {
+    for cancel_before_reply in [true, false] {
+        let (mut session, _clock, mut out) = lost_release();
+        let conn = last_attempt(&mut session, &mut out);
+        session.query(conn, &mut out).unwrap();
+        if cancel_before_reply {
+            session.abandon_input();
+            assert!(status(&mut session).window_open);
+        }
+        assert_eq!(
+            session.receive(conn, &not_seen(2, 1)),
+            Ok(Reply::NotSeen {
+                seq: seq(1),
+                resend: !cancel_before_reply,
+            })
+        );
+        if !cancel_before_reply {
+            assert!(status(&mut session).resend_ready);
+            session.abandon_input();
+        }
+        let ended = status(&mut session);
+        assert!(!ended.window_open && !ended.input_retained && !ended.resend_ready);
+        assert_eq!(session.write_state(), WriteState::Unknown { seq: seq(1) });
+    }
+}
+
+/// <summary>最后一次重发交出输入后仍能结算；只有拒绝才在保持未知的同时结束恢复。</summary>
+#[test]
+fn final_resend_keeps_the_window_until_its_reply() {
+    for accepted in [true, false] {
+        let (mut session, _clock, mut out) = lost_release();
+        let conn = last_attempt(&mut session, &mut out);
+        session.query(conn, &mut out).unwrap();
+        session.receive(conn, &not_seen(2, 1)).unwrap();
+        session.resend(conn, &mut out).unwrap();
+        session.abandon_input();
+        assert!(status(&mut session).window_open);
+        if accepted {
+            assert!(matches!(
+                session.receive(conn, &revised(3, 1, 8)),
+                Ok(Reply::Settled { .. })
+            ));
+            assert_eq!(session.write_state(), WriteState::Ready { next: seq(2) });
+        } else {
+            assert!(matches!(
+                session.receive(conn, &error(3, ErrorCode::Busy)),
+                Ok(Reply::ResendRefused { .. })
+            ));
+            assert!(!status(&mut session).window_open);
+            assert_eq!(session.write_state(), WriteState::Unknown { seq: seq(1) });
+        }
+    }
 }
 
 /// <summary>最后一次查询前仍可读；收到未见回执后插入读请求才会耗尽最后的重发机会。</summary>
 #[test]
 fn read_after_last_not_seen_releases_input_at_handoff() {
     let (mut session, _clock, mut out) = lost_release();
-    for _ in 1..MAX_RECOVERY_QUERIES {
-        let conn = attempt(&mut session, &mut out);
-        session.connection_lost(conn);
-    }
-    let conn = attempt(&mut session, &mut out);
+    let conn = last_attempt(&mut session, &mut out);
     session.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
     session.receive(conn, &slot_reply(2, 7)).unwrap();
     assert!(status(&mut session).input_retained);
@@ -303,7 +370,7 @@ fn read_after_last_not_seen_releases_input_at_handoff() {
     session.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
     let spent = status(&mut session);
     assert_eq!(spent.queries_left, 0);
-    assert!(!spent.resend_ready && !spent.input_retained);
+    assert!(!spent.window_open && !spent.resend_ready && !spent.input_retained);
     session.receive(conn, &slot_reply(4, 7)).unwrap();
     assert_eq!(session.write_state(), WriteState::Unknown { seq: seq(1) });
     assert_eq!(
@@ -525,6 +592,7 @@ fn forbidden_query_ends_recovery() {
     );
     let ended = status(&mut s);
     assert_eq!((ended.queries_left, ended.input_retained), (0, false));
+    assert!(!ended.window_open);
     s.connection_lost(conn);
     let conn = open(&mut s, &mut out);
     assert_eq!(s.query(conn, &mut out), Err(SessionError::RecoveryClosed));
