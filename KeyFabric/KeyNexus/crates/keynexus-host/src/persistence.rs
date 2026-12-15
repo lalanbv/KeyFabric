@@ -40,6 +40,8 @@ pub trait SecretVaultBackend: Send + Sync {
     /// Physically deletes `secret_ref` from the secure vault (idempotent if already absent).
     /// An earlier put with an unknown outcome must be settled or fenced before deletion
     /// can succeed, so no late put can recreate the deleted version.
+    /// <remarks>只有旧写入不能再生效、删除已终结且按精确引用确认不存在，才返回 `Ok(())`。
+    /// 单次查无记录不证明操作终结；任一结果未确认时，宿主仍持有原清理待办。</remarks>
     fn delete_secret(&self, secret_ref: SecretRefId) -> Result<(), StorageError>;
 }
 
