@@ -22,6 +22,7 @@ struct Store {
     backend: Arc<InMemoryPersistenceBackend>,
     fault: Mutex<Option<(usize, bool)>>,
     after_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_marker_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Store {
@@ -56,7 +57,12 @@ impl MetadataStoreBackend for Store {
 
     /// <summary>读取原退场标记。</summary>
     fn read_exit_marker(&self) -> Result<Option<CleanExitMarker>, StorageError> {
-        self.backend.read_exit_marker()
+        let marker = self.backend.read_exit_marker()?;
+        let hook = self.after_marker_read.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(marker)
     }
 
     /// <summary>按原后端的事务语义提交标记。</summary>
@@ -244,6 +250,7 @@ fn manager_with_vault<V: SecretVaultBackend>(
             backend: Arc::clone(backend),
             fault: Mutex::new(None),
             after_list: Mutex::new(None),
+            after_marker_read: Mutex::new(None),
         },
     )
 }
@@ -876,6 +883,52 @@ fn cleanup_reservation_covers_listing_and_prevents_reentrant_exit() {
     assert_eq!(backend.vault_entry_count(), 2);
     assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
     assert_eq!(backend.vault_entry_count(), 1);
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>读取运行标记时重入保存另一个条目应立即背压，不得自锁或留下半笔写入。</summary>
+#[test]
+fn reentrant_save_during_run_marker_read_returns_lock_conflict() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = Arc::new(manager(&backend));
+    let (host, profile, [first, second]) = runtime();
+    let host = Arc::new(host);
+    let nested = Arc::downgrade(&store);
+    let running = Arc::clone(&host);
+    let nested_profile = profile.clone();
+    *store.metadata().after_marker_read.lock().unwrap() = Some(Box::new(move || {
+        let nested = nested.upgrade().unwrap();
+        assert_eq!(
+            nested.save_local_credential(
+                &running,
+                &nested_profile,
+                second,
+                SecretInput::from_bytes(b"synthetic-reentrant-version").unwrap(),
+            ),
+            Err(StorageError::LockConflict)
+        );
+        assert_eq!(nested.vault().vault_entry_count(), 0);
+        assert!(nested.metadata().backend.list_entries().unwrap().is_empty());
+        assert_eq!(nested.metadata().backend.read_exit_marker().unwrap(), None);
+        assert_eq!(running.active_registrations(), 1);
+    }));
+
+    let original = save(&store, &host, &profile, first);
+    assert_eq!(original.storage_rev, 1);
+    assert_eq!(backend.vault_entry_count(), 1);
+    let marker = backend.read_exit_marker().unwrap().unwrap();
+    assert_eq!(marker.last_host_run_id, host.host_run_id());
+    assert_eq!(marker.state, keynexus_types::RunExitMarkerState::Running);
+    let retried = save(&store, &host, &profile, second);
+    assert_eq!(retried.storage_rev, 1);
+    assert_ne!(retried.active_secret_ref, original.active_secret_ref);
+    assert_eq!(backend.get_entry(first).unwrap(), Some(original));
+    assert_eq!(backend.get_entry(second).unwrap(), Some(retried));
+    assert_eq!(backend.read_exit_marker().unwrap(), Some(marker));
+    assert_eq!(backend.vault_entry_count(), 2);
+    assert_eq!(host.active_registrations(), 0);
     store
         .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
         .unwrap();
