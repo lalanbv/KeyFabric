@@ -2060,12 +2060,16 @@ impl LocalNexusRuntime {
     }
 
     /// Completes an active turn once all steps and tool actions have settled without unknown outcomes.
+    /// <summary>成功完成须取得宿主提交许可。停止先关闭许可时返回 `RuntimeStopping`，不提交历史。</summary>
+    /// <remarks>登记满额时返回 `CapacityExhausted`，回合不变。已登记的工具仍可通过原入口结算。</remarks>
     pub fn complete_conversation_turn(
         &self,
         conversation_id: ConversationId,
         turn_id: TurnId,
     ) -> Result<u64, NexusError> {
-        self.conversations.complete_turn(conversation_id, turn_id)
+        let registration = self.host_gate.register()?;
+        self.conversations
+            .complete_turn(&registration, conversation_id, turn_id)
     }
 
     /// Explicitly confirms a blocked conversation checkpoint (e.g. after key rotation, cancel,
@@ -6136,6 +6140,93 @@ mod setting_commit_tests {
     use super::*;
     use crate::NexusBuilder;
     use keynexus_types::{AllowedOperations, AuthMode, BindingId, EndpointId, ProviderId};
+
+    /// <summary>只关闭宿主门控，暂不封闭对话，确定性覆盖停止与回合排空之间的窗口。</summary>
+    #[test]
+    fn turn_completion_cannot_advance_history_after_host_gate_stops() {
+        let (runtime, profile, setting, _) = two_local_settings();
+        let operation = OperationKind::OpenAiResponses;
+        let snapshot = runtime
+            .setting_snapshot(&profile, setting.setting_id)
+            .unwrap();
+        let (model, _) = runtime
+            .add_model(
+                &profile,
+                setting.setting_id,
+                snapshot.setting_rev,
+                ModelSpec {
+                    provider_model_id: ProviderModelId::new("turn-model").unwrap(),
+                    label: DisplayLabel::new("Turn model").unwrap(),
+                    operations: AllowedOperations::single(operation),
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        runtime
+            .local_admin(setting.slot_id)
+            .unwrap()
+            .set_local(0, SecretInput::from_bytes(b"synthetic-turn").unwrap())
+            .unwrap();
+        let leaf = ConversationLeaf {
+            setting_id: setting.setting_id,
+            model_entry_id: model,
+            operation,
+        };
+        let id = runtime
+            .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+            .unwrap();
+        let first = runtime.open_conversation_turn(id).unwrap().turn_id;
+        assert_eq!(runtime.complete_conversation_turn(id, first), Ok(1));
+
+        let second = runtime.open_conversation_turn(id).unwrap().turn_id;
+        let ticket = runtime
+            .issue_conditional_turn_ticket(id, second, 100, 50)
+            .unwrap();
+        let registered_before_stop = runtime.host_gate.register().unwrap();
+        runtime.host_gate.request_stop();
+        assert_eq!(
+            runtime.complete_conversation_turn(id, second),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(
+            runtime
+                .conversations
+                .complete_turn(&registered_before_stop, id, second),
+            Err(NexusError::RuntimeStopping)
+        );
+        registered_before_stop.finish();
+        let state = runtime.conversation_state(id).unwrap();
+        assert_eq!(state.turn_state, TurnState::Active { turn_id: second });
+        assert_eq!(state.settled_history_rev, 1);
+        assert_eq!(
+            runtime
+                .conversations
+                .inner
+                .lock()
+                .unwrap()
+                .conditional_tickets,
+            [ticket]
+        );
+
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        let state = runtime.conversation_state(id).unwrap();
+        assert_eq!(
+            state.turn_state,
+            TurnState::Blocked {
+                reason: TurnBlockedReason::Cancelled
+            }
+        );
+        assert_eq!(state.settled_history_rev, 1);
+        assert!(
+            runtime
+                .conversations
+                .inner
+                .lock()
+                .unwrap()
+                .conditional_tickets
+                .is_empty()
+        );
+    }
 
     /// <summary>登记两个独立设置，便于精确安排本地改绑与关槽的先后顺序。</summary>
     fn two_local_settings() -> (

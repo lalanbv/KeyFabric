@@ -352,8 +352,10 @@ impl ConversationManager {
         Ok(state)
     }
 
+    /// <summary>回合成功完成是一次历史提交。持对话锁核对原轮后，再与宿主停止争取提交许可。</summary>
     pub(crate) fn complete_turn(
         &self,
+        registration: &Registration,
         conversation_id: ConversationId,
         turn_id: TurnId,
     ) -> Result<u64, NexusError> {
@@ -372,14 +374,11 @@ impl ConversationManager {
         if !active.is_settled() {
             return Err(NexusError::Busy);
         }
-        if active.has_unknown_tools() || active.sealed_reason.is_some() {
-            let reason = active
-                .sealed_reason
-                .unwrap_or(TurnBlockedReason::DeliveryUnknown);
-            conv.active_turn = None;
-            conv.turn_state = TurnState::Blocked { reason };
-            return Err(NexusError::Conflict);
-        }
+        let blocked = active.sealed_reason.or_else(|| {
+            active
+                .has_unknown_tools()
+                .then_some(TurnBlockedReason::DeliveryUnknown)
+        });
         let committed = CommittedTargetIdentity {
             setting_id: active.binding.setting_id,
             model_entry_id: active.binding.model_entry_id,
@@ -388,14 +387,23 @@ impl ConversationManager {
             operation: active.binding.operation,
             credential_rev: active.binding.credential_rev,
         };
-        conv.active_turn = None;
-        conv.turn_state = TurnState::Idle;
-        conv.settled_history_rev = conv.settled_history_rev.saturating_add(1);
-        conv.last_committed_target = Some(committed);
-        conv.approved_next_recipient = None;
-        let settled = conv.settled_history_rev;
+        let permit = registration.try_permit()?;
+        let retired_turn = conv.active_turn.take();
+        let result = if let Some(reason) = blocked {
+            conv.turn_state = TurnState::Blocked { reason };
+            Err(NexusError::Conflict)
+        } else {
+            conv.turn_state = TurnState::Idle;
+            conv.settled_history_rev = conv.settled_history_rev.saturating_add(1);
+            conv.last_committed_target = Some(committed);
+            conv.approved_next_recipient = None;
+            Ok(conv.settled_history_rev)
+        };
+        drop(permit);
         inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
-        Ok(settled)
+        drop(inner);
+        drop(retired_turn);
+        result
     }
 
     /// Explicitly confirms a blocked conversation checkpoint (after cancel, key rotation,
