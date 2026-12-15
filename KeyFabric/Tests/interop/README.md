@@ -27,6 +27,8 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `every_response_vector_is_judged_like_the_contract` | `keyscout_core::ResponseDecoder` | 见下方“KeyScout 应答解码” |
 | `two_target_sessions_against_the_keynexus_control_runtime` | `keyscout_core::TargetSession` 对 `ControlRuntime::dispatch_wire_frame` | 见下方“KeyScout 会话” |
 | `target_session_recovery_against_the_keynexus_control_runtime` | 同上，未知写恢复 | 见下方“KeyScout 恢复” |
+| `every_pairing_vector_is_judged_like_the_contract` | `keyscout_core` 的配对材料解码、`TrustedTarget` 与 `PendingOffer` | 见下方“KeyScout 配对” |
+| `scout_offer_to_host_approval_to_bound_session` 等 2 项 | 同上，对 `ControlRuntime` 的配对导入与批准 | 见下方“KeyScout 配对” |
 
 **应答脚本。** 用公开接口搭宿主与控制运行期，批准两个 grant，覆盖全部 14 个方法：
 
@@ -109,11 +111,20 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 查询被拒（`FORBIDDEN`）、应答关联失败、时钟不可信、关闭会话等情形，由 KeyScout 自己的 `write_recovery` 测试用手写应答覆盖。
 
+**KeyScout 配对。** 依据 [配对材料](../../Docs/Contracts/0/pairing.md)（`pairing-materials-1`）。两种对照：
+
+- **公共向量。** `pairing-vectors.json` 共 129 条，包括 KeyNexus 单文档对照只计数的 17 条捆绑向量。KeyScout 按控制方实际的顺序判定：先逐份解码（次序：登记、定向、提议、批准、绑定说明），任一份出错即以该错误码作答；再用可信目标核对定向材料，用 `PendingOffer::restore` 载入提议，用 `PendingOffer::import` 导入批准与绑定说明。登记不参与关联。向量只给一部分文档时，缺的部分按已有文档补齐：可信目标取 `expectedTarget`，没有时取已有文档的运行期、profile 与 slot；没有提议时按目标新建，`offerId` 取自批准或绑定说明；只有绑定说明时，合成一份不含能力的批准。补齐只取已有文档中的值，所以已有文档之间的不一致仍由导入检查发现。判定须与 `expect` 一致。
+- **真实宿主配对。** KeyScout 写出提议，宿主用 `wire::decode_pairing_offer_json` 读入，各字段须与写出的一致。宿主再经 `import_pairing_offer` 与 `approve_grant_with_owner` 批准，用公开编码函数写出批准和绑定说明，交 KeyScout 导入。导入结果的 grant、能力、期限、服务端证书固定值和绑定说明须与宿主批准逐项一致，所得目标直接交 `TargetSession`，须能绑定，且快照中的能力与批准一致。共三份批准：全能力加绑定说明、只读不附绑定说明，以及一份用于交叉的全能力批准。另核对：
+  - 6 种交叉材料都被拒为 `FORBIDDEN`：含 `write`/`get_key` 却缺绑定说明、别的提议的批准（两个方向）、别的 grant 的绑定说明、只读批准附上别的 grant 的绑定说明、重新载入的提议导入别的提议的批准；
+  - 宿主重新交付（`redeliver_grant_material`）的原材料导入结果不变；
+  - 宿主的登记候选经 KeyScout 读取后，与定向材料指向同一运行期。
+
 ## 未覆盖
 
 - **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
-- **捆绑规则。** 上面只计数的配对向量需要按文档之间的关系判定，归 Scout 侧配对检查（KF-11）与宿主导入流程。
-- **KeyScout 配对与取钥。** `TargetSession` 尚无 `GetKey` 交付与取消，配对捆绑规则也未实现；对应对照随后续部分补上。
+- **KeyNexus 侧捆绑规则。** KeyNexus 单文档对照只计数的 17 条捆绑向量，已由 KeyScout 配对对照判定；宿主导入流程对这些向量的判定未单独对照。
+- **KeyScout 取钥。** `TargetSession` 尚无 `GetKey` 交付与取消；对应对照随后续部分补上。
+- **配对的连接与证书。** 握手、证书生成与固定、登记目录扫描属于 KF-12，本目录只核对材料。
 - **原写与重发都到达宿主。** 宿主对每个 grant 只允许一条已绑定连接，单线程脚本无法让原写在查询之后才到达。同一输入只生效一次，由契约恢复测试 `Tests/contract/tests/recovery.rs` 覆盖。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 
