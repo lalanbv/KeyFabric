@@ -18,6 +18,19 @@
   - 运行态阻断与设置 `dispatchRev` 在同一宿主登记下提交；持久化失败不会重新开放条目，已确认的重试按当前记录和当前绑定复核，不覆盖未决意图。
   - `persistence_cleanup` 在元数据提交前注入失败，在提交后模拟回执丢失。它还覆盖部分删除后重启、空记录、重复及跨条目引用、旧快照、清理重入、恢复和退场互斥。所有凭证均为合成输入。
 
+## 设计评审对照
+
+本节说明 I5 现有证据能支撑 KF-19 的哪些判定，避免把内存参考后端误当成生产后端验收。
+
+| [威脅模型](22-local-persistence-threat-model.md#提交點與中斷後判定)場景 | 當前測試與判定 |
+|---|---|
+| 保存新版本后，元数据提交前中断或提交回执丢失 | `durable_source_switch` 验证确定未提交时释放预留、已提交时保留版本且不重复复用；`persistence_cleanup` 验证未发布新引用或已退役旧引用，不删除已发布引用 |
+| 保存后应用，运行值发生 CAS 冲突 | `local_persistence` 验证 `SavedNotApplied`（已保存、未应用）并核对配额与写入未知，不覆盖较新的运行值 |
+| 停用或删除先阻断，再提交耐久标记 | `local_persistence` 验证运行先阻断，标记未确认时不得启用或记录完整退场；`persistence_cleanup` 验证重启后继续处理已记录的待办 |
+| 删除标记已确认，物理清理或清单回写失败 | `local_persistence` 与 `persistence_cleanup` 验证 `DeletedPendingCleanup`（已删除、待清理）保留剩余清单，部分清理可恢复，重复与跨条目引用拒绝清理 |
+| 精确批准与外写互斥，崩溃、备份或启动标记异常 | `local_persistence` 验证批准绑定当前版本，旧批准不可继承；正常退场、异常退出、备份恢复、未知 schema 与外写互斥逐项核对 |
+| 混合来源切换待办、终态与备份恢复 | `durable_source_intent_and_route_receipts` 与 `persistence_projection_route_turn_hardening` 验证恢复前保留阻断，缺失或损坏记录等待确认，不自动切回旧来源 |
+
 ## 清理与恢复的判定
 
 | 中断位置 | 宿主行为与复核依据 |
