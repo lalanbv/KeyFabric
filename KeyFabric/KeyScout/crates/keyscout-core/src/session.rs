@@ -717,9 +717,10 @@ impl TargetSession {
     }
 
     /// After `outcomeExpired` and a fresh snapshot, the user confirmed a new intent: the
-    /// next `seq` may be used. Returns whether the state was [`WriteState::ConfirmNeeded`].
+    /// next `seq` may be used. Returns whether an open session left [`WriteState::ConfirmNeeded`].
+    /// <summary>关闭后保留最后一次确认状态，不再推进写入序号。</summary>
     pub fn confirm_new_intent(&mut self) -> bool {
-        if matches!(self.ledger, Ledger::Confirm(_)) {
+        if !self.closed && matches!(self.ledger, Ledger::Confirm(_)) {
             self.ledger = Ledger::Idle;
             true
         } else {
@@ -806,7 +807,8 @@ impl TargetSession {
                 Reply::OutcomeExpired { seq }
             }
             (Sent::Query(seq), Ok(Response::Write(WriteStatus::NotSeen))) => {
-                let resend = self.recovery.input.is_some();
+                // 最后一个编号的应答会关闭连接，重发不能跨连接沿用本次查询结果。
+                let resend = last_id != u64::MAX && self.recovery.input.is_some();
                 if resend {
                     self.recovery.resend_on = Some(conn.generation);
                 }
@@ -897,9 +899,7 @@ impl TargetSession {
             Sent::Query(_) => Some(self.recovery.query.ok_or(SessionError::NothingToRecover)?),
             _ => None,
         };
-        // Any other request on the connection ends the chance to resend after `notSeen`.
-        self.recovery.resend_on = None;
-        transmit(
+        let id = transmit(
             &mut self.link,
             conn,
             &self.target,
@@ -907,7 +907,13 @@ impl TargetSession {
             request,
             sent,
             out,
-        )
+        )?;
+        // Any other request on the connection ends the chance to resend after `notSeen`.
+        // 仅在成功登记请求后撤销重发资格；若还有查询额度，仍保留下次查询需要的输入。
+        if self.recovery.resend_on.take().is_some() {
+            self.after_attempt();
+        }
+        Ok(id)
     }
 
     /// Takes a clock reading; `None` if it cannot be trusted.
@@ -1097,6 +1103,34 @@ mod tests {
             s.read(conn, ReadIntent::GetSlot, &mut out),
             Err(SessionError::IdsExhausted)
         );
+    }
+
+    /// <summary>最后一个请求编号可用于查询，但同一连接已无法再分配重发编号。</summary>
+    #[test]
+    fn last_query_id_does_not_offer_an_impossible_resend() {
+        let mut session = session();
+        let mut out = FrameBuffer::new();
+        let original = bound(&mut session, &mut out);
+        let release = WriteIntent::Release {
+            if_rev: Rev(7),
+            lease_id: Id16::from_bytes([1; 16]),
+        };
+        let seq = session.write(original, release, &mut out).unwrap();
+        session.connection_lost(original);
+        let conn = bound(&mut session, &mut out);
+        session.link.as_mut().unwrap().last_id = u64::MAX - 1;
+        assert_eq!(session.query(conn, &mut out).unwrap().get(), u64::MAX);
+        let reply =
+            frame(r#"{"id":"18446744073709551615","result":{"status":"notSeen","seq":"1"}}"#);
+        assert_eq!(
+            session.receive(conn, &reply),
+            Ok(Reply::NotSeen { seq, resend: false })
+        );
+        let status = session.recovery().unwrap();
+        assert!(!status.resend_ready && status.input_retained);
+        assert_eq!(status.queries_left, MAX_RECOVERY_QUERIES - 1);
+        let next = bound(&mut session, &mut out);
+        assert_eq!(session.query(next, &mut out).unwrap().get(), 2);
     }
 
     struct Unreadable;
