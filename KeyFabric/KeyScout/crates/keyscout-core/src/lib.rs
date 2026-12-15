@@ -2,13 +2,15 @@
 
 //! KeyScout session core: `keyfabric/0` request encoding (`credential-requests-4`) and
 //! reply decoding correlated with the pending request (`credential-responses-4`).
-//! A sans-I/O `TargetSession` keeps the grant's `seq`, the single pending write and the
-//! latest snapshot. Recovery, pairing, `GetKey` delivery and transport come later.
+//! A sans-I/O `TargetSession` keeps the grant's `seq`, the single pending write, its
+//! `write-recovery-2` recovery and the latest snapshot. Pairing, `GetKey` delivery and
+//! transport come later.
 
 mod frame;
 mod json;
 mod request;
 mod response;
+mod retained;
 mod reveal;
 mod session;
 
@@ -21,8 +23,12 @@ pub use response::{
 };
 pub use reveal::{MAX_KEY_BYTES, RevealBuffer};
 pub use session::{
-    Connection, ReadIntent, Reply, SessionError, TargetSession, WriteIntent, WriteState,
+    Connection, MAX_RECOVERY_QUERIES, RECOVERY_WINDOW_MS, ReadIntent, RecoveryClock,
+    RecoveryStatus, Reply, SessionError, TargetSession, WriteIntent, WriteState,
 };
+
+/// The write recovery contract revision `TargetSession` follows.
+pub const RECOVERY_REVISION: &str = "write-recovery-2";
 
 /// The request contract revision this encoder follows.
 pub const REQUEST_REVISION: &str = "credential-requests-4";

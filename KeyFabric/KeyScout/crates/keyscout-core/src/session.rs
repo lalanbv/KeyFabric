@@ -1,5 +1,5 @@
 //! `TargetSession`: one controller's view of one bound grant (`04-protocol.md` §2, §5;
-//! `KeyScout/Docs/rust-sdk.md`).
+//! `write-recovery.md`; `KeyScout/Docs/rust-sdk.md`).
 //!
 //! The session performs no I/O. The caller opens a transport connection, asks the session
 //! to encode the next request into a [`FrameBuffer`], sends it, and hands back the single
@@ -8,6 +8,9 @@
 //! - the grant's write `seq` counter (starts at 1, never reset by reconnecting);
 //! - at most one pending write per grant, and the "result unknown" block that follows a
 //!   write whose reply never arrived or could not be verified;
+//! - the `write-recovery-2` budget for that write: a window of [`RECOVERY_WINDOW_MS`] from
+//!   the first possible send on the caller's [`RecoveryClock`], at most
+//!   [`MAX_RECOVERY_QUERIES`] query attempts, and one identical resend after `notSeen`;
 //! - per-connection request `id`s (start at 1, strictly increasing, reset per connection);
 //! - one outstanding request per connection, correlated by connection generation and `id`;
 //! - the most recent verified slot snapshot.
@@ -15,11 +18,10 @@
 //! Sessions share nothing: two sessions on the same slot keep separate counters and caches
 //! and only observe the same host `rev`.
 //!
-//! Not here yet: `GetOperation` recovery with the `write-recovery-2` budget, pairing,
-//! `GetKey` delivery, and transport. Until recovery lands, an unknown write keeps new writes
-//! blocked for the life of the session.
+//! Not here yet: pairing, `GetKey` delivery and transport.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use keyscout_types::{
     AcquireMode, ErrorCode, Id16, LeaseTtl, PageLimit, RequestId, Rev, Seq, SettingLabel,
@@ -32,7 +34,23 @@ use crate::response::{
     ModelsPage, Outcome, Pending, Response, ResponseDecoder, SettingView, SettingsPage,
     SlotSnapshot, WriteStatus,
 };
+use crate::retained::{KeyCopy, Retained};
 use crate::reveal::RevealBuffer;
+
+/// How long a pending write may be recovered, from its first possible send.
+pub const RECOVERY_WINDOW_MS: u64 = 10_000;
+/// Query attempts per recovery window.
+pub const MAX_RECOVERY_QUERIES: u8 = 3;
+
+/// The caller's monotonic clock for the recovery window.
+///
+/// It must keep counting while the machine sleeps; `std::time::Instant` does not promise that
+/// on every platform. Return `None` when the reading cannot be trusted. A `None`, or a
+/// reading below an earlier one, closes automatic recovery of the pending write.
+pub trait RecoveryClock: Send + Sync {
+    /// Milliseconds since an arbitrary fixed origin.
+    fn now_ms(&self) -> Option<u64>;
+}
 
 /// One of the seven writes, before the session assigns its `seq`.
 #[derive(Clone, Copy, Debug)]
@@ -215,14 +233,34 @@ pub enum WriteState {
     /// A write was handed to the transport and its reply is outstanding.
     InFlight { seq: Seq },
     /// The write may have been accepted, but no verified reply arrived. New writes stay
-    /// blocked; closing or reconnecting does not settle it.
+    /// blocked until recovery settles it; see [`TargetSession::recovery`].
     Unknown { seq: Seq },
+    /// The host accepted `seq` once but no longer keeps its result (`outcomeExpired`). Read
+    /// the slot again before anything else.
+    RefreshNeeded { seq: Seq },
+    /// After `outcomeExpired` and a fresh snapshot: the user must confirm a new intent with
+    /// [`TargetSession::confirm_new_intent`] before the next `seq` is used.
+    ConfirmNeeded { seq: Seq },
     /// The host's sequence record disagrees with this session (`SEQ_GAP`, `SEQ_REUSE` or
     /// `OUTCOME_EXPIRED` for a fresh `seq`). New writes stay blocked; the trusted host must
     /// check the grant.
     Mismatch { seq: Seq, code: ErrorCode },
-    /// `seq` `u64::MAX` was settled; this grant can no longer write.
+    /// `seq` `u64::MAX` was used; this grant can no longer write.
     Exhausted,
+}
+
+/// What recovery of an unknown write may still do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryStatus {
+    pub seq: Seq,
+    /// The window has not closed. Once closed it stays closed for this write.
+    pub window_open: bool,
+    /// Query attempts left; each bind on a new connection uses one.
+    pub queries_left: u8,
+    /// The full original input is still kept for one identical resend.
+    pub input_retained: bool,
+    /// The current connection may carry [`TargetSession::resend`] now.
+    pub resend_ready: bool,
 }
 
 /// What a verified reply meant for the session.
@@ -238,8 +276,9 @@ pub enum Reply {
     SettingsPage(SettingsPage),
     Setting(SettingView),
     ModelsPage(ModelsPage),
-    /// The host decided the write, including an accepted `CONFLICT`. The `seq` is used and
-    /// the cached snapshot is dropped: the current state needs a new read.
+    /// The host decided the write, including an accepted `CONFLICT`, in its own reply, a
+    /// `GetOperation` reply or the resend's reply. The `seq` is used and the cached
+    /// snapshot is dropped: the current state needs a new read.
     Settled {
         seq: Seq,
         outcome: Outcome,
@@ -250,6 +289,28 @@ pub enum Reply {
         seq: Seq,
         code: ErrorCode,
     },
+    /// `GetOperation`: the host had not accepted `seq` when it answered. The original may
+    /// still be committed later. With `resend`, [`TargetSession::resend`] may send the
+    /// retained input once, next on this connection.
+    NotSeen {
+        seq: Seq,
+        resend: bool,
+    },
+    /// `GetOperation`: `seq` was accepted once and its result is gone. The `seq` is used;
+    /// see [`WriteState::RefreshNeeded`].
+    OutcomeExpired {
+        seq: Seq,
+    },
+    /// `GetOperation` was refused. `FORBIDDEN` ends recovery: no query right is left.
+    QueryRefused(ErrorCode),
+    /// The resend was refused. That does not rule out the original: the write stays
+    /// unknown and may be queried again within the budget.
+    ResendRefused {
+        seq: Seq,
+        code: ErrorCode,
+    },
+    /// A reply to a query or resend came after the window closed. It decides nothing.
+    WindowClosed,
     /// The frame could not be verified as the reply to the outstanding request. The
     /// connection is dropped; a write it carried is now [`WriteState::Unknown`].
     Invalid,
@@ -276,6 +337,16 @@ pub enum SessionError {
     IdsExhausted,
     /// No new write can start; see the state.
     WriteBlocked(WriteState),
+    /// No write is unknown.
+    NothingToRecover,
+    /// The window closed, or no query attempt or query right is left. If the window was
+    /// still marked open, it is closed now and the retained input is wiped.
+    RecoveryClosed,
+    /// Queries go on a connection bound as a recovery attempt, once per connection.
+    NotRecoveryConnection,
+    /// A resend needs a valid `notSeen` as the last reply on this connection and the
+    /// retained input.
+    ResendNotAllowed,
     /// The frame did not fit. The buffer is empty and nothing counts as sent.
     Encode(EncodeError),
 }
@@ -292,6 +363,10 @@ impl core::fmt::Display for SessionError {
             Self::RequestOutstanding => "a request is already outstanding on this connection",
             Self::IdsExhausted => "request ids on this connection are used up",
             Self::WriteBlocked(_) => "no new write can start in the current write state",
+            Self::NothingToRecover => "no write is unknown",
+            Self::RecoveryClosed => "recovery of the unknown write is closed",
+            Self::NotRecoveryConnection => "this connection cannot carry a recovery query",
+            Self::ResendNotAllowed => "the write may not be resent now",
             Self::Encode(_) => "the request does not fit in a frame",
         })
     }
@@ -304,12 +379,17 @@ enum Sent {
     Bind,
     Read,
     Write(Seq),
+    Query(Seq),
+    Resend(Seq),
 }
 
 #[derive(Debug)]
 struct Link {
     generation: u64,
     bound: bool,
+    /// Bound while a write was unknown: this connection is one query attempt.
+    attempt: bool,
+    queried: bool,
     last_id: u64,
     outstanding: Option<(Pending, Sent)>,
 }
@@ -319,39 +399,73 @@ enum Ledger {
     Idle,
     InFlight(Seq),
     Unknown(Seq),
+    Refresh(Seq),
+    Confirm(Seq),
     Mismatch(Seq, ErrorCode),
 }
 
+/// Recovery state of the pending write, set when it is first encoded.
+#[derive(Debug, Default)]
+struct Recovery {
+    /// End of the window on the caller's clock; `None` once closed.
+    deadline: Option<u64>,
+    queries: u8,
+    /// Expectation for `GetOperation` replies, built from the original request. No secret.
+    query: Option<Pending>,
+    input: Option<Retained>,
+    /// Generation of the connection whose last reply was a `notSeen` allowing a resend.
+    resend_on: Option<u64>,
+}
+
 /// One controller's session with one bound target and grant. See the module docs.
-#[derive(Debug)]
 pub struct TargetSession {
     target: Target,
+    clock: Arc<dyn RecoveryClock>,
+    /// Highest clock reading seen; a lower one is not trusted.
+    clock_floor: u64,
     decoder: ResponseDecoder,
     /// Only passed to the decoder, which never writes it: this session sends no `GetKey`.
     no_reveal: RevealBuffer,
     closed: bool,
     link: Option<Link>,
-    /// Highest `seq` this session saw the host decide; `0` before the first.
+    /// Highest `seq` this session saw the host accept; `0` before the first.
     settled: u64,
     ledger: Ledger,
+    recovery: Recovery,
+    /// The API key of the retained input, if it has one.
+    key: KeyCopy,
     snapshot: Option<Box<SlotSnapshot>>,
     /// Lowest `rev` a later snapshot may carry: the newest snapshot or credential receipt.
     rev_floor: u64,
 }
 
+impl core::fmt::Debug for TargetSession {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TargetSession")
+            .field("target", &self.target)
+            .field("closed", &self.closed)
+            .field("write_state", &self.write_state())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TargetSession {
     /// A session for an already authenticated `target` (including its `grantId`). A new
-    /// grant always starts at `seq` 1.
+    /// grant always starts at `seq` 1. `clock` times the recovery window.
     #[must_use]
-    pub fn new(target: Target) -> Self {
+    pub fn new(target: Target, clock: Arc<dyn RecoveryClock>) -> Self {
         Self {
             target,
+            clock,
+            clock_floor: 0,
             decoder: ResponseDecoder::new(),
             no_reveal: RevealBuffer::new(),
             closed: false,
             link: None,
             settled: 0,
             ledger: Ledger::Idle,
+            recovery: Recovery::default(),
+            key: KeyCopy::new(),
             snapshot: None,
             rev_floor: 0,
         }
@@ -379,12 +493,33 @@ impl TargetSession {
         match self.ledger {
             Ledger::InFlight(seq) => WriteState::InFlight { seq },
             Ledger::Unknown(seq) => WriteState::Unknown { seq },
+            Ledger::Refresh(seq) => WriteState::RefreshNeeded { seq },
+            Ledger::Confirm(seq) => WriteState::ConfirmNeeded { seq },
             Ledger::Mismatch(seq, code) => WriteState::Mismatch { seq, code },
             Ledger::Idle => match self.settled.checked_add(1).and_then(|n| Seq::new(n).ok()) {
                 Some(next) => WriteState::Ready { next },
                 None => WriteState::Exhausted,
             },
         }
+    }
+
+    /// Recovery of the unknown write, after checking the clock; `None` if no write is
+    /// unknown. A closed window wipes the retained input here.
+    pub fn recovery(&mut self) -> Option<RecoveryStatus> {
+        let Ledger::Unknown(seq) = self.ledger else {
+            return None;
+        };
+        let window_open = self.window_open();
+        let current = self.link.as_ref().map(|link| link.generation);
+        Some(RecoveryStatus {
+            seq,
+            window_open,
+            queries_left: MAX_RECOVERY_QUERIES - self.recovery.queries,
+            input_retained: self.recovery.input.is_some(),
+            resend_ready: self.recovery.input.is_some()
+                && self.recovery.resend_on.is_some()
+                && self.recovery.resend_on == current,
+        })
     }
 
     /// Starts a new transport connection. Its first request must be [`Self::bind`].
@@ -404,13 +539,17 @@ impl TargetSession {
         self.link = Some(Link {
             generation,
             bound: false,
+            attempt: false,
+            queried: false,
             last_id: 0,
             outstanding: None,
         });
         Ok(Connection { generation })
     }
 
-    /// Encodes `BindTarget` as the connection's first request.
+    /// Encodes `BindTarget` as the connection's first request. While a write is unknown and
+    /// its window is open with attempts left, this starts a query attempt and uses it up,
+    /// whatever happens to the bind.
     ///
     /// # Errors
     /// See [`SessionError`].
@@ -419,11 +558,20 @@ impl TargetSession {
         conn: Connection,
         out: &mut FrameBuffer,
     ) -> Result<RequestId, SessionError> {
-        let link = self.ready_link(conn)?;
-        if link.bound {
+        if self.ready_link(conn)?.bound {
             return Err(SessionError::AlreadyBound);
         }
-        self.send(conn, &Request::BindTarget, Sent::Bind, out)
+        let attempt = matches!(self.ledger, Ledger::Unknown(_))
+            && self.recovery.queries < MAX_RECOVERY_QUERIES
+            && self.window_open();
+        let id = self.send(conn, &Request::BindTarget, Sent::Bind, out)?;
+        if attempt {
+            self.recovery.queries += 1;
+            if let Some(link) = self.link.as_mut() {
+                link.attempt = true;
+            }
+        }
+        Ok(id)
     }
 
     /// Encodes a non-secret read on a bound connection.
@@ -444,10 +592,13 @@ impl TargetSession {
 
     /// Assigns the next `seq` to `intent` and encodes it on a bound connection. Once this
     /// returns `Ok`, the write counts as possibly sent: only a verified reply settles it.
+    /// Its recovery window starts now, and the session keeps a copy of the input (the key
+    /// in a wiped buffer) for one possible resend.
     ///
     /// # Errors
-    /// [`SessionError::WriteBlocked`] while another write is pending or unknown, after a
-    /// mismatch, or when `seq` is used up; otherwise see [`SessionError`].
+    /// [`SessionError::WriteBlocked`] while another write is pending or unknown, after
+    /// `outcomeExpired` until a new intent is confirmed, after a mismatch, or when `seq` is
+    /// used up; otherwise see [`SessionError`].
     pub fn write(
         &mut self,
         conn: Connection,
@@ -461,9 +612,119 @@ impl TargetSession {
             WriteState::Ready { next } => next,
             blocked => return Err(SessionError::WriteBlocked(blocked)),
         };
-        self.send(conn, &intent.at(seq), Sent::Write(seq), out)?;
+        let request = intent.at(seq);
+        // A plain write always has its query expectation.
+        let query = RequestId::new(1)
+            .ok()
+            .and_then(|id| Pending::for_query(id, &request).ok());
+        self.send(conn, &request, Sent::Write(seq), out)?;
         self.ledger = Ledger::InFlight(seq);
+        let deadline = self
+            .read_clock()
+            .and_then(|now| now.checked_add(RECOVERY_WINDOW_MS));
+        self.recovery = Recovery {
+            deadline,
+            queries: 0,
+            query,
+            input: None,
+            resend_on: None,
+        };
+        if deadline.is_some() {
+            self.recovery.input = Some(Retained::keep(&intent, &mut self.key));
+        }
         Ok(seq)
+    }
+
+    /// Encodes `GetOperation` for the unknown write on a connection bound as a recovery
+    /// attempt (see [`Self::bind`]). One query per attempt.
+    ///
+    /// # Errors
+    /// [`SessionError::NothingToRecover`], [`SessionError::NotRecoveryConnection`],
+    /// [`SessionError::RecoveryClosed`]; otherwise see [`SessionError`].
+    pub fn query(
+        &mut self,
+        conn: Connection,
+        out: &mut FrameBuffer,
+    ) -> Result<RequestId, SessionError> {
+        let link = self.ready_link(conn)?;
+        if !link.bound {
+            return Err(SessionError::NotBound);
+        }
+        let usable = link.attempt && !link.queried;
+        let Ledger::Unknown(seq) = self.ledger else {
+            return Err(SessionError::NothingToRecover);
+        };
+        if !self.window_open() {
+            return Err(SessionError::RecoveryClosed);
+        }
+        if !usable {
+            return Err(if self.recovery.queries < MAX_RECOVERY_QUERIES {
+                SessionError::NotRecoveryConnection
+            } else {
+                SessionError::RecoveryClosed
+            });
+        }
+        let id = self.send(conn, &Request::GetOperation { seq }, Sent::Query(seq), out)?;
+        if let Some(link) = self.link.as_mut() {
+            link.queried = true;
+        }
+        Ok(id)
+    }
+
+    /// Sends the retained input again, with the same `seq` and a new `id`, right after a
+    /// `notSeen` on this connection. This happens at most once per write: the retained
+    /// copy is wiped whether or not encoding succeeds.
+    ///
+    /// # Errors
+    /// [`SessionError::NothingToRecover`], [`SessionError::ResendNotAllowed`],
+    /// [`SessionError::RecoveryClosed`]; otherwise see [`SessionError`].
+    pub fn resend(
+        &mut self,
+        conn: Connection,
+        out: &mut FrameBuffer,
+    ) -> Result<RequestId, SessionError> {
+        self.ready_link(conn)?;
+        let Ledger::Unknown(seq) = self.ledger else {
+            return Err(SessionError::NothingToRecover);
+        };
+        if self.recovery.resend_on != Some(conn.generation) || self.recovery.input.is_none() {
+            return Err(SessionError::ResendNotAllowed);
+        }
+        if !self.window_open() {
+            return Err(SessionError::RecoveryClosed);
+        }
+        let Some(retained) = self.recovery.input.take() else {
+            return Err(SessionError::ResendNotAllowed);
+        };
+        let request = retained.intent(&self.key).at(seq);
+        let sent = transmit(
+            &mut self.link,
+            conn,
+            &self.target,
+            None,
+            &request,
+            Sent::Resend(seq),
+            out,
+        );
+        self.drop_input();
+        sent
+    }
+
+    /// The intent was cancelled or its input lost: wipe the retained input. The write stays
+    /// unknown and can still be queried within the budget, but never resent.
+    pub fn abandon_input(&mut self) {
+        self.drop_input();
+    }
+
+    /// After `outcomeExpired` and a fresh snapshot, the user confirmed a new intent: the
+    /// next `seq` may be used. Returns whether the state was [`WriteState::ConfirmNeeded`].
+    pub fn confirm_new_intent(&mut self) -> bool {
+        if matches!(self.ledger, Ledger::Confirm(_)) {
+            self.ledger = Ledger::Idle;
+            true
+        } else {
+            false
+        }
     }
 
     /// Reads one complete reply frame (length prefix plus body) received on `conn`.
@@ -486,7 +747,11 @@ impl TargetSession {
             return Ok(Reply::Invalid);
         };
         let decoded = self.decoder.decode(frame, &pending, &mut self.no_reveal);
+        let late = matches!(sent, Sent::Query(_) | Sent::Resend(_))
+            && decoded.is_ok()
+            && !self.window_open();
         let reply = match (sent, decoded) {
+            _ if late => Reply::WindowClosed,
             (Sent::Bind, Ok(Response::Bound)) => {
                 if let Some(link) = self.link.as_mut() {
                     link.bound = true;
@@ -511,20 +776,18 @@ impl TargetSession {
                 } else {
                     self.snapshot = Some(slot.clone());
                 }
+                if let Ledger::Refresh(seq) = self.ledger {
+                    self.ledger = Ledger::Confirm(seq);
+                }
                 Reply::Slot(slot)
             }
             (Sent::Read, Ok(Response::SettingsPage(page))) => Reply::SettingsPage(page),
             (Sent::Read, Ok(Response::Setting(view))) => Reply::Setting(view),
             (Sent::Read, Ok(Response::ModelsPage(page))) => Reply::ModelsPage(page),
-            (Sent::Write(seq), Ok(Response::Write(WriteStatus::Complete(outcome)))) => {
-                self.settled = seq.get();
-                self.ledger = Ledger::Idle;
-                self.snapshot = None;
-                if let Outcome::Acquired { rev, .. } | Outcome::Revised { rev } = outcome {
-                    self.rev_floor = self.rev_floor.max(rev);
-                }
-                Reply::Settled { seq, outcome }
-            }
+            (
+                Sent::Write(seq) | Sent::Query(seq) | Sent::Resend(seq),
+                Ok(Response::Write(WriteStatus::Complete(outcome))),
+            ) => self.settle(seq, outcome),
             (Sent::Write(seq), Ok(Response::Error(code))) => {
                 self.ledger = match code {
                     ErrorCode::SeqGap | ErrorCode::SeqReuse | ErrorCode::OutcomeExpired => {
@@ -532,7 +795,34 @@ impl TargetSession {
                     }
                     _ => Ledger::Idle,
                 };
+                self.end_recovery();
                 Reply::WriteRefused { seq, code }
+            }
+            (Sent::Query(seq), Ok(Response::Write(WriteStatus::OutcomeExpired))) => {
+                self.settled = seq.get();
+                self.ledger = Ledger::Refresh(seq);
+                self.snapshot = None;
+                self.end_recovery();
+                Reply::OutcomeExpired { seq }
+            }
+            (Sent::Query(seq), Ok(Response::Write(WriteStatus::NotSeen))) => {
+                let resend = self.recovery.input.is_some();
+                if resend {
+                    self.recovery.resend_on = Some(conn.generation);
+                }
+                Reply::NotSeen { seq, resend }
+            }
+            (Sent::Query(_), Ok(Response::Error(code))) => {
+                if code == ErrorCode::Forbidden {
+                    // No query right left.
+                    self.recovery.queries = MAX_RECOVERY_QUERIES;
+                }
+                self.after_attempt();
+                Reply::QueryRefused(code)
+            }
+            (Sent::Resend(seq), Ok(Response::Error(code))) => {
+                self.after_attempt();
+                Reply::ResendRefused { seq, code }
             }
             (sent, _) => {
                 self.drop_link(Some(sent));
@@ -563,14 +853,17 @@ impl TargetSession {
         }
     }
 
-    /// Closes the session for new requests. A pending write stays unknown: closing does
-    /// not show it was not committed, and nothing on the host is revoked.
+    /// Closes the session for new requests and wipes the retained input. A pending write
+    /// stays unknown: closing does not show it was not committed, and nothing on the host
+    /// is revoked.
     pub fn close(&mut self) {
         if let Some(link) = self.link.as_ref() {
             self.connection_lost(Connection {
                 generation: link.generation,
             });
         }
+        self.recovery.deadline = None;
+        self.drop_input();
         self.closed = true;
     }
 
@@ -600,33 +893,123 @@ impl TargetSession {
         sent: Sent,
         out: &mut FrameBuffer,
     ) -> Result<RequestId, SessionError> {
-        let link = self
-            .link
-            .as_mut()
-            .filter(|link| link.generation == conn.generation)
-            .ok_or(SessionError::StaleConnection)?;
-        let id = link
-            .last_id
-            .checked_add(1)
-            .and_then(|n| RequestId::new(n).ok())
-            .ok_or(SessionError::IdsExhausted)?;
-        // Only `GetOperation` lacks a plain `Pending`, and no intent builds it.
-        let pending =
-            Pending::new(id, &self.target, request).expect("intents never build GetOperation");
-        encode_request(id, &self.target, request, out).map_err(SessionError::Encode)?;
-        link.last_id = id.get();
-        link.outstanding = Some((pending, sent));
-        Ok(id)
+        let query = match sent {
+            Sent::Query(_) => Some(self.recovery.query.ok_or(SessionError::NothingToRecover)?),
+            _ => None,
+        };
+        // Any other request on the connection ends the chance to resend after `notSeen`.
+        self.recovery.resend_on = None;
+        transmit(
+            &mut self.link,
+            conn,
+            &self.target,
+            query,
+            request,
+            sent,
+            out,
+        )
     }
 
-    /// Forgets the current connection. If it carried a write, that write is unknown.
-    fn drop_link(&mut self, sent: Option<Sent>) {
-        self.link = None;
-        if let Some(Sent::Write(seq)) = sent {
-            self.ledger = Ledger::Unknown(seq);
-            self.snapshot = None;
+    /// Takes a clock reading; `None` if it cannot be trusted.
+    fn read_clock(&mut self) -> Option<u64> {
+        let now = self.clock.now_ms()?;
+        if now < self.clock_floor {
+            return None;
+        }
+        self.clock_floor = now;
+        Some(now)
+    }
+
+    /// Whether the recovery window is still open. Closing it wipes the retained input.
+    fn window_open(&mut self) -> bool {
+        let open = match self.recovery.deadline {
+            Some(deadline) => self.read_clock().is_some_and(|now| now < deadline),
+            None => false,
+        };
+        if !open {
+            self.recovery.deadline = None;
+            self.drop_input();
+        }
+        open
+    }
+
+    fn settle(&mut self, seq: Seq, outcome: Outcome) -> Reply {
+        self.settled = seq.get();
+        self.ledger = Ledger::Idle;
+        self.snapshot = None;
+        if let Outcome::Acquired { rev, .. } | Outcome::Revised { rev } = outcome {
+            self.rev_floor = self.rev_floor.max(rev);
+        }
+        self.end_recovery();
+        Reply::Settled { seq, outcome }
+    }
+
+    /// An attempt ended without a decision; with no attempt left, the input is useless.
+    fn after_attempt(&mut self) {
+        if self.recovery.queries >= MAX_RECOVERY_QUERIES && self.recovery.resend_on.is_none() {
+            self.drop_input();
         }
     }
+
+    fn drop_input(&mut self) {
+        self.recovery.input = None;
+        self.recovery.resend_on = None;
+        self.key.clear();
+    }
+
+    fn end_recovery(&mut self) {
+        self.drop_input();
+        self.recovery = Recovery::default();
+    }
+
+    /// Forgets the current connection. If it carried a write or a resend, that write is
+    /// unknown.
+    fn drop_link(&mut self, sent: Option<Sent>) {
+        self.link = None;
+        self.recovery.resend_on = None;
+        match sent {
+            Some(Sent::Write(seq)) => {
+                self.ledger = Ledger::Unknown(seq);
+                self.snapshot = None;
+            }
+            Some(Sent::Resend(_)) => self.snapshot = None,
+            _ => {}
+        }
+        if matches!(self.ledger, Ledger::Unknown(_)) {
+            self.after_attempt();
+        }
+    }
+}
+
+/// Encodes `request` on the current connection with its next `id`. `query` is the
+/// `GetOperation` expectation; other requests build their own.
+fn transmit(
+    link: &mut Option<Link>,
+    conn: Connection,
+    target: &Target,
+    query: Option<Pending>,
+    request: &Request<'_>,
+    sent: Sent,
+    out: &mut FrameBuffer,
+) -> Result<RequestId, SessionError> {
+    let link = link
+        .as_mut()
+        .filter(|link| link.generation == conn.generation)
+        .ok_or(SessionError::StaleConnection)?;
+    let id = link
+        .last_id
+        .checked_add(1)
+        .and_then(|n| RequestId::new(n).ok())
+        .ok_or(SessionError::IdsExhausted)?;
+    let pending = match query {
+        Some(query) => query.with_id(id),
+        // Only `GetOperation` lacks a plain `Pending`, and it always comes with `query`.
+        None => Pending::new(id, target, request).map_err(|_| SessionError::NothingToRecover)?,
+    };
+    encode_request(id, target, request, out).map_err(SessionError::Encode)?;
+    link.last_id = id.get();
+    link.outstanding = Some((pending, sent));
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -634,14 +1017,25 @@ mod tests {
     use super::*;
     use keyscout_types::ProfileId;
 
+    struct Fixed;
+
+    impl RecoveryClock for Fixed {
+        fn now_ms(&self) -> Option<u64> {
+            Some(0)
+        }
+    }
+
     fn session() -> TargetSession {
-        TargetSession::new(Target {
-            instance_id: Id16::from_bytes([1; 16]),
-            epoch: Id16::from_bytes([2; 16]),
-            profile_id: ProfileId::new("prod.main").unwrap(),
-            slot_id: Id16::from_bytes([3; 16]),
-            grant_id: Id16::from_bytes([4; 16]),
-        })
+        TargetSession::new(
+            Target {
+                instance_id: Id16::from_bytes([1; 16]),
+                epoch: Id16::from_bytes([2; 16]),
+                profile_id: ProfileId::new("prod.main").unwrap(),
+                slot_id: Id16::from_bytes([3; 16]),
+                grant_id: Id16::from_bytes([4; 16]),
+            },
+            Arc::new(Fixed),
+        )
     }
 
     fn frame(body: &str) -> Vec<u8> {
@@ -703,6 +1097,33 @@ mod tests {
             s.read(conn, ReadIntent::GetSlot, &mut out),
             Err(SessionError::IdsExhausted)
         );
+    }
+
+    struct Unreadable;
+
+    impl RecoveryClock for Unreadable {
+        fn now_ms(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    /// Without a trusted reading no window opens, so the key is never copied at all.
+    #[test]
+    fn no_clock_no_retained_key() {
+        let mut s = session();
+        s.clock = Arc::new(Unreadable);
+        let mut out = FrameBuffer::new();
+        let conn = bound(&mut s, &mut out);
+        let key = b"kf-unit-synthetic-key";
+        let acquire = WriteIntent::Acquire {
+            if_rev: Rev(7),
+            mode: AcquireMode::Unleased,
+            ttl: LeaseTtl::from_millis(60_000).unwrap(),
+            api_key: ApiKeyRef::new(key).unwrap(),
+        };
+        s.write(conn, acquire, &mut out).unwrap();
+        assert!(s.recovery.input.is_none() && s.recovery.deadline.is_none());
+        assert!(s.key.is_empty());
     }
 
     #[test]
