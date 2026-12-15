@@ -1,5 +1,6 @@
 //! KF-16 条件回合票据与真实交接之间的版本、资格及排空边界。
 
+use std::sync::Barrier;
 use std::thread;
 
 use keynexus_core::{AuthBuffer, SecretInput};
@@ -14,6 +15,80 @@ use super::https::{
     ClientPause, Exchange, FakeHttpsUpstream, HttpsGate, TurnReply, exchange_conditional_ticket,
 };
 use super::{setup_two_model_runtime, setup_two_model_runtime_with_destinations};
+
+/// <summary>两个调用者争用一张票据时，只复制一次认证，并且胜出的原登记在释放前阻止提交历史。</summary>
+#[test]
+fn guarded_ticket_has_one_winner_under_concurrent_consumption() {
+    let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime();
+    let conversation = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let ticket = runtime
+        .issue_conditional_turn_ticket(conversation, turn.turn_id, 100, 500)
+        .unwrap();
+    let before = runtime.active_registrations();
+    let start = Barrier::new(2);
+    let consume = |hold: HttpsGate| {
+        let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        start.wait();
+        let result = runtime.admit_conditional_turn_ticket_guarded_into(
+            &ticket,
+            ticket.destination.clone(),
+            ticket.destination.tls_server_name(),
+            true,
+            101,
+            &mut auth,
+        );
+        let accepted = match &result {
+            Ok((_, admitted)) => {
+                assert_eq!(admitted.admission.credential_rev, turn.credential_rev);
+                assert_eq!(auth.as_bytes(), b"synthetic-key-a-v1");
+                true
+            }
+            Err(error) => {
+                assert_eq!(*error, NexusError::Forbidden);
+                assert!(auth.is_empty());
+                false
+            }
+        };
+        auth.clear();
+        hold.wait();
+        drop(result);
+        accepted
+    };
+    let (first_held, release_first) = HttpsGate::pair();
+    let (second_held, release_second) = HttpsGate::pair();
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| consume(first_held));
+        let second = scope.spawn(|| consume(second_held));
+        release_first.while_paused(|| {
+            release_second.while_paused(|| {
+                assert_eq!(runtime.active_registrations(), before + 1);
+                assert_eq!(
+                    runtime.complete_conversation_turn(conversation, turn.turn_id),
+                    Err(NexusError::Busy)
+                );
+                assert_eq!(
+                    runtime
+                        .conversation_state(conversation)
+                        .unwrap()
+                        .settled_history_rev,
+                    0
+                );
+            });
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_ne!(first, second, "一张票据只允许一个调用者取得认证");
+    assert_eq!(runtime.active_registrations(), before);
+    assert_retired(&runtime, &ticket);
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, turn.turn_id),
+        Ok(1)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
 
 /// <summary>成功票据只能交接一次；偏好重排后不能用旧版本交接，重新签发仍发给原成员。</summary>
 #[test]
