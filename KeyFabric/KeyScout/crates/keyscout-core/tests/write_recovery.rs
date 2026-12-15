@@ -285,6 +285,51 @@ fn the_last_attempt_keeps_its_resend_until_the_connection_goes() {
     assert_eq!((spent.queries_left, spent.input_retained), (0, false));
 }
 
+/// <summary>最后一次查询前仍可读；收到未见回执后插入读请求才会耗尽最后的重发机会。</summary>
+#[test]
+fn read_after_last_not_seen_releases_input_at_handoff() {
+    let (mut session, _clock, mut out) = lost_release();
+    for _ in 1..MAX_RECOVERY_QUERIES {
+        let conn = attempt(&mut session, &mut out);
+        session.connection_lost(conn);
+    }
+    let conn = attempt(&mut session, &mut out);
+    session.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
+    session.receive(conn, &slot_reply(2, 7)).unwrap();
+    assert!(status(&mut session).input_retained);
+    session.query(conn, &mut out).unwrap();
+    session.receive(conn, &not_seen(3, 1)).unwrap();
+    assert!(status(&mut session).resend_ready);
+    session.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
+    let spent = status(&mut session);
+    assert_eq!(spent.queries_left, 0);
+    assert!(!spent.resend_ready && !spent.input_retained);
+    session.receive(conn, &slot_reply(4, 7)).unwrap();
+    assert_eq!(session.write_state(), WriteState::Unknown { seq: seq(1) });
+    assert_eq!(
+        session.query(conn, &mut out),
+        Err(SessionError::RecoveryClosed)
+    );
+}
+
+/// <summary>关闭不能替用户确认新意图，重复关闭后也保留最后一次已核实的状态。</summary>
+#[test]
+fn closed_session_cannot_confirm_a_new_intent() {
+    let (mut session, _clock, mut out) = lost_release();
+    let conn = attempt(&mut session, &mut out);
+    session.query(conn, &mut out).unwrap();
+    session.receive(conn, &outcome_expired(2, 1)).unwrap();
+    session.read(conn, ReadIntent::GetSlot, &mut out).unwrap();
+    session.receive(conn, &slot_reply(3, 9)).unwrap();
+    let waiting = WriteState::ConfirmNeeded { seq: seq(1) };
+    assert_eq!(session.write_state(), waiting);
+    session.close();
+    session.close();
+    assert!(!session.confirm_new_intent());
+    assert_eq!(session.write_state(), waiting);
+    assert_eq!(session.connect(), Err(SessionError::Closed));
+}
+
 /// The window runs from the write's first possible send, on the caller's clock. A late
 /// reply decides nothing, and binding after the window does not start an attempt.
 #[test]
