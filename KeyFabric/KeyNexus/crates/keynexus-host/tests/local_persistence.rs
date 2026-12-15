@@ -366,6 +366,195 @@ fn durable_disable_delete_pending_cleanup_and_restart_isolation() {
     runtime2.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>停用和重新启用只推进元数据版本，显式应用与重启仍读取原写入版本。</summary>
+#[test]
+fn reenabled_entry_recovers_original_secret_revision_with_current_approval() {
+    let setting_id = SettingId::from_bytes([0x41; 16]);
+    let slot_id = SlotId::from_bytes([0x42; 16]);
+    let (runtime, profile_id, _) =
+        start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let (backend, manager) = make_manager();
+    let saved = manager
+        .save_local_credential(
+            &runtime,
+            &profile_id,
+            setting_id,
+            SecretInput::from_bytes(b"synthetic-reenable").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        manager.disable_saved_entry(&runtime, &profile_id, setting_id),
+        Ok(PersistenceStageOutcome::DurablyDisabled { storage_rev: 2 })
+    );
+    let current = manager
+        .enable_saved_entry(&runtime, &profile_id, setting_id)
+        .unwrap();
+    assert_eq!(current, 3);
+    let record = backend.get_entry(setting_id).unwrap().unwrap();
+    assert_eq!(record.active_secret_storage_rev, Some(1));
+    assert_eq!(record.active_secret_ref, saved.active_secret_ref);
+    let slot_rev = runtime
+        .local_admin(slot_id)
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .rev;
+    assert_eq!(
+        manager.apply_saved_credential(&runtime, &profile_id, setting_id, 1, slot_rev),
+        Err(NexusError::Conflict)
+    );
+    manager
+        .apply_saved_credential(&runtime, &profile_id, setting_id, current, slot_rev)
+        .unwrap();
+    assert_eq!(
+        manager.approve_auto_recovery(&runtime, &profile_id, setting_id, 1),
+        Err(NexusError::Conflict)
+    );
+    let approval = manager
+        .approve_auto_recovery(&runtime, &profile_id, setting_id, current)
+        .unwrap();
+    assert_eq!(approval.storage_rev, current);
+    assert_eq!(Some(approval.secret_ref_id), saved.active_secret_ref);
+    manager
+        .mark_clean_exit(&runtime, ShutdownDeadline::from_millis(500))
+        .unwrap();
+
+    let (restarted, _, _) = start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let report = manager.recover_on_startup(&restarted).unwrap();
+    assert_eq!(
+        report.entries,
+        vec![EntryRecoveryOutcome::AutoRecovered {
+            setting_id,
+            slot_rev: 1,
+            storage_rev: current,
+        }]
+    );
+    restarted.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>缺失、为零或超前的原写入版本不能触发读取、生成批准或改变运行版本。</summary>
+#[test]
+fn invalid_secret_revision_refuses_apply_and_approval_before_vault_read() {
+    let setting_id = SettingId::from_bytes([0x43; 16]);
+    let slot_id = SlotId::from_bytes([0x44; 16]);
+    let (runtime, profile_id, _) =
+        start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+    let (backend, manager) = make_manager();
+    manager
+        .save_and_apply_local_credential(
+            &runtime,
+            &profile_id,
+            setting_id,
+            0,
+            SecretInput::from_bytes(b"synthetic-revision").unwrap(),
+        )
+        .unwrap();
+    let saved = backend.get_entry(setting_id).unwrap().unwrap();
+    backend.configure_faults(|faults| {
+        faults.next_vault_get_err = Some(StorageError::Unavailable);
+    });
+    for invalid in [None, Some(0), Some(2), Some(u64::MAX)] {
+        let mut record = saved.clone();
+        record.active_secret_storage_rev = invalid;
+        backend.put_entry(record.clone()).unwrap();
+        let expected_error = if invalid.is_none() {
+            NexusError::NotFound
+        } else {
+            NexusError::DestinationMismatch
+        };
+        assert_eq!(
+            manager.apply_saved_credential(&runtime, &profile_id, setting_id, 1, 1),
+            Err(expected_error)
+        );
+        assert_eq!(
+            manager.approve_auto_recovery(&runtime, &profile_id, setting_id, 1),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(backend.get_entry(setting_id).unwrap(), Some(record));
+    }
+    // 只有恢复合法元数据后的第一次读取才应消耗故障。
+    backend.put_entry(saved).unwrap();
+    assert_eq!(
+        manager.apply_saved_credential(&runtime, &profile_id, setting_id, 1, 1),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(
+        manager.apply_saved_credential(&runtime, &profile_id, setting_id, 1, 1),
+        Ok(2)
+    );
+    manager
+        .approve_auto_recovery(&runtime, &profile_id, setting_id, 1)
+        .unwrap();
+    let mut approved = backend.get_entry(setting_id).unwrap().unwrap();
+    approved.active_secret_storage_rev = Some(2);
+    backend.put_entry(approved).unwrap();
+    assert_eq!(
+        manager.approve_auto_recovery(&runtime, &profile_id, setting_id, 1),
+        Err(NexusError::Conflict)
+    );
+    manager
+        .mark_clean_exit(&runtime, ShutdownDeadline::from_millis(500))
+        .unwrap();
+    let retired = backend.get_entry(setting_id).unwrap().unwrap();
+    assert!(retired.auto_recovery.is_none());
+    assert_eq!(retired.storage_rev, 2);
+}
+
+/// <summary>完整退场后原写入版本异常时，启动不得读取或复用旧批准。</summary>
+#[test]
+fn invalid_secret_revision_holds_startup_and_retires_stale_approval() {
+    let setting_id = SettingId::from_bytes([0x45; 16]);
+    let slot_id = SlotId::from_bytes([0x46; 16]);
+    for invalid in [None, Some(0), Some(2)] {
+        let (runtime, profile_id, _) =
+            start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+        let (backend, manager) = make_manager();
+        manager
+            .save_and_apply_local_credential(
+                &runtime,
+                &profile_id,
+                setting_id,
+                0,
+                SecretInput::from_bytes(b"synthetic-restart").unwrap(),
+            )
+            .unwrap();
+        manager
+            .approve_auto_recovery(&runtime, &profile_id, setting_id, 1)
+            .unwrap();
+        manager
+            .mark_clean_exit(&runtime, ShutdownDeadline::from_millis(500))
+            .unwrap();
+        let mut record = backend.get_entry(setting_id).unwrap().unwrap();
+        record.active_secret_storage_rev = invalid;
+        backend.put_entry(record).unwrap();
+        backend.configure_faults(|faults| {
+            faults.next_vault_get_err = Some(StorageError::Unavailable);
+        });
+
+        let (restarted, _, _) =
+            start_fresh_runtime(setting_id, slot_id, SlotAccessPolicy::private());
+        let report = manager.recover_on_startup(&restarted).unwrap();
+        assert!(report.clean_previous_exit);
+        assert_eq!(
+            report.entries,
+            vec![EntryRecoveryOutcome::WaitingExplicitUserApply {
+                setting_id,
+                storage_rev: 1,
+                reason: RecoveryHoldReason::ApprovalRevokedOrStale,
+            }]
+        );
+        let snapshot = restarted.local_admin(slot_id).unwrap().snapshot().unwrap();
+        assert_eq!(snapshot.state, SlotStateKind::Blocked);
+        assert_eq!(snapshot.rev, 0);
+        manager
+            .mark_clean_exit(&restarted, ShutdownDeadline::from_millis(500))
+            .unwrap();
+        let retired = backend.get_entry(setting_id).unwrap().unwrap();
+        assert!(retired.auto_recovery.is_none());
+        assert_eq!(retired.storage_rev, 2);
+    }
+}
+
 #[test]
 fn conditional_auto_recovery_clean_exit_crash_backup_marker_fault_and_unknown_schema() {
     let setting_id = SettingId::from_bytes([0x51; 16]);
