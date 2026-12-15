@@ -2,7 +2,7 @@
 
 **状态：设计评审稿。** 本文件不选定生产后端，也不代表任何平台已支援本地保存或自动恢复。依據基線 `e59c4826c2b4c829bfe99d812edf7846df48e451` 和 [KF-19 Issue](https://github.com/lalanbv/KeyFabric/issues/32) 編寫。安全評審通過前，不實作生產後端。
 
-相關合同包括[持久化與恢復](../../Docs/18-implementation-review.md#持久化与恢复)、[安全不變量](../../Docs/05-security.md#安全不变量)、[G13 驗收](../../Docs/07-validation.md)、[本地持久化復跑記錄](i5-local-persistence-checks.md)。
+相關合同包括[持久化與恢復](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/18-implementation-review.md#持久化与恢复)、[安全不變量](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/05-security.md#安全不变量)、[G13 驗收](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md)、[本地持久化復跑記錄](i5-local-persistence-checks.md)。
 
 ## 1. 目標與範圍
 

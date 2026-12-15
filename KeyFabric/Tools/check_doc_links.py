@@ -16,6 +16,7 @@
 """
 
 import posixpath
+import os
 import re
 import subprocess
 import sys
@@ -30,15 +31,45 @@ FENCE = re.compile(r"^\s*(```|~~~)")
 
 
 def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
+    """<summary>枚举指定范围内的已跟踪 Markdown 文件。</summary>
+
+    <remarks>使用 NUL 分隔的 Git 输出，避免 Windows 默认对中文路径加引号。</remarks>
+    """
     out = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--", f":(glob){scope}/**/*.md", f":(glob){scope}/*.md"]
+        [
+            "git",
+            "-C",
+            str(root),
+            "ls-files",
+            "-z",
+            "--",
+            f":(glob){scope}/**/*.md",
+            f":(glob){scope}/*.md",
+        ]
         if scope != "."
-        else ["git", "-C", str(root), "ls-files", "*.md"],
+        else ["git", "-C", str(root), "ls-files", "-z", "--", ":(glob)**/*.md", ":(glob)*.md"],
         check=True,
         capture_output=True,
-        text=True,
+        text=False,
     ).stdout
-    return [root / line for line in out.splitlines() if line]
+    return [root / os.fsdecode(name) for name in out.split(b"\0") if name]
+
+
+def configure_standard_streams() -> None:
+    """<summary>把诊断输出切换为 UTF-8 并保留不可编码字符。</summary>
+
+    <remarks>GitHub Windows 运行器可能把重定向的 stdout 绑定到 cp1252。这里不吞掉
+    UnicodeEncodeError，而是先输出诊断本身；如果流不支持 reconfigure，则退回只降低
+    错误处理的严格度，保证链接检查结果始终完整。</remarks>
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            try:
+                stream.errors = "backslashreplace"
+            except (AttributeError, ValueError, OSError):
+                pass
 
 
 def strip_inline(text: str) -> str:
@@ -136,6 +167,8 @@ def leaves_mirror(src: Path, target: str, mirror: Path) -> bool:
 
 
 def main() -> int:
+    """<summary>检查 Markdown 链接并返回 CI 退出码。</summary>"""
+    configure_standard_streams()
     args = sys.argv[1:]
     scope = None
     if args[:1] == ["--mirror"]:
