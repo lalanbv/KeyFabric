@@ -1,5 +1,6 @@
 //! KF-16 可控回合专用的回环 HTTPS 夹具，仅接收测试生成的合成凭证和正文。
 
+use std::borrow::Borrow;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,9 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use keynexus_core::AuthBuffer;
-use keynexus_host::{LocalNexusRuntime, VerifiedConnection};
+use keynexus_host::{AdmittedDispatch, LocalNexusRuntime, PreparedAttempt, VerifiedConnection};
 use keynexus_types::limits::MAX_API_KEY_LEN;
-use keynexus_types::{CanonicalDestination, NexusError, OperationKind};
+use keynexus_types::{CanonicalDestination, ConditionalTurnTicket, NexusError, OperationKind};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{
@@ -115,6 +116,10 @@ fn generate_tls_material(label: &str) -> EphemeralTlsMaterial {
 /// <summary>每个连接按顺序验证一次正常关闭或一次完整请求，拒绝与成功不能互相顶替。</summary>
 pub(super) enum Exchange {
     TlsOnly(HttpsGate),
+    TlsOnlyPaused {
+        before_close: HttpsGate,
+        confirmed: HttpsGate,
+    },
     Stream(&'static str, Option<HttpsGate>),
     LoseReply,
     CutStream,
@@ -191,15 +196,29 @@ impl FakeHttpsUpstream {
                 tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
                 let connection = ServerConnection::new(Arc::clone(&server_config)).unwrap();
                 let mut stream = StreamOwned::new(connection, tcp);
-                if !matches!(exchange, Exchange::TlsOnly(_)) {
+                if !matches!(
+                    exchange,
+                    Exchange::TlsOnly(_) | Exchange::TlsOnlyPaused { .. }
+                ) {
                     // 即使丢失整份回复，也先由接收端独立确认请求已经到达。
                     let request = read_https_request(&mut stream).expect("未收到完整 HTTP 请求");
                     records_worker.lock().unwrap().push(request);
                 }
                 match exchange {
-                    Exchange::TlsOnly(confirmed) => {
+                    tls_only @ (Exchange::TlsOnly(_) | Exchange::TlsOnlyPaused { .. }) => {
                         // 只接受正常 TLS 关闭。任何一个应用字节、超时或解析错误都不能算作零收件。
                         assert_eq!(stream.read(&mut [0u8; 1]).unwrap(), 0);
+                        let confirmed = match tls_only {
+                            Exchange::TlsOnly(confirmed) => confirmed,
+                            Exchange::TlsOnlyPaused {
+                                before_close,
+                                confirmed,
+                            } => {
+                                before_close.wait();
+                                confirmed
+                            }
+                            _ => unreachable!(),
+                        };
                         // 回送关闭通知后再等测试线程确认，客户端无需提前释放仍有未读数据的连接。
                         stream.conn.send_close_notify();
                         stream.flush().unwrap();
@@ -368,6 +387,59 @@ pub(super) fn exchange_turn_step(
     body: &str,
     pause: Option<ClientPause>,
 ) -> Result<(u64, TurnReply), NexusError> {
+    exchange_over_https(
+        attempt.destination().tls_server_name(),
+        upstream,
+        body,
+        pause,
+        |destination, server_name, auth| {
+            let verified = VerifiedConnection::verify(attempt, destination, server_name, true)?;
+            runtime
+                .admit_prepared_auth_into(attempt, &verified, auth)
+                .map(|admitted| (attempt, admitted))
+        },
+    )
+}
+
+/// <summary>在实际握手后的连接上消费票据，并持有其准入守卫直到交接或拒绝清理完成。</summary>
+pub(super) fn exchange_conditional_ticket(
+    runtime: &LocalNexusRuntime,
+    ticket: &ConditionalTurnTicket,
+    now_ms: u64,
+    upstream: &FakeHttpsUpstream,
+    body: &str,
+    pause: Option<ClientPause>,
+) -> Result<(u64, TurnReply), NexusError> {
+    exchange_over_https(
+        ticket.destination.tls_server_name(),
+        upstream,
+        body,
+        pause,
+        |destination, server_name, auth| {
+            runtime.admit_conditional_turn_ticket_guarded_into(
+                ticket,
+                destination,
+                server_name,
+                true,
+                now_ms,
+                auth,
+            )
+        },
+    )
+}
+
+/// <summary>统一验证实际 TLS 目的地与零收件；成功时保留尝试，直到读完响应或关闭连接。</summary>
+fn exchange_over_https<Attempt: Borrow<PreparedAttempt>>(
+    server_name: &str,
+    upstream: &FakeHttpsUpstream,
+    body: &str,
+    pause: Option<ClientPause>,
+    admit: impl FnOnce(
+        CanonicalDestination,
+        &str,
+        &mut AuthBuffer<MAX_API_KEY_LEN>,
+    ) -> Result<(Attempt, AdmittedDispatch), NexusError>,
+) -> Result<(u64, TurnReply), NexusError> {
     let mut roots = RootCertStore::empty();
     roots
         .add(upstream.ca_der.clone())
@@ -377,9 +449,8 @@ pub(super) fn exchange_turn_step(
         .map_err(|_| NexusError::Unavailable)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server_name = attempt.destination().tls_server_name().to_owned();
-    let server_name_for_tls =
-        ServerName::try_from(server_name.clone()).map_err(|_| NexusError::DestinationMismatch)?;
+    let server_name_for_tls = ServerName::try_from(server_name.to_owned())
+        .map_err(|_| NexusError::DestinationMismatch)?;
     let tcp = TcpStream::connect_timeout(&upstream.addr, Duration::from_secs(3))
         .map_err(|_| NexusError::Unavailable)?;
     tcp.set_read_timeout(Some(Duration::from_secs(3)))
@@ -408,9 +479,7 @@ pub(super) fn exchange_turn_step(
     // 两台上游都使用 localhost 证书，须用实际拨号端口验证目标，不能把准备的地址当作连接证据。
     let destination = CanonicalDestination::parse_https(&upstream.base_url())?;
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
-    let admission = VerifiedConnection::verify(attempt, destination, &server_name, true)
-        .and_then(|verified| runtime.admit_prepared_auth_into(attempt, &verified, &mut auth));
-    let admitted = match admission {
+    let (attempt, admitted) = match admit(destination, server_name, &mut auth) {
         Ok(admitted) => admitted,
         Err(error) => {
             // 用 TLS 正常关闭区分准入拒绝和连接中断，拒绝分支不构造 HTTP 报文。
@@ -421,11 +490,11 @@ pub(super) fn exchange_turn_step(
     };
     if let Some(gate) = admitted_gate {
         assert!(!auth.as_bytes().is_empty());
-        assert!(!attempt.is_cancelled());
+        assert!(!attempt.borrow().is_cancelled());
         gate.wait();
     }
     // 在构造任何认证标头和 HTTP 字节前处理可见取消。准入记录保留，不能以此推断网络可撤回。
-    if attempt.is_cancelled() {
+    if attempt.borrow().is_cancelled() {
         auth.clear();
         assert!(auth.as_bytes().is_empty());
         close_without_request(stream)?;

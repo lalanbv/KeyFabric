@@ -1,5 +1,8 @@
 //! KF-16 条件回合票据与真实交接之间的版本、资格及排空边界。
 
+use std::sync::Barrier;
+use std::thread;
+
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::LocalNexusRuntime;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_CONDITIONAL_TURN_TICKETS};
@@ -8,7 +11,268 @@ use keynexus_types::{
     TurnBlockedReason, TurnState,
 };
 
-use super::setup_two_model_runtime;
+use super::https::{
+    ClientPause, Exchange, FakeHttpsUpstream, HttpsGate, TurnReply, exchange_conditional_ticket,
+};
+use super::{setup_two_model_runtime, setup_two_model_runtime_with_destinations};
+
+/// <summary>两个调用者争用一张票据时，只复制一次认证，并且胜出的原登记在释放前阻止提交历史。</summary>
+#[test]
+fn guarded_ticket_has_one_winner_under_concurrent_consumption() {
+    let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime();
+    let conversation = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let ticket = runtime
+        .issue_conditional_turn_ticket(conversation, turn.turn_id, 100, 500)
+        .unwrap();
+    let before = runtime.active_registrations();
+    let start = Barrier::new(2);
+    let consume = |hold: HttpsGate| {
+        let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        start.wait();
+        let result = runtime.admit_conditional_turn_ticket_guarded_into(
+            &ticket,
+            ticket.destination.clone(),
+            ticket.destination.tls_server_name(),
+            true,
+            101,
+            &mut auth,
+        );
+        let accepted = match &result {
+            Ok((_, admitted)) => {
+                assert_eq!(admitted.admission.credential_rev, turn.credential_rev);
+                assert_eq!(auth.as_bytes(), b"synthetic-key-a-v1");
+                true
+            }
+            Err(error) => {
+                assert_eq!(*error, NexusError::Forbidden);
+                assert!(auth.is_empty());
+                false
+            }
+        };
+        auth.clear();
+        hold.wait();
+        drop(result);
+        accepted
+    };
+    let (first_held, release_first) = HttpsGate::pair();
+    let (second_held, release_second) = HttpsGate::pair();
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| consume(first_held));
+        let second = scope.spawn(|| consume(second_held));
+        release_first.while_paused(|| {
+            release_second.while_paused(|| {
+                assert_eq!(runtime.active_registrations(), before + 1);
+                assert_eq!(
+                    runtime.complete_conversation_turn(conversation, turn.turn_id),
+                    Err(NexusError::Busy)
+                );
+                assert_eq!(
+                    runtime
+                        .conversation_state(conversation)
+                        .unwrap()
+                        .settled_history_rev,
+                    0
+                );
+            });
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_ne!(first, second, "一张票据只允许一个调用者取得认证");
+    assert_eq!(runtime.active_registrations(), before);
+    assert_retired(&runtime, &ticket);
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, turn.turn_id),
+        Ok(1)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>成功票据只能交接一次；偏好重排后不能用旧版本交接，重新签发仍发给原成员。</summary>
+#[test]
+fn guarded_ticket_replay_and_stale_route_send_no_https_request() {
+    let (replay_closed, replay_verified) = HttpsGate::pair();
+    let (stale_closed, stale_verified) = HttpsGate::pair();
+    let upstream_a = FakeHttpsUpstream::start_controlled(
+        "ticket-a",
+        vec![
+            Exchange::Stream("ticket-first", None),
+            Exchange::TlsOnly(replay_closed),
+            Exchange::TlsOnly(stale_closed),
+            Exchange::Stream("ticket-reissued", None),
+        ],
+    );
+    let upstream_b = FakeHttpsUpstream::start("ticket-b");
+    let (runtime, profile, _, _, leaf_a, leaf_b) =
+        setup_two_model_runtime_with_destinations(&upstream_a.base_url(), &upstream_b.base_url());
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let conversation = runtime
+        .create_conversation(
+            &profile,
+            ConversationTargetMode::FollowRouteGroup {
+                group_id: group.group_id,
+            },
+        )
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let issue = || {
+        runtime
+            .issue_conditional_turn_ticket(conversation, turn.turn_id, 100, 500)
+            .unwrap()
+    };
+    let first = issue();
+    let stale = issue();
+    let send =
+        |ticket, body| exchange_conditional_ticket(&runtime, ticket, 101, &upstream_a, body, None);
+    let first_body = r#"{"model":"model-a","input":"ticket-first"}"#;
+    assert_eq!(
+        send(&first, first_body),
+        Ok((
+            turn.credential_rev,
+            TurnReply::Complete(
+                "data: ticket-first-first\n\ndata: ticket-first-last\n\ndata: [DONE]\n\n"
+                    .to_owned()
+            )
+        ))
+    );
+    assert_eq!(send(&first, first_body), Err(NexusError::Forbidden));
+    replay_verified.wait();
+
+    runtime
+        .reorder_route_group_preferences(
+            &profile,
+            group.group_id,
+            &[
+                group.members[1].member_use_id,
+                group.members[0].member_use_id,
+            ],
+        )
+        .unwrap();
+    assert_eq!(send(&stale, first_body), Err(NexusError::Conflict));
+    stale_verified.wait();
+    assert_eq!(upstream_a.recorded().len(), 1);
+    assert_eq!(runtime.active_registrations(), 0);
+
+    let reissued = issue();
+    assert_ne!(reissued.expected_route_rev, stale.expected_route_rev);
+    assert_eq!(reissued.route_member_use_id, stale.route_member_use_id);
+    assert_eq!(reissued.setting_id, leaf_a.setting_id);
+    let reissued_body = r#"{"model":"model-a","input":"ticket-reissued"}"#;
+    assert_eq!(
+        send(&reissued, reissued_body),
+        Ok((
+            turn.credential_rev,
+            TurnReply::Complete(
+                "data: ticket-reissued-first\n\ndata: ticket-reissued-last\n\ndata: [DONE]\n\n"
+                    .to_owned()
+            )
+        ))
+    );
+    let recorded = upstream_a.recorded();
+    assert_eq!(recorded.len(), 2);
+    for (request, body) in recorded.iter().zip([first_body, reissued_body]) {
+        assert_eq!(request.path, "/v1/responses");
+        assert_eq!(
+            request.credential_header_name.as_deref(),
+            Some("authorization")
+        );
+        assert_eq!(
+            request.credential_header_value.as_deref(),
+            Some("Bearer synthetic-key-a-v1")
+        );
+        assert_eq!(request.body, body);
+    }
+    assert!(upstream_b.recorded().is_empty());
+    assert_eq!(runtime.active_registrations(), 0);
+    assert_eq!(
+        runtime.complete_conversation_turn(conversation, turn.turn_id),
+        Ok(1)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>条件准入后的取消保留原登记至 TLS 清理结束，接收端确认零应用字节。</summary>
+#[test]
+fn guarded_ticket_cancelled_after_admission_drains_through_tls_close() {
+    let (closed, verified) = HttpsGate::pair();
+    let (admitted, cancel) = HttpsGate::pair();
+    let (before_close, check_drain) = HttpsGate::pair();
+    let upstream = FakeHttpsUpstream::start_controlled(
+        "cancelled-ticket",
+        vec![Exchange::TlsOnlyPaused {
+            before_close,
+            confirmed: closed,
+        }],
+    );
+    let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime_with_destinations(
+        &upstream.base_url(),
+        "https://up-b.example.test/v1",
+    );
+    let conversation = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let ticket = runtime
+        .issue_conditional_turn_ticket(conversation, turn.turn_id, 100, 500)
+        .unwrap();
+    let before = runtime.active_registrations();
+    let draining = TurnState::Draining {
+        turn_id: turn.turn_id,
+    };
+    let result = thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            exchange_conditional_ticket(
+                &runtime,
+                &ticket,
+                101,
+                &upstream,
+                r#"{"input":"must-not-send"}"#,
+                Some(ClientPause::Admitted(admitted)),
+            )
+        });
+        cancel.while_paused(|| {
+            assert_eq!(runtime.active_registrations(), before + 1);
+            assert_eq!(
+                runtime.cancel_conversation_turn(conversation, turn.turn_id),
+                Ok(draining)
+            );
+        });
+        check_drain.while_paused(|| {
+            assert_eq!(runtime.active_registrations(), before + 1);
+            assert_eq!(
+                runtime.conversation_state(conversation).unwrap().turn_state,
+                draining
+            );
+            assert_eq!(
+                runtime.close_conversation(conversation),
+                Err(NexusError::Busy)
+            );
+        });
+        verified.wait();
+        sender.join().unwrap()
+    });
+    assert_eq!(
+        result,
+        Ok((turn.credential_rev, TurnReply::CancelledBeforeWrite))
+    );
+    assert!(upstream.recorded().is_empty());
+    assert_retired(&runtime, &ticket);
+    assert_eq!(runtime.active_registrations(), before);
+    let state = runtime.conversation_state(conversation).unwrap();
+    assert_eq!(
+        state.turn_state,
+        TurnState::Blocked {
+            reason: TurnBlockedReason::Cancelled
+        }
+    );
+    assert_eq!(state.settled_history_rev, 0);
+    runtime.close_conversation(conversation).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
 
 /// <summary>在原目的地消费已失效票据。不得复制认证，也不得留下额外的在途登记。</summary>
 fn assert_retired(runtime: &LocalNexusRuntime, ticket: &ConditionalTurnTicket) {
