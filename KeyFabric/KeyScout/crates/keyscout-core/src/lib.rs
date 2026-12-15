@@ -3,11 +3,13 @@
 //! KeyScout session core: `keyfabric/0` request encoding (`credential-requests-4`) and
 //! reply decoding correlated with the pending request (`credential-responses-4`).
 //! A sans-I/O `TargetSession` keeps the grant's `seq`, the single pending write, its
-//! `write-recovery-2` recovery and the latest snapshot. Pairing, `GetKey` delivery and
+//! `write-recovery-2` recovery and the latest snapshot. `pairing` reads and checks the
+//! `pairing-materials-1` documents that produce a session's target. `GetKey` delivery and
 //! transport come later.
 
 mod frame;
 mod json;
+mod pairing;
 mod request;
 mod response;
 mod retained;
@@ -15,6 +17,13 @@ mod reveal;
 mod session;
 
 pub use frame::{FrameBuffer, MAX_BODY_BYTES, MAX_FRAME_BYTES};
+pub use pairing::{
+    AuthScheme, BindingConfirmation, CertificatePin, GrantCapabilities, MAX_CA_DER_BYTES,
+    MAX_MATERIAL_BYTES, MAX_REGISTRY_BYTES, OfferMaterial, PAIRING_REVISION, PairedGrant,
+    PairingApproval, PairingError, PendingOffer, RegistryCandidate, RuntimeId, TlsBoundary,
+    TrustedTarget, decode_approval, decode_binding, decode_directed_target, decode_offer,
+    decode_registry,
+};
 pub use request::{ApiKeyRef, EncodeError, Request, SettingChange, encode_request};
 pub use response::{
     DecodeError, LeaseView, MAX_PAGE_RESULT_BYTES, MAX_REMAINING_MS, ModelView, ModelsPage,
