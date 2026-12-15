@@ -8,11 +8,12 @@ use keynexus_host::LocalNexusRuntime;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_CONDITIONAL_TURN_TICKETS};
 use keynexus_types::{
     ConditionalTurnTicket, ConversationTargetMode, NexusError, ShutdownDeadline, ToolActionOutcome,
-    TurnBlockedReason, TurnState,
+    TurnBindingSnapshot, TurnBlockedReason, TurnState,
 };
 
 use super::https::{
-    ClientPause, Exchange, FakeHttpsUpstream, HttpsGate, TurnReply, exchange_conditional_ticket,
+    ClientPause, Exchange, FakeHttpsUpstream, HttpsGate, RecordedHttpsRequest, TurnReply,
+    exchange_conditional_ticket,
 };
 use super::{setup_two_model_runtime, setup_two_model_runtime_with_destinations};
 
@@ -87,6 +88,185 @@ fn guarded_ticket_has_one_winner_under_concurrent_consumption() {
         runtime.complete_conversation_turn(conversation, turn.turn_id),
         Ok(1)
     );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>为回环上游创建固定回合，核对票据与开轮时的身份及版本一致。</summary>
+fn setup_fixed_https_ticket(
+    upstream: &FakeHttpsUpstream,
+) -> (
+    LocalNexusRuntime,
+    TurnBindingSnapshot,
+    ConditionalTurnTicket,
+) {
+    let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime_with_destinations(
+        &upstream.base_url(),
+        "https://up-b.example.test/v1",
+    );
+    let conversation = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conversation).unwrap();
+    let ticket = runtime
+        .issue_conditional_turn_ticket(conversation, turn.turn_id, 100, 500)
+        .unwrap();
+    assert_eq!(ticket.conversation_id, turn.conversation_id);
+    assert_eq!(ticket.turn_id, turn.turn_id);
+    assert_eq!(ticket.expected_dispatch_rev, turn.dispatch_rev);
+    assert_eq!(ticket.expected_credential_rev, turn.credential_rev);
+    (runtime, turn, ticket)
+}
+
+/// <summary>按接收端实际解析的请求复核 A 的路径、唯一合成认证和胜出调用者的正文。</summary>
+fn assert_ticket_request(request: &RecordedHttpsRequest, body: &str) {
+    assert_eq!(request.path, "/v1/responses");
+    assert_eq!(
+        request.credential_header_name.as_deref(),
+        Some("authorization")
+    );
+    assert_eq!(
+        request.credential_header_value.as_deref(),
+        Some("Bearer synthetic-key-a-v1")
+    );
+    assert_eq!(request.body, body);
+}
+
+/// <summary>两条已握手的连接争用同一张票据，只有胜出者的正文到达；流中取消不能撤回交接。</summary>
+#[test]
+fn guarded_ticket_race_hands_off_once_and_drains_the_winning_stream() {
+    for cancel in [false, true] {
+        let (first_event, inspect) = HttpsGate::pair();
+        let upstream = FakeHttpsUpstream::start_controlled(
+            "ticket-race",
+            vec![Exchange::TicketRace(first_event)],
+        );
+        let (runtime, turn, ticket) = setup_fixed_https_ticket(&upstream);
+        let conversation = turn.conversation_id;
+        let before = runtime.active_registrations();
+        let left_body = r#"{"model":"model-a","input":"left"}"#;
+        let right_body = r#"{"model":"model-a","input":"right"}"#;
+        let send = |body, ready| {
+            exchange_conditional_ticket(
+                &runtime,
+                &ticket,
+                101,
+                &upstream,
+                body,
+                Some(ClientPause::Handshake(ready)),
+            )
+        };
+        // 两个客户端在握手后互相放行，既不按拨号顺序分配票据，也不等前一笔响应结束。
+        let (left_ready, right_ready) = HttpsGate::pair();
+        let results = thread::scope(|scope| {
+            let left = scope.spawn(|| send(left_body, left_ready));
+            let right = scope.spawn(|| send(right_body, right_ready));
+            inspect.while_paused(|| {
+                assert_eq!(upstream.recorded().len(), 1);
+                assert_eq!(runtime.active_registrations(), before + 1);
+                assert_eq!(
+                    runtime.complete_conversation_turn(conversation, turn.turn_id),
+                    Err(NexusError::Busy)
+                );
+                if cancel {
+                    assert_eq!(
+                        runtime.cancel_conversation_turn(conversation, turn.turn_id),
+                        Ok(TurnState::Draining {
+                            turn_id: turn.turn_id
+                        })
+                    );
+                    assert_eq!(
+                        runtime.close_conversation(conversation),
+                        Err(NexusError::Busy)
+                    );
+                    assert_eq!(runtime.active_registrations(), before + 1);
+                }
+            });
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        let (reply, expected_body) = match results {
+            (Ok(reply), Err(NexusError::Forbidden)) => (reply, left_body),
+            (Err(NexusError::Forbidden), Ok(reply)) => (reply, right_body),
+            other => panic!("应当只有一条连接交接成功，实际为 {other:?}"),
+        };
+        assert_eq!(
+            reply,
+            (
+                turn.credential_rev,
+                TurnReply::Complete(
+                    "data: ticket-race-first\n\ndata: ticket-race-last\n\ndata: [DONE]\n\n"
+                        .to_owned()
+                )
+            )
+        );
+        let recorded = upstream.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_ticket_request(&recorded[0], expected_body);
+        assert_eq!(runtime.active_registrations(), before);
+        assert_retired(&runtime, &ticket);
+        let state = runtime.conversation_state(conversation).unwrap();
+        assert_eq!(state.settled_history_rev, 0);
+        if cancel {
+            assert_eq!(
+                state.turn_state,
+                TurnState::Blocked {
+                    reason: TurnBlockedReason::Cancelled
+                }
+            );
+        } else {
+            assert_eq!(
+                runtime.complete_conversation_turn(conversation, turn.turn_id),
+                Ok(1)
+            );
+        }
+        runtime.close_conversation(conversation).unwrap();
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>握手完成但还未消费票据时取消，接收端须确认正常关闭且没有任何应用字节。</summary>
+#[test]
+fn guarded_ticket_cancelled_before_admission_sends_no_https_request() {
+    let (closed, verified) = HttpsGate::pair();
+    let (ready, cancel) = HttpsGate::pair();
+    let upstream = FakeHttpsUpstream::start_controlled(
+        "cancel-before-ticket",
+        vec![Exchange::TlsOnly(closed)],
+    );
+    let (runtime, turn, ticket) = setup_fixed_https_ticket(&upstream);
+    let conversation = turn.conversation_id;
+    let before = runtime.active_registrations();
+    let blocked = TurnState::Blocked {
+        reason: TurnBlockedReason::Cancelled,
+    };
+    let result = thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            exchange_conditional_ticket(
+                &runtime,
+                &ticket,
+                101,
+                &upstream,
+                r#"{"input":"must-not-send"}"#,
+                Some(ClientPause::Handshake(ready)),
+            )
+        });
+        cancel.while_paused(|| {
+            assert_eq!(runtime.active_registrations(), before);
+            assert_eq!(
+                runtime.cancel_conversation_turn(conversation, turn.turn_id),
+                Ok(blocked)
+            );
+        });
+        verified.wait();
+        sender.join().unwrap()
+    });
+    assert_eq!(result, Err(NexusError::Forbidden));
+    assert!(upstream.recorded().is_empty());
+    assert_retired(&runtime, &ticket);
+    assert_eq!(runtime.active_registrations(), before);
+    let state = runtime.conversation_state(conversation).unwrap();
+    assert_eq!(state.turn_state, blocked);
+    assert_eq!(state.settled_history_rev, 0);
+    runtime.close_conversation(conversation).unwrap();
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
@@ -175,16 +355,7 @@ fn guarded_ticket_replay_and_stale_route_send_no_https_request() {
     let recorded = upstream_a.recorded();
     assert_eq!(recorded.len(), 2);
     for (request, body) in recorded.iter().zip([first_body, reissued_body]) {
-        assert_eq!(request.path, "/v1/responses");
-        assert_eq!(
-            request.credential_header_name.as_deref(),
-            Some("authorization")
-        );
-        assert_eq!(
-            request.credential_header_value.as_deref(),
-            Some("Bearer synthetic-key-a-v1")
-        );
-        assert_eq!(request.body, body);
+        assert_ticket_request(request, body);
     }
     assert!(upstream_b.recorded().is_empty());
     assert_eq!(runtime.active_registrations(), 0);
@@ -208,17 +379,8 @@ fn guarded_ticket_cancelled_after_admission_drains_through_tls_close() {
             confirmed: closed,
         }],
     );
-    let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime_with_destinations(
-        &upstream.base_url(),
-        "https://up-b.example.test/v1",
-    );
-    let conversation = runtime
-        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
-        .unwrap();
-    let turn = runtime.open_conversation_turn(conversation).unwrap();
-    let ticket = runtime
-        .issue_conditional_turn_ticket(conversation, turn.turn_id, 100, 500)
-        .unwrap();
+    let (runtime, turn, ticket) = setup_fixed_https_ticket(&upstream);
+    let conversation = turn.conversation_id;
     let before = runtime.active_registrations();
     let draining = TurnState::Draining {
         turn_id: turn.turn_id,
