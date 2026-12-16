@@ -2655,6 +2655,7 @@ impl LocalNexusRuntime {
         })
     }
 
+    /// <summary>为依赖控制期的回合核验取得登记，区分宿主停止与控制失权。</summary>
     #[cfg(feature = "control")]
     fn prepare_turn_slot_control_op(
         &self,
@@ -2676,12 +2677,13 @@ impl LocalNexusRuntime {
                     return Err(NexusError::Forbidden);
                 }
             }
-            let (rt, reg, cg) = ctrl.register_control_op().map_err(|err| {
-                if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
-                    NexusError::Forbidden
-                } else {
-                    err
+            let (rt, reg, cg) = ctrl.register_control_op().map_err(|error| match error {
+                // 控制就绪检查也会因宿主门控关闭返回 Unavailable。此时由宿主负责封闭回合。
+                NexusError::Unavailable if self.host_gate.is_stop_requested() => {
+                    NexusError::RuntimeStopping
                 }
+                NexusError::Unavailable if required_use_grant.is_some() => NexusError::Forbidden,
+                other => other,
             })?;
             Ok(Some((rt, reg, cg, required_use_grant.map(|(_, g)| g))))
         } else {
@@ -6161,6 +6163,13 @@ mod setting_commit_tests {
 
     /// <summary>建立有合成凭证的固定对话，供宿主停止与对话封闭的交错回归使用。</summary>
     fn runtime_with_fixed_conversation() -> (LocalNexusRuntime, ConversationId) {
+        fixed_conversation_with_authority(|_, _, _| {})
+    }
+
+    /// <summary>在建立固定对话前配置该设置的运行使用权。</summary>
+    fn fixed_conversation_with_authority(
+        configure: impl FnOnce(&LocalNexusRuntime, &ProfileId, &RegisteredLocalSetting),
+    ) -> (LocalNexusRuntime, ConversationId) {
         let (runtime, profile, setting, _) = two_local_settings();
         let operation = OperationKind::OpenAiResponses;
         let snapshot = runtime
@@ -6184,6 +6193,7 @@ mod setting_commit_tests {
             .unwrap()
             .set_local(0, SecretInput::from_bytes(b"synthetic-turn").unwrap())
             .unwrap();
+        configure(&runtime, &profile, &setting);
         let leaf = ConversationLeaf {
             setting_id: setting.setting_id,
             model_entry_id: model,
@@ -6193,6 +6203,67 @@ mod setting_commit_tests {
             .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
             .unwrap();
         (runtime, id)
+    }
+
+    /// <summary>保留本地凭证，并把回合使用权绑定到当前控制期的合成授权。</summary>
+    #[cfg(feature = "control")]
+    fn runtime_with_grant_dependent_conversation() -> (LocalNexusRuntime, ConversationId) {
+        use keynexus_core::ManualClock;
+        use keynexus_types::{CertFingerprint, GrantCapabilities, OfferId, PairingOffer};
+
+        fixed_conversation_with_authority(|runtime, profile, setting| {
+            let control = runtime
+                .start_control(ControlStartConfig {
+                    clock: ManualClock::new(1_000),
+                    server_ca_der: vec![0x30, 0x82, 0x01, 0x0a],
+                    server_leaf_sha256: CertFingerprint::from_bytes([0xaa; 32]),
+                    registry_label: None,
+                })
+                .unwrap();
+            let epoch = control.control_runtime_id();
+            control.mark_listener_ready(epoch).unwrap();
+            let admin = runtime.local_admin(setting.slot_id).unwrap();
+            admin
+                .set_access_policy(
+                    admin.snapshot().unwrap().rev,
+                    SlotAccessPolicy {
+                        pair: true,
+                        inspect: true,
+                        ..SlotAccessPolicy::private()
+                    },
+                )
+                .unwrap();
+            let pending = control
+                .import_pairing_offer(
+                    profile,
+                    setting.slot_id,
+                    PairingOffer {
+                        offer_id: OfferId::from_bytes([1; 16]),
+                        instance_id: epoch.instance_id,
+                        epoch: epoch.epoch,
+                        client_ca_der: vec![0x30, 0x82, 0x01, 0x0b],
+                        client_leaf_sha256: CertFingerprint::from_bytes([2; 32]),
+                    },
+                    GrantCapabilities {
+                        inspect: true,
+                        ..GrantCapabilities::empty()
+                    },
+                    30_000,
+                    None,
+                )
+                .unwrap();
+            let (_, material) = control.approve_grant(&pending).unwrap();
+            let binding = runtime.slot_bindings.read().unwrap()[&setting.slot_id].clone();
+            runtime
+                .approve_setting_binding_and_use(
+                    profile,
+                    setting.setting_id,
+                    binding,
+                    setting.slot_id,
+                    Some((epoch, material.approval.grant_id)),
+                )
+                .unwrap();
+        })
     }
 
     /// <summary>只关闭宿主门控，暂不封闭对话，确定性覆盖停止与回合排空之间的窗口。</summary>
@@ -6255,6 +6326,41 @@ mod setting_commit_tests {
     /// <summary>停止先关宿主门控时，回合入口不能将拒绝新工作误记成撤权或抢先清退票据。</summary>
     #[test]
     fn turn_rechecks_leave_sealing_to_host_shutdown() {
+        assert_turn_rechecks_on_stop(
+            runtime_with_fixed_conversation,
+            |runtime| runtime.host_gate.request_stop(),
+            None,
+        );
+    }
+
+    /// <summary>依赖控制授权的回合也应把宿主停机与授权撤销分开。</summary>
+    #[cfg(feature = "control")]
+    #[test]
+    fn grant_dependent_turn_rechecks_leave_sealing_to_host_shutdown() {
+        assert_turn_rechecks_on_stop(
+            runtime_with_grant_dependent_conversation,
+            |runtime| runtime.host_gate.request_stop(),
+            None,
+        );
+    }
+
+    /// <summary>仅关闭控制期时，回合核验必须封闭受影响的回合，并允许原工作结算。</summary>
+    #[cfg(feature = "control")]
+    #[test]
+    fn grant_dependent_turn_rechecks_seal_on_control_only_stop() {
+        assert_turn_rechecks_on_stop(
+            runtime_with_grant_dependent_conversation,
+            |runtime| runtime.active_control().unwrap().request_stop(),
+            Some(NexusError::Forbidden),
+        );
+    }
+
+    /// <summary>先登记再暂停入口，分别核对宿主停机和控制失权后的拒绝、封闭与排空。</summary>
+    fn assert_turn_rechecks_on_stop(
+        make_runtime: impl Fn() -> (LocalNexusRuntime, ConversationId),
+        close_gate: impl Fn(&LocalNexusRuntime),
+        control_error: Option<NexusError>,
+    ) {
         type Recheck = fn(&LocalNexusRuntime, ConversationId, TurnId) -> Result<(), NexusError>;
         let rechecks: [(&str, Recheck); 3] = [
             ("准备步骤", |runtime, conversation, turn| {
@@ -6273,7 +6379,7 @@ mod setting_commit_tests {
         ];
 
         for (label, recheck) in rechecks {
-            let (runtime, conversation) = runtime_with_fixed_conversation();
+            let (runtime, conversation) = make_runtime();
             let turn = runtime
                 .open_conversation_turn(conversation)
                 .unwrap()
@@ -6296,35 +6402,40 @@ mod setting_commit_tests {
                     std::thread::yield_now();
                 }
                 let registered = runtime.active_registrations();
-                runtime.host_gate.request_stop();
+                close_gate(&runtime);
                 drop(inner);
                 assert_eq!(registered, baseline + 1, "{label}未登记");
                 assert_eq!(
                     call.join().unwrap(),
-                    Err(NexusError::RuntimeStopping),
+                    Err(control_error.unwrap_or(NexusError::RuntimeStopping)),
                     "{label}"
                 );
             });
 
             assert_eq!(runtime.active_registrations(), baseline, "{label}");
-            assert_eq!(
-                runtime.conversation_state(conversation).unwrap().turn_state,
-                TurnState::Active { turn_id: turn },
-                "{label}改变了原轮状态"
-            );
-            assert!(!pending.is_cancelled(), "{label}抢先封闭了原轮");
-            assert_eq!(
-                runtime
-                    .conversations
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .conditional_tickets,
-                [ticket],
-                "{label}抢先清退了原票据"
-            );
-
-            runtime.request_stop();
+            let reason = if control_error.is_some() {
+                assert!(!runtime.host_gate.is_stop_requested());
+                TurnBlockedReason::AuthorityRevoked
+            } else {
+                assert_eq!(
+                    runtime.conversation_state(conversation).unwrap().turn_state,
+                    TurnState::Active { turn_id: turn },
+                    "{label}改变了原轮状态"
+                );
+                assert!(!pending.is_cancelled(), "{label}抢先封闭了原轮");
+                assert_eq!(
+                    runtime
+                        .conversations
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .conditional_tickets,
+                    [ticket],
+                    "{label}抢先清退了原票据"
+                );
+                runtime.request_stop();
+                TurnBlockedReason::Cancelled
+            };
             assert!(pending.is_cancelled());
             assert!(
                 runtime
@@ -6340,9 +6451,7 @@ mod setting_commit_tests {
                 TurnState::Draining { turn_id: turn }
             );
             pending.finish();
-            let blocked = TurnState::Blocked {
-                reason: TurnBlockedReason::Cancelled,
-            };
+            let blocked = TurnState::Blocked { reason };
             assert_eq!(
                 runtime.settle_turn_tool_action(
                     conversation,

@@ -55,6 +55,8 @@
 
 停止已关闭宿主许可但尚未封闭对话时，先前已登记的步骤准备、工具登记与票据签发若收到 `RuntimeStopping`，不会把原轮误记为撤权或提前清退其未过期票据。由宿主关停统一通知原尝试和清退票据，已登记的工具仍按原回合结算。仅控制代际停止不适用此规则。复跑命令：`cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib turn_rechecks_leave_sealing_to_host_shutdown`。
 
+回合依赖控制授权时，控制就绪检查也可能先看到宿主门控关闭。三个入口仍应返回 `RuntimeStopping`，由宿主封闭回合。若仅控制代际停止而宿主继续运行，依赖该授权的回合返回 `Forbidden`（拒绝），清退该轮票据并按 `AuthorityRevoked`（授权已撤销）排空；原工具仍可结算，两种顺序都不提交历史。用本地合成凭证与实际登记的合成授权复跑：`cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --lib grant_dependent_turn_rechecks -- --test-threads=1`。
+
 ## 条件票据签发复核
 
 `LocalNexusRuntime::issue_conditional_turn_ticket` 在持有对话锁和槽内回合提交守卫时，按活动回合的固定绑定重新核验目标、模型、设置投影、使用权身份与实时授权、路由组成员身份及槽内凭证版本。偏好重排后仍按原成员签发，并把当前路由版本写入新票据。核验发现目标失效或授权撤销时封闭该轮并清除该轮既有票据；凭证版本变化时以 `Conflict`（版本冲突）封闭该轮并清除票据。
