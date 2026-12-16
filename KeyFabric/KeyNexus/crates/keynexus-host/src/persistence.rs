@@ -82,6 +82,7 @@ pub trait MetadataStoreBackend: Send + Sync {
     fn read_exit_marker(&self) -> Result<Option<keynexus_types::CleanExitMarker>, StorageError>;
 
     /// Writes the durable run-exit marker.
+    /// <remarks>支持混合来源的后端必须在提交完整退场的同一事务中核对整个存储范围。存在切换待办、结果未知或不完整的来源意图时返回 LockConflict，并保留原标记；不能只检查本次加载的配置。</remarks>
     fn write_exit_marker(
         &self,
         marker: keynexus_types::CleanExitMarker,
@@ -364,6 +365,14 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
         if let Some(err) = inner.faults.next_exit_marker_write_err.take() {
             return Err(err);
         }
+        if marker.state == RunExitMarkerState::CleanExit
+            && inner
+                .source_intents
+                .values()
+                .any(|record| unresolved_source_reason(&record.state).is_some())
+        {
+            return Err(StorageError::LockConflict);
+        }
         inner.exit_marker = Some(marker);
         Ok(())
     }
@@ -413,9 +422,7 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
         let force_confirmation = inner.exit_marker.is_some_and(requires_source_confirmation);
         if !inner.exit_marker.is_some_and(is_clean_source_exit) {
             for record in inner.source_intents.values_mut() {
-                if !matches!(record.state, SourceIntentState::PendingSwitch { .. })
-                    && (force_confirmation || source_resumes_dispatch(&record.state))
-                {
+                if source_needs_restart_block(&record.state, force_confirmation) {
                     let previous =
                         std::mem::replace(&mut record.state, SourceIntentState::Unselected);
                     record.state = require_source_reconfirmation(previous);
@@ -2242,6 +2249,7 @@ where
     /// Refuses recording `CleanExit` if the startup transition is unconfirmed, any storage task is
     /// in flight, any `RevokeAutoRecovery` outcome remains unknown, or a mixed-source intent remains
     /// unresolved.
+    /// <remarks>后端最后核对持久范围，即使返回冲突也可能已经完成运行态关停。重新启动并核对未决记录后才能再次记录完整退场。</remarks>
     pub fn mark_clean_exit(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2317,7 +2325,10 @@ where
                 state: RunExitMarkerState::CleanExit,
                 restored_from_backup: false,
             })
-            .map_err(|_| NexusError::Unavailable)?;
+            .map_err(|error| match error {
+                StorageError::LockConflict => NexusError::Conflict,
+                _ => NexusError::Unavailable,
+            })?;
         Ok(())
     }
 
@@ -2336,6 +2347,10 @@ where
         self.ensure_running_marker(runtime.host_run_id())
             .map_err(|_| NexusError::Unavailable)?;
         let record = runtime.source_intent_record(profile_id)?;
+        if unresolved_source_reason(&record.state).is_some() {
+            self.flag_unconfirmed_source(profile_id)
+                .map_err(|_| NexusError::Unavailable)?;
+        }
         if let Err(storage_error) = self.metadata.put_source_intent(record.clone()) {
             if storage_error == StorageError::WriteOutcomeUnknown {
                 self.flag_unconfirmed_source(profile_id)
@@ -2430,16 +2445,19 @@ where
                 storage_error,
             });
         }
-        match runtime.finalize_durable_source_switch(&handle, rev) {
-            Ok(committed) => {
-                self.confirm_source_write(profile_id)
-                    .map_err(|_| NexusError::Unavailable)?;
-                Ok(DurableSourceSwitchOutcome::Committed(committed))
-            }
+        // 仍在待切换态时结算本轮标记；发布后订阅或审计可启动下一轮。范围读锁始终挡住完整退场。
+        let publication = self
+            .confirm_source_write(profile_id)
+            .map_err(|_| NexusError::Unavailable)
+            .and_then(|()| runtime.finalize_durable_source_switch(&handle, rev));
+        match publication {
+            Ok(committed) => Ok(DurableSourceSwitchOutcome::Committed(committed)),
             Err(error) => {
                 // 终态已确认，但锁外写入期间目标可能失效。保留该选择版本，等待新的明确决定；
                 // 未完成明确重试前，不记录完整退场。
+                let blocked_exit = self.flag_unconfirmed_source(profile_id);
                 runtime.hold_interrupted_switch(handle, Some(rev))?;
+                blocked_exit.map_err(|_| NexusError::Unavailable)?;
                 Err(error)
             }
         }
@@ -2451,7 +2469,8 @@ where
     /// - Missing, corrupted, or schema-mismatched record -> `BlockedPendingConfirmation(CorruptedOrIncompleteIntent)`
     ///   (never treated as "never enabled"!).
     /// - Backup-restored store (`restored_from_backup == true`) or corrupted exit marker ->
-    ///   `BlockedPendingConfirmation(RestartRequiresConfirmation)` even for `Active(Existing)`.
+    ///   `BlockedPendingConfirmation(RestartRequiresConfirmation)` even for `Active(Existing)`;
+    ///   an existing unresolved intent retains its specific blocking reason.
     /// - `Active(Nexus)` / `PendingSwitch` / `BlockedPendingConfirmation` ->
     ///   `BlockedPendingConfirmation` (never silently falls back to `Existing`).
     /// - `Active(Existing | NoAuth)` resumes only after verifying the previous clean exit.
@@ -2498,15 +2517,15 @@ where
         if saved.profile_id != *profile_id || saved.selection_rev == u64::MAX {
             return invalid();
         }
-        if matches!(saved.state, SourceIntentState::PendingSwitch { .. }) {
+        let unresolved_reason = unresolved_source_reason(&saved.state);
+        if unresolved_reason.is_some() {
             self.flag_unconfirmed_source(profile_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }
 
         let saved_rev = saved.selection_rev;
-        let post_state = if (force_confirmation
-            && !matches!(saved.state, SourceIntentState::PendingSwitch { .. }))
-            || (!clean_exit_verified && source_resumes_dispatch(&saved.state))
+        let post_state = if !clean_exit_verified
+            && source_needs_restart_block(&saved.state, force_confirmation)
         {
             require_source_reconfirmation(saved.state)
         } else {
@@ -2517,11 +2536,15 @@ where
             force_confirmation || startup.is_some() && !clean_exit_verified;
         let applied = match snapshot.apply(post_state, saved_rev) {
             // 存储可能早于宿主已加载的选择。保留较新的目标与版本，仍须执行本次启动的确认要求。
-            Err(NexusError::Conflict) if reconfirm_loaded_choice => {
-                snapshot.block(BlockedConfirmationReason::RestartRequiresConfirmation)?
-            }
+            Err(NexusError::Conflict) if reconfirm_loaded_choice => snapshot.block(
+                unresolved_reason.unwrap_or(BlockedConfirmationReason::RestartRequiresConfirmation),
+            )?,
             result => result?,
         };
+        if unresolved_reason.is_none() && unresolved_source_reason(&applied.state).is_some() {
+            self.flag_unconfirmed_source(profile_id)
+                .map_err(|_| NexusError::Unavailable)?;
+        }
         let outcome = match &applied.state {
             SourceIntentState::BlockedPendingConfirmation { reason, .. } => {
                 SourceIntentRestoreOutcome::BlockedPendingConfirmation {
@@ -2545,12 +2568,32 @@ fn is_clean_source_exit(marker: keynexus_types::CleanExitMarker) -> bool {
     marker.state == RunExitMarkerState::CleanExit && !marker.restored_from_backup
 }
 
-/// <summary>必须验证完整退场，否则这些来源会在读取后直接开放派发。</summary>
-fn source_resumes_dispatch(state: &SourceIntentState) -> bool {
-    matches!(
-        state,
-        SourceIntentState::Active(SelectedSource::Existing(_) | SelectedSource::NoAuth(_))
-    )
+/// <summary>异常退场阻断可恢复派发的终态。备份或损坏标记也阻断未选择状态，但保留已有待办和原因。</summary>
+fn source_needs_restart_block(state: &SourceIntentState, force_confirmation: bool) -> bool {
+    match state {
+        SourceIntentState::Active(SelectedSource::Existing(_) | SelectedSource::NoAuth(_)) => true,
+        SourceIntentState::Active(SelectedSource::Nexus { .. }) | SourceIntentState::Unselected => {
+            force_confirmation
+        }
+        SourceIntentState::PendingSwitch { .. }
+        | SourceIntentState::BlockedPendingConfirmation { .. } => false,
+    }
+}
+
+/// <summary>区别未解决的耐久意图与安全的重启阻断，只有前者禁止记录完整退场。</summary>
+fn unresolved_source_reason(state: &SourceIntentState) -> Option<BlockedConfirmationReason> {
+    match state {
+        SourceIntentState::PendingSwitch { .. } => {
+            Some(BlockedConfirmationReason::SwitchOutcomeUnknown)
+        }
+        SourceIntentState::BlockedPendingConfirmation {
+            reason:
+                reason @ (BlockedConfirmationReason::SwitchOutcomeUnknown
+                | BlockedConfirmationReason::CorruptedOrIncompleteIntent),
+            ..
+        } => Some(*reason),
+        _ => None,
+    }
 }
 
 /// <summary>保留原有目标供用户核对，禁止在未确认前自动派发。重复恢复不丢失上次目标。</summary>
