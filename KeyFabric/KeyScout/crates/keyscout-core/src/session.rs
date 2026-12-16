@@ -18,15 +18,23 @@
 //! Sessions share nothing: two sessions on the same slot keep separate counters and caches
 //! and only observe the same host `rev`.
 //!
-//! Not here yet: pairing, `GetKey` delivery and transport.
+//! `GetKey` (`get-key.md`) is a separate single read. It uses no `seq` and changes neither
+//! the write state nor the snapshot. [`TargetSession::get_key`] starts a view, and
+//! [`TargetSession::receive_key`] hands over the key only if that view was not cancelled,
+//! the session is open and the view's deadline has not passed. The session never keeps the
+//! key and never asks again.
+//!
+//! Not here yet: transport.
 
+use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use keyscout_types::{
-    AcquireMode, ErrorCode, Id16, LeaseTtl, PageLimit, RequestId, Rev, Seq, SettingLabel,
-    SettingRev, SettingsCursor, Target,
+    AcquireMode, CredentialRev, ErrorCode, Id16, LeaseTtl, PageLimit, RequestId, Rev, Seq,
+    SettingLabel, SettingRev, SettingsCursor, Target,
 };
+use zeroize::Zeroize;
 
 use crate::frame::FrameBuffer;
 use crate::request::{ApiKeyRef, EncodeError, Request, SettingChange, encode_request};
@@ -41,12 +49,15 @@ use crate::reveal::RevealBuffer;
 pub const RECOVERY_WINDOW_MS: u64 = 10_000;
 /// Query attempts per recovery window.
 pub const MAX_RECOVERY_QUERIES: u8 = 3;
+/// Longest time a key view may wait for its reply. The host's approval never lives longer.
+pub const MAX_KEY_VIEW_MS: u32 = 30_000;
 
-/// The caller's monotonic clock for the recovery window.
+/// The caller's monotonic clock for the recovery window and key views.
 ///
 /// It must keep counting while the machine sleeps; `std::time::Instant` does not promise that
 /// on every platform. Return `None` when the reading cannot be trusted. A `None`, or a
-/// reading below an earlier one, closes automatic recovery of the pending write.
+/// reading below an earlier one, closes automatic recovery of the pending write, and a key
+/// view neither starts nor delivers on it.
 pub trait RecoveryClock: Send + Sync {
     /// Milliseconds since an arbitrary fixed origin.
     fn now_ms(&self) -> Option<u64>;
@@ -163,7 +174,7 @@ impl<'a> WriteIntent<'a> {
 }
 
 /// A non-secret read. `GetKey` is not offered here: it needs a per-view approval and a
-/// cancellable delivery point, which come with the `GetKey` slice.
+/// cancellable delivery point, see [`TargetSession::get_key`].
 #[derive(Clone, Copy, Debug)]
 pub enum ReadIntent<'a> {
     GetSlot,
@@ -223,6 +234,45 @@ fn next_generation(last: &AtomicU64) -> Option<u64> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Connection {
     generation: u64,
+}
+
+/// The trusted host's approval of one key read, received over the confirmed channel. It is
+/// valid for at most [`MAX_KEY_VIEW_MS`] and for one read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyReadApproval {
+    pub read_id: Id16,
+    pub expected_credential_rev: CredentialRev,
+}
+
+/// One key view. Unique within the process, so a UI callback that still holds an old view
+/// can neither cancel nor show a newer one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyView {
+    generation: u64,
+    id: RequestId,
+}
+
+/// How a key view ended. Only [`Self::Delivered`] leaves a key in the caller's buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyReply {
+    /// The key is in the buffer, and the caller now has to wipe it. Compare `view` with the
+    /// view currently on screen before showing it.
+    Delivered {
+        view: KeyView,
+        credential_rev: CredentialRev,
+    },
+    /// The host refused; the connection stays bound. `BUSY` and `LIMIT_EXCEEDED` did not use
+    /// up the approval, so the user may start another view with it while it lasts. After any
+    /// other code ask for a new approval.
+    Refused(ErrorCode),
+    /// The view had been cancelled. The key was wiped and the approval is used up.
+    Cancelled,
+    /// The view's deadline passed, or the clock could not be trusted. The key was wiped and
+    /// the approval is used up.
+    Expired,
+    /// The frame could not be verified as this view's reply. The connection is dropped. The
+    /// approval may be used up, so ask for a new one.
+    Invalid,
 }
 
 /// Where the grant's writes stand.
@@ -348,6 +398,14 @@ pub enum SessionError {
     /// A resend needs a valid `notSeen` as the last reply on this connection and the
     /// retained input.
     ResendNotAllowed,
+    /// The clock gave no trusted reading, so the view could have no deadline.
+    ClockUnavailable,
+    /// The connection waits for a key reply: hand the frame to
+    /// [`TargetSession::receive_key`].
+    KeyReplyExpected,
+    /// The connection waits for another kind of reply: hand the frame, which was left as it
+    /// is, to [`TargetSession::receive`].
+    NoKeyView,
     /// The frame did not fit. The buffer is empty and nothing counts as sent.
     Encode(EncodeError),
 }
@@ -368,6 +426,9 @@ impl core::fmt::Display for SessionError {
             Self::RecoveryClosed => "recovery of the unknown write is closed",
             Self::NotRecoveryConnection => "this connection cannot carry a recovery query",
             Self::ResendNotAllowed => "the write may not be resent now",
+            Self::ClockUnavailable => "the clock gave no trusted reading",
+            Self::KeyReplyExpected => "the connection waits for a key reply",
+            Self::NoKeyView => "the connection does not wait for a key reply",
             Self::Encode(_) => "the request does not fit in a frame",
         })
     }
@@ -382,6 +443,24 @@ enum Sent {
     Write(Seq),
     Query(Seq),
     Resend(Seq),
+    Key { deadline: u64, cancelled: bool },
+}
+
+/// Wipes a key reply's frame, and the caller's buffer unless the key was delivered. Runs on
+/// every way out of [`TargetSession::receive_key`], including a panicking clock.
+struct KeyGuard<'a> {
+    frame: &'a mut [u8],
+    reveal: &'a mut RevealBuffer,
+    delivered: bool,
+}
+
+impl Drop for KeyGuard<'_> {
+    fn drop(&mut self) {
+        self.frame.zeroize();
+        if !self.delivered {
+            self.reveal.clear();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -425,7 +504,8 @@ pub struct TargetSession {
     /// Highest clock reading seen; a lower one is not trusted.
     clock_floor: u64,
     decoder: ResponseDecoder,
-    /// Only passed to the decoder, which never writes it: this session sends no `GetKey`.
+    /// Passed to the decoder for other replies, which never write it. Keys go to the
+    /// caller's buffer.
     no_reveal: RevealBuffer,
     closed: bool,
     link: Option<Link>,
@@ -452,7 +532,7 @@ impl core::fmt::Debug for TargetSession {
 
 impl TargetSession {
     /// A session for an already authenticated `target` (including its `grantId`). A new
-    /// grant always starts at `seq` 1. `clock` times the recovery window.
+    /// grant always starts at `seq` 1. `clock` times the recovery window and key views.
     #[must_use]
     pub fn new(target: Target, clock: Arc<dyn RecoveryClock>) -> Self {
         Self {
@@ -593,6 +673,68 @@ impl TargetSession {
         // 普通读取不依赖恢复权限，但不能让过期的重试输入一直留在活跃连接中。
         self.window_open();
         self.send(conn, &intent.request(), Sent::Read, out)
+    }
+
+    /// Starts one key view: wipes `reveal`, then encodes `GetKey` for the host's one-time
+    /// `approval` on a bound connection. The view waits at most `timeout_ms`, capped at
+    /// [`MAX_KEY_VIEW_MS`]. Hand the reply to [`Self::receive_key`].
+    ///
+    /// There is no retry: after a lost connection, a timeout or a cancel, viewing again
+    /// needs a new approval.
+    ///
+    /// # Errors
+    /// [`SessionError::ClockUnavailable`] if no deadline can be set; otherwise see
+    /// [`SessionError`]. `reveal` is wiped in every case.
+    pub fn get_key(
+        &mut self,
+        conn: Connection,
+        approval: KeyReadApproval,
+        timeout_ms: NonZeroU32,
+        reveal: &mut RevealBuffer,
+        out: &mut FrameBuffer,
+    ) -> Result<KeyView, SessionError> {
+        reveal.clear();
+        if !self.ready_link(conn)?.bound {
+            return Err(SessionError::NotBound);
+        }
+        self.window_open();
+        let deadline = self
+            .read_clock()
+            .and_then(|now| now.checked_add(u64::from(timeout_ms.get().min(MAX_KEY_VIEW_MS))))
+            .ok_or(SessionError::ClockUnavailable)?;
+        let request = Request::GetKey {
+            read_id: approval.read_id,
+            expected_credential_rev: approval.expected_credential_rev,
+        };
+        let sent = Sent::Key {
+            deadline,
+            cancelled: false,
+        };
+        let id = self.send(conn, &request, sent, out)?;
+        Ok(KeyView {
+            generation: conn.generation,
+            id,
+        })
+    }
+
+    /// Cancels a key view, for example because the user closed or switched the page. Returns
+    /// `true` if the view was still waiting: its reply will only be wiped. Returns `false` if
+    /// the view already ended; if it ended with a delivery, the caller must wipe its buffer.
+    ///
+    /// The connection stays usable once the late reply was handed to [`Self::receive_key`].
+    pub fn cancel_key(&mut self, view: KeyView) -> bool {
+        let Some(link) = self.link.as_mut() else {
+            return false;
+        };
+        if link.generation != view.generation {
+            return false;
+        }
+        match link.outstanding.as_mut() {
+            Some((pending, Sent::Key { cancelled, .. })) if pending.id() == view.id => {
+                !core::mem::replace(cancelled, true)
+            }
+            _ => false,
+        }
     }
 
     /// Assigns the next `seq` to `intent` and encodes it on a bound connection. Once this
@@ -744,8 +886,8 @@ impl TargetSession {
     /// Reads one complete reply frame (length prefix plus body) received on `conn`.
     ///
     /// # Errors
-    /// [`SessionError::Closed`] or [`SessionError::StaleConnection`]: the frame is ignored
-    /// and nothing changes.
+    /// [`SessionError::Closed`], [`SessionError::StaleConnection`] or
+    /// [`SessionError::KeyReplyExpected`]: the frame is ignored and nothing changes.
     pub fn receive(&mut self, conn: Connection, frame: &[u8]) -> Result<Reply, SessionError> {
         if self.closed {
             return Err(SessionError::Closed);
@@ -754,6 +896,9 @@ impl TargetSession {
             Some(link) if link.generation == conn.generation => link,
             _ => return Err(SessionError::StaleConnection),
         };
+        if matches!(link.outstanding, Some((_, Sent::Key { .. }))) {
+            return Err(SessionError::KeyReplyExpected);
+        }
         let last_id = link.last_id;
         let Some((pending, sent)) = link.outstanding.take() else {
             // Nothing was asked: the stream can no longer be trusted.
@@ -856,8 +1001,85 @@ impl TargetSession {
         Ok(reply)
     }
 
+    /// Reads the complete reply frame to [`Self::get_key`] and decides the delivery. The key
+    /// goes to `reveal` only if the reply is the verified answer to the view and the view is
+    /// still wanted and in time; the clock is read after decoding. In every other case
+    /// `reveal` is left wiped. `frame` is wiped too, except for [`SessionError::NoKeyView`].
+    ///
+    /// # Errors
+    /// [`SessionError::Closed`] or [`SessionError::StaleConnection`]: a late frame, only
+    /// wiped. [`SessionError::NoKeyView`]: the connection waits for another reply.
+    pub fn receive_key(
+        &mut self,
+        conn: Connection,
+        frame: &mut [u8],
+        reveal: &mut RevealBuffer,
+    ) -> Result<KeyReply, SessionError> {
+        reveal.clear();
+        let current = self
+            .link
+            .as_mut()
+            .filter(|link| link.generation == conn.generation);
+        let waiting = current.as_ref().and_then(|link| link.outstanding);
+        if waiting.is_some_and(|(_, sent)| !matches!(sent, Sent::Key { .. })) {
+            return Err(SessionError::NoKeyView);
+        }
+        let mut guard = KeyGuard {
+            frame,
+            reveal,
+            delivered: false,
+        };
+        if self.closed {
+            return Err(SessionError::Closed);
+        }
+        let Some(link) = current else {
+            return Err(SessionError::StaleConnection);
+        };
+        let last_id = link.last_id;
+        let Some((
+            pending,
+            Sent::Key {
+                deadline,
+                cancelled,
+            },
+        )) = link.outstanding.take()
+        else {
+            // Nothing was asked: the stream can no longer be trusted.
+            self.drop_link(None);
+            return Ok(KeyReply::Invalid);
+        };
+        let reply = match self.decoder.decode(guard.frame, &pending, guard.reveal) {
+            Ok(Response::Error(code)) => KeyReply::Refused(code),
+            Ok(Response::KeyRead { .. }) if cancelled => KeyReply::Cancelled,
+            Ok(Response::KeyRead { credential_rev }) => {
+                if self.read_clock().is_some_and(|now| now < deadline) {
+                    guard.delivered = true;
+                    KeyReply::Delivered {
+                        view: KeyView {
+                            generation: conn.generation,
+                            id: pending.id(),
+                        },
+                        credential_rev,
+                    }
+                } else {
+                    KeyReply::Expired
+                }
+            }
+            _ => {
+                self.drop_link(None);
+                return Ok(KeyReply::Invalid);
+            }
+        };
+        if last_id == u64::MAX {
+            // The host closes after answering the last representable id.
+            self.drop_link(None);
+        }
+        Ok(reply)
+    }
+
     /// The transport reported `conn` closed, timed out or failed. A write it carried is now
-    /// [`WriteState::Unknown`]. A handle that is no longer current is ignored.
+    /// [`WriteState::Unknown`], and a key view it carried is over. A handle that is no longer
+    /// current is ignored.
     pub fn connection_lost(&mut self, conn: Connection) {
         if self
             .link
@@ -873,8 +1095,9 @@ impl TargetSession {
         }
     }
 
-    /// Closes the session for new requests and wipes the retained input. A pending write
-    /// stays unknown: closing does not show it was not committed, and nothing on the host
+    /// Closes the session for new requests, ends a waiting key view and wipes the retained
+    /// input. A key that was already delivered stays with the caller. A pending write stays
+    /// unknown: closing does not show it was not committed, and nothing on the host
     /// is revoked.
     pub fn close(&mut self) {
         // 关闭不再调用外部时钟；断开连接仍须把在途写转为未知。
@@ -1117,6 +1340,60 @@ mod tests {
             Err(SessionError::StaleConnection)
         );
         assert!(s.connect().is_ok());
+    }
+
+    /// Starting a view is a checkpoint for the retained write input, like a plain read.
+    #[test]
+    fn starting_a_key_view_wipes_expired_write_input() {
+        let mut s = session();
+        let mut out = FrameBuffer::new();
+        let mut reveal = RevealBuffer::new();
+        let first = bound(&mut s, &mut out);
+        let acquire = WriteIntent::Acquire {
+            if_rev: Rev(7),
+            mode: AcquireMode::Unleased,
+            ttl: LeaseTtl::from_millis(60_000).unwrap(),
+            api_key: ApiKeyRef::new(b"kf-unit-synthetic-key").unwrap(),
+        };
+        s.write(first, acquire, &mut out).unwrap();
+        s.connection_lost(first);
+        let conn = bound(&mut s, &mut out);
+        assert!(!s.key.is_empty());
+        s.recovery.deadline = Some(0);
+        let approval = KeyReadApproval {
+            read_id: Id16::from_bytes([5; 16]),
+            expected_credential_rev: CredentialRev::new(7).unwrap(),
+        };
+        let timeout = NonZeroU32::new(5_000).unwrap();
+        s.get_key(conn, approval, timeout, &mut reveal, &mut out)
+            .unwrap();
+        assert!(s.key.is_empty() && s.recovery.input.is_none());
+    }
+
+    /// The reply to the last id is still delivered, then the connection ends.
+    #[test]
+    fn last_request_id_may_carry_a_key_view() {
+        let mut s = session();
+        let mut out = FrameBuffer::new();
+        let mut reveal = RevealBuffer::new();
+        let conn = bound(&mut s, &mut out);
+        s.link.as_mut().unwrap().last_id = u64::MAX - 1;
+        let approval = KeyReadApproval {
+            read_id: Id16::from_bytes([5; 16]),
+            expected_credential_rev: CredentialRev::new(7).unwrap(),
+        };
+        let timeout = NonZeroU32::new(5_000).unwrap();
+        s.get_key(conn, approval, timeout, &mut reveal, &mut out)
+            .unwrap();
+        let mut reply = frame(
+            r#"{"id":"18446744073709551615","result":{"credentialRev":"7","apiKey":"kf-unit-synthetic-key"}}"#,
+        );
+        assert!(matches!(
+            s.receive_key(conn, &mut reply, &mut reveal),
+            Ok(KeyReply::Delivered { .. })
+        ));
+        assert!(!reveal.is_empty() && s.no_reveal.is_empty());
+        assert!(s.link.is_none());
     }
 
     #[test]
