@@ -270,6 +270,12 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
 
     // (a) Clean restart resumes Existing.
     let (rt4, profile4, _reg4) = build_host_with_one_setting();
+    assert!(
+        manager
+            .recover_on_startup(&rt4)
+            .unwrap()
+            .clean_previous_exit
+    );
     assert!(matches!(
         manager
             .restore_mixed_source_intent_on_startup(&rt4, &profile4)

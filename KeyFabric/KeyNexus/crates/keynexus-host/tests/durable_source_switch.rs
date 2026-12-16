@@ -1163,6 +1163,17 @@ fn lost_initial_source_acknowledgement_does_not_resume_after_restart() {
             interrupted_mgr.record_initial_source_intent(&interrupted, &work),
             Err(NexusError::Unavailable)
         );
+        assert_eq!(
+            interrupted_mgr.switch_source_durably(
+                &interrupted,
+                &work,
+                intended.selection_rev,
+                legacy(),
+                ShutdownDeadline::from_millis(0)
+            ),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(interrupted.source_intent_record(&work).unwrap(), intended);
         assert_eq!(store.get_source_intent(&work).unwrap(), None);
         assert!(
             interrupted_mgr
@@ -1251,6 +1262,103 @@ fn missing_exit_marker_does_not_reopen_an_unloaded_source_on_later_clean_exit() 
             Some(NexusError::Forbidden)
         );
         second.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>旧完整退场标记不能替代本次启动事务；连续两次直接恢复都不得派发。</summary>
+#[test]
+fn mixed_source_resume_requires_current_startup_evidence() {
+    for source in [legacy(), local()] {
+        let store = Arc::new(Store::default());
+        let mgr = manager(&store);
+        let (previous, work, _, _) = host();
+        let selected = previous
+            .confirm_source_selection(&work, 0, source.clone())
+            .unwrap();
+        mgr.record_initial_source_intent(&previous, &work).unwrap();
+        mgr.mark_clean_exit(&previous, ShutdownDeadline::from_millis(500))
+            .unwrap();
+        let previous_marker = store.read_exit_marker().unwrap();
+
+        for preloaded in [false, true] {
+            let (fresh, _, _, _) = host();
+            let fresh_mgr = manager(&store);
+            let expected_rev = if preloaded {
+                fresh
+                    .apply_restored_source_intent(&work, SourceIntentState::Active(local()), 7)
+                    .unwrap();
+                7
+            } else {
+                selected.selection_rev
+            };
+            let expected_target = if preloaded { local() } else { source.clone() };
+            assert_eq!(
+                fresh_mgr.restore_mixed_source_intent_on_startup(&fresh, &work),
+                Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                    record: SourceIntentRecord {
+                        profile_id: work.clone(),
+                        selection_rev: expected_rev,
+                        state: SourceIntentState::BlockedPendingConfirmation {
+                            reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+                            last_intended: Some(expected_target),
+                        },
+                    },
+                    reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+                })
+            );
+            assert_eq!(
+                fresh.begin_dispatch(&work).err(),
+                Some(NexusError::Forbidden)
+            );
+            assert_eq!(store.read_exit_marker().unwrap(), previous_marker);
+            fresh.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        }
+
+        let (fresh, _, _, _) = host();
+        let fresh_mgr = manager(&store);
+        assert!(
+            fresh_mgr
+                .recover_on_startup(&fresh)
+                .unwrap()
+                .clean_previous_exit
+        );
+        assert_eq!(
+            fresh_mgr.restore_mixed_source_intent_on_startup(&fresh, &work),
+            Ok(SourceIntentRestoreOutcome::Resumed(selected))
+        );
+        assert_eq!(
+            store.read_exit_marker().unwrap(),
+            Some(CleanExitMarker {
+                last_host_run_id: fresh.host_run_id(),
+                state: RunExitMarkerState::Running,
+                restored_from_backup: false,
+            })
+        );
+        drop(fresh.begin_dispatch(&work).unwrap());
+        fresh.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+        let (after_crash, _, _, _) = host();
+        let crash_mgr = manager(&store);
+        assert!(
+            !crash_mgr
+                .recover_on_startup(&after_crash)
+                .unwrap()
+                .clean_previous_exit
+        );
+        assert!(matches!(
+            crash_mgr.restore_mixed_source_intent_on_startup(&after_crash, &work),
+            Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+                ..
+            })
+        ));
+        assert_eq!(
+            after_crash.begin_dispatch(&work).err(),
+            Some(NexusError::Forbidden)
+        );
+        after_crash
+            .stop(ShutdownDeadline::from_millis(500))
+            .unwrap();
     }
 }
 

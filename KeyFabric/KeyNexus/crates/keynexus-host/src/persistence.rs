@@ -2473,7 +2473,8 @@ where
     ///   an existing unresolved intent retains its specific blocking reason.
     /// - `Active(Nexus)` / `PendingSwitch` / `BlockedPendingConfirmation` ->
     ///   `BlockedPendingConfirmation` (never silently falls back to `Existing`).
-    /// - `Active(Existing | NoAuth)` resumes only after verifying the previous clean exit.
+    /// - `Active(Existing | NoAuth)` resumes only after [`Self::recover_on_startup`]
+    ///   verifies the previous clean exit and durably establishes the current `Running` marker.
     ///   `Unselected` does not open dispatch.
     pub fn restore_mixed_source_intent_on_startup(
         &self,
@@ -2499,17 +2500,14 @@ where
         let startup = self
             .source_startup_status(runtime.host_run_id())
             .map_err(|_| NexusError::Unavailable)?;
-        let clean_exit_verified = marker.is_some_and(|marker| match startup {
-            Some(SourceStartupStatus::CleanPreviousExit) => {
-                marker.last_host_run_id == runtime.host_run_id()
-                    && marker.state == RunExitMarkerState::Running
-                    && !marker.restored_from_backup
-            }
-            None => {
-                marker.last_host_run_id != runtime.host_run_id() && is_clean_source_exit(marker)
-            }
-            _ => false,
+        // 旧完整退场标记不能用于派发；必须证明当前运行已消费该标记并耐久写入 Running。
+        let current_marker = marker.is_some_and(|marker| {
+            marker.last_host_run_id == runtime.host_run_id()
+                && marker.state == RunExitMarkerState::Running
+                && !marker.restored_from_backup
         });
+        let clean_exit_verified =
+            current_marker && startup == Some(SourceStartupStatus::CleanPreviousExit);
         let force_confirmation = marker.is_some_and(requires_source_confirmation);
         let Ok(Some(saved)) = self.metadata.get_source_intent(profile_id) else {
             return invalid();
@@ -2533,7 +2531,7 @@ where
         };
 
         let reconfirm_loaded_choice =
-            force_confirmation || startup.is_some() && !clean_exit_verified;
+            force_confirmation || !clean_exit_verified && (startup.is_some() || !current_marker);
         let applied = match snapshot.apply(post_state, saved_rev) {
             // 存储可能早于宿主已加载的选择。保留较新的目标与版本，仍须执行本次启动的确认要求。
             Err(NexusError::Conflict) if reconfirm_loaded_choice => snapshot.block(
