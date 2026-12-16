@@ -669,6 +669,7 @@ where
     }
 
     /// <summary>单条目操作的写入权随存储范围一起归还。先释放条目，再允许启动或退场。</summary>
+    /// <remarks>首次后端调用前取得。即使只是读取元数据版本，后端也可能同步重入协调器。</remarks>
     fn acquire_setting_guard(
         &self,
         setting_id: SettingId,
@@ -834,10 +835,10 @@ where
         let _registration = runtime
             .register_storage_task()
             .map_err(|_| StorageError::Unavailable)?;
-        self.check_schema()?;
         let guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
+        self.check_schema()?;
         self.ensure_running_marker(runtime.host_run_id())?;
         self.save_local_credential_inner(runtime, profile_id, setting_id, secret, &guard)
             .map(|(record, _)| record)
@@ -982,10 +983,10 @@ where
         let registration = runtime
             .register_storage_task()
             .map_err(|_| StorageError::Unavailable)?;
-        self.check_schema()?;
         let guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
+        self.check_schema()?;
         self.ensure_running_marker(runtime.host_run_id())?;
         let (saved, dispatch_rev) = self.save_local_credential_inner(
             runtime,
@@ -1052,8 +1053,8 @@ where
         if_rev: u64,
     ) -> Result<u64, NexusError> {
         let registration = runtime.register_storage_task()?;
-        self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let _guard = self.acquire_setting_guard(setting_id)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
         self.ensure_running_marker(runtime.host_run_id())
             .map_err(|_| NexusError::Unavailable)?;
 
@@ -1606,8 +1607,8 @@ where
         expected_storage_rev: u64,
     ) -> Result<AutoRecoveryApproval, NexusError> {
         let registration = runtime.register_storage_task()?;
-        self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let _guard = self.acquire_setting_guard(setting_id)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
 
         let mut record = self
             .metadata

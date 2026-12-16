@@ -21,6 +21,7 @@ use keynexus_types::{
 struct Store {
     backend: Arc<InMemoryPersistenceBackend>,
     fault: Mutex<Option<(usize, bool)>>,
+    after_schema_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_marker_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -52,7 +53,12 @@ impl MetadataStoreBackend for Store {
 
     /// <summary>沿用参考后端的元数据版本。</summary>
     fn schema_version(&self) -> Result<u32, StorageError> {
-        self.backend.schema_version()
+        let version = self.backend.schema_version()?;
+        let hook = self.after_schema_read.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(version)
     }
 
     /// <summary>读取原退场标记。</summary>
@@ -249,6 +255,7 @@ fn manager_with_vault<V: SecretVaultBackend>(
         Store {
             backend: Arc::clone(backend),
             fault: Mutex::new(None),
+            after_schema_read: Mutex::new(None),
             after_list: Mutex::new(None),
             after_marker_read: Mutex::new(None),
         },
@@ -929,6 +936,129 @@ fn reentrant_save_during_run_marker_read_returns_lock_conflict() {
     assert_eq!(backend.read_exit_marker().unwrap(), Some(marker));
     assert_eq!(backend.vault_entry_count(), 2);
     assert_eq!(host.active_registrations(), 0);
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>首次读取元数据版本时，同条目不能重入，启动与完整退场也不能越过存储范围预留。</summary>
+#[test]
+fn schema_read_holds_setting_and_scope_reservations() {
+    type Operation = fn(&Manager, &LocalNexusRuntime, &ProfileId, SettingId);
+    let operations: [(&str, bool, Operation); 4] = [
+        ("保存", false, |store, host, profile, setting| {
+            assert_eq!(save(store, host, profile, setting).storage_rev, 2);
+        }),
+        ("保存并应用", false, |store, host, profile, setting| {
+            let outcome = store
+                .save_and_apply_local_credential(
+                    host,
+                    profile,
+                    setting,
+                    0,
+                    SecretInput::from_bytes(DEFERRED_SECRET).unwrap(),
+                )
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                PersistenceStageOutcome::SavedAndApplied { storage_rev: 2, .. }
+            ));
+        }),
+        ("应用", false, |store, host, profile, setting| {
+            assert_eq!(
+                store.apply_saved_credential(host, profile, setting, 1, 0),
+                Ok(1)
+            );
+        }),
+        ("批准恢复", true, |store, host, profile, setting| {
+            let approval = store
+                .approve_auto_recovery(host, profile, setting, 1)
+                .unwrap();
+            assert_eq!(approval.storage_rev, 1);
+        }),
+    ];
+    for (label, requires_applied, operation) in operations {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = Arc::new(manager(&backend));
+        let (host, profile, [setting, _]) = runtime();
+        let host = Arc::new(host);
+        save(&store, &host, &profile, setting);
+        if requires_applied {
+            assert_eq!(
+                store.apply_saved_credential(&host, &profile, setting, 1, 0),
+                Ok(1)
+            );
+        }
+        let original = backend.get_entry(setting).unwrap();
+        let marker = backend.read_exit_marker().unwrap();
+        let nested = Arc::downgrade(&store);
+        let running = Arc::clone(&host);
+        let nested_profile = profile.clone();
+        *store.metadata().after_schema_read.lock().unwrap() = Some(Box::new(move || {
+            let nested = nested.upgrade().unwrap();
+            assert_eq!(
+                nested.mark_clean_exit(&running, ShutdownDeadline::from_millis(1)),
+                Err(NexusError::Busy),
+                "{label}未保护存储范围"
+            );
+            let (fresh, _, _) = runtime();
+            assert_eq!(
+                nested.recover_on_startup(&fresh),
+                Err(StorageError::LockConflict)
+            );
+            fresh.stop(ShutdownDeadline::from_millis(500)).unwrap();
+            assert_eq!(
+                nested.save_local_credential(
+                    &running,
+                    &nested_profile,
+                    setting,
+                    SecretInput::from_bytes(DEFERRED_SECRET).unwrap(),
+                ),
+                Err(StorageError::LockConflict),
+                "{label}未保护条目"
+            );
+            assert_eq!(running.active_registrations(), 1);
+            assert_eq!(
+                nested.metadata().backend.read_exit_marker().unwrap(),
+                marker
+            );
+            assert_eq!(
+                nested.metadata().backend.get_entry(setting).unwrap(),
+                original
+            );
+            assert_eq!(nested.vault().vault_entry_count(), 1);
+        }));
+
+        operation(&store, &host, &profile, setting);
+        assert_eq!(host.active_registrations(), 0);
+        store
+            .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
+}
+
+/// <summary>拒绝未知元数据版本后归还预留；校正后可按原条目重新保存。</summary>
+#[test]
+fn invalid_schema_releases_setting_and_scope_reservations() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    backend.configure_faults(|faults| faults.schema_version_override = Some(u32::MAX));
+    assert_eq!(
+        store.save_local_credential(
+            &host,
+            &profile,
+            setting,
+            SecretInput::from_bytes(DEFERRED_SECRET).unwrap(),
+        ),
+        Err(StorageError::CorruptedOrUnknownSchema)
+    );
+    assert_eq!(host.active_registrations(), 0);
+    assert_eq!(backend.get_entry(setting).unwrap(), None);
+    assert_eq!(backend.read_exit_marker().unwrap(), None);
+    assert_eq!(backend.vault_entry_count(), 0);
+    backend.configure_faults(|faults| faults.schema_version_override = None);
+    assert_eq!(save(&store, &host, &profile, setting).storage_rev, 1);
     store
         .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
         .unwrap();
