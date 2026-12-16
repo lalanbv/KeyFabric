@@ -15,4 +15,6 @@ publish = false
 [workspace.dependencies]
 keyscout-core = { path = "crates/keyscout-core" }
 keyscout-types = { path = "crates/keyscout-types" }
+libc = { version = "0.2.191", default-features = false }
+windows-sys = "0.61.2"
 zeroize = { version = "1.8.1", default-features = false }

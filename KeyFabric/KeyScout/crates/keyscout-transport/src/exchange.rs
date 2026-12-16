@@ -176,20 +176,20 @@ fn body_len(prefix: [u8; PREFIX_BYTES]) -> Option<usize> {
 
 /// Bounds this wait only. It is not the session's recovery clock and says nothing about
 /// what the host has decided.
-struct Deadline {
+pub(crate) struct Deadline {
     start: Instant,
     timeout: Duration,
 }
 
 impl Deadline {
-    fn after(timeout: Duration) -> Self {
+    pub(crate) fn after(timeout: Duration) -> Self {
         Self {
             start: Instant::now(),
             timeout,
         }
     }
 
-    fn remaining(&self) -> Result<Duration, ExchangeError> {
+    pub(crate) fn remaining(&self) -> Result<Duration, ExchangeError> {
         self.timeout
             .checked_sub(self.start.elapsed())
             .filter(|left| !left.is_zero())
