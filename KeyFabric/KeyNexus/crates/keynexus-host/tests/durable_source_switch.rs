@@ -900,6 +900,75 @@ fn unknown_initial_write_blocks_profile_and_clean_exit_until_confirmed() {
         .unwrap();
 }
 
+/// <summary>已写回的未决状态跨协调器保留；启动或备份恢复不能把它当成普通重启确认。</summary>
+#[test]
+fn persisted_unresolved_source_keeps_clean_exit_blocked_after_restart() {
+    for (reason, backup) in [
+        (
+            BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            false,
+        ),
+        (BlockedConfirmationReason::SwitchOutcomeUnknown, true),
+    ] {
+        let store = Arc::new(Store::default());
+        let (previous, work, _, _) = host();
+        let previous_mgr = manager(&store);
+        previous
+            .confirm_source_selection(&work, 0, legacy())
+            .unwrap();
+        previous_mgr
+            .record_initial_source_intent(&previous, &work)
+            .unwrap();
+        let held = previous
+            .block_profile_pending_confirmation(&work, reason)
+            .unwrap();
+        assert_eq!(
+            previous_mgr.record_initial_source_intent(&previous, &work),
+            Ok(held.clone())
+        );
+        assert_eq!(
+            previous_mgr.mark_clean_exit(&previous, ShutdownDeadline::from_millis(0)),
+            Err(NexusError::Conflict)
+        );
+        previous.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        if backup {
+            store.backend.simulate_backup_restore();
+        }
+
+        let (fresh, _, _, _) = host();
+        let mgr = manager(&store);
+        assert!(!mgr.recover_on_startup(&fresh).unwrap().clean_previous_exit);
+        assert_eq!(store.get_source_intent(&work).unwrap(), Some(held.clone()));
+        assert_eq!(
+            mgr.restore_mixed_source_intent_on_startup(&fresh, &work),
+            Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                record: held.clone(),
+                reason,
+            })
+        );
+        assert_eq!(
+            fresh.begin_dispatch(&work).err(),
+            Some(NexusError::Forbidden)
+        );
+        assert_eq!(
+            mgr.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(0)),
+            Err(NexusError::Conflict)
+        );
+        assert!(matches!(
+            mgr.switch_source_durably(
+                &fresh,
+                &work,
+                held.selection_rev,
+                local(),
+                ShutdownDeadline::from_millis(50)
+            ),
+            Ok(DurableSourceSwitchOutcome::Committed(_))
+        ));
+        mgr.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
+}
+
 /// <summary>新运行不能借用旧完整退场标记写入来源，崩溃后已写入但未确认的来源不自动派发。</summary>
 #[test]
 fn lost_initial_source_acknowledgement_does_not_resume_after_restart() {
