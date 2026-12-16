@@ -54,6 +54,7 @@
 
 - 版本修正后，未确认撤销前再次批准或完整退场均返回 `Conflict`（冲突），退场标记不变。重试确认撤销只推进元数据版本，随后可完整退场。
 - 未重试就停止宿主时，下次启动按非正常退场处理，撤销旧批准，保留已保存值并等待显式应用。没有恢复屏障的条目不会仅因版本检查失败而阻止后续完整退场。
+- 批准写入若在后端提交后丢失回执，仍保留恢复屏障和撤销未确认状态；再次批准与完整退场均被拒绝。显式撤销确认后推进版本并解除限制。
 
 启动事务确认后，在同一存储范围的独占预留内，按原条目和预期版本收尾 `RevokeAutoRecovery`（撤销自动恢复）待办。终态确认后仍等待显式应用，不读取或删除保存值；版本不符或提交失败报告条目阻断，不把待办当成已撤销。修复后可显式重试撤销。后端必须先满足待决写入已终结或隔离的接口合同。复跑 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup startup_finishes_only_confirmed_pending_recovery_revocations`。
 
@@ -63,7 +64,7 @@
 
 ```bash
 cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup -- \
-  revoke_recovery_preserves_unknown_schema rejected_revocation_without_ inconsistent_revocation --test-threads=1
+  revoke_recovery_preserves_unknown_schema rejected_revocation_without_ unknown_approval_write inconsistent_revocation --test-threads=1
 ```
 
 以上是参考后端的行为。对生产候选，取得写入权不代表旧的后端操作已终结。回收未发布引用时，在验证归属及无人引用之外，还须先确认原写入不会迟到；已发出删除时须确认删除终结，再按精确引用重读。确认不存在后才耐久清除待办，任何一步无法确认则保留待办。逐平台证据和故障用例见[威胁模型](22-local-persistence-threat-model.md#6-g13-逐后端验证计划)。

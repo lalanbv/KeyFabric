@@ -1232,6 +1232,43 @@ fn rejected_revocation_without_retry_cannot_restore_the_previous_approval() {
         .unwrap();
 }
 
+/// <summary>批准回执丢失时保留撤销未确认状态，重试撤销后才允许完整退场。</summary>
+#[test]
+fn unknown_approval_write_requires_revocation_before_clean_exit() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store
+        .apply_saved_credential(&host, &profile, setting, 1, 0)
+        .unwrap();
+    store.metadata().interrupt_write(1, true);
+    assert_eq!(
+        store.approve_auto_recovery(&host, &profile, setting, 1),
+        Err(NexusError::Unavailable)
+    );
+    let committed = backend.get_entry(setting).unwrap().unwrap();
+    let approval = committed.auto_recovery.unwrap();
+    assert!(backend.vault_contains(approval.secret_ref_id));
+    assert_eq!(
+        store.approve_auto_recovery(&host, &profile, setting, 1),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    store.revoke_auto_recovery(setting).unwrap();
+    let revoked = backend.get_entry(setting).unwrap().unwrap();
+    assert_eq!(revoked.storage_rev, 2);
+    assert!(revoked.auto_recovery.is_none());
+    assert!(revoked.pending_intent.is_none());
+    assert_eq!(revoked.active_secret_ref, saved.active_secret_ref);
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
 /// <summary>重启只在精确撤销终态提交后解除阻断，不自动应用或删除原保存引用。</summary>
 #[test]
 fn startup_finishes_only_confirmed_pending_recovery_revocations() {
