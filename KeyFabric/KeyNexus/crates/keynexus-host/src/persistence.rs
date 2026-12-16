@@ -82,6 +82,7 @@ pub trait MetadataStoreBackend: Send + Sync {
     fn read_exit_marker(&self) -> Result<Option<keynexus_types::CleanExitMarker>, StorageError>;
 
     /// Writes the durable run-exit marker.
+    /// <remarks>支持混合来源的后端必须在提交完整退场的同一事务中核对整个存储范围。存在切换待办、结果未知或不完整的来源意图时返回 LockConflict，并保留原标记；不能只检查本次加载的配置。</remarks>
     fn write_exit_marker(
         &self,
         marker: keynexus_types::CleanExitMarker,
@@ -363,6 +364,14 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
         let mut inner = self.inner.lock().map_err(|_| StorageError::Unavailable)?;
         if let Some(err) = inner.faults.next_exit_marker_write_err.take() {
             return Err(err);
+        }
+        if marker.state == RunExitMarkerState::CleanExit
+            && inner
+                .source_intents
+                .values()
+                .any(|record| unresolved_source_reason(&record.state).is_some())
+        {
+            return Err(StorageError::LockConflict);
         }
         inner.exit_marker = Some(marker);
         Ok(())
@@ -2240,6 +2249,7 @@ where
     /// Refuses recording `CleanExit` if the startup transition is unconfirmed, any storage task is
     /// in flight, any `RevokeAutoRecovery` outcome remains unknown, or a mixed-source intent remains
     /// unresolved.
+    /// <remarks>后端最后核对持久范围，即使返回冲突也可能已经完成运行态关停。重新启动并核对未决记录后才能再次记录完整退场。</remarks>
     pub fn mark_clean_exit(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2315,7 +2325,10 @@ where
                 state: RunExitMarkerState::CleanExit,
                 restored_from_backup: false,
             })
-            .map_err(|_| NexusError::Unavailable)?;
+            .map_err(|error| match error {
+                StorageError::LockConflict => NexusError::Conflict,
+                _ => NexusError::Unavailable,
+            })?;
         Ok(())
     }
 
@@ -2567,7 +2580,7 @@ fn source_needs_restart_block(state: &SourceIntentState, force_confirmation: boo
     }
 }
 
-/// <summary>区别未解决的耐久意图与安全的重启阻断，只有前者禁止为已检查配置记录完整退场。</summary>
+/// <summary>区别未解决的耐久意图与安全的重启阻断，只有前者禁止记录完整退场。</summary>
 fn unresolved_source_reason(state: &SourceIntentState) -> Option<BlockedConfirmationReason> {
     match state {
         SourceIntentState::PendingSwitch { .. } => {

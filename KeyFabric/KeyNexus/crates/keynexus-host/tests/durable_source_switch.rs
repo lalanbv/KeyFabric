@@ -1054,6 +1054,96 @@ fn persisted_unresolved_source_keeps_clean_exit_blocked_after_restart() {
     }
 }
 
+/// <summary>完整退场属于整个持久范围，不能忽略本次宿主根本未登记的配置。</summary>
+#[test]
+fn clean_exit_checks_durable_intents_for_unloaded_profiles() {
+    let states = [
+        SourceIntentState::PendingSwitch {
+            switch_id: keynexus_types::SwitchId::from_bytes([6; 16]),
+            target: local(),
+        },
+        SourceIntentState::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::SwitchOutcomeUnknown,
+            last_intended: Some(local()),
+        },
+        SourceIntentState::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            last_intended: Some(local()),
+        },
+    ];
+    for state in states {
+        let store = Arc::new(Store::default());
+        let (previous, work, other, _) = host();
+        assert!(
+            !manager(&store)
+                .recover_on_startup(&previous)
+                .unwrap()
+                .clean_previous_exit
+        );
+        let durable = SourceIntentRecord {
+            profile_id: work.clone(),
+            selection_rev: 1,
+            state,
+        };
+        store.put_source_intent(durable.clone()).unwrap();
+        previous.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+        let mut builder = NexusBuilder::new(ApplicationId::new("com.example.sources").unwrap());
+        builder
+            .register_profile(other, DisplayLabel::new("Other").unwrap())
+            .unwrap();
+        let fresh = builder.start_local().unwrap().runtime;
+        let mgr = manager(&store);
+        assert!(!mgr.recover_on_startup(&fresh).unwrap().clean_previous_exit);
+        assert_eq!(
+            mgr.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(
+            store.read_exit_marker().unwrap(),
+            Some(CleanExitMarker {
+                last_host_run_id: fresh.host_run_id(),
+                state: RunExitMarkerState::Running,
+                restored_from_backup: false,
+            })
+        );
+        assert_eq!(store.get_source_intent(&work).unwrap(), Some(durable));
+
+        let (resolving, _, _, _) = host();
+        let resolving_mgr = manager(&store);
+        assert!(
+            !resolving_mgr
+                .recover_on_startup(&resolving)
+                .unwrap()
+                .clean_previous_exit
+        );
+        assert!(matches!(
+            resolving_mgr.restore_mixed_source_intent_on_startup(&resolving, &work),
+            Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation { .. })
+        ));
+        assert!(matches!(
+            resolving_mgr.switch_source_durably(
+                &resolving,
+                &work,
+                1,
+                local(),
+                ShutdownDeadline::from_millis(50)
+            ),
+            Ok(DurableSourceSwitchOutcome::Committed(_))
+        ));
+        resolving_mgr
+            .mark_clean_exit(&resolving, ShutdownDeadline::from_millis(500))
+            .unwrap();
+        assert!(matches!(
+            store.read_exit_marker().unwrap(),
+            Some(CleanExitMarker {
+                state: RunExitMarkerState::CleanExit,
+                ..
+            })
+        ));
+    }
+}
+
 /// <summary>新运行不能借用旧完整退场标记写入来源，崩溃后已写入但未确认的来源不自动派发。</summary>
 #[test]
 fn lost_initial_source_acknowledgement_does_not_resume_after_restart() {
