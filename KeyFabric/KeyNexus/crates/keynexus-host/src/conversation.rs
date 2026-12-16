@@ -13,6 +13,14 @@ use keynexus_types::{
     TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState, UseAuthId,
 };
 
+/// <summary>对话选择和历史均保留最大值；版本耗尽不能复用上一版或回绕。</summary>
+pub(crate) fn next_conversation_rev(current: u64) -> Result<u64, NexusError> {
+    current
+        .checked_add(1)
+        .filter(|next| *next < u64::MAX)
+        .ok_or(NexusError::Unavailable)
+}
+
 /// Identity of the last target/credential that committed a completed turn in a conversation.
 ///
 /// Used to enforce key-rotation and cross-recipient data-migration boundaries (`21` §3.5, §4).
@@ -257,7 +265,11 @@ impl ConversationManager {
             return Err(NexusError::Busy);
         }
         match conv.turn_state {
-            TurnState::Idle => Ok(conv),
+            TurnState::Idle => {
+                // 同一对话最多一轮活动。开轮前确认历史仍有版本可提交，不等到工具执行后才拒绝。
+                next_conversation_rev(conv.settled_history_rev)?;
+                Ok(conv)
+            }
             TurnState::Active { .. } | TurnState::Draining { .. } => Err(NexusError::Busy),
             TurnState::Blocked { .. } => Err(NexusError::Forbidden),
         }
@@ -388,13 +400,14 @@ impl ConversationManager {
             credential_rev: active.binding.credential_rev,
         };
         let permit = registration.try_permit()?;
+        let next_history_rev = next_conversation_rev(conv.settled_history_rev)?;
         let retired_turn = conv.active_turn.take();
         let result = if let Some(reason) = blocked {
             conv.turn_state = TurnState::Blocked { reason };
             Err(NexusError::Conflict)
         } else {
             conv.turn_state = TurnState::Idle;
-            conv.settled_history_rev = conv.settled_history_rev.saturating_add(1);
+            conv.settled_history_rev = next_history_rev;
             conv.last_committed_target = Some(committed);
             conv.approved_next_recipient = None;
             Ok(conv.settled_history_rev)
@@ -431,12 +444,10 @@ impl ConversationManager {
             return Err(NexusError::Busy);
         }
         if let Some(mode) = target_mode_override {
+            // 先完成所有可能失败的版本检查，禁止在旧版本下发布新目标。
+            let next_selection_rev = next_conversation_rev(conv.selection_rev)?;
             conv.target_mode = mode;
-            conv.selection_rev = conv
-                .selection_rev
-                .checked_add(1)
-                .filter(|&r| r < u64::MAX)
-                .ok_or(NexusError::Unavailable)?;
+            conv.selection_rev = next_selection_rev;
         }
         if start_fresh_upstream_context {
             conv.last_committed_target = None;

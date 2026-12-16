@@ -44,7 +44,7 @@ use crate::catalog::{
 use crate::control::{ControlRuntime, ControlRuntimeInner, ControlStartConfig};
 use crate::conversation::{
     ActiveTurnState, CommittedTargetIdentity, ConversationManager, ConversationManagerInner,
-    TurnRecipient, TurnStepPin, TurnStepToken, TurnTool,
+    TurnRecipient, TurnStepPin, TurnStepToken, TurnTool, next_conversation_rev,
 };
 use crate::directory::{
     ModelEntry, ModelSpec, ProfileDirectory, ProfileInner, ResolvedDispatchRef, SelectionSnapshot,
@@ -1758,6 +1758,7 @@ impl LocalNexusRuntime {
     /// `useAuthId`, live `credentialRev`, and (when following a group) `routeRev` + `routeMemberUseId`
     /// under strict `ConversationManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s)`
     /// ordering without copying secret bytes (`21-conversation-continuity.md` §3.3).
+    /// <summary>无可提交的下一历史版本时返回 [`NexusError::Unavailable`]，不启动新轮或消费同意。</summary>
     pub fn open_conversation_turn(
         &self,
         conversation_id: ConversationId,
@@ -2082,6 +2083,7 @@ impl LocalNexusRuntime {
 
     /// Explicitly confirms a blocked conversation checkpoint (e.g. after key rotation, cancel,
     /// revocation, or unknown delivery) to return the conversation to `Idle`.
+    /// <summary>改选版本耗尽时返回 [`NexusError::Unavailable`]，保留原目标、阻断与提议；不改选的确认不消耗版本。</summary>
     pub fn acknowledge_blocked_turn_checkpoint(
         &self,
         conversation_id: ConversationId,
@@ -2332,11 +2334,7 @@ impl LocalNexusRuntime {
             return Err(NexusError::Forbidden);
         }
 
-        let next_sel_rev = conv
-            .selection_rev
-            .checked_add(1)
-            .filter(|&r| r < u64::MAX)
-            .ok_or(NexusError::Unavailable)?;
+        let next_sel_rev = next_conversation_rev(conv.selection_rev)?;
         let guard = slot.lock(&reg)?;
         let current = candidate.recipient(guard.credential_rev());
         if current != pending.recipient {
@@ -6265,6 +6263,91 @@ mod setting_commit_tests {
                 )
                 .unwrap();
         })
+    }
+
+    /// <summary>检查点改选失败时，原选择、阻断原因与待决提议必须一同保留。</summary>
+    #[test]
+    fn turn_checkpoint_selection_exhaustion_keeps_original_target() {
+        let (runtime, conversation) = runtime_with_fixed_conversation();
+        let original = runtime.conversation_state(conversation).unwrap();
+        let ConversationTargetMode::FixedLeaf(leaf) = original.target_mode else {
+            panic!("预期固定目标");
+        };
+        let group = runtime
+            .register_route_group(&original.profile_id, vec![leaf])
+            .unwrap();
+        let follow = ConversationTargetMode::FollowRouteGroup {
+            group_id: group.group_id,
+        };
+        {
+            let mut inner = runtime.conversations.inner.lock().unwrap();
+            let record = inner.conversations.get_mut(&conversation).unwrap();
+            record.selection_rev = u64::MAX - 2;
+        }
+        let first = runtime.open_conversation_turn(conversation).unwrap();
+        runtime
+            .cancel_conversation_turn(conversation, first.turn_id)
+            .unwrap();
+        assert_eq!(
+            runtime.acknowledge_blocked_turn_checkpoint(conversation, Some(follow), true),
+            Ok(u64::MAX - 1)
+        );
+        let second = runtime.open_conversation_turn(conversation).unwrap();
+        runtime
+            .cancel_conversation_turn(conversation, second.turn_id)
+            .unwrap();
+        runtime
+            .propose_conversation_switch(
+                conversation,
+                original.target_mode,
+                MigrationContextPolicy::EmptyContext,
+                false,
+            )
+            .unwrap();
+        let blocked = runtime.conversation_state(conversation).unwrap();
+        assert_eq!(blocked.target_mode, follow);
+        assert_eq!(
+            runtime.acknowledge_blocked_turn_checkpoint(
+                conversation,
+                Some(original.target_mode),
+                true,
+            ),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), blocked);
+        assert_eq!(
+            runtime.acknowledge_blocked_turn_checkpoint(conversation, None, true),
+            Ok(u64::MAX - 1)
+        );
+        let idle = runtime.conversation_state(conversation).unwrap();
+        assert_eq!(idle.target_mode, follow);
+        assert_eq!(idle.turn_state, TurnState::Idle);
+        assert!(idle.pending_proposal.is_none());
+        runtime.close_conversation(conversation).unwrap();
+    }
+
+    /// <summary>最后一个可用历史版本只提交一次，后续开轮不得复用版本或占用活动名额。</summary>
+    #[test]
+    fn turn_history_exhaustion_rejects_open_before_new_work() {
+        let (runtime, conversation) = runtime_with_fixed_conversation();
+        {
+            let mut inner = runtime.conversations.inner.lock().unwrap();
+            let record = inner.conversations.get_mut(&conversation).unwrap();
+            record.settled_history_rev = u64::MAX - 2;
+        }
+        let last = runtime.open_conversation_turn(conversation).unwrap();
+        assert_eq!(
+            runtime.complete_conversation_turn(conversation, last.turn_id),
+            Ok(u64::MAX - 1)
+        );
+        let idle = runtime.conversation_state(conversation).unwrap();
+        assert_eq!(idle.turn_state, TurnState::Idle);
+        assert_eq!(
+            runtime.open_conversation_turn(conversation),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), idle);
+        runtime.close_conversation(conversation).unwrap();
     }
 
     /// <summary>只关闭宿主门控，暂不封闭对话，确定性覆盖停止与回合排空之间的窗口。</summary>
