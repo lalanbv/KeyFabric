@@ -1689,10 +1689,20 @@ where
     /// If metadata write fails or is unknown, records an unconfirmed `RevokeAutoRecovery` intent
     /// that keeps external credential writes CLOSED and prevents recording `CleanExit` (`G13`)!
     /// <remarks>未知元数据版本不允许发起耐久撤销。清空和急停的运行阻断不受此检查限制。</remarks>
+    /// <remarks>本运行期已登记的批准在读取元数据前即标为撤销未确认，直至确认撤销才允许完整退场。</remarks>
     pub fn revoke_auto_recovery(&self, setting_id: SettingId) -> Result<(), StorageError> {
         let _guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
+        {
+            let mut recovery = self
+                .recovery
+                .lock()
+                .map_err(|_| StorageError::Unavailable)?;
+            if recovery.fences.contains_key(&setting_id) {
+                recovery.unconfirmed.insert(setting_id);
+            }
+        }
         self.check_schema()?;
         let record = self
             .metadata
@@ -1939,30 +1949,6 @@ where
             if revoke_all {
                 self.release_recovery_fence(record.setting_id)?;
             }
-            if let Some(intent) = record
-                .pending_intent
-                .filter(|intent| intent.kind == PendingStorageOpKind::RevokeAutoRecovery)
-            {
-                let setting_id = record.setting_id;
-                let result = if pending_revocation_matches(&record, intent) {
-                    self.revoke_recovery_record(record)
-                } else {
-                    Err(StorageError::CorruptedOrUnknownSchema)
-                };
-                outcomes.push(match result {
-                    Ok(()) => EntryRecoveryOutcome::WaitingExplicitUserApply {
-                        setting_id,
-                        storage_rev: intent.expected_storage_rev,
-                        reason: RecoveryHoldReason::ApprovalRevokedOrStale,
-                    },
-                    Err(error) => EntryRecoveryOutcome::BlockedError {
-                        setting_id,
-                        storage_error: Some(error),
-                        runtime_error: None,
-                    },
-                });
-                continue;
-            }
             let pending_block = record.pending_intent.is_some_and(|intent| {
                 matches!(
                     intent.kind,
@@ -2037,6 +2023,31 @@ where
                         continue;
                     }
                 }
+            }
+            // <summary>先落实已提交的停用或删除，再核对撤销待办。矛盾记录不能跳过运行阻断。</summary>
+            if let Some(intent) = record
+                .pending_intent
+                .filter(|intent| intent.kind == PendingStorageOpKind::RevokeAutoRecovery)
+            {
+                let setting_id = record.setting_id;
+                let result = if pending_revocation_matches(&record, intent) {
+                    self.revoke_recovery_record(record)
+                } else {
+                    Err(StorageError::CorruptedOrUnknownSchema)
+                };
+                outcomes.push(match result {
+                    Ok(()) => EntryRecoveryOutcome::WaitingExplicitUserApply {
+                        setting_id,
+                        storage_rev: intent.expected_storage_rev,
+                        reason: RecoveryHoldReason::ApprovalRevokedOrStale,
+                    },
+                    Err(error) => EntryRecoveryOutcome::BlockedError {
+                        setting_id,
+                        storage_error: Some(error),
+                        runtime_error: None,
+                    },
+                });
+                continue;
             }
             match record.state {
                 PersistedEntryState::Disabled => {

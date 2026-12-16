@@ -1118,6 +1118,16 @@ fn revoke_recovery_preserves_unknown_schema_and_allows_retry() {
             assert_eq!(admin.snapshot().unwrap(), before);
         }
         backend.configure_faults(|faults| faults.schema_version_override = None);
+        let marker = backend.read_exit_marker().unwrap();
+        assert_eq!(
+            store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(backend.read_exit_marker().unwrap(), marker);
+        assert_eq!(
+            store.approve_auto_recovery(&host, &profile, setting, 1),
+            Err(NexusError::Conflict)
+        );
         store.revoke_auto_recovery(setting).unwrap();
         let revoked = backend.get_entry(setting).unwrap().unwrap();
         assert_eq!(revoked.storage_rev, 2);
@@ -1146,6 +1156,80 @@ fn revoke_recovery_preserves_unknown_schema_and_allows_retry() {
         );
         next_host.stop(ShutdownDeadline::from_millis(500)).unwrap();
     }
+}
+
+/// <summary>条目没有恢复批准时，版本检查失败不应凭空登记未确认撤销。</summary>
+#[test]
+fn rejected_revocation_without_approval_does_not_block_clean_exit() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    backend.configure_faults(|faults| faults.schema_version_override = Some(u32::MAX));
+    assert_eq!(
+        store.revoke_auto_recovery(setting),
+        Err(StorageError::CorruptedOrUnknownSchema)
+    );
+    backend.configure_faults(|faults| faults.schema_version_override = None);
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(saved));
+}
+
+/// <summary>未重试撤销就停止时，重建协调器按非正常退场处理，不恢复原批准。</summary>
+#[test]
+fn rejected_revocation_without_retry_cannot_restore_the_previous_approval() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store
+        .apply_saved_credential(&host, &profile, setting, 1, 0)
+        .unwrap();
+    let approval = store
+        .approve_auto_recovery(&host, &profile, setting, 1)
+        .unwrap();
+    backend.configure_faults(|faults| faults.schema_version_override = Some(u32::MAX));
+    assert_eq!(
+        store.revoke_auto_recovery(setting),
+        Err(StorageError::CorruptedOrUnknownSchema)
+    );
+    backend.configure_faults(|faults| faults.schema_version_override = None);
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    drop(store);
+
+    let (fresh, _, _) = runtime();
+    let restarted = manager(&backend);
+    let report = restarted.recover_on_startup(&fresh).unwrap();
+    assert!(matches!(
+        report.entries.as_slice(),
+        [EntryRecoveryOutcome::WaitingExplicitUserApply {
+            reason: RecoveryHoldReason::UncleanPreviousExit,
+            ..
+        }]
+    ));
+    assert!(!report.clean_previous_exit);
+    assert_eq!(
+        fresh
+            .local_admin(saved.slot_id)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .state,
+        keynexus_types::SlotStateKind::Blocked
+    );
+    let record = backend.get_entry(setting).unwrap().unwrap();
+    assert!(record.auto_recovery.is_none());
+    assert_eq!(record.active_secret_ref, saved.active_secret_ref);
+    assert!(backend.vault_contains(approval.secret_ref_id));
+    restarted
+        .mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500))
+        .unwrap();
 }
 
 /// <summary>重启只在精确撤销终态提交后解除阻断，不自动应用或删除原保存引用。</summary>
@@ -1286,9 +1370,10 @@ fn inconsistent_revocation_cannot_be_retried_after_restart() {
         drop(store);
         let mut inconsistent = backend.get_entry(setting).unwrap().unwrap();
         inconsistent.state = state;
+        let original_intent = inconsistent.pending_intent.unwrap();
         backend.put_entry(inconsistent).unwrap();
         let restarted = manager(&backend);
-        let (fresh, _, _) = runtime();
+        let (fresh, _, [_, sibling]) = runtime();
         let report = restarted.recover_on_startup(&fresh).unwrap();
         assert_eq!(
             report.entries,
@@ -1298,7 +1383,15 @@ fn inconsistent_revocation_cannot_be_retried_after_restart() {
                 runtime_error: None,
             }]
         );
+        let blocked = fresh.setting_snapshot(&profile, setting).unwrap();
+        let unaffected = fresh.setting_snapshot(&profile, sibling).unwrap();
+        assert!(blocked.local_disabled);
+        assert!(!unaffected.local_disabled);
         let mut pending = backend.get_entry(setting).unwrap().unwrap();
+        assert_eq!(pending.state, state);
+        assert_eq!(pending.pending_intent, Some(original_intent));
+        assert_eq!(pending.storage_rev, 1);
+        assert_eq!(pending.active_secret_ref, saved.active_secret_ref);
         assert_eq!(
             restarted.revoke_auto_recovery(setting),
             Err(StorageError::LockConflict)
