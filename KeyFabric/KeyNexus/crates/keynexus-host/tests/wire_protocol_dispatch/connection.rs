@@ -541,6 +541,139 @@ fn deadline_connection_limits_cap_read_and_write() {
     assert_eq!(connection.finish_write(), Err(NexusError::ConnectionClosed));
 }
 
+/// <summary>绑定或查询后合包，覆盖五种余段长度及两个截止时刻。完整余帧仅受处理预算约束。</summary>
+#[test]
+fn coalesced_tail_distinguishes_read_and_processing_cutoffs() {
+    for binding in [false, true] {
+        let fixture = Fixture::new();
+        let first = if binding {
+            fixture.frame(1, "BindTarget")
+        } else {
+            fixture.frame(2, "GetSlot")
+        };
+        let next_id = if binding { 2 } else { 3 };
+        let next = fixture.frame(next_id, "GetSlot");
+        for length in [1, 3, 4, next.len() - 1, next.len()] {
+            for elapsed in [1_999, 2_000] {
+                let mut connection = if binding {
+                    fixture.handshake()
+                } else {
+                    fixture.bound()
+                };
+                let bytes = [first.as_slice(), &next[..length]].concat();
+                assert_eq!(connection.receive(&bytes), Ok(first.len()));
+                fixture.clock.advance(1_000);
+                assert!(reply(&mut connection).contains("result"));
+                fixture.clock.advance(elapsed - 1_000);
+                let result = connection.finish_write();
+                if length < next.len() && elapsed == 2_000 {
+                    assert_eq!(result, Err(NexusError::ConnectionClosed));
+                    assert_eq!(connection.phase(), WirePhase::Closed);
+                    continue;
+                }
+                assert_eq!(
+                    result,
+                    Ok(()),
+                    "绑定={binding}, 长度={length}, 已过={elapsed}"
+                );
+                assert_eq!(connection.receive(&[]), Ok(0));
+                assert_eq!(connection.remaining_ms(), Ok(2_000 - elapsed));
+                assert_eq!(connection.receive(&next[..length]), Ok(length));
+                if length < next.len() {
+                    assert_eq!(connection.phase(), WirePhase::Reading);
+                    assert_eq!(connection.receive(&next[length..]), Ok(next.len() - length));
+                    assert_eq!(connection.remaining_ms(), Ok(2_000));
+                } else {
+                    assert_eq!(connection.remaining_ms(), Ok(2_000 - elapsed));
+                }
+                let body = reply(&mut connection);
+                if elapsed == 2_000 {
+                    assert_eq!(
+                        body,
+                        format!(r#"{{"id":"{next_id}","error":{{"code":"BUSY"}}}}"#)
+                    );
+                } else {
+                    assert!(body.contains("result"));
+                }
+                connection.finish_write().unwrap();
+            }
+        }
+        fixture.assert_drained();
+    }
+}
+
+/// <summary>同次到达的多条完整帧共用原时间，前一条应答写回成功后才可依次处理。</summary>
+#[test]
+fn coalesced_tail_keeps_original_time_across_multiple_writes() {
+    let fixture = Fixture::new();
+    let mut connection = fixture.bound();
+    let first = fixture.frame(2, "GetSlot");
+    let second = fixture.frame(3, "GetSlot");
+    let third = fixture.frame(4, "GetSlot");
+    let bytes = [first.as_slice(), &second, &third].concat();
+    assert_eq!(connection.receive(&bytes), Ok(first.len()));
+    assert!(reply(&mut connection).contains("result"));
+    fixture.clock.advance(1_200);
+    connection.finish_write().unwrap();
+    assert_eq!(connection.receive(&bytes[first.len()..]), Ok(second.len()));
+    assert_eq!(connection.remaining_ms(), Ok(800));
+    assert!(reply(&mut connection).contains("result"));
+    fixture.clock.advance(1_200);
+    connection.finish_write().unwrap();
+    assert_eq!(connection.remaining_ms(), Ok(0));
+    assert_eq!(connection.receive(&third), Ok(third.len()));
+    assert_eq!(
+        reply(&mut connection),
+        r#"{"id":"4","error":{"code":"BUSY"}}"#
+    );
+    connection.finish_write().unwrap();
+    connection.receive(&fixture.frame(5, "GetSlot")).unwrap();
+    assert!(reply(&mut connection).contains("result"));
+}
+
+/// <summary>传输交回已知完整的余帧时，截短或更改长度均不能继续派发。</summary>
+#[test]
+fn coalesced_tail_requires_complete_handoff() {
+    let fixture = Fixture::new();
+    let first = fixture.frame(2, "GetSlot");
+    let next = fixture.frame(3, "GetSlot");
+    let bytes = [first.as_slice(), &next].concat();
+    let shorter = encode_frame_bytes(b"{}").unwrap();
+    for fragment in [&next[..3], &next[..next.len() - 1], &shorter] {
+        let mut connection = fixture.bound();
+        assert_eq!(connection.receive(&bytes), Ok(first.len()));
+        assert!(reply(&mut connection).contains("result"));
+        connection.finish_write().unwrap();
+        assert_eq!(
+            connection.receive(fragment),
+            Err(NexusError::ConnectionClosed)
+        );
+        assert_eq!(connection.phase(), WirePhase::Closed);
+    }
+    fixture.assert_drained();
+}
+
+/// <summary>无效余帧前缀只在交回时拒绝，前一帧的应答照常完成。</summary>
+#[test]
+fn coalesced_tail_invalid_length_does_not_interrupt_current_response() {
+    let fixture = Fixture::new();
+    let first = fixture.frame(2, "GetSlot");
+    for length in [0, MAX_FRAME_BODY_BYTES as u32 + 1] {
+        let mut connection = fixture.bound();
+        let prefix = length.to_be_bytes();
+        let bytes = [first.as_slice(), &prefix].concat();
+        assert_eq!(connection.receive(&bytes), Ok(first.len()));
+        assert!(reply(&mut connection).contains("result"));
+        connection.finish_write().unwrap();
+        assert_eq!(
+            connection.receive(&prefix),
+            Err(NexusError::ConnectionClosed)
+        );
+        assert_eq!(connection.phase(), WirePhase::Closed);
+    }
+    fixture.assert_drained();
+}
+
 /// <summary>时钟失信导致永久关闭。控制期锁存失信，释放所有传输登记后仍不能重接。</summary>
 #[test]
 fn lifecycle_clock_fault_closes_and_latches() {

@@ -9,7 +9,10 @@ use keynexus_types::limits::{
 };
 use keynexus_types::{NexusError, VerifiedPeerIdentity};
 
-use super::{ControlRuntime, FrameReadAccumulator, MAX_WIRE_FRAME_BYTES, WireDispatchAction};
+use super::{
+    ControlRuntime, FrameReadAccumulator, MAX_WIRE_FRAME_BYTES, WireDispatchAction,
+    decode_frame_length,
+};
 
 /// <summary>传输事件循环可观察的阶段。只有完整请求进入就绪态，只有写入完成才能读取后继帧。</summary>
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +22,28 @@ pub enum WirePhase {
     Ready,
     Writing,
     Closed,
+}
+
+/// <summary>仅记录余段的到达时间和首个完整帧的长度。字节继续由传输持有。</summary>
+#[derive(Clone, Copy)]
+struct CoalescedTail {
+    arrived: ClockSample,
+    complete_len: Option<usize>,
+}
+
+impl CoalescedTail {
+    /// <summary>只查看余段前缀。非法长度仍由下一次收帧处理，不影响当前请求。</summary>
+    fn inspect(bytes: &[u8], arrived: ClockSample) -> Self {
+        let complete_len = bytes
+            .first_chunk::<4>()
+            .and_then(|prefix| decode_frame_length(*prefix).ok())
+            .map(|body_len| 4 + body_len)
+            .filter(|&total| total <= bytes.len());
+        Self {
+            arrived,
+            complete_len,
+        }
+    }
 }
 
 /// <summary>一条有序字节流的独占宿主登记，跨握手、绑定、收帧、处理及写回。</summary>
@@ -33,7 +58,7 @@ pub struct WireConnection {
     terminal_write: bool,
     deadline: Option<u64>,
     received: Option<ClockSample>,
-    tail_since: Option<ClockSample>,
+    tail: Option<CoalescedTail>,
     input: FrameReadAccumulator,
     lease: Arc<PoolLease>,
     _control_registration: Registration,
@@ -56,7 +81,7 @@ impl ControlRuntime {
             terminal_write: false,
             deadline: Some(deadline),
             received: None,
-            tail_since: None,
+            tail: None,
             input: FrameReadAccumulator {
                 buf: std::collections::VecDeque::with_capacity(MAX_WIRE_FRAME_BYTES),
             },
@@ -166,8 +191,10 @@ impl WireConnection {
             if bytes.is_empty() {
                 return Ok(0);
             }
-            let arrived = connection.tail_since.take().unwrap_or(arrival);
-            if connection.input.buffered_len() == 0 {
+            let tail = connection.tail.take();
+            let arrived = tail.map_or(arrival, |pending| pending.arrived);
+            let complete_len = tail.and_then(|pending| pending.complete_len);
+            if connection.input.buffered_len() == 0 && complete_len.is_none() {
                 let limit = connection
                     .control
                     .inner
@@ -180,6 +207,10 @@ impl WireConnection {
                 connection.deadline = Some(deadline);
             }
             let (used, complete) = connection.input.push_one(bytes)?;
+            // 已确认完整的余帧必须整帧交回，不能让截短的片段沿用已完成读取的状态。
+            if complete_len.is_some_and(|expected| !complete || used != expected) {
+                return Err(NexusError::ConnectionClosed);
+            }
             if complete {
                 connection.phase = WirePhase::Ready;
                 connection.received = Some(arrived);
@@ -188,7 +219,7 @@ impl WireConnection {
                     connection.deadline = None;
                 }
                 if used < bytes.len() {
-                    connection.tail_since = Some(arrived);
+                    connection.tail = Some(CoalescedTail::inspect(&bytes[used..], arrived));
                 }
             }
             Ok(used)
@@ -252,15 +283,17 @@ impl WireConnection {
             } else {
                 connection.phase = WirePhase::Reading;
                 connection.deadline = None;
-                if let Some(sample) = connection.tail_since {
-                    connection.deadline = Some(
-                        connection
-                            .control
-                            .inner
-                            .clock_guard
-                            .deadline_after(sample, CONTROL_FRAME_READ_TIMEOUT_MS)?,
-                    );
-                    connection.window()?;
+                if let Some(tail) = connection.tail {
+                    // 完整帧的读取已结束，写回用时计入其处理预算。半帧继续等待原读取截止。
+                    if tail.complete_len.is_some() {
+                        connection.received = Some(tail.arrived);
+                    } else {
+                        let clock = &connection.control.inner.clock_guard;
+                        connection.deadline = Some(
+                            clock.deadline_after(tail.arrived, CONTROL_FRAME_READ_TIMEOUT_MS)?,
+                        );
+                        connection.window()?;
+                    }
                 }
             }
             Ok(())
