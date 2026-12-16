@@ -2372,6 +2372,7 @@ impl LocalNexusRuntime {
     }
 
     /// <summary>签发前复核回合固定目标、当前权限和槽内凭证版本，核验通过后才占用有界票据容量。</summary>
+    /// <remarks>签发和消费须使用同一单调时钟。早于签发或已到截止的消费均拒绝并清退该票据。</remarks>
     /// <remarks>失权或换钥会封闭回合并清除该轮票据。容量耗尽只拒绝新票据，并保留仍有效的活动回合。</remarks>
     pub fn issue_conditional_turn_ticket(
         &self,
@@ -2396,7 +2397,7 @@ impl LocalNexusRuntime {
         // 先在對話鎖內清理過期票據，避免把過期項目帶入後續容量判定。
         conv_inner
             .conditional_tickets
-            .retain(|ticket| now_ms < ticket.deadline_ms);
+            .retain(|item| now_ms < item.ticket.deadline_ms);
         let (profile_id, binding) = {
             let conv = conv_inner
                 .conversations
@@ -2486,8 +2487,11 @@ impl LocalNexusRuntime {
             );
             return Err(NexusError::Conflict);
         }
-        let result =
-            ConversationManager::issue_conditional_ticket_locked(&mut conv_inner, stored_ticket);
+        let result = ConversationManager::issue_conditional_ticket_locked(
+            &mut conv_inner,
+            stored_ticket,
+            now_ms,
+        );
         drop(guard);
         result.map(|()| returned_ticket)
     }
@@ -2510,9 +2514,7 @@ impl LocalNexusRuntime {
         if let Some(conv) = inner.conversations.get_mut(&conversation_id) {
             if conv.turn_state == (TurnState::Active { turn_id }) {
                 conv.seal_active_turn(reason);
-                inner
-                    .conditional_tickets
-                    .retain(|ticket| ticket.turn_id != turn_id);
+                inner.retire_turn_tickets(turn_id);
             }
         }
     }
@@ -6408,7 +6410,10 @@ mod setting_commit_tests {
                 .lock()
                 .unwrap()
                 .conditional_tickets,
-            [ticket]
+            [crate::conversation::IssuedTicket {
+                ticket,
+                issued_at_ms: 100,
+            }]
         );
 
         runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
@@ -6622,7 +6627,10 @@ mod setting_commit_tests {
                     .lock()
                     .unwrap()
                     .conditional_tickets,
-                [ticket]
+                [crate::conversation::IssuedTicket {
+                    ticket,
+                    issued_at_ms: 100,
+                }]
             );
             runtime.request_stop();
             TurnBlockedReason::Cancelled
@@ -6732,7 +6740,10 @@ mod setting_commit_tests {
                         .lock()
                         .unwrap()
                         .conditional_tickets,
-                    [ticket],
+                    [crate::conversation::IssuedTicket {
+                        ticket,
+                        issued_at_ms: 100,
+                    }],
                     "{label}抢先清退了原票据"
                 );
                 runtime.request_stop();
