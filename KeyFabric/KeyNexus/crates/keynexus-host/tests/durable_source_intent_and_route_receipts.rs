@@ -194,6 +194,12 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
     // Simulate restart while Active(Nexus) is persisted: MUST boot blocked (RestartRequiresConfirmation)!
     rt1.stop(ShutdownDeadline::from_millis(500)).unwrap();
     let (rt2, profile2, _reg2) = build_host_with_one_setting();
+    assert!(
+        !manager
+            .recover_on_startup(&rt2)
+            .unwrap()
+            .clean_previous_exit
+    );
     let restored_nexus = manager
         .restore_mixed_source_intent_on_startup(&rt2, &profile2)
         .unwrap();
@@ -216,9 +222,17 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
     manager
         .record_initial_source_intent(&rt2, &profile2)
         .unwrap();
-    rt2.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    manager
+        .mark_clean_exit(&rt2, ShutdownDeadline::from_millis(500))
+        .unwrap();
 
     let (rt3, profile3, _reg3) = build_host_with_one_setting();
+    assert!(
+        manager
+            .recover_on_startup(&rt3)
+            .unwrap()
+            .clean_previous_exit
+    );
     let restored_no_auth = manager
         .restore_mixed_source_intent_on_startup(&rt3, &profile3)
         .unwrap();
@@ -306,6 +320,10 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
             ..
         }
     ));
+    assert_eq!(
+        fresh_mgr.mark_clean_exit(&rt6, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
     rt6.stop(ShutdownDeadline::from_millis(500)).unwrap();
 
     // (d) Missing record OR corrupted schema boots into CorruptedOrIncompleteIntent (never "never enabled").
@@ -322,6 +340,10 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
             ..
         }
     ));
+    assert_eq!(
+        empty_mgr.mark_clean_exit(&rt7, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
     empty_backend.configure_faults(|f| {
         f.schema_version_override = Some(999);
     });

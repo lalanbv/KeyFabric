@@ -109,6 +109,7 @@ struct Store {
     backend: Arc<InMemoryPersistenceBackend>,
     before_write: Mutex<Option<WriteHook>>,
     fail_next_put: std::sync::atomic::AtomicBool,
+    lose_startup_ack: std::sync::atomic::AtomicBool,
 }
 
 type WriteHook = Box<dyn FnOnce(&SourceIntentRecord) + Send>;
@@ -154,13 +155,17 @@ impl MetadataStoreBackend for Store {
     fn put_entry(&self, record: PersistedMetadataRecord) -> Result<(), StorageError> {
         self.backend.put_entry(record)
     }
-    /// <summary>模拟启动时替换上次运行标记。</summary>
+    /// <summary>模拟启动时替换上次运行标记，也可在事务提交后丢失回执。</summary>
     fn atomic_startup_transition(
         &self,
         run: HostRunId,
         revoke: bool,
     ) -> Result<Vec<PersistedMetadataRecord>, StorageError> {
-        self.backend.atomic_startup_transition(run, revoke)
+        let records = self.backend.atomic_startup_transition(run, revoke)?;
+        if self.lose_startup_ack.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::WriteOutcomeUnknown);
+        }
+        Ok(records)
     }
     /// <summary>重读实际提交的来源记录。</summary>
     fn get_source_intent(
@@ -228,7 +233,22 @@ fn timed_out_durable_switch_blocks_only_its_profile_and_can_be_retried() {
         rt.begin_dispatch(&other),
         Ok(DispatchedRoute::Existing(_))
     ));
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
     drop(old);
+    assert!(matches!(
+        mgr.restore_mixed_source_intent_on_startup(&rt, &work),
+        Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::SwitchOutcomeUnknown,
+            ..
+        })
+    ));
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
     let committed = mgr
         .switch_source_durably(&rt, &work, 1, local(), ShutdownDeadline::from_millis(50))
         .unwrap();
@@ -782,12 +802,10 @@ fn failed_final_write_never_reopens_or_reuses_a_committed_revision() {
                 storage_error: fault
             }
         );
-        if fault == StorageError::WriteOutcomeUnknown {
-            assert_eq!(
-                mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
-                Err(NexusError::Conflict)
-            );
-        }
+        assert_eq!(
+            mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
         let retry = mgr
             .switch_source_durably(
                 &rt,
@@ -864,6 +882,14 @@ fn unknown_initial_write_blocks_profile_and_clean_exit_until_confirmed() {
         mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
         Err(NexusError::Conflict)
     );
+    assert_eq!(
+        mgr.record_initial_source_intent(&rt, &work),
+        Ok(current.clone())
+    );
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
 
     let confirmed = rt
         .confirm_source_selection(&work, current.selection_rev, local())
@@ -872,4 +898,156 @@ fn unknown_initial_write_blocks_profile_and_clean_exit_until_confirmed() {
     assert_eq!(rt.source_intent_record(&work).unwrap(), confirmed);
     mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
         .unwrap();
+}
+
+/// <summary>新运行不能借用旧完整退场标记写入来源，崩溃后已写入但未确认的来源不自动派发。</summary>
+#[test]
+fn lost_initial_source_acknowledgement_does_not_resume_after_restart() {
+    for (target, transition_first) in [(legacy(), false), (local(), true)] {
+        let store = Arc::new(Store::default());
+        let (previous, work, _, _) = host();
+        manager(&store)
+            .mark_clean_exit(&previous, ShutdownDeadline::from_millis(500))
+            .unwrap();
+
+        let (interrupted, _, _, _) = host();
+        let interrupted_mgr = manager(&store);
+        let intended = interrupted
+            .confirm_source_selection(&work, 0, target.clone())
+            .unwrap();
+        assert_eq!(
+            interrupted_mgr.record_initial_source_intent(&interrupted, &work),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(store.get_source_intent(&work).unwrap(), None);
+        assert!(
+            interrupted_mgr
+                .recover_on_startup(&interrupted)
+                .unwrap()
+                .clean_previous_exit
+        );
+        store.fail_next_put.store(true, Ordering::SeqCst);
+        assert_eq!(
+            interrupted_mgr.record_initial_source_intent(&interrupted, &work),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(store.get_source_intent(&work).unwrap(), Some(intended));
+        interrupted
+            .stop(ShutdownDeadline::from_millis(500))
+            .unwrap();
+        drop(interrupted_mgr);
+
+        let (restarted, _, _, _) = host();
+        let restarted_mgr = manager(&store);
+        if transition_first {
+            assert!(
+                !restarted_mgr
+                    .recover_on_startup(&restarted)
+                    .unwrap()
+                    .clean_previous_exit
+            );
+        }
+        let held = SourceIntentRecord {
+            profile_id: work.clone(),
+            selection_rev: 1,
+            state: SourceIntentState::BlockedPendingConfirmation {
+                reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+                last_intended: Some(target),
+            },
+        };
+        assert_eq!(
+            restarted_mgr.restore_mixed_source_intent_on_startup(&restarted, &work),
+            Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                record: held,
+                reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+            })
+        );
+        assert_eq!(
+            restarted.begin_dispatch(&work).err(),
+            Some(NexusError::Forbidden)
+        );
+        restarted.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>缺失退场标记时，即使未加载该配置，也不能借本次完整退场重新认可旧来源。</summary>
+#[test]
+fn missing_exit_marker_does_not_reopen_an_unloaded_source_on_later_clean_exit() {
+    for (explicit_startup, register_other) in [(true, false), (false, true), (false, false)] {
+        let store = Arc::new(Store::default());
+        let (first, work, other, _) = host();
+        store
+            .put_source_intent(SourceIntentRecord {
+                profile_id: work.clone(),
+                selection_rev: 1,
+                state: SourceIntentState::Active(legacy()),
+            })
+            .unwrap();
+        let mgr = manager(&store);
+        if explicit_startup {
+            assert!(!mgr.recover_on_startup(&first).unwrap().clean_previous_exit);
+        }
+        if register_other {
+            first.confirm_source_selection(&other, 0, local()).unwrap();
+            mgr.record_initial_source_intent(&first, &other).unwrap();
+        }
+        mgr.mark_clean_exit(&first, ShutdownDeadline::from_millis(500))
+            .unwrap();
+
+        let (second, _, _, _) = host();
+        assert!(matches!(
+            manager(&store).restore_mixed_source_intent_on_startup(&second, &work),
+            Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+                ..
+            })
+        ));
+        assert_eq!(
+            second.begin_dispatch(&work).err(),
+            Some(NexusError::Forbidden)
+        );
+        second.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>启动事务未确认时，上次完整退场不提供本次派发或再次完整退场的依据。</summary>
+#[test]
+fn unconfirmed_startup_does_not_reuse_previous_clean_exit() {
+    let store = Arc::new(Store::default());
+    let (previous, work, _, _) = host();
+    let mgr = manager(&store);
+    previous
+        .confirm_source_selection(&work, 0, local())
+        .unwrap();
+    mgr.record_initial_source_intent(&previous, &work).unwrap();
+    mgr.mark_clean_exit(&previous, ShutdownDeadline::from_millis(500))
+        .unwrap();
+
+    let (restarted, _, _, _) = host();
+    store.lose_startup_ack.store(true, Ordering::SeqCst);
+    assert!(
+        !mgr.recover_on_startup(&restarted)
+            .unwrap()
+            .clean_previous_exit
+    );
+    assert_eq!(
+        store.read_exit_marker().unwrap(),
+        Some(CleanExitMarker {
+            last_host_run_id: restarted.host_run_id(),
+            state: RunExitMarkerState::Running,
+            restored_from_backup: false,
+        })
+    );
+    assert!(matches!(
+        mgr.restore_mixed_source_intent_on_startup(&restarted, &work),
+        Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+            ..
+        })
+    ));
+    assert_eq!(
+        mgr.mark_clean_exit(&restarted, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
+    restarted.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
