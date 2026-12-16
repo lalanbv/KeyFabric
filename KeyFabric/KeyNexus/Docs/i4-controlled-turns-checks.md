@@ -59,6 +59,8 @@
 
 已准备的步骤在最终认证准入时也按相同规则处理。宿主许可与控制许可都可能返回 `RuntimeStopping`，此时不复制认证、不更新准入观测。宿主先停止时，原轮和未过期票据由宿主统一封闭和清退；仅控制期停止时，依赖该授权的回合仍以撤权原因排空。原工具只能结算，不提交历史。以合成连接证据复跑：`cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --lib turn_admission -- --test-threads=1`。
 
+控制期登记满额时，步骤准备、工具登记和票据签发返回 `CapacityExhausted`（容量耗尽），保留原轮、未过期票据及已准备步骤。归还名额后要重新核验；满额既不是撤权，也不代表权限已通过。复跑 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --lib grant_dependent_turn_rechecks_preserve_turn_on_control_capacity`，核对拒绝不增加在途登记、名额归还后三入口成功、原票据仍可单次准入，以及原轮只提交一次历史。
+
 ## 条件票据签发复核
 
 `LocalNexusRuntime::issue_conditional_turn_ticket` 在持有对话锁和槽内回合提交守卫时，按活动回合的固定绑定重新核验目标、模型、设置投影、使用权身份与实时授权、路由组成员身份及槽内凭证版本。偏好重排后仍按原成员签发，并把当前路由版本写入新票据。核验发现目标失效或授权撤销时封闭该轮并清除该轮既有票据；凭证版本变化时以 `Conflict`（版本冲突）封闭该轮并清除票据。

@@ -2481,7 +2481,7 @@ impl LocalNexusRuntime {
     }
 
     /// <summary>回合核验发现换钥或失权时封闭原轮和票据。宿主正在停止则由关停路径统一封闭。</summary>
-    /// <remarks>仅控制代际停止而宿主仍在运行时，不得把控制失权当成宿主停止。</remarks>
+    /// <remarks>容量耗尽不表示失权；仅控制代际停止而宿主仍在运行时，不得把控制失权当成宿主停止。</remarks>
     fn seal_turn_after_recheck_error(
         &self,
         inner: &mut ConversationManagerInner,
@@ -2490,7 +2490,9 @@ impl LocalNexusRuntime {
         error: NexusError,
         reason: TurnBlockedReason,
     ) {
-        if error == NexusError::RuntimeStopping && self.host_gate.is_stop_requested() {
+        if error == NexusError::CapacityExhausted
+            || (error == NexusError::RuntimeStopping && self.host_gate.is_stop_requested())
+        {
             return;
         }
         if let Some(conv) = inner.conversations.get_mut(&conversation_id) {
@@ -6369,6 +6371,93 @@ mod setting_commit_tests {
             runtime_with_grant_dependent_conversation,
             Some(|runtime| runtime.active_control().unwrap().request_stop()),
         );
+    }
+
+    /// <summary>控制期登记满额只拒绝新工作，原轮、票据与步骤可在名额释放后继续使用。</summary>
+    #[cfg(feature = "control")]
+    #[test]
+    fn grant_dependent_turn_rechecks_preserve_turn_on_control_capacity() {
+        use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_CONTROL_REGISTRATIONS};
+
+        let (runtime, conversation) = runtime_with_grant_dependent_conversation();
+        let binding = runtime.open_conversation_turn(conversation).unwrap();
+        let turn = binding.turn_id;
+        let original_step = runtime.prepare_turn_step(conversation, turn).unwrap();
+        assert!(original_step.holds_control_resources());
+        let ticket = runtime
+            .issue_conditional_turn_ticket(conversation, turn, 100, 50)
+            .unwrap();
+        let control = runtime.active_control().unwrap();
+        let held: Vec<_> = (1..MAX_CONTROL_REGISTRATIONS)
+            .map(|_| control.register_control_op().unwrap().1)
+            .collect();
+        assert_eq!(
+            control.register_control_op().err(),
+            Some(NexusError::CapacityExhausted)
+        );
+        let baseline = runtime.active_registrations();
+        let before = runtime.conversation_state(conversation).unwrap();
+
+        assert_eq!(
+            runtime.prepare_turn_step(conversation, turn).err(),
+            Some(NexusError::CapacityExhausted)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), before);
+        assert_eq!(
+            runtime.register_turn_tool_action(conversation, turn),
+            Err(NexusError::CapacityExhausted)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), before);
+        assert_eq!(
+            runtime.issue_conditional_turn_ticket(conversation, turn, 101, 50),
+            Err(NexusError::CapacityExhausted)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), before);
+        assert!(!original_step.is_cancelled());
+        assert_eq!(runtime.active_registrations(), baseline);
+        assert_eq!(
+            runtime.profile_in_flight_dispatches(&binding.profile_id),
+            Ok(1)
+        );
+
+        drop(held);
+        runtime
+            .prepare_turn_step(conversation, turn)
+            .unwrap()
+            .finish();
+        let tool = runtime
+            .register_turn_tool_action(conversation, turn)
+            .unwrap();
+        let replacement = runtime
+            .issue_conditional_turn_ticket(conversation, turn, 102, 50)
+            .unwrap();
+        assert_ne!(replacement.ticket_id, ticket.ticket_id);
+        let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        let (attempt, admitted) = runtime
+            .admit_conditional_turn_ticket_guarded_into(
+                &ticket,
+                binding.destination.clone(),
+                binding.destination.tls_server_name(),
+                true,
+                103,
+                &mut auth,
+            )
+            .unwrap();
+        assert_eq!(admitted.admission.credential_rev, binding.credential_rev);
+        assert_eq!(auth.as_bytes(), b"synthetic-turn");
+        auth.clear();
+        attempt.finish();
+        original_step.finish();
+        assert_eq!(
+            runtime.settle_turn_tool_action(conversation, turn, tool, ToolActionOutcome::Succeeded),
+            Ok(TurnState::Active { turn_id: turn })
+        );
+        assert_eq!(
+            runtime.complete_conversation_turn(conversation, turn),
+            Ok(1)
+        );
+        assert_eq!(runtime.active_registrations(), 0);
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
     }
 
     /// <summary>在连接证据已构造、认证尚未复制时关闭门控，直接核对原轮与原登记的归属。</summary>
