@@ -272,6 +272,62 @@ fn lost_tool_result_seals_the_original_step_even_when_cancelled() {
     }
 }
 
+/// <summary>响应在取消前已交接，恢复后才分发的事件只能尝试登记原轮，不能借用新轮。</summary>
+#[test]
+fn late_stream_and_callback_cannot_execute_in_a_recovered_turn() {
+    let upstream = FakeHttpsUpstream::start("append-95");
+    let other = FakeHttpsUpstream::start("other");
+    let (runtime, profile, _, _, leaf, _) =
+        setup_two_model_runtime_with_destinations(&upstream.base_url(), &other.base_url());
+    let id = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+        .unwrap();
+    let old = runtime.open_conversation_turn(id).unwrap().turn_id;
+    let step = runtime.prepare_turn_step(id, old).unwrap();
+    let body = r#"{"model":"model-a","input":"late-event"}"#;
+    let (_, queued) = send_turn_step_over_https(&runtime, &step, &upstream, body, None).unwrap();
+    let previous = runtime.register_turn_tool_action(id, old).unwrap();
+    runtime.cancel_conversation_turn(id, old).unwrap();
+    step.finish();
+    runtime
+        .settle_turn_tool_action(id, old, previous, ToolActionOutcome::NotExecuted)
+        .unwrap();
+    runtime
+        .acknowledge_blocked_turn_checkpoint(id, None, true)
+        .unwrap();
+    let current = runtime.open_conversation_turn(id).unwrap().turn_id;
+    let current_action = runtime.register_turn_tool_action(id, current).unwrap();
+    let before = runtime.conversation_state(id).unwrap();
+    let mut tool = LocalTool::new();
+    let value = append_argument(&queued).unwrap();
+    let late = runtime
+        .register_turn_tool_action(id, old)
+        .map(|_| tool.execute(value));
+    assert_eq!(late, Err(NexusError::Forbidden));
+    assert_eq!(
+        runtime.settle_turn_tool_action(id, old, previous, ToolActionOutcome::Succeeded),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        runtime.settle_turn_tool_action(id, current, previous, ToolActionOutcome::Unknown),
+        Err(NexusError::NotFound)
+    );
+    assert_eq!(runtime.conversation_state(id).unwrap(), before);
+    assert_eq!(
+        runtime.complete_conversation_turn(id, current),
+        Err(NexusError::Busy)
+    );
+    assert_eq!(tool.execute(12), "record-1-12");
+    runtime
+        .settle_turn_tool_action(id, current, current_action, ToolActionOutcome::Succeeded)
+        .unwrap();
+    assert_eq!(runtime.complete_conversation_turn(id, current), Ok(1));
+    assert_eq!(fs::read(&tool.path).unwrap(), [12]);
+    assert_single_a_request(&upstream, body);
+    assert!(other.recorded().is_empty());
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>实际写入后只回报一次，重复结算不得再次执行工具或提交历史。</summary>
 #[test]
 fn one_local_effect_survives_duplicate_settlement_without_reexecution() {
