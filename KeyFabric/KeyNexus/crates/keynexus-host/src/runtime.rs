@@ -2951,8 +2951,8 @@ impl LocalNexusRuntime {
             // already-prepared attempt captured before the reorder (`prepared_route_rev != group.route_rev`)
             // MUST NOT be admitted; return `Conflict` WITHOUT sealing the turn so the caller can
             // safely re-prepare a fresh step for the same member A under the new `route_rev`.
-            let mut stale_route_prep = false;
-            let leaf_ok = (|| -> Result<(), NexusError> {
+            let recheck = (|| {
+                let mut stale_route_prep = false;
                 if let (Some(gid), Some(mid)) = (pin.route_group_id, pin.route_member_use_id) {
                     let group = profile_inner
                         .route_groups
@@ -2962,13 +2962,9 @@ impl LocalNexusRuntime {
                     if member.leaf != leaf {
                         return Err(NexusError::Forbidden);
                     }
-                    if pin
+                    stale_route_prep = pin
                         .prepared_route_rev
-                        .is_some_and(|prep_rev| group.route_rev != prep_rev)
-                    {
-                        stale_route_prep = true;
-                        return Err(NexusError::Conflict);
-                    }
+                        .is_some_and(|prep_rev| group.route_rev != prep_rev);
                 }
                 let current = resolve_leaf_ref_in_profile(&profile_inner, leaf)?;
                 if current.dispatch_rev != attempt.dispatch_rev
@@ -2979,21 +2975,22 @@ impl LocalNexusRuntime {
                 {
                     return Err(NexusError::Conflict);
                 }
-                Ok(())
+                Ok(stale_route_prep)
             })();
-            if let Err(err) = leaf_ok {
-                drop(profile_inner);
-                if !stale_route_prep {
-                    if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
-                        conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
-                    }
-                    if !conv_inner.conditional_tickets.is_empty() {
-                        conv_inner
-                            .conditional_tickets
-                            .retain(|t| t.turn_id != pin.turn_id);
-                    }
+            match recheck {
+                Ok(false) => {}
+                Ok(true) => return Err(NexusError::Conflict),
+                Err(err) => {
+                    drop(profile_inner);
+                    self.seal_turn_after_recheck_error(
+                        &mut conv_inner,
+                        pin.conversation_id,
+                        pin.turn_id,
+                        err,
+                        TurnBlockedReason::AuthorityRevoked,
+                    );
+                    return Err(err);
                 }
-                return Err(err);
             }
 
             let verified_ref = VerifiedDestinationRef {

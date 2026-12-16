@@ -631,6 +631,66 @@ fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_repre
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>偏好重排只有在原叶子仍可用时才允许重准备，不能遮住同时发生的停用。</summary>
+#[test]
+fn stale_preparation_still_detects_disabled_setting() {
+    let (runtime, profile, setting, _, leaf_a, leaf_b) = setup_two_model_runtime();
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let mode = ConversationTargetMode::FollowRouteGroup {
+        group_id: group.group_id,
+    };
+    let id = runtime.create_conversation(&profile, mode).unwrap();
+    let turn = runtime.open_conversation_turn(id).unwrap();
+    let step = runtime.prepare_turn_step(id, turn.turn_id).unwrap();
+    let conn = VerifiedConnection::verify(
+        &step,
+        turn.destination.clone(),
+        turn.destination.tls_server_name(),
+        true,
+    )
+    .unwrap();
+    let [first, second] = group.members[..] else {
+        panic!("夹具应有两个候选成员");
+    };
+    runtime
+        .reorder_route_group_preferences(
+            &profile,
+            group.group_id,
+            &[second.member_use_id, first.member_use_id],
+        )
+        .unwrap();
+    runtime
+        .set_setting_disabled(&profile, setting.setting_id, true)
+        .unwrap();
+    let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    assert_eq!(
+        runtime
+            .admit_prepared_auth_into(&step, &conn, &mut auth)
+            .err(),
+        Some(NexusError::Forbidden)
+    );
+    assert!(auth.is_empty());
+    assert!(step.is_cancelled());
+    assert_eq!(
+        runtime.conversation_state(id).unwrap().turn_state,
+        TurnState::Draining {
+            turn_id: turn.turn_id
+        }
+    );
+    step.finish();
+    let state = runtime.conversation_state(id).unwrap();
+    assert_eq!(state.settled_history_rev, 0);
+    assert_eq!(
+        state.turn_state,
+        TurnState::Blocked {
+            reason: TurnBlockedReason::AuthorityRevoked
+        }
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>在實際准入交接前移除固定葉子的路由授權，驗證撤權後兩條假上游均無收件。</summary>
 #[test]
 fn removing_pinned_member_between_tls_and_admission_blocks_the_turn_without_egress() {
