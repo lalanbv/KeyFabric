@@ -10,6 +10,8 @@ mod https;
 mod recovery;
 #[path = "controlled_turns/tickets.rs"]
 mod tickets;
+#[path = "controlled_turns/tool_flow.rs"]
+mod tool_flow;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
