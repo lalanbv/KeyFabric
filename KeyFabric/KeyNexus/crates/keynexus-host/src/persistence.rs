@@ -1752,10 +1752,11 @@ where
             secret_ref_id,
             storage_rev: record.storage_rev,
         };
-        let (slot, dispatch_rev) = runtime.with_saved_setting(&record, None, |dispatch_rev| {
+        let dispatch_rev = runtime.with_saved_setting(&record, None, |dispatch_rev| {
             slot.fence_auto_recovery(&registration, approval.approval_id, secret_ref_id)?;
-            Ok((Arc::clone(&slot), dispatch_rev))
+            Ok(dispatch_rev)
         })?;
+        // 条目预留持续到本次批准结束。写入前登记一次，撤销时按原批准标识释放屏障。
         self.track_recovery_fence(&slot, approval, dispatch_rev)?;
         if self.ensure_running_marker(runtime.host_run_id()).is_err() {
             self.release_recovery_fence(setting_id)
@@ -1768,7 +1769,6 @@ where
             Err(StorageError::WriteOutcomeUnknown) => {
                 // 回执丢失时批准可能已经耐久提交。保留恢复屏障与撤销未确认状态，
                 // 禁止再次批准或完整退场，直到显式撤销把未知结果收尾。
-                self.track_recovery_fence(&slot, approval, dispatch_rev)?;
                 self.flag_unconfirmed_recovery(setting_id)
                     .map_err(|_| NexusError::Unavailable)?;
                 return Err(NexusError::Unavailable);
