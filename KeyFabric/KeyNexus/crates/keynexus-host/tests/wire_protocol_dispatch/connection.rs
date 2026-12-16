@@ -55,6 +55,33 @@ impl Fixture {
         connection
     }
 
+    /// <summary>在同一控制期和目标上绑定独立授权，返回该连接与授权编号。</summary>
+    fn another_grant(&self, seed: u8) -> (WireConnection, GrantId) {
+        let (grant, peer, _) = approve_full_grant(
+            &self.control,
+            &self.target.profile_id,
+            self.target.slot_id,
+            seed,
+            seed + 1,
+            seed + 2,
+            false,
+        );
+        let mut connection = self.control.accept_wire_connection().unwrap();
+        connection.finish_handshake(peer).unwrap();
+        let bind = build_request_frame(1, "BindTarget", &self.target, grant, "{}");
+        connection.receive(&bind).unwrap();
+        assert_eq!(reply(&mut connection), r#"{"id":"1","result":{}}"#);
+        connection.finish_write().unwrap();
+        (connection, grant)
+    }
+
+    /// <summary>为另一份授权准备就绪前的第一条查询。</summary>
+    fn another_reader(&self) -> (WireConnection, Vec<u8>) {
+        let (connection, grant) = self.another_grant(41);
+        let query = build_request_frame(2, "GetSlot", &self.target, grant, "{}");
+        (connection, query)
+    }
+
     /// <summary>构建不含秘密数据的绑定或查询帧。</summary>
     fn frame(&self, id: u64, method: &str) -> Vec<u8> {
         build_request_frame(id, method, &self.target, self.grant, "{}")
@@ -76,6 +103,153 @@ fn reply(connection: &mut WireConnection) -> String {
         panic!("应返回普通应答");
     };
     unwrap_frame_body(&frame).to_owned()
+}
+
+/// <summary>轮询方收到下一帧时须让出已有轮次。未轮到的尝试不消费编号，也不重置预算。</summary>
+#[test]
+fn rotation_polling_cannot_overtake_a_ready_grant() {
+    let fixture = Fixture::new();
+    let mut polling = fixture.bound();
+    let (mut waiting, query) = fixture.another_reader();
+    polling.receive(&fixture.frame(2, "GetSlot")).unwrap();
+    waiting.receive(&query).unwrap();
+    assert!(reply(&mut polling).contains("result"));
+    polling.finish_write().unwrap();
+    polling.receive(&fixture.frame(3, "GetSlot")).unwrap();
+    for remaining in [1_900, 1_800] {
+        fixture.clock.advance(100);
+        assert!(matches!(polling.dispatch(), Err(NexusError::Busy)));
+        assert_eq!(polling.phase(), WirePhase::Ready);
+        assert_eq!(polling.remaining_ms(), Ok(remaining));
+        assert_eq!(fixture.control.in_flight_bound_request_count(), 0);
+    }
+    assert!(reply(&mut waiting).contains("result"));
+    assert_eq!(waiting.phase(), WirePhase::Writing);
+    assert!(reply(&mut polling).starts_with(r#"{"id":"3","result""#));
+    drop((waiting, polling));
+    fixture.assert_drained();
+}
+
+/// <summary>断开时轮次随绑定释放。重连获得的新轮次排在其他已就绪授权之后。</summary>
+#[test]
+fn rotation_disconnect_releases_turn_and_reconnect_joins_tail() {
+    let fixture = Fixture::new();
+    let mut original = fixture.bound();
+    let (mut waiting, query) = fixture.another_reader();
+    original.receive(&fixture.frame(2, "GetSlot")).unwrap();
+    waiting.receive(&query).unwrap();
+    drop(original);
+    let mut replacement = fixture.bound();
+    replacement.receive(&fixture.frame(2, "GetSlot")).unwrap();
+    assert!(matches!(replacement.dispatch(), Err(NexusError::Busy)));
+    assert!(reply(&mut waiting).contains("result"));
+    assert!(reply(&mut replacement).contains("result"));
+    drop((waiting, replacement));
+    fixture.assert_drained();
+}
+
+/// <summary>只有收齐的绑定帧参与轮转。处理超时仍由原派发器消耗编号并生成忙碌应答。</summary>
+#[test]
+fn rotation_counts_from_completion_and_serves_expired_head() {
+    let fixture = Fixture::new();
+    let mut partial = fixture.bound();
+    let (mut first, query) = fixture.another_reader();
+    let request = fixture.frame(2, "GetSlot");
+    partial.receive(&request[..3]).unwrap();
+    first.receive(&query).unwrap();
+    fixture.clock.advance(1_000);
+    partial.receive(&request[3..]).unwrap();
+    fixture.clock.advance(1_000);
+    assert!(matches!(partial.dispatch(), Err(NexusError::Busy)));
+    assert_eq!(first.remaining_ms(), Ok(0));
+    assert_eq!(reply(&mut first), r#"{"id":"2","error":{"code":"BUSY"}}"#);
+    assert!(reply(&mut partial).contains("result"));
+    first.finish_write().unwrap();
+    first.receive(&query).unwrap();
+    assert!(matches!(
+        first.dispatch(),
+        Ok(WireDispatchAction::CloseConnection)
+    ));
+}
+
+/// <summary>排队写入到期后仍能查询同一写序号，宿主未登记该操作。</summary>
+#[test]
+fn rotation_timeout_leaves_write_sequence_unused() {
+    let fixture = Fixture::new();
+    let mut writer = fixture.bound();
+    let (mut reader, query) = fixture.another_reader();
+    reader.receive(&query).unwrap();
+    let write = build_request_frame(
+        2,
+        "CreateSetting",
+        &fixture.target,
+        fixture.grant,
+        r#"{"seq":"1","ifRev":"3","label":"Draft"}"#,
+    );
+    writer.receive(&write).unwrap();
+    assert!(matches!(writer.dispatch(), Err(NexusError::Busy)));
+    assert!(reply(&mut reader).contains("result"));
+    fixture.clock.advance(2_000);
+    assert_eq!(reply(&mut writer), r#"{"id":"2","error":{"code":"BUSY"}}"#);
+    writer.finish_write().unwrap();
+    let probe = build_request_frame(
+        3,
+        "GetOperation",
+        &fixture.target,
+        fixture.grant,
+        r#"{"seq":"1"}"#,
+    );
+    writer.receive(&probe).unwrap();
+    assert!(reply(&mut writer).contains(r#""status":"notSeen""#));
+}
+
+/// <summary>队首连接在空闲截止失效时，后继可派发，无须等待旧物理句柄关闭。</summary>
+#[test]
+fn rotation_idle_expiry_releases_turn_before_physical_cleanup() {
+    let fixture = Fixture::new();
+    let mut old = fixture.bound();
+    fixture.clock.advance(CONTROL_BOUND_IDLE_TIMEOUT_MS - 1);
+    let (mut fresh, query) = fixture.another_reader();
+    old.receive(&fixture.frame(2, "GetSlot")).unwrap();
+    fresh.receive(&query).unwrap();
+    assert!(matches!(fresh.dispatch(), Err(NexusError::Busy)));
+    fixture.clock.advance(1);
+    assert!(reply(&mut fresh).contains("result"));
+    assert_eq!(fixture.control.bound_connection_count(), 1);
+    assert_eq!(old.remaining_ms(), Err(NexusError::ConnectionClosed));
+    drop((old, fresh));
+    fixture.assert_drained();
+}
+
+/// <summary>四份授权连续二十轮改变到达次序，反序尝试派发，慢写不得占住下一轮次。</summary>
+#[test]
+fn rotation_follows_ready_order_across_twenty_rounds() {
+    let fixture = Fixture::new();
+    let mut readers = [41, 51, 61, 71].map(|seed| fixture.another_grant(seed));
+    let mut order = [0, 1, 2, 3];
+    for request_id in 2..=21 {
+        order.rotate_left(1);
+        if request_id % 5 == 0 {
+            order.reverse();
+        }
+        for index in order {
+            let (connection, grant) = &mut readers[index];
+            let frame = build_request_frame(request_id, "GetSlot", &fixture.target, *grant, "{}");
+            connection.receive(&frame).unwrap();
+        }
+        for (position, index) in order.into_iter().enumerate() {
+            for &later in order[position + 1..].iter().rev() {
+                assert!(matches!(readers[later].0.dispatch(), Err(NexusError::Busy)));
+            }
+            let body = reply(&mut readers[index].0);
+            assert!(body.starts_with(&format!(r#"{{"id":"{request_id}","result""#)));
+        }
+        for (connection, _) in &mut readers {
+            connection.finish_write().unwrap();
+        }
+    }
+    drop(readers);
+    fixture.assert_drained();
 }
 
 /// <summary>传输握手和已有低层接入共用四个预绑定名额，拒绝第五条时归还登记。</summary>

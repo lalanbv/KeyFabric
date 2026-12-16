@@ -184,6 +184,7 @@ impl WireConnection {
                 connection.phase = WirePhase::Ready;
                 connection.received = Some(arrived);
                 if connection.bound {
+                    connection.control.queue_wire_turn(connection.conn_id)?;
                     connection.deadline = None;
                 }
                 if used < bytes.len() {
@@ -195,10 +196,15 @@ impl WireConnection {
     }
 
     /// <summary>按完整收帧时间派发一次并擦除输入。返回的应答由传输独占，发送前仍须执行适用的取钥复核。</summary>
-    /// <remarks>收到 `CloseConnection` 或错误时不写入。短写共享首个写入截止，禁止重发原请求。</remarks>
+    /// <remarks>就绪时返回 `Busy` 表示其他绑定在先，先驱动其他就绪连接，再重试本帧。
+    /// 收到 `CloseConnection` 或错误时不写入。短写共享首个写入截止，禁止重发原请求。</remarks>
     pub fn dispatch(&mut self) -> Result<WireDispatchAction, NexusError> {
         self.step(WirePhase::Ready, |connection| {
             let (_, previous_limit) = connection.window()?;
+            // 未轮到时保留原帧、到达时间和编号。轮次不跨越解析、业务处理或写回。
+            if connection.bound && !connection.control.try_take_wire_turn(connection.conn_id)? {
+                return Ok(None);
+            }
             let action = connection.control.dispatch_received_wire_frame(
                 connection.conn_id,
                 connection.peer,
@@ -209,7 +215,7 @@ impl WireConnection {
             match &action {
                 WireDispatchAction::CloseConnection => {
                     connection.close();
-                    return Ok(action);
+                    return Ok(Some(action));
                 }
                 WireDispatchAction::SendFrameAndClose(_) => connection.terminal_write = true,
                 WireDispatchAction::PreparedGetKey {
@@ -232,8 +238,9 @@ impl WireConnection {
             connection.phase = WirePhase::Writing;
             connection.deadline = Some(deadline);
             connection.window()?;
-            Ok(action)
-        })
+            Ok(Some(action))
+        })?
+        .ok_or(NexusError::Busy)
     }
 
     /// <summary>完整写入并清理输出后调用一次。超时或传输失败须关闭，不推断请求未提交。</summary>
