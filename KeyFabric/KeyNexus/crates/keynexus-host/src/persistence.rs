@@ -572,7 +572,7 @@ fn pending_revocation_matches(
 }
 
 /// <summary>核对待办归属、版本及删除终态。不能将未经提交的删除意图当作清理凭据。</summary>
-fn validate_cleanup_record(record: &PersistedMetadataRecord) -> Result<(), StorageError> {
+fn validate_storage_intent(record: &PersistedMetadataRecord) -> Result<(), StorageError> {
     if matches!(
         record.state,
         PersistedEntryState::DeletedPendingCleanup | PersistedEntryState::DeletedCleaned
@@ -586,10 +586,14 @@ fn validate_cleanup_record(record: &PersistedMetadataRecord) -> Result<(), Stora
     };
     let valid = match intent.kind {
         // 新保存必须接续同一条目的现用版本，且上一次替换的清理已经完成。
-        PendingStorageOpKind::SaveNewVersion { replacing_ref, .. } => {
+        PendingStorageOpKind::SaveNewVersion {
+            new_secret_ref,
+            replacing_ref,
+        } => {
             intent.setting_id == record.setting_id
                 && record.storage_rev.checked_add(1) == Some(intent.expected_storage_rev)
                 && replacing_ref == record.active_secret_ref
+                && Some(new_secret_ref) != replacing_ref
                 && record.pending_cleanup_refs.is_empty()
                 && matches!(
                     record.state,
@@ -609,6 +613,42 @@ fn validate_cleanup_record(record: &PersistedMetadataRecord) -> Result<(), Stora
         .ok_or(StorageError::CorruptedOrUnknownSchema)
 }
 
+/// <summary>同一份范围快照中每个设置只能有一条权威记录，不能按遍历顺序选择版本。</summary>
+fn snapshot_settings(
+    entries: &[PersistedMetadataRecord],
+) -> Result<HashSet<SettingId>, StorageError> {
+    let mut settings = HashSet::new();
+    settings
+        .try_reserve(entries.len())
+        .map_err(|_| StorageError::QuotaExceeded)?;
+    for record in entries {
+        if !settings.insert(record.setting_id) {
+            return Err(StorageError::CorruptedOrUnknownSchema);
+        }
+    }
+    Ok(settings)
+}
+
+/// <summary>即时清理不能假设同级待办与现用指针一致。新旧引用和待删引用都可能尚未核实。</summary>
+fn intent_claims_candidate(
+    record: &PersistedMetadataRecord,
+    candidates: &HashSet<SecretRefId>,
+) -> bool {
+    match record.pending_intent.map(|intent| intent.kind) {
+        Some(PendingStorageOpKind::SaveNewVersion {
+            new_secret_ref,
+            replacing_ref,
+        }) => {
+            candidates.contains(&new_secret_ref)
+                || replacing_ref.is_some_and(|id| candidates.contains(&id))
+        }
+        Some(PendingStorageOpKind::Delete { ref_to_cleanup }) => {
+            ref_to_cleanup.is_some_and(|id| candidates.contains(&id))
+        }
+        _ => false,
+    }
+}
+
 /// <summary>在非秘密元数据快照中核对每个待回收引用只能归属一个条目的一种用途。</summary>
 /// <remarks>即时清理只为当前条目建索引。批量重试在第一笔删除前核对整个范围。</remarks>
 fn validate_cleanup_refs(
@@ -617,7 +657,7 @@ fn validate_cleanup_refs(
 ) -> Result<(), StorageError> {
     let mut candidates = HashSet::new();
     for record in selected.map_or(entries, std::slice::from_ref) {
-        validate_cleanup_record(record)?;
+        validate_storage_intent(record)?;
         let pending = pending_save_ref(record);
         candidates
             .try_reserve(record.pending_cleanup_refs.len() + usize::from(pending.is_some()))
@@ -633,6 +673,9 @@ fn validate_cleanup_refs(
         if record
             .active_secret_ref
             .is_some_and(|id| candidates.contains(&id))
+            || record
+                .auto_recovery
+                .is_some_and(|approval| candidates.contains(&approval.secret_ref_id))
         {
             return Err(StorageError::CorruptedOrUnknownSchema);
         }
@@ -644,7 +687,7 @@ fn validate_cleanup_refs(
                 return Err(StorageError::LockConflict);
             }
             matched = true;
-        } else if pending_save_ref(record).is_some_and(|id| candidates.contains(&id))
+        } else if intent_claims_candidate(record, &candidates)
             || record
                 .pending_cleanup_refs
                 .iter()
@@ -753,6 +796,23 @@ where
         Ok(())
     }
 
+    /// <summary>按请求核对配置和已预留的设置，不能用后端返回的同级记录选择操作目标。</summary>
+    fn saved_entry_for(
+        &self,
+        profile_id: &ProfileId,
+        setting_id: SettingId,
+    ) -> Result<PersistedMetadataRecord, NexusError> {
+        let record = self
+            .metadata
+            .get_entry(setting_id)
+            .map_err(|_| NexusError::Unavailable)?
+            .ok_or(NexusError::NotFound)?;
+        if record.setting_id != setting_id || record.profile_id != *profile_id {
+            return Err(NexusError::WrongTarget);
+        }
+        Ok(record)
+    }
+
     /// <summary>保存项接口沿用存储错误，运行标记核对重入时返回锁冲突。</summary>
     fn ensure_running_marker(&self, host_run_id: HostRunId) -> Result<(), StorageError> {
         self.check_running_marker(host_run_id)
@@ -780,11 +840,10 @@ where
         })?;
         // 启动事务失败或回执丢失时，本次运行已标为 Unconfirmed；即使后端读到 Running 标记，
         // 也不得放行该保存范围的读写、应用或来源切换。
-        if self
+        let startup = self
             .source_startup_status(host_run_id)
-            .map_err(RunningMarkerError::Storage)?
-            == Some(SourceStartupStatus::Unconfirmed)
-        {
+            .map_err(RunningMarkerError::Storage)?;
+        if startup == Some(SourceStartupStatus::Unconfirmed) {
             return Err(RunningMarkerError::Storage(StorageError::LockConflict));
         }
         match self
@@ -799,16 +858,17 @@ where
             {
                 Ok(())
             }
-            Some(_) => Err(RunningMarkerError::Storage(StorageError::LockConflict)),
-            None => self
+            None if startup.is_none() => self
                 .start_run(host_run_id, SourceStartupTransition::Initialize)
                 .map(|_| ())
                 .map_err(RunningMarkerError::Storage),
+            _ => Err(RunningMarkerError::Storage(StorageError::LockConflict)),
         }
     }
 
-    /// 启动、首次写入和空库退场共用同一事务边界。调用方已持有标记名额或范围写锁。
-    /// 不持证据锁调用后端；只有确认提交才发布本代证据。无旧标记时不得恢复旧选择。
+    /// <summary>启动、首次写入和空库退场共用同一事务边界。调用方已持有标记名额或范围写锁。</summary>
+    /// <remarks>不持证据锁调用后端；只有确认提交且快照唯一才发布本代证据。无旧标记时不得恢复旧选择。
+    /// 事务成功后发现快照矛盾时保留未确认状态，不能按明确未提交处理。</remarks>
     fn start_run(
         &self,
         run: HostRunId,
@@ -826,6 +886,9 @@ where
             .map_err(|_| StorageError::Unavailable)?
             .replace((run, SourceStartupStatus::Unconfirmed));
         let result = self.metadata.atomic_startup_transition(run, !clean);
+        if let Ok(records) = &result {
+            snapshot_settings(records)?;
+        }
         let mut status = self
             .source_startup
             .lock()
@@ -1199,14 +1262,7 @@ where
         self.ensure_running_marker(runtime.host_run_id())
             .map_err(|_| NexusError::Unavailable)?;
 
-        let record = self
-            .metadata
-            .get_entry(setting_id)
-            .map_err(|_| NexusError::Unavailable)?
-            .ok_or(NexusError::NotFound)?;
-        if record.profile_id != *profile_id {
-            return Err(NexusError::WrongTarget);
-        }
+        let record = self.saved_entry_for(profile_id, setting_id)?;
         match record.state {
             PersistedEntryState::Disabled
             | PersistedEntryState::DeletedPendingCleanup
@@ -1298,14 +1354,7 @@ where
         {
             return Err(NexusError::Conflict);
         }
-        let mut record = self
-            .metadata
-            .get_entry(setting_id)
-            .map_err(|_| NexusError::Unavailable)?
-            .ok_or(NexusError::NotFound)?;
-        if record.profile_id != *profile_id {
-            return Err(NexusError::WrongTarget);
-        }
+        let mut record = self.saved_entry_for(profile_id, setting_id)?;
         let (mut dispatch_rev, blocked) = runtime.saved_setting_state(&record)?;
         if record.pending_intent.is_some() || record.auto_recovery.is_some() {
             return Err(NexusError::Conflict);
@@ -1732,6 +1781,7 @@ where
             .map_err(|_| StorageError::LockConflict)?;
         self.check_schema()?;
         let entries = self.metadata.list_entries()?;
+        snapshot_settings(&entries)?;
         validate_cleanup_refs(&entries, None)?;
         let mut cleaned_count = 0usize;
         for mut record in entries {
@@ -1785,14 +1835,7 @@ where
         self.ensure_running_marker(runtime.host_run_id())
             .map_err(|_| NexusError::Unavailable)?;
 
-        let mut record = self
-            .metadata
-            .get_entry(setting_id)
-            .map_err(|_| NexusError::Unavailable)?
-            .ok_or(NexusError::NotFound)?;
-        if record.profile_id != *profile_id {
-            return Err(NexusError::WrongTarget);
-        }
+        let mut record = self.saved_entry_for(profile_id, setting_id)?;
         if record.state != PersistedEntryState::SavedAndApplied
             || record.storage_rev != expected_storage_rev
             || record.pending_intent.is_some()
@@ -1862,10 +1905,16 @@ where
     /// <remarks>未知元数据版本不允许发起耐久撤销。清空和急停的运行阻断不受此检查限制。</remarks>
     /// <remarks>本运行期已登记的批准在读取元数据前即标为撤销未确认，直至确认撤销才允许完整退场。</remarks>
     pub fn revoke_auto_recovery(&self, setting_id: SettingId) -> Result<(), StorageError> {
+        self.revoke_if_saved(setting_id)?
+            .ok_or(StorageError::NotFound)
+    }
+
+    /// <summary>仅在没有恢复屏障且后端明确返回空记录时返回空值。后端错误不能当作从未保存。</summary>
+    fn revoke_if_saved(&self, setting_id: SettingId) -> Result<Option<()>, StorageError> {
         let _guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
-        {
+        let unconfirmed = {
             let mut recovery = self
                 .recovery
                 .lock()
@@ -1873,13 +1922,19 @@ where
             if recovery.fences.contains_key(&setting_id) {
                 recovery.unconfirmed.insert(setting_id);
             }
-        }
+            recovery.unconfirmed.contains(&setting_id)
+        };
         self.check_schema()?;
-        let record = self
-            .metadata
-            .get_entry(setting_id)?
-            .ok_or(StorageError::NotFound)?;
-        self.revoke_recovery_record(record)
+        let Some(record) = self.metadata.get_entry(setting_id)? else {
+            if unconfirmed {
+                return Err(StorageError::LockConflict);
+            }
+            return Ok(None);
+        };
+        if record.setting_id != setting_id {
+            return Err(StorageError::ScopeMismatch);
+        }
+        self.revoke_recovery_record(record).map(Some)
     }
 
     fn revoke_recovery_record(
@@ -1995,11 +2050,7 @@ where
         let snap = runtime.setting_snapshot(profile_id, setting_id)?;
         let slot_id = snap.slot_id.ok_or(NexusError::Forbidden)?;
         let rev = runtime.local_admin(slot_id)?.clear_local(if_rev)?;
-        let revoke_res = match self.revoke_auto_recovery(setting_id) {
-            Err(StorageError::NotFound) => Ok(()),
-            Err(err) => Err(err),
-            Ok(()) => Ok(()),
-        };
+        let revoke_res = self.revoke_if_saved(setting_id).map(|_| ());
         Ok((rev, revoke_res))
     }
 
@@ -2014,11 +2065,7 @@ where
         let snap = runtime.setting_snapshot(profile_id, setting_id)?;
         let slot_id = snap.slot_id.ok_or(NexusError::Forbidden)?;
         let rev = runtime.local_admin(slot_id)?.block_and_disarm()?;
-        let revoke_res = match self.revoke_auto_recovery(setting_id) {
-            Err(StorageError::NotFound) => Ok(()),
-            Err(err) => Err(err),
-            Ok(()) => Ok(()),
-        };
+        let revoke_res = self.revoke_if_saved(setting_id).map(|_| ());
         Ok((rev, revoke_res))
     }
 
@@ -2065,7 +2112,15 @@ where
         }
 
         let prev_marker = self.metadata.read_exit_marker()?;
-        if prev_marker.is_some_and(|marker| marker.last_host_run_id == runtime.host_run_id()) {
+        if prev_marker.is_some_and(|marker| marker.last_host_run_id == runtime.host_run_id())
+            || matches!(
+                self.source_startup_status(runtime.host_run_id())?,
+                Some(
+                    SourceStartupStatus::CleanPreviousExit
+                        | SourceStartupStatus::ReconfirmationRequired
+                )
+            )
+        {
             return Err(StorageError::LockConflict);
         }
         let (clean_previous_exit, hold_reason) = match prev_marker {
@@ -2083,15 +2138,20 @@ where
             SourceStartupTransition::Recover(prev_marker),
         ) {
             Ok(recs) => recs,
-            Err(_) => {
+            Err(error) => {
                 // Startup marker write failed -> hold ALL entries blocked without auto-applying!
+                let reason = if error == StorageError::CorruptedOrUnknownSchema {
+                    RecoveryHoldReason::SchemaOrMetadataCorrupted
+                } else {
+                    RecoveryHoldReason::StartupMarkerWriteFailed
+                };
                 let existing = self.metadata.list_entries().unwrap_or_default();
                 let entries = existing
                     .into_iter()
                     .map(|r| EntryRecoveryOutcome::WaitingExplicitUserApply {
                         setting_id: r.setting_id,
                         storage_rev: r.storage_rev,
-                        reason: RecoveryHoldReason::StartupMarkerWriteFailed,
+                        reason,
                     })
                     .collect();
                 return Ok(StartupRecoveryReport {
@@ -2120,12 +2180,19 @@ where
             if revoke_all {
                 self.release_recovery_fence(record.setting_id)?;
             }
-            if matches!(
-                record.state,
-                PersistedEntryState::Disabled
-                    | PersistedEntryState::DeletedPendingCleanup
-                    | PersistedEntryState::DeletedCleaned
-            ) {
+            let pending_block = match record.pending_intent.map(|intent| intent.kind) {
+                Some(PendingStorageOpKind::Disable) => Some(SavedEntryBlock::Disable),
+                Some(PendingStorageOpKind::Delete { .. }) => Some(SavedEntryBlock::Delete),
+                _ => None,
+            };
+            if pending_block.is_some()
+                || matches!(
+                    record.state,
+                    PersistedEntryState::Disabled
+                        | PersistedEntryState::DeletedPendingCleanup
+                        | PersistedEntryState::DeletedCleaned
+                )
+            {
                 match runtime.set_saved_runtime_block(&registration, &record, true, None) {
                     Ok(_) | Err(NexusError::NotFound) => {}
                     Err(runtime_error) => {
@@ -2138,37 +2205,15 @@ where
                     }
                 }
             }
-            let pending_block = record.pending_intent.is_some_and(|intent| {
-                matches!(
-                    intent.kind,
-                    PendingStorageOpKind::Disable | PendingStorageOpKind::Delete { .. }
-                )
-            });
-            if pending_block {
-                let operation = match record.pending_intent.map(|intent| intent.kind) {
-                    Some(PendingStorageOpKind::Disable) => SavedEntryBlock::Disable,
-                    Some(PendingStorageOpKind::Delete { .. }) => SavedEntryBlock::Delete,
-                    _ => unreachable!(),
-                };
-                if !pending_block_intent_matches(&record, operation) {
-                    outcomes.push(EntryRecoveryOutcome::BlockedError {
-                        setting_id: record.setting_id,
-                        storage_error: Some(StorageError::CorruptedOrUnknownSchema),
-                        runtime_error: None,
-                    });
-                    continue;
-                }
-                match runtime.set_saved_runtime_block(&registration, &record, true, None) {
-                    Ok(_) | Err(NexusError::NotFound) => {}
-                    Err(runtime_error) => {
-                        outcomes.push(EntryRecoveryOutcome::BlockedError {
-                            setting_id: record.setting_id,
-                            storage_error: None,
-                            runtime_error: Some(runtime_error),
-                        });
-                        continue;
-                    }
-                }
+            if let Err(storage_error) = validate_storage_intent(&record) {
+                outcomes.push(EntryRecoveryOutcome::BlockedError {
+                    setting_id: record.setting_id,
+                    storage_error: Some(storage_error),
+                    runtime_error: None,
+                });
+                continue;
+            }
+            if let Some(operation) = pending_block {
                 let setting_id = record.setting_id;
                 let expected_storage_rev = record
                     .pending_intent
@@ -2202,12 +2247,7 @@ where
                 .filter(|intent| intent.kind == PendingStorageOpKind::RevokeAutoRecovery)
             {
                 let setting_id = record.setting_id;
-                let result = if pending_revocation_matches(&record, intent) {
-                    self.revoke_recovery_record(record)
-                } else {
-                    Err(StorageError::CorruptedOrUnknownSchema)
-                };
-                outcomes.push(match result {
+                outcomes.push(match self.revoke_recovery_record(record) {
                     Ok(()) => EntryRecoveryOutcome::WaitingExplicitUserApply {
                         setting_id,
                         storage_rev: intent.expected_storage_rev,
@@ -2355,6 +2395,32 @@ where
         })
     }
 
+    /// <summary>停止前核对快照完整性。只能遗留已确认的物理清理，不能漏掉需要在排空后复核的批准。</summary>
+    fn check_exit_snapshot(&self, entries: &[PersistedMetadataRecord]) -> Result<(), NexusError> {
+        let snapshot_error = |error| match error {
+            StorageError::QuotaExceeded => NexusError::Unavailable,
+            _ => NexusError::Conflict,
+        };
+        let settings = snapshot_settings(entries).map_err(snapshot_error)?;
+        validate_cleanup_refs(entries, None).map_err(snapshot_error)?;
+        if entries.iter().any(|entry| {
+            entry.pending_intent.is_some()
+                && entry.state != PersistedEntryState::DeletedPendingCleanup
+        }) {
+            return Err(NexusError::Conflict);
+        }
+        let recovery = self.recovery.lock().map_err(|_| NexusError::Unavailable)?;
+        if !recovery.unconfirmed.is_empty()
+            || recovery
+                .fences
+                .keys()
+                .any(|setting| !settings.contains(setting))
+        {
+            return Err(NexusError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Gracefully stops `runtime`, verifies all recovery-affecting revocations committed,
     /// and durably writes `CleanExitMarker { state: CleanExit }` (`18` §可选的本地自动恢复 #3).
     ///
@@ -2373,20 +2439,11 @@ where
             .metadata
             .list_entries()
             .map_err(|_| NexusError::Unavailable)?;
-        let has_unconfirmed_write = entries
-            .iter()
-            .any(|entry| entry.pending_intent.is_some() && !is_confirmed_tombstone(entry));
-        if has_unconfirmed_write
-            || self
-                .source_startup_status(runtime.host_run_id())
-                .map_err(|_| NexusError::Unavailable)?
-                == Some(SourceStartupStatus::Unconfirmed)
-            || !self
-                .recovery
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?
-                .unconfirmed
-                .is_empty()
+        self.check_exit_snapshot(&entries)?;
+        let startup = self
+            .source_startup_status(runtime.host_run_id())
+            .map_err(|_| NexusError::Unavailable)?;
+        if startup == Some(SourceStartupStatus::Unconfirmed)
             || !self
                 .unconfirmed_blocks
                 .lock()
@@ -2414,7 +2471,7 @@ where
                 return Err(NexusError::Conflict);
             }
         } else {
-            if !entries.is_empty() {
+            if startup.is_some() || !entries.is_empty() {
                 return Err(NexusError::Conflict);
             }
             self.start_run(runtime.host_run_id(), SourceStartupTransition::Initialize)

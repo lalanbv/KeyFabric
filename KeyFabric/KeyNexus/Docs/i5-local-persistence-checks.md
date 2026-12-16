@@ -86,6 +86,39 @@ cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup -- --t
 | 9. 批次撤销 | 任一需撤销条目版本耗尽时，启动事务不写新运行标记，也不部分撤销其他批准。 |
 | 10. 重启撤销重放 | 重放终态已写入但回执丢失时，启动仍报告条目阻断；核实后允许应用，不再次推进版本。 |
 
+### 元数据归属与完整退场：20 项反例
+
+在 `KeyFabric/KeyNexus` 目录运行 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup -- --test-threads=1`。下表中的名字是测试名，单独复跑时把名字放在 `--` 前，后面加 `--exact`。例如：
+
+```bash
+cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup scope_exit_requires_every_tracked_approval_record -- --exact --test-threads=1
+```
+
+| 序号 | 合成用例 | 通过条件 |
+|---|---|---|
+| 1 | `lookup_apply_rejects_another_setting_before_loading` | 同配置、同版本但设置不符，读取安全存储前返回 `WrongTarget`（目标错误）。 |
+| 2 | `lookup_enable_preserves_disabled_sibling` | 错位记录不能启用同级设置或推进其版本。 |
+| 3 | `lookup_approval_never_reuses_sibling_approval` | 同级设置已有批准也不能代替当前批准。 |
+| 4 | `lookup_revoke_never_writes_sibling_record` | 撤销遇到错位记录返回 `ScopeMismatch`（范围不符），保留原屏障供重试。 |
+| 5 | `lookup_missing_fenced_entry_keeps_invalidation_unconfirmed` | 清空和急停先阻断运行值；受保护记录缺失不算撤销成功。从未保存且无屏障时不报撤销失败。 |
+| 6 | `replay_disable_cannot_replace_deletion` | 停用待办不能覆盖删除终态，即使版本正好接续。 |
+| 7 | `replay_pending_deletion_requires_its_intent` | 待清理的删除缺少对应意图时不得推断删除已确认。 |
+| 8 | `replay_cleaned_deletion_rejects_residual_references` | 已清理终态仍有现用指针或清单时拒绝完整退场。 |
+| 9 | `replay_save_requires_distinct_and_exact_references` | 保存待办必须指向被替换的原引用，并使用独立新引用。 |
+| 10 | `replay_stale_block_intent_keeps_runtime_closed` | 停用或删除版本错位，保持本设置运行阻断，不推进版本，不影响同级设置。 |
+| 11 | `claim_inline_respects_sibling_approval_reference` | 同级批准仍引用待删版本，即时删除只确认删除标记。 |
+| 12 | `claim_inline_respects_sibling_replacement_reference` | 同级替换待办仍指向待删版本，原引用不得回收。 |
+| 13 | `claim_inline_respects_sibling_deletion_reference` | 同级删除意图与清单不一致，保留有争议的引用。 |
+| 14 | `claim_batch_preserves_version_in_stale_approval` | 本条目旧批准与退役引用冲突，整批清理拒绝；修正后只回收退役版本。 |
+| 15 | `claim_batch_rejects_duplicate_setting_before_first_delete` | 快照出现同设置的不同版本，第一笔物理删除前停止。 |
+| 16 | `scope_duplicate_startup_record_holds_recovery_before_loading` | 启动事务返回重复设置，本代不加载、不开放写入；下一代按实际运行标记撤销旧批准。 |
+| 17 | `scope_duplicate_exit_record_rejects_before_stop` | 即使两条记录完全相同也拒绝退场，不停止宿主，重新读取后可重试。 |
+| 18 | `scope_exit_requires_every_tracked_approval_record` | 快照漏列有恢复屏障的条目，不能写完整退场；重试时复核运行中失效的批准。 |
+| 19 | `scope_exit_distinguishes_ambiguous_and_retired_references` | 待清理引用和现用引用冲突时拒绝退场；普通已确认删除的清理仍可延后。 |
+| 20 | `scope_missing_running_marker_never_initializes_twice` | 本代启动已确认后标记消失，不按首次初始化处理。标记恢复前不写入、不确认空库退场。 |
+
+这些检查能发现可见的矛盾和已登记屏障对应的缺项，不能从快照本身证明后端没有遗漏其他记录。生产后端仍须保证全范围一致读取、单写者和事务耐久性；上述反例不替代系统密钥库、掉电或跨进程验收。
+
 回退前先阻断受影响条目，核实未确认写入，保留删除标记和待办。按已确认的版本完成清理后再回退宿主。恢复时重新核对绑定和版本，已撤销的自动恢复批准需要用户重新授权。
 
 ## 复跑命令
