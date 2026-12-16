@@ -8,7 +8,8 @@ publish.workspace = true
 
 [features]
 default = []
-control = ["dep:keynexus-host", "keynexus-host/control"]
+control = ["dep:keynexus-host", "keynexus-host/control", "dep:keynexus-types"]
 
 [dependencies]
 keynexus-host = { path = "../keynexus-host", optional = true, default-features = false }
+keynexus-types = { workspace = true, optional = true }

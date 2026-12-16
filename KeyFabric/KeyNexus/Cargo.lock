@@ -78,6 +78,7 @@ name = "keynexus-transport"
 version = "0.0.0"
 dependencies = [
  "keynexus-host",
+ "keynexus-types",
 ]
 
 [[package]]

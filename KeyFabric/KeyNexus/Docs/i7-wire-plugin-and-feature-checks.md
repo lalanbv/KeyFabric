@@ -26,7 +26,7 @@
 
 ## KF-12 宿主传输交接
 
-`keynexus-transport` 已加入独立工作区。默认构建没有宿主依赖。显式开启 `control`（控制功能）后，它重导出宿主的 `ControlRuntime`、`WireConnection`、`WirePhase`、收帧缓冲与应答动作。A 维护宿主的分帧与时限判定。B 负责监听、平台身份核验、TLS 1.3、ALPN `keyfabric/0` 和实际读写。当前候选只提供无 I/O 入口，尚未接入系统端点或双进程调度。
+`keynexus-transport` 已加入独立工作区。默认构建没有宿主依赖。显式开启 `control`（控制功能）后，它重导出宿主的 `ControlRuntime`、`WireConnection`、`WirePhase`、收帧缓冲与应答动作，以及 `VerifiedPeerIdentity` 等对端类型和 `NexusError` 错误类型。A 维护宿主的分帧与时限判定。B 负责监听、平台身份核验、TLS 1.3、ALPN `keyfabric/0` 和实际读写。当前候选只提供无 I/O 入口，尚未接入系统端点或双进程调度。
 
 ### 一条连接的调用顺序
 
@@ -44,6 +44,7 @@
 ```bash
 cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport -e normal
 cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport --features control -e normal
+cargo test --manifest-path Cargo.toml --locked -p keynexus-transport --features control --doc
 cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection:: -- --test-threads=1
 ```
 
