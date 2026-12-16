@@ -3,12 +3,14 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
+use std::thread;
 
 use keynexus_types::{
-    ConversationTargetMode, NexusError, ShutdownDeadline, ToolActionOutcome, TurnState,
+    ConversationTargetMode, NexusError, ShutdownDeadline, ToolActionOutcome, TurnBlockedReason,
+    TurnState,
 };
 
-use super::https::{Exchange, FakeHttpsUpstream, send_turn_step_over_https};
+use super::https::{Exchange, FakeHttpsUpstream, HttpsGate, send_turn_step_over_https};
 use super::{
     assert_single_a_request, setup_two_model_runtime, setup_two_model_runtime_with_destinations,
 };
@@ -143,6 +145,75 @@ fn file_result_follows_the_original_member_after_reorder() {
     assert_eq!(fs::read(&tool.path).unwrap(), [73]);
     assert!(other.recorded().is_empty());
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>工具已经登记但仍可取消时不写文件，已经写入时如实回报。两者均不得续派。</summary>
+#[test]
+fn cancellation_on_either_side_of_the_effect_waits_for_the_original_report() {
+    for written in [false, true] {
+        let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime();
+        let id = runtime
+            .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+            .unwrap();
+        let turn = runtime.open_conversation_turn(id).unwrap().turn_id;
+        let action = runtime.register_turn_tool_action(id, turn).unwrap();
+        let mut tool = LocalTool::new();
+        let path = tool.path.clone();
+        let (worker, host) = HttpsGate::pair();
+        let draining = TurnState::Draining { turn_id: turn };
+        let outcome = thread::scope(|scope| {
+            let execution = scope.spawn(|| {
+                if written {
+                    tool.execute(41);
+                }
+                worker.wait();
+                if written {
+                    return ToolActionOutcome::Succeeded;
+                }
+                // <summary>执行方在可撤回处观察原轮，不以“已登记”推断动作必须执行。</summary>
+                if runtime.conversation_state(id).unwrap().turn_state
+                    == (TurnState::Active { turn_id: turn })
+                {
+                    tool.execute(41);
+                    return ToolActionOutcome::Succeeded;
+                }
+                ToolActionOutcome::NotExecuted
+            });
+            host.while_paused(|| {
+                assert_eq!(fs::metadata(&path).unwrap().len(), u64::from(written));
+                assert_eq!(runtime.cancel_conversation_turn(id, turn), Ok(draining));
+                assert_eq!(runtime.close_conversation(id), Err(NexusError::Busy));
+                assert_eq!(
+                    runtime.register_turn_tool_action(id, turn),
+                    Err(NexusError::Forbidden)
+                );
+            });
+            execution.join().unwrap()
+        });
+        let expected = if written {
+            ToolActionOutcome::Succeeded
+        } else {
+            ToolActionOutcome::NotExecuted
+        };
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            runtime.settle_turn_tool_action(id, turn, action, outcome),
+            Ok(TurnState::Blocked {
+                reason: TurnBlockedReason::Cancelled
+            })
+        );
+        assert_eq!(
+            runtime.prepare_turn_step(id, turn).err(),
+            Some(NexusError::Forbidden)
+        );
+        assert_eq!(
+            runtime.conversation_state(id).unwrap().settled_history_rev,
+            0
+        );
+        assert_eq!(fs::read(path).unwrap(), vec![41; usize::from(written)]);
+        runtime.close_conversation(id).unwrap();
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
 }
 
 /// <summary>实际写入后只回报一次，重复结算不得再次执行工具或提交历史。</summary>
