@@ -1991,9 +1991,6 @@ impl LocalNexusRuntime {
         if binding.turn_id != turn_id || active.sealed_reason.is_some() {
             return Err(NexusError::Forbidden);
         }
-        if active.tool_actions.len() >= MAX_TOOL_ACTIONS_PER_TURN {
-            return Err(NexusError::LimitExceeded);
-        }
         let action_id = ToolActionId::from_bytes(next_attempt_bytes(self.host_run_id)?);
         let profile = self.profile(&binding.profile_id)?;
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
@@ -2006,6 +2003,10 @@ impl LocalNexusRuntime {
                 reason = TurnBlockedReason::KeyRotated;
                 return Err(NexusError::Conflict);
             }
+            // <summary>先核验原轮，再拒绝超额动作。单纯满额不封闭回合，也不占用登记。</summary>
+            if active.tool_actions.len() >= MAX_TOOL_ACTIONS_PER_TURN {
+                return Ok(None);
+            }
             // 开轮已为所有工具预留空间。先在槽锁内提交，再把许可借用的登记移入原位置。
             let index = active.tool_actions.len();
             active.tool_actions.push(TurnTool {
@@ -2013,11 +2014,12 @@ impl LocalNexusRuntime {
                 outcome: ToolActionOutcome::InFlight,
                 registration: None,
             });
-            Ok(index)
+            Ok(Some(index))
         })();
         drop(profile_inner);
         match registered {
-            Ok(index) => {
+            Ok(None) => Err(NexusError::LimitExceeded),
+            Ok(Some(index)) => {
                 active.tool_actions[index].registration = Some(host_reg);
                 Ok(action_id)
             }

@@ -945,6 +945,17 @@ fn tool_capacity_is_per_turn_and_drain_needs_every_original_action() {
 /// <summary>工具先于下一次模型调用发现换钥或成员失效时，只允许之前已登记的动作结算。</summary>
 #[test]
 fn tool_registration_rechecks_the_pinned_member_and_key_before_dispatch() {
+    check_tool_recheck(1);
+}
+
+/// <summary>已用满工具额度时仍要识别硬中断，未结算的最后一个动作继续负责排空。</summary>
+#[test]
+fn full_tool_table_does_not_hide_rotation_or_member_loss() {
+    check_tool_recheck(MAX_TOOL_ACTIONS_PER_TURN);
+}
+
+/// <summary>分别保留一个在途动作和若干已结算动作，核对新登记失败后的原轮状态。</summary>
+fn check_tool_recheck(used: usize) {
     for rotate in [true, false] {
         let (runtime, profile, a, _, leaf_a, leaf_b) = setup_two_model_runtime();
         let group = runtime
@@ -964,6 +975,12 @@ fn tool_registration_rechecks_the_pinned_member_and_key_before_dispatch() {
             .reorder_route_group_preferences(&profile, gid, &[bid, aid])
             .unwrap();
         let existing = runtime.register_turn_tool_action(conv, turn).unwrap();
+        for _ in 1..used {
+            let action = runtime.register_turn_tool_action(conv, turn).unwrap();
+            runtime
+                .settle_turn_tool_action(conv, turn, action, ToolActionOutcome::Succeeded)
+                .unwrap();
+        }
         let (error, reason) = if rotate {
             runtime
                 .local_admin(a.slot_id)
