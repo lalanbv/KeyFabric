@@ -961,6 +961,45 @@ fn rejected_switch_releases_the_original_conversation() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>停用先提交则检查点原样保留；改选先提交则后续停用在开轮时生效。</summary>
+#[test]
+fn checkpoint_reselection_and_disabling_observe_commit_order() {
+    let (runtime, profile, _, setting, leaf_a, leaf_b) = setup_two_model_runtime();
+    let id = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(id).unwrap();
+    runtime.cancel_conversation_turn(id, turn.turn_id).unwrap();
+    let target = ConversationTargetMode::FixedLeaf(leaf_b);
+    runtime
+        .propose_conversation_switch(id, target, MigrationContextPolicy::EmptyContext, false)
+        .unwrap();
+    let blocked = runtime.conversation_state(id).unwrap();
+    let disable = |value| {
+        runtime
+            .set_setting_disabled(&profile, setting.setting_id, value)
+            .unwrap();
+    };
+    let recover = || runtime.acknowledge_blocked_turn_checkpoint(id, Some(target), true);
+    disable(true);
+    assert_eq!(recover(), Err(NexusError::Forbidden));
+    assert_eq!(runtime.conversation_state(id).unwrap(), blocked);
+    disable(false);
+    assert_eq!(recover(), Ok(1));
+    let idle = runtime.conversation_state(id).unwrap();
+    assert_eq!(idle.target_mode, target);
+    assert_eq!(idle.turn_state, TurnState::Idle);
+    assert!(idle.pending_proposal.is_none());
+    disable(true);
+    assert_eq!(
+        runtime.open_conversation_turn(id),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(runtime.conversation_state(id).unwrap(), idle);
+    runtime.close_conversation(id).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>额度按一轮累计登记数计算。满额后错误、重复和跨轮回报不能提前归还其他登记。</summary>
 #[test]
 fn tool_capacity_is_per_turn_and_drain_needs_every_original_action() {

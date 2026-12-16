@@ -2093,13 +2093,25 @@ impl LocalNexusRuntime {
         start_fresh_upstream_context: bool,
     ) -> Result<u64, NexusError> {
         let reg = self.host_gate.register()?;
+        let mut inner = self
+            .conversations
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        // <summary>改选与创建对话采用相同锁序。保持配置锁直到原阻断与新选择一起提交。</summary>
+        let profile;
+        let profile_inner;
         if let Some(mode) = target_mode_override {
-            let state = self.conversations.conversation_state(conversation_id)?;
-            let profile = self.profile(&state.profile_id)?;
-            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let conv = inner
+                .conversations
+                .get(&conversation_id)
+                .ok_or(NexusError::NotFound)?;
+            profile = self.profile(&conv.profile_id)?;
+            profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             TurnCandidate::resolve(&profile_inner, mode)?;
         }
-        self.conversations.acknowledge_blocked_checkpoint(
+        ConversationManager::acknowledge_blocked_checkpoint(
+            &mut inner,
             &reg,
             conversation_id,
             target_mode_override,

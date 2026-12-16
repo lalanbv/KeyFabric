@@ -424,15 +424,15 @@ impl ConversationManager {
     ///
     /// Resets `last_committed_target` when `start_fresh_upstream_context == true` (the default
     /// safe recovery when credentials rotated or the previous turn failed/cancelled).
+    /// <summary>调用者持有对话锁；有改选时还须持有已核验的配置锁。</summary>
     pub(crate) fn acknowledge_blocked_checkpoint(
-        &self,
+        inner: &mut ConversationManagerInner,
         reg: &keynexus_core::Registration,
         conversation_id: ConversationId,
         target_mode_override: Option<ConversationTargetMode>,
         start_fresh_upstream_context: bool,
     ) -> Result<u64, NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
+        let permit = reg.try_permit()?;
         let conv = inner
             .conversations
             .get_mut(&conversation_id)
@@ -453,9 +453,11 @@ impl ConversationManager {
             conv.last_committed_target = None;
         }
         conv.approved_next_recipient = None;
-        conv.pending_proposal = None;
+        let retired = conv.pending_proposal.take();
         conv.turn_state = TurnState::Idle;
         let rev = conv.selection_rev;
+        drop(permit);
+        drop(retired);
         inner
             .conditional_tickets
             .retain(|t| t.conversation_id != conversation_id);
