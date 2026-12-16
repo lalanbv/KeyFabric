@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, TryLockError, Weak};
 
 use keynexus_core::{SecretBuffer, SecretInput, SlotCore};
@@ -104,7 +103,7 @@ pub trait MetadataStoreBackend: Send + Sync {
     /// durably writes `Running` for `new_host_run_id` and, when `revoke_all_auto_recovery == true`
     /// (unclean exit or backup restore), atomically and durably revokes every stored
     /// [`AutoRecoveryApproval`] so a later clean exit cannot resurrect them.
-    /// <remarks>同时支持混合来源的后端在覆盖备份或损坏标记前，应在同一事务中保留各配置的待确认状态。</remarks>
+    /// <remarks>同时支持混合来源的后端必须在同一事务中保留各配置的待确认状态。上次退场不可信时，不保留可直接恢复派发的终态，包括本次未加载的配置。</remarks>
     fn atomic_startup_transition(
         &self,
         new_host_run_id: HostRunId,
@@ -411,10 +410,16 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
         }
         // 原标记只能读取一次，未在本次运行中打开的配置也必须保留待确认状态。
         // 全部前置检查通过后，与新运行标记一起提交，后续正常退场不能替用户重新确认。
-        if inner.exit_marker.is_some_and(requires_source_confirmation) {
+        let force_confirmation = inner.exit_marker.is_some_and(requires_source_confirmation);
+        if !inner.exit_marker.is_some_and(is_clean_source_exit) {
             for record in inner.source_intents.values_mut() {
-                let previous = std::mem::replace(&mut record.state, SourceIntentState::Unselected);
-                record.state = require_source_reconfirmation(previous);
+                if !matches!(record.state, SourceIntentState::PendingSwitch { .. })
+                    && (force_confirmation || source_resumes_dispatch(&record.state))
+                {
+                    let previous =
+                        std::mem::replace(&mut record.state, SourceIntentState::Unselected);
+                    record.state = require_source_reconfirmation(previous);
+                }
             }
         }
         inner.exit_marker = Some(keynexus_types::CleanExitMarker {
@@ -476,12 +481,18 @@ pub struct LocalPersistenceManager<V, M> {
     /// holds an active auto-recovery approval or an unconfirmed revocation (`18` §可选的本地自动恢复 #2).
     recovery: Mutex<RecoveryState>,
     unconfirmed_blocks: Mutex<HashMap<SettingId, (SavedEntryBlock, SlotId)>>,
-    /// Latched when `recover_on_startup` observes a backup restore or a corrupted exit marker before
-    /// `atomic_startup_transition` resets the on-disk marker, so a subsequent
-    /// `restore_mixed_source_intent_on_startup` still enforces `RestartRequiresConfirmation`.
-    source_confirmation_required: AtomicBool,
+    /// <summary>在启动事务覆盖上次运行标记前记录核对状态。证据只适用于当前宿主运行。</summary>
+    source_startup: Mutex<Option<(HostRunId, SourceStartupStatus)>>,
     /// <summary>按配置保留未决来源的退场阻断，直到明确选择已耐久提交。</summary>
     source_unconfirmed: Mutex<HashSet<ProfileId>>,
+}
+
+/// <summary>区分未确认的启动事务、必须重新确认的来源和能够验证上次完整退场的运行。</summary>
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SourceStartupStatus {
+    Unconfirmed,
+    ReconfirmationRequired,
+    CleanPreviousExit,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -659,7 +670,7 @@ where
             in_flight_settings: Mutex::new(HashSet::new()),
             recovery: Mutex::new(RecoveryState::default()),
             unconfirmed_blocks: Mutex::new(HashMap::new()),
-            source_confirmation_required: AtomicBool::new(false),
+            source_startup: Mutex::new(None),
             source_unconfirmed: Mutex::new(HashSet::new()),
         }
     }
@@ -717,6 +728,7 @@ where
     }
 
     /// <summary>串行核对并初始化运行标记。后端同步重入或其他任务正在核对时，明确返回锁冲突。</summary>
+    /// <remarks>缺少既有标记时，必须在建立本次运行标记的同一事务中阻断可恢复的旧意图。</remarks>
     fn ensure_running_marker(&self, host_run_id: HostRunId) -> Result<(), StorageError> {
         let _marker = self.run_marker.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => StorageError::LockConflict,
@@ -733,12 +745,22 @@ where
             Some(_) => Err(StorageError::LockConflict),
             None => self
                 .metadata
-                .write_exit_marker(keynexus_types::CleanExitMarker {
-                    last_host_run_id: host_run_id,
-                    state: RunExitMarkerState::Running,
-                    restored_from_backup: false,
-                }),
+                .atomic_startup_transition(host_run_id, true)
+                .map(|_| ()),
         }
+    }
+
+    /// <summary>只读取与本次宿主运行匹配的启动证据，不沿用协调器此前运行的结果。</summary>
+    fn source_startup_status(
+        &self,
+        host_run_id: HostRunId,
+    ) -> Result<Option<SourceStartupStatus>, StorageError> {
+        Ok(self
+            .source_startup
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?
+            .filter(|(run_id, _)| *run_id == host_run_id)
+            .map(|(_, status)| status))
     }
 
     fn flag_unconfirmed_recovery(&self, setting_id: SettingId) -> Result<(), StorageError> {
@@ -1921,12 +1943,12 @@ where
         if prev_marker.is_some_and(|marker| marker.last_host_run_id == runtime.host_run_id()) {
             return Err(StorageError::LockConflict);
         }
-        // 启动事务会覆盖原标记。先记下需确认的原因，即使事务回执丢失也不能恢复旧来源。
-        let needs_confirmation = prev_marker.is_some_and(requires_source_confirmation);
-        if needs_confirmation {
-            self.source_confirmation_required
-                .store(true, Ordering::Release);
-        }
+        // 启动事务会覆盖原标记。回执丢失时，即使读到新标记也不能恢复旧来源。
+        *self
+            .source_startup
+            .lock()
+            .map_err(|_| StorageError::Unavailable)? =
+            Some((runtime.host_run_id(), SourceStartupStatus::Unconfirmed));
         let (clean_previous_exit, hold_reason) = match prev_marker {
             Some(m) if m.restored_from_backup => (false, RecoveryHoldReason::RestoredFromBackup),
             Some(m) if m.state == RunExitMarkerState::CleanExit => {
@@ -1961,9 +1983,16 @@ where
             }
         };
 
-        // 复用协调器时，只有本次启动事务确认成功后才可以解除上一运行期的限制。
-        self.source_confirmation_required
-            .store(needs_confirmation, Ordering::Release);
+        // 复用协调器时，只有本次启动事务确认成功后才可以登记本次运行的证据。
+        let source_status = if clean_previous_exit {
+            SourceStartupStatus::CleanPreviousExit
+        } else {
+            SourceStartupStatus::ReconfirmationRequired
+        };
+        *self
+            .source_startup
+            .lock()
+            .map_err(|_| StorageError::Unavailable)? = Some((runtime.host_run_id(), source_status));
         let mut outcomes = Vec::with_capacity(records.len());
         self.unconfirmed_blocks
             .lock()
@@ -2210,8 +2239,9 @@ where
     /// Gracefully stops `runtime`, verifies all recovery-affecting revocations committed,
     /// and durably writes `CleanExitMarker { state: CleanExit }` (`18` §可选的本地自动恢复 #3).
     ///
-    /// Refuses recording `CleanExit` if any storage task is in flight, any `RevokeAutoRecovery`
-    /// outcome remains unknown, or a mixed-source intent remains unresolved.
+    /// Refuses recording `CleanExit` if the startup transition is unconfirmed, any storage task is
+    /// in flight, any `RevokeAutoRecovery` outcome remains unknown, or a mixed-source intent remains
+    /// unresolved.
     pub fn mark_clean_exit(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2227,6 +2257,10 @@ where
             .iter()
             .any(|entry| entry.pending_intent.is_some() && !is_confirmed_tombstone(entry));
         if has_unconfirmed_write
+            || self
+                .source_startup_status(runtime.host_run_id())
+                .map_err(|_| NexusError::Unavailable)?
+                == Some(SourceStartupStatus::Unconfirmed)
             || !self
                 .recovery
                 .lock()
@@ -2258,8 +2292,13 @@ where
             {
                 return Err(NexusError::Conflict);
             }
-        } else if !entries.is_empty() {
-            return Err(NexusError::Conflict);
+        } else {
+            if !entries.is_empty() {
+                return Err(NexusError::Conflict);
+            }
+            self.metadata
+                .atomic_startup_transition(runtime.host_run_id(), true)
+                .map_err(|_| NexusError::Unavailable)?;
         }
 
         runtime.stop(deadline)?;
@@ -2294,6 +2333,8 @@ where
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         let snapshot = runtime.reserve_source_snapshot(profile_id)?;
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
+        self.ensure_running_marker(runtime.host_run_id())
+            .map_err(|_| NexusError::Unavailable)?;
         let record = runtime.source_intent_record(profile_id)?;
         if let Err(storage_error) = self.metadata.put_source_intent(record.clone()) {
             if storage_error == StorageError::WriteOutcomeUnknown {
@@ -2338,6 +2379,8 @@ where
         let _registration = runtime.register_storage_task()?;
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
+        self.ensure_running_marker(runtime.host_run_id())
+            .map_err(|_| NexusError::Unavailable)?;
 
         let (handle, pending_record) =
             runtime.begin_source_switch(profile_id, expected_selection_rev, target)?;
@@ -2411,7 +2454,8 @@ where
     ///   `BlockedPendingConfirmation(RestartRequiresConfirmation)` even for `Active(Existing)`.
     /// - `Active(Nexus)` / `PendingSwitch` / `BlockedPendingConfirmation` ->
     ///   `BlockedPendingConfirmation` (never silently falls back to `Existing`).
-    /// - Verified, non-backup-restored `Active(Existing | NoAuth)` or `Unselected` -> resumes directly.
+    /// - `Active(Existing | NoAuth)` resumes only after verifying the previous clean exit.
+    ///   `Unselected` does not open dispatch.
     pub fn restore_mixed_source_intent_on_startup(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2433,8 +2477,21 @@ where
         else {
             return invalid();
         };
-        let backup_or_corrupt_marker = self.source_confirmation_required.load(Ordering::Acquire)
-            || marker.is_some_and(requires_source_confirmation);
+        let startup = self
+            .source_startup_status(runtime.host_run_id())
+            .map_err(|_| NexusError::Unavailable)?;
+        let clean_exit_verified = marker.is_some_and(|marker| match startup {
+            Some(SourceStartupStatus::CleanPreviousExit) => {
+                marker.last_host_run_id == runtime.host_run_id()
+                    && marker.state == RunExitMarkerState::Running
+                    && !marker.restored_from_backup
+            }
+            None => {
+                marker.last_host_run_id != runtime.host_run_id() && is_clean_source_exit(marker)
+            }
+            _ => false,
+        });
+        let force_confirmation = marker.is_some_and(requires_source_confirmation);
         let Ok(Some(saved)) = self.metadata.get_source_intent(profile_id) else {
             return invalid();
         };
@@ -2447,15 +2504,20 @@ where
         }
 
         let saved_rev = saved.selection_rev;
-        let post_state = if backup_or_corrupt_marker {
+        let post_state = if (force_confirmation
+            && !matches!(saved.state, SourceIntentState::PendingSwitch { .. }))
+            || (!clean_exit_verified && source_resumes_dispatch(&saved.state))
+        {
             require_source_reconfirmation(saved.state)
         } else {
             saved.into_post_restart_state()
         };
 
+        let reconfirm_loaded_choice =
+            force_confirmation || startup.is_some() && !clean_exit_verified;
         let applied = match snapshot.apply(post_state, saved_rev) {
-            // 备份可能早于宿主已加载的选择。保留较新的目标与版本，仍须执行本次启动的确认要求。
-            Err(NexusError::Conflict) if backup_or_corrupt_marker => {
+            // 存储可能早于宿主已加载的选择。保留较新的目标与版本，仍须执行本次启动的确认要求。
+            Err(NexusError::Conflict) if reconfirm_loaded_choice => {
                 snapshot.block(BlockedConfirmationReason::RestartRequiresConfirmation)?
             }
             result => result?,
@@ -2473,9 +2535,22 @@ where
     }
 }
 
-/// <summary>覆盖退场标记前后共用相同的来源重启确认条件。</summary>
+/// <summary>备份或损坏标记要求逐配置重新确认，不影响未决切换的原始证据。</summary>
 fn requires_source_confirmation(marker: keynexus_types::CleanExitMarker) -> bool {
     marker.restored_from_backup || marker.state == RunExitMarkerState::CorruptedOrUnknown
+}
+
+/// <summary>只有未还原的完整退场标记可以作为恢复派发的起点。</summary>
+fn is_clean_source_exit(marker: keynexus_types::CleanExitMarker) -> bool {
+    marker.state == RunExitMarkerState::CleanExit && !marker.restored_from_backup
+}
+
+/// <summary>必须验证完整退场，否则这些来源会在读取后直接开放派发。</summary>
+fn source_resumes_dispatch(state: &SourceIntentState) -> bool {
+    matches!(
+        state,
+        SourceIntentState::Active(SelectedSource::Existing(_) | SelectedSource::NoAuth(_))
+    )
 }
 
 /// <summary>保留原有目标供用户核对，禁止在未确认前自动派发。重复恢复不丢失上次目标。</summary>
