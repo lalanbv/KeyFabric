@@ -1064,6 +1064,89 @@ fn invalid_schema_releases_setting_and_scope_reservations() {
         .unwrap();
 }
 
+/// <summary>直接撤销、清空和急停均不写未知格式，后两者仍立即阻断运行值。</summary>
+#[test]
+fn revoke_recovery_preserves_unknown_schema_and_allows_retry() {
+    type Revoke =
+        fn(&Manager, &LocalNexusRuntime, &ProfileId, SettingId) -> Result<(), StorageError>;
+    let operations: [(bool, Revoke); 3] = [
+        (false, |store, _, _, setting| {
+            store.revoke_auto_recovery(setting)
+        }),
+        (true, |store, host, profile, setting| {
+            store
+                .clear_local_and_invalidate_recovery(host, profile, setting, 1)
+                .unwrap()
+                .1
+        }),
+        (true, |store, host, profile, setting| {
+            store
+                .block_and_disarm_and_invalidate_recovery(host, profile, setting)
+                .unwrap()
+                .1
+        }),
+    ];
+    for (blocks_runtime, revoke) in operations {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, _]) = runtime();
+        let saved = save(&store, &host, &profile, setting);
+        assert_eq!(
+            store.apply_saved_credential(&host, &profile, setting, 1, 0),
+            Ok(1)
+        );
+        let approval = store
+            .approve_auto_recovery(&host, &profile, setting, 1)
+            .unwrap();
+        let original = backend.get_entry(setting).unwrap().unwrap();
+        let admin = host.local_admin(saved.slot_id).unwrap();
+        let before = admin.snapshot().unwrap();
+        backend.configure_faults(|faults| faults.schema_version_override = Some(u32::MAX));
+        assert_eq!(
+            revoke(&store, &host, &profile, setting),
+            Err(StorageError::CorruptedOrUnknownSchema)
+        );
+        assert_eq!(backend.get_entry(setting).unwrap(), Some(original));
+        assert!(backend.vault_contains(approval.secret_ref_id));
+        if blocks_runtime {
+            assert_eq!(
+                admin.snapshot().unwrap().state,
+                keynexus_types::SlotStateKind::Blocked
+            );
+        } else {
+            assert_eq!(admin.snapshot().unwrap(), before);
+        }
+        backend.configure_faults(|faults| faults.schema_version_override = None);
+        store.revoke_auto_recovery(setting).unwrap();
+        let revoked = backend.get_entry(setting).unwrap().unwrap();
+        assert_eq!(revoked.storage_rev, 2);
+        assert!(revoked.auto_recovery.is_none());
+        assert!(revoked.pending_intent.is_none());
+        assert_eq!(revoked.active_secret_ref, saved.active_secret_ref);
+        assert_eq!(backend.vault_entry_count(), 1);
+        store
+            .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+            .unwrap();
+        let (next_host, _, _) = runtime();
+        let recovery = store.recover_on_startup(&next_host).unwrap();
+        assert!(recovery.clean_previous_exit);
+        assert!(matches!(
+            recovery.entries.as_slice(),
+            [EntryRecoveryOutcome::WaitingExplicitUserApply { .. }]
+        ));
+        assert_eq!(
+            next_host
+                .local_admin(saved.slot_id)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .state,
+            keynexus_types::SlotStateKind::Blocked
+        );
+        next_host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
 /// <summary>中断保存的待办必须和原记录精确对应。核验失败时新旧版本都保留，修复后只清理未发布版本。</summary>
 #[test]
 fn interrupted_save_requires_the_original_setting_and_revision() {

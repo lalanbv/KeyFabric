@@ -1683,10 +1683,12 @@ where
     ///
     /// If metadata write fails or is unknown, records an unconfirmed `RevokeAutoRecovery` intent
     /// that keeps external credential writes CLOSED and prevents recording `CleanExit` (`G13`)!
+    /// <remarks>未知元数据版本不允许发起耐久撤销。清空和急停的运行阻断不受此检查限制。</remarks>
     pub fn revoke_auto_recovery(&self, setting_id: SettingId) -> Result<(), StorageError> {
         let _guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
+        self.check_schema()?;
         let record = self
             .metadata
             .get_entry(setting_id)?
