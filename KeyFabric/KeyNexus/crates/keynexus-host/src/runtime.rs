@@ -3026,14 +3026,13 @@ impl LocalNexusRuntime {
                         NexusError::Conflict => TurnBlockedReason::KeyRotated,
                         _ => TurnBlockedReason::AuthorityRevoked,
                     };
-                    if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
-                        conv.seal_active_turn(reason);
-                    }
-                    if !conv_inner.conditional_tickets.is_empty() {
-                        conv_inner
-                            .conditional_tickets
-                            .retain(|t| t.turn_id != pin.turn_id);
-                    }
+                    self.seal_turn_after_recheck_error(
+                        &mut conv_inner,
+                        pin.conversation_id,
+                        pin.turn_id,
+                        err,
+                        reason,
+                    );
                     return Err(err);
                 }
             }
@@ -6353,6 +6352,113 @@ mod setting_commit_tests {
             |runtime| runtime.active_control().unwrap().request_stop(),
             Some(NexusError::Forbidden),
         );
+    }
+
+    /// <summary>宿主先关闭许可时，已准备步骤不能输出认证或抢先封闭本地回合。</summary>
+    #[test]
+    fn turn_admission_leaves_sealing_to_host_shutdown() {
+        check_turn_admission_on_stop(runtime_with_fixed_conversation, None);
+    }
+
+    /// <summary>两级准入须区分宿主停止和仅控制期停止，即使短许可报相同错误。</summary>
+    #[cfg(feature = "control")]
+    #[test]
+    fn grant_dependent_turn_admission_distinguishes_host_and_control_shutdown() {
+        check_turn_admission_on_stop(runtime_with_grant_dependent_conversation, None);
+        check_turn_admission_on_stop(
+            runtime_with_grant_dependent_conversation,
+            Some(|runtime| runtime.active_control().unwrap().request_stop()),
+        );
+    }
+
+    /// <summary>在连接证据已构造、认证尚未复制时关闭门控，直接核对原轮与原登记的归属。</summary>
+    fn check_turn_admission_on_stop(
+        make_runtime: impl FnOnce() -> (LocalNexusRuntime, ConversationId),
+        stop_control_only: Option<fn(&LocalNexusRuntime)>,
+    ) {
+        let (runtime, conversation) = make_runtime();
+        let binding = runtime.open_conversation_turn(conversation).unwrap();
+        let turn = binding.turn_id;
+        let attempt = runtime.prepare_turn_step(conversation, turn).unwrap();
+        let tool = runtime
+            .register_turn_tool_action(conversation, turn)
+            .unwrap();
+        let ticket = runtime
+            .issue_conditional_turn_ticket(conversation, turn, 100, 50)
+            .unwrap();
+        let verified = VerifiedConnection::verify(
+            &attempt,
+            binding.destination.clone(),
+            binding.destination.tls_server_name(),
+            true,
+        )
+        .unwrap();
+        let admin = runtime.local_admin(binding.slot_id).unwrap();
+        let before = admin.snapshot().unwrap();
+        let registrations = runtime.active_registrations();
+        if let Some(stop_control) = stop_control_only {
+            stop_control(&runtime);
+        } else {
+            runtime.host_gate.request_stop();
+        }
+
+        let mut out = AuthBuffer::<{ keynexus_types::limits::MAX_API_KEY_LEN }>::new();
+        assert_eq!(
+            runtime.admit_prepared_auth_record_into(&attempt, &verified, &mut out),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert!(out.is_empty());
+        assert_eq!(admin.snapshot().unwrap(), before);
+        assert_eq!(runtime.active_registrations(), registrations);
+        let reason = if stop_control_only.is_some() {
+            assert!(!runtime.host_gate.is_stop_requested());
+            TurnBlockedReason::AuthorityRevoked
+        } else {
+            assert_eq!(
+                runtime.conversation_state(conversation).unwrap().turn_state,
+                TurnState::Active { turn_id: turn }
+            );
+            assert!(!attempt.is_cancelled());
+            assert_eq!(
+                runtime
+                    .conversations
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .conditional_tickets,
+                [ticket]
+            );
+            runtime.request_stop();
+            TurnBlockedReason::Cancelled
+        };
+        assert!(attempt.is_cancelled());
+        assert!(
+            runtime
+                .conversations
+                .inner
+                .lock()
+                .unwrap()
+                .conditional_tickets
+                .is_empty()
+        );
+        assert_eq!(
+            runtime.conversation_state(conversation).unwrap().turn_state,
+            TurnState::Draining { turn_id: turn }
+        );
+        attempt.finish();
+        assert_eq!(
+            runtime.settle_turn_tool_action(conversation, turn, tool, ToolActionOutcome::Succeeded),
+            Ok(TurnState::Blocked { reason })
+        );
+        assert_eq!(
+            runtime
+                .conversation_state(conversation)
+                .unwrap()
+                .settled_history_rev,
+            0
+        );
+        assert_eq!(runtime.active_registrations(), 0);
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
     }
 
     /// <summary>先登记再暂停入口，分别核对宿主停机和控制失权后的拒绝、封闭与排空。</summary>
