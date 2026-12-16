@@ -2,6 +2,7 @@
 
 //! KF-13 / G13 混合来源切换。同步模拟存储交错，使用合成配置，不访问真实上游。
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use keynexus_core::{AuthBuffer, SecretInput};
@@ -105,8 +106,9 @@ fn managed(reg: &RegisteredLocalSetting) -> SelectedSource {
 /// <summary>在后端写入前同步改变运行条件，区分待办和终态两次写入。</summary>
 #[derive(Default)]
 struct Store {
-    backend: InMemoryPersistenceBackend,
+    backend: Arc<InMemoryPersistenceBackend>,
     before_write: Mutex<Option<WriteHook>>,
+    fail_next_put: std::sync::atomic::AtomicBool,
 }
 
 type WriteHook = Box<dyn FnOnce(&SourceIntentRecord) + Send>;
@@ -115,7 +117,7 @@ type Manager = LocalPersistenceManager<Arc<InMemoryPersistenceBackend>, Arc<Stor
 /// <summary>测试只写非秘密意图，安全库存储始终为空。</summary>
 fn manager(store: &Arc<Store>) -> Arc<Manager> {
     Arc::new(LocalPersistenceManager::new(
-        Arc::new(InMemoryPersistenceBackend::new()),
+        Arc::clone(&store.backend),
         Arc::clone(store),
     ))
 }
@@ -172,6 +174,11 @@ impl MetadataStoreBackend for Store {
         let hook = self.before_write.lock().unwrap().take();
         if let Some(hook) = hook {
             hook(&record);
+        }
+        if self.fail_next_put.swap(false, Ordering::SeqCst) {
+            // 模拟原子写入已经提交，调用端只收到结果未知。
+            self.backend.put_source_intent(record)?;
+            return Err(StorageError::WriteOutcomeUnknown);
         }
         self.backend.put_source_intent(record)
     }
@@ -775,6 +782,12 @@ fn failed_final_write_never_reopens_or_reuses_a_committed_revision() {
                 storage_error: fault
             }
         );
+        if fault == StorageError::WriteOutcomeUnknown {
+            assert_eq!(
+                mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
+                Err(NexusError::Conflict)
+            );
+        }
         let retry = mgr
             .switch_source_durably(
                 &rt,
@@ -815,6 +828,48 @@ fn failed_initial_write_releases_the_reservation() {
         Ok(original.clone())
     );
     assert_eq!(store.get_source_intent(&work).unwrap(), Some(original));
+    mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>初始来源写入已提交但回执丢失时阻断配置和退场，明确确认后才恢复。</summary>
+#[test]
+fn unknown_initial_write_blocks_profile_and_clean_exit_until_confirmed() {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (rt, work, _, _) = host();
+    rt.confirm_source_selection(&work, 0, legacy()).unwrap();
+    let writer = Arc::downgrade(&store);
+    store.on_write(move |_record| {
+        writer
+            .upgrade()
+            .unwrap()
+            .fail_next_put
+            .store(true, Ordering::SeqCst);
+    });
+    assert_eq!(
+        mgr.record_initial_source_intent(&rt, &work),
+        Err(NexusError::Unavailable)
+    );
+    let current = rt.source_intent_record(&work).unwrap();
+    assert_eq!(
+        current.state,
+        SourceIntentState::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            last_intended: Some(legacy()),
+        }
+    );
+    assert_eq!(rt.begin_dispatch(&work).err(), Some(NexusError::Forbidden));
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+
+    let confirmed = rt
+        .confirm_source_selection(&work, current.selection_rev, local())
+        .unwrap();
+    mgr.record_initial_source_intent(&rt, &work).unwrap();
+    assert_eq!(rt.source_intent_record(&work).unwrap(), confirmed);
     mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
         .unwrap();
 }

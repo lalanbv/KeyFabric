@@ -162,6 +162,10 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
         rt1.begin_dispatch(&profile).err(),
         Some(NexusError::Forbidden)
     );
+    assert_eq!(
+        manager.mark_clean_exit(&rt1, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
 
     // User explicitly re-confirms Existing, then performs clean two-phase durable switches:
     // Existing -> Nexus -> NoAuth (loopback HTTP).
