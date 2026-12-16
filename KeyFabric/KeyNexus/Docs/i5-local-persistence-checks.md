@@ -50,11 +50,21 @@
 
 保存、保存并应用、显式应用与批准自动恢复，在首次读取元数据版本前取得条目和存储范围预留。读取中若同步重入同条目的保存或启动恢复，返回 `LockConflict`，完整退场返回 `Busy`（忙）且不请求宿主停止。拒绝未知版本时归还名额，不登记待办或写入密钥库。运行 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup schema_ -- --test-threads=1`，核对四个入口的预留、外层成功提交和未知版本修正后重试。
 
-直接撤销自动恢复前验证元数据版本。未知版本不写待办、不修改原批准，也不删除已保存值。清空和急停仍先阻断运行值，再返回耐久撤销未完成的错误。修正版本后确认撤销，只推进元数据版本；即使随后完整退场，旧批准也不会复活。复跑 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup revoke_recovery_preserves_unknown_schema -- --test-threads=1`。
+直接撤销自动恢复时，若本运行期已登记该条目的恢复屏障，先在内存中标记撤销未确认，再验证元数据版本。未知版本不写待办、不修改原批准，也不删除已保存值。清空和急停仍先阻断运行值，再返回耐久撤销未完成的错误。
+
+- 版本修正后，未确认撤销前再次批准或完整退场均返回 `Conflict`（冲突），退场标记不变。重试确认撤销只推进元数据版本，随后可完整退场。
+- 未重试就停止宿主时，下次启动按非正常退场处理，撤销旧批准，保留已保存值并等待显式应用。没有恢复屏障的条目不会仅因版本检查失败而阻止后续完整退场。
 
 启动事务确认后，在同一存储范围的独占预留内，按原条目和预期版本收尾 `RevokeAutoRecovery`（撤销自动恢复）待办。终态确认后仍等待显式应用，不读取或删除保存值；版本不符或提交失败报告条目阻断，不把待办当成已撤销。修复后可显式重试撤销。后端必须先满足待决写入已终结或隔离的接口合同。复跑 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup startup_finishes_only_confirmed_pending_recovery_revocations`。
 
-撤销待办只能属于已保存的条目。若停用或删除状态与批准矛盾，不新建撤销待办；若已有矛盾的待办，启动报告条目阻断，显式重试返回 `LockConflict`（锁冲突），批量清理在删除前拒绝，完整退场仍被阻断。核实并修复记录后，下一版本的待办只推进一次，已在当前版本撤销的待办不再递增。复跑 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup inconsistent_revocation -- --test-threads=1`。
+撤销待办只能属于已保存的条目。若停用或删除状态与批准矛盾，不新建撤销待办；若已有矛盾的待办，启动先对已停用、已删除待清理或已删除且清理完毕的设置落实运行阻断，再报告 `BlockedError`（条目阻断）。同级设置不受影响，原待办、版本与保存引用不变。显式重试返回 `LockConflict`（锁冲突），批量清理在删除前拒绝，完整退场仍被阻断。核实并修复记录后，下一版本的待办只推进一次，已在当前版本撤销的待办不再递增。
+
+在 `KeyFabric/KeyNexus` 下单独复跑版本拒绝、重试与矛盾待办用例：
+
+```bash
+cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup -- \
+  revoke_recovery_preserves_unknown_schema rejected_revocation_without_ inconsistent_revocation --test-threads=1
+```
 
 以上是参考后端的行为。对生产候选，取得写入权不代表旧的后端操作已终结。回收未发布引用时，在验证归属及无人引用之外，还须先确认原写入不会迟到；已发出删除时须确认删除终结，再按精确引用重读。确认不存在后才耐久清除待办，任何一步无法确认则保留待办。逐平台证据和故障用例见[威胁模型](22-local-persistence-threat-model.md#6-g13-逐后端验证计划)。
 
