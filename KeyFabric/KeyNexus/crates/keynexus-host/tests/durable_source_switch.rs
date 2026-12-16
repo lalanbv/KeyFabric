@@ -107,11 +107,13 @@ fn managed(reg: &RegisteredLocalSetting) -> SelectedSource {
 #[derive(Default)]
 struct Store {
     backend: Arc<InMemoryPersistenceBackend>,
+    before_marker_read: Mutex<Option<MarkerReadHook>>,
     before_write: Mutex<Option<WriteHook>>,
     fail_next_put: std::sync::atomic::AtomicBool,
     lose_startup_ack: std::sync::atomic::AtomicBool,
 }
 
+type MarkerReadHook = Box<dyn FnOnce() + Send>;
 type WriteHook = Box<dyn FnOnce(&SourceIntentRecord) + Send>;
 type Manager = LocalPersistenceManager<Arc<InMemoryPersistenceBackend>, Arc<Store>>;
 type AuditHook = Box<dyn FnOnce(&HostAuditEvent) + Send>;
@@ -157,8 +159,12 @@ impl MetadataStoreBackend for Store {
     fn schema_version(&self) -> Result<u32, StorageError> {
         self.backend.schema_version()
     }
-    /// <summary>读取原退场标记。</summary>
+    /// <summary>读取原退场标记，可在协调器持有标记锁时模拟重入。</summary>
     fn read_exit_marker(&self) -> Result<Option<CleanExitMarker>, StorageError> {
+        let hook = self.before_marker_read.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.backend.read_exit_marker()
     }
     /// <summary>保留参考后端的退场语义。</summary>
@@ -209,6 +215,63 @@ impl MetadataStoreBackend for Store {
         }
         self.backend.put_source_intent(record)
     }
+}
+
+/// <summary>另一配置正在核对运行标记时只返回可重试的忙碌，不改变选择或持久化记录。</summary>
+#[test]
+fn source_operations_can_retry_after_run_marker_contention() {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (rt, work, other, _) = host();
+    let original = rt.confirm_source_selection(&other, 0, legacy()).unwrap();
+    let nested_mgr = Arc::downgrade(&mgr);
+    let running = Arc::clone(&rt);
+    let nested_profile = other.clone();
+    let expected = original.clone();
+    *store.before_marker_read.lock().unwrap() = Some(Box::new(move || {
+        let mgr = nested_mgr.upgrade().unwrap();
+        assert_eq!(
+            mgr.record_initial_source_intent(&running, &nested_profile),
+            Err(NexusError::Busy)
+        );
+        assert_eq!(
+            mgr.switch_source_durably(
+                &running,
+                &nested_profile,
+                expected.selection_rev,
+                local(),
+                ShutdownDeadline::from_millis(0)
+            ),
+            Err(NexusError::Busy)
+        );
+        assert_eq!(
+            running.source_intent_record(&nested_profile).unwrap(),
+            expected
+        );
+        assert_eq!(
+            mgr.metadata().get_source_intent(&nested_profile).unwrap(),
+            None
+        );
+        drop(running.begin_dispatch(&nested_profile).unwrap());
+    }));
+
+    mgr.record_initial_source_intent(&rt, &work).unwrap();
+    assert_eq!(
+        mgr.record_initial_source_intent(&rt, &other),
+        Ok(original.clone())
+    );
+    assert!(matches!(
+        mgr.switch_source_durably(
+            &rt,
+            &other,
+            original.selection_rev,
+            local(),
+            ShutdownDeadline::from_millis(50)
+        ),
+        Ok(DurableSourceSwitchOutcome::Committed(record)) if record.selection_rev == original.selection_rev + 1
+    ));
+    mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
+        .unwrap();
 }
 
 /// <summary>切换失败保留用户目标，旧来源和新来源均不得接收新派发。</summary>

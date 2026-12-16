@@ -502,6 +502,12 @@ enum SourceStartupStatus {
     CleanPreviousExit,
 }
 
+/// <summary>区分本协调器暂时忙碌和后端无法确认当前运行。</summary>
+enum RunningMarkerError {
+    InProgress,
+    Storage(StorageError),
+}
+
 /// <summary>运行态写入证据不跨宿主代际；跨代有效的未决记录留在存储中。</summary>
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SourceWriteStatus {
@@ -741,14 +747,36 @@ where
         Ok(())
     }
 
-    /// <summary>串行核对并初始化运行标记。后端同步重入或其他任务正在核对时，明确返回锁冲突。</summary>
-    /// <remarks>缺少既有标记时，必须在建立本次运行标记的同一事务中阻断可恢复的旧意图。</remarks>
+    /// <summary>保存项接口沿用存储错误，运行标记核对重入时返回锁冲突。</summary>
     fn ensure_running_marker(&self, host_run_id: HostRunId) -> Result<(), StorageError> {
+        self.check_running_marker(host_run_id)
+            .map_err(|error| match error {
+                RunningMarkerError::InProgress => StorageError::LockConflict,
+                RunningMarkerError::Storage(error) => error,
+            })
+    }
+
+    /// <summary>来源接口将协调器内部竞争报告为可重试的 Busy，陈旧标记和后端失败仍拒绝写入。</summary>
+    fn ensure_source_running_marker(&self, host_run_id: HostRunId) -> Result<(), NexusError> {
+        self.check_running_marker(host_run_id)
+            .map_err(|error| match error {
+                RunningMarkerError::InProgress => NexusError::Busy,
+                RunningMarkerError::Storage(_) => NexusError::Unavailable,
+            })
+    }
+
+    /// <summary>串行核对并初始化运行标记；同步重入或其他任务核对时不等待。</summary>
+    /// <remarks>缺少既有标记时，必须在建立本次运行标记的同一事务中阻断可恢复的旧意图。</remarks>
+    fn check_running_marker(&self, host_run_id: HostRunId) -> Result<(), RunningMarkerError> {
         let _marker = self.run_marker.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => StorageError::LockConflict,
-            TryLockError::Poisoned(_) => StorageError::Unavailable,
+            TryLockError::WouldBlock => RunningMarkerError::InProgress,
+            TryLockError::Poisoned(_) => RunningMarkerError::Storage(StorageError::Unavailable),
         })?;
-        match self.metadata.read_exit_marker()? {
+        match self
+            .metadata
+            .read_exit_marker()
+            .map_err(RunningMarkerError::Storage)?
+        {
             Some(marker)
                 if marker.last_host_run_id == host_run_id
                     && marker.state == RunExitMarkerState::Running
@@ -756,11 +784,12 @@ where
             {
                 Ok(())
             }
-            Some(_) => Err(StorageError::LockConflict),
+            Some(_) => Err(RunningMarkerError::Storage(StorageError::LockConflict)),
             None => self
                 .metadata
                 .atomic_startup_transition(host_run_id, true)
-                .map(|_| ()),
+                .map(|_| ())
+                .map_err(RunningMarkerError::Storage),
         }
     }
 
@@ -2375,8 +2404,7 @@ where
         let snapshot = runtime.reserve_source_snapshot(profile_id)?;
         let host_run_id = runtime.host_run_id();
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
-        self.ensure_running_marker(host_run_id)
-            .map_err(|_| NexusError::Unavailable)?;
+        self.ensure_source_running_marker(host_run_id)?;
         let record = runtime.source_intent_record(profile_id)?;
         if unresolved_source_reason(&record.state).is_some() {
             self.flag_unconfirmed_source(profile_id, host_run_id)
@@ -2426,8 +2454,7 @@ where
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         let host_run_id = runtime.host_run_id();
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
-        self.ensure_running_marker(host_run_id)
-            .map_err(|_| NexusError::Unavailable)?;
+        self.ensure_source_running_marker(host_run_id)?;
 
         let (handle, pending_record) =
             runtime.begin_source_switch(profile_id, expected_selection_rev, target)?;
