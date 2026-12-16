@@ -1930,6 +1930,34 @@ where
             if revoke_all {
                 self.release_recovery_fence(record.setting_id)?;
             }
+            if let Some(intent) = record
+                .pending_intent
+                .filter(|intent| intent.kind == PendingStorageOpKind::RevokeAutoRecovery)
+            {
+                let setting_id = record.setting_id;
+                let result = if pending_revocation_matches(&record, intent)
+                    && matches!(
+                        record.state,
+                        PersistedEntryState::SavedUnapplied | PersistedEntryState::SavedAndApplied
+                    ) {
+                    self.revoke_recovery_record(record)
+                } else {
+                    Err(StorageError::CorruptedOrUnknownSchema)
+                };
+                outcomes.push(match result {
+                    Ok(()) => EntryRecoveryOutcome::WaitingExplicitUserApply {
+                        setting_id,
+                        storage_rev: intent.expected_storage_rev,
+                        reason: RecoveryHoldReason::ApprovalRevokedOrStale,
+                    },
+                    Err(error) => EntryRecoveryOutcome::BlockedError {
+                        setting_id,
+                        storage_error: Some(error),
+                        runtime_error: None,
+                    },
+                });
+                continue;
+            }
             let pending_block = record.pending_intent.is_some_and(|intent| {
                 matches!(
                     intent.kind,

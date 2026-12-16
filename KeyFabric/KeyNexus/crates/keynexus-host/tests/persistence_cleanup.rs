@@ -13,8 +13,9 @@ use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, CleanExitMarker,
     DisplayLabel, EndpointId, EntryRecoveryOutcome, HostRunId, NexusError, OperationKind,
     PendingStorageIntent, PendingStorageOpKind, PersistedEntryState, PersistedMetadataRecord,
-    PersistenceStageOutcome, ProfileId, ProviderBinding, ProviderId, SecretRefId, SettingId,
-    ShutdownDeadline, SlotAccessPolicy, SlotId, StorageError, StorageTaskId, VaultRecordMetadata,
+    PersistenceStageOutcome, ProfileId, ProviderBinding, ProviderId, RecoveryHoldReason,
+    SecretRefId, SettingId, ShutdownDeadline, SlotAccessPolicy, SlotId, StorageError,
+    StorageTaskId, VaultRecordMetadata,
 };
 
 /// <summary>按写入次数模拟提交前失败和已提交但丢失确认。只在测试侧跟踪写入位置。</summary>
@@ -1144,6 +1145,107 @@ fn revoke_recovery_preserves_unknown_schema_and_allows_retry() {
             keynexus_types::SlotStateKind::Blocked
         );
         next_host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>重启只在精确撤销终态提交后解除阻断，不自动应用或删除原保存引用。</summary>
+#[test]
+fn startup_finishes_only_confirmed_pending_recovery_revocations() {
+    for failure in [
+        None,
+        Some(StorageError::Unavailable),
+        Some(StorageError::CorruptedOrUnknownSchema),
+    ] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, _]) = runtime();
+        let saved = save(&store, &host, &profile, setting);
+        assert_eq!(
+            store.apply_saved_credential(&host, &profile, setting, 1, 0),
+            Ok(1)
+        );
+        store
+            .approve_auto_recovery(&host, &profile, setting, 1)
+            .unwrap();
+        store.metadata().interrupt_write(2, false);
+        assert_eq!(
+            store.revoke_auto_recovery(setting),
+            Err(StorageError::Unavailable)
+        );
+        let mut pending = backend.get_entry(setting).unwrap().unwrap();
+        let original_intent = pending.pending_intent.unwrap();
+        assert_eq!(
+            original_intent.kind,
+            PendingStorageOpKind::RevokeAutoRecovery
+        );
+        assert_eq!(original_intent.expected_storage_rev, 2);
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+        let restarted = manager(&backend);
+        let (fresh, _, _) = runtime();
+        if failure == Some(StorageError::CorruptedOrUnknownSchema) {
+            pending
+                .pending_intent
+                .as_mut()
+                .unwrap()
+                .expected_storage_rev = 3;
+            backend.put_entry(pending.clone()).unwrap();
+        } else if failure.is_some() {
+            restarted.metadata().interrupt_write(1, false);
+        }
+        let expected = match failure {
+            None => EntryRecoveryOutcome::WaitingExplicitUserApply {
+                setting_id: setting,
+                storage_rev: 2,
+                reason: RecoveryHoldReason::ApprovalRevokedOrStale,
+            },
+            storage_error => EntryRecoveryOutcome::BlockedError {
+                setting_id: setting,
+                storage_error,
+                runtime_error: None,
+            },
+        };
+        let report = restarted.recover_on_startup(&fresh).unwrap();
+        assert!(!report.clean_previous_exit);
+        assert_eq!(report.entries, [expected]);
+        let admin = fresh.local_admin(saved.slot_id).unwrap();
+        assert_eq!(
+            admin.snapshot().unwrap().state,
+            keynexus_types::SlotStateKind::Blocked
+        );
+        if failure.is_some() {
+            let mut observed = backend.get_entry(setting).unwrap().unwrap();
+            assert_eq!(observed.pending_intent, pending.pending_intent);
+            assert_eq!(observed.storage_rev, 1);
+            assert!(observed.auto_recovery.is_none());
+            assert_eq!(
+                restarted.apply_saved_credential(&fresh, &profile, setting, 1, 0),
+                Err(NexusError::Conflict)
+            );
+            assert_eq!(
+                restarted.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500)),
+                Err(NexusError::Conflict)
+            );
+            if failure == Some(StorageError::CorruptedOrUnknownSchema) {
+                observed.pending_intent = Some(original_intent);
+                backend.put_entry(observed).unwrap();
+            }
+            restarted.revoke_auto_recovery(setting).unwrap();
+        }
+
+        let revoked = backend.get_entry(setting).unwrap().unwrap();
+        assert_eq!(revoked.storage_rev, 2);
+        assert!(revoked.pending_intent.is_none());
+        assert!(revoked.auto_recovery.is_none());
+        assert_eq!(revoked.active_secret_ref, saved.active_secret_ref);
+        assert_eq!(backend.vault_entry_count(), 1);
+        assert_eq!(
+            restarted.apply_saved_credential(&fresh, &profile, setting, 2, 0),
+            Ok(1)
+        );
+        restarted
+            .mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500))
+            .unwrap();
     }
 }
 
