@@ -480,7 +480,7 @@ pub struct LocalPersistenceManager<V, M> {
     /// `atomic_startup_transition` resets the on-disk marker, so a subsequent
     /// `restore_mixed_source_intent_on_startup` still enforces `RestartRequiresConfirmation`.
     source_confirmation_required: AtomicBool,
-    /// <summary>来源记录写入结果未知时按配置保留退场阻断，后端写入确认后才能解除。</summary>
+    /// <summary>按配置保留未决来源的退场阻断，直到明确选择已耐久提交。</summary>
     source_unconfirmed: Mutex<HashSet<ProfileId>>,
 }
 
@@ -1359,7 +1359,7 @@ where
         Ok(())
     }
 
-    /// <summary>登记来源写入未确认状态，阻止同一配置在结果未知时记录完整退场。</summary>
+    /// <summary>登记未决或不可核实的来源，阻止该配置确认前记录完整退场。</summary>
     fn flag_unconfirmed_source(&self, profile_id: &ProfileId) -> Result<(), StorageError> {
         self.source_unconfirmed
             .lock()
@@ -1368,7 +1368,7 @@ where
         Ok(())
     }
 
-    /// <summary>来源记录已确认写入或读取后，解除该配置的退场阻断。</summary>
+    /// <summary>确认终态已耐久提交后，解除该配置的退场阻断。</summary>
     fn confirm_source_write(&self, profile_id: &ProfileId) -> Result<(), StorageError> {
         self.source_unconfirmed
             .lock()
@@ -2210,8 +2210,8 @@ where
     /// Gracefully stops `runtime`, verifies all recovery-affecting revocations committed,
     /// and durably writes `CleanExitMarker { state: CleanExit }` (`18` §可选的本地自动恢复 #3).
     ///
-    /// Refuses recording `CleanExit` if any storage task is in flight or any `RevokeAutoRecovery`
-    /// outcome remains unknown!
+    /// Refuses recording `CleanExit` if any storage task is in flight, any `RevokeAutoRecovery`
+    /// outcome remains unknown, or a mixed-source intent remains unresolved.
     pub fn mark_clean_exit(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2296,19 +2296,20 @@ where
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let record = runtime.source_intent_record(profile_id)?;
         if let Err(storage_error) = self.metadata.put_source_intent(record.clone()) {
-            drop(snapshot);
             if storage_error == StorageError::WriteOutcomeUnknown {
                 self.flag_unconfirmed_source(profile_id)
                     .map_err(|_| NexusError::Unavailable)?;
-                runtime.block_profile_pending_confirmation(
-                    profile_id,
-                    BlockedConfirmationReason::CorruptedOrIncompleteIntent,
-                )?;
+                snapshot.block(BlockedConfirmationReason::CorruptedOrIncompleteIntent)?;
             }
             return Err(NexusError::Unavailable);
         }
-        self.confirm_source_write(profile_id)
-            .map_err(|_| NexusError::Unavailable)?;
+        if matches!(
+            record.state,
+            SourceIntentState::Active(_) | SourceIntentState::Unselected
+        ) {
+            self.confirm_source_write(profile_id)
+                .map_err(|_| NexusError::Unavailable)?;
+        }
         Ok(record)
     }
 
@@ -2362,6 +2363,8 @@ where
             };
         }
 
+        self.flag_unconfirmed_source(profile_id)
+            .map_err(|_| NexusError::Unavailable)?;
         let proposed_committed_record =
             match runtime.drain_source_switch_for_durable_commit(&handle, drain_deadline) {
                 Ok(proposed) => proposed,
@@ -2377,10 +2380,6 @@ where
         let rev = proposed_committed_record.selection_rev;
         if let Err(storage_error) = self.metadata.put_source_intent(proposed_committed_record) {
             // 终态回执丢失时该版本可能已写入。保留其编号以免下次提交复用，仍报告结果未知。
-            if storage_error == StorageError::WriteOutcomeUnknown {
-                self.flag_unconfirmed_source(profile_id)
-                    .map_err(|_| NexusError::Unavailable)?;
-            }
             let reserved_rev = (storage_error == StorageError::WriteOutcomeUnknown).then_some(rev);
             let blocked = runtime.hold_interrupted_switch(handle, reserved_rev)?;
             return Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
@@ -2397,8 +2396,6 @@ where
             Err(error) => {
                 // 终态已确认，但锁外写入期间目标可能失效。保留该选择版本，等待新的明确决定；
                 // 未完成明确重试前，不记录完整退场。
-                self.flag_unconfirmed_source(profile_id)
-                    .map_err(|_| NexusError::Unavailable)?;
                 runtime.hold_interrupted_switch(handle, Some(rev))?;
                 Err(error)
             }
@@ -2424,6 +2421,8 @@ where
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         let snapshot = runtime.reserve_source_snapshot(profile_id)?;
         let invalid = || {
+            self.flag_unconfirmed_source(profile_id)
+                .map_err(|_| NexusError::Unavailable)?;
             let reason = BlockedConfirmationReason::CorruptedOrIncompleteIntent;
             let record = snapshot.block(reason)?;
             Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation { record, reason })
@@ -2441,6 +2440,10 @@ where
         };
         if saved.profile_id != *profile_id || saved.selection_rev == u64::MAX {
             return invalid();
+        }
+        if matches!(saved.state, SourceIntentState::PendingSwitch { .. }) {
+            self.flag_unconfirmed_source(profile_id)
+                .map_err(|_| NexusError::Unavailable)?;
         }
 
         let saved_rev = saved.selection_rev;
@@ -2466,8 +2469,6 @@ where
             }
             _ => SourceIntentRestoreOutcome::Resumed(applied),
         };
-        self.confirm_source_write(profile_id)
-            .map_err(|_| NexusError::Unavailable)?;
         Ok(outcome)
     }
 }

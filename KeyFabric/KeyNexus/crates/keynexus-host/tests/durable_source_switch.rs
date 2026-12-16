@@ -228,7 +228,22 @@ fn timed_out_durable_switch_blocks_only_its_profile_and_can_be_retried() {
         rt.begin_dispatch(&other),
         Ok(DispatchedRoute::Existing(_))
     ));
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
     drop(old);
+    assert!(matches!(
+        mgr.restore_mixed_source_intent_on_startup(&rt, &work),
+        Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::SwitchOutcomeUnknown,
+            ..
+        })
+    ));
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
     let committed = mgr
         .switch_source_durably(&rt, &work, 1, local(), ShutdownDeadline::from_millis(50))
         .unwrap();
@@ -782,12 +797,10 @@ fn failed_final_write_never_reopens_or_reuses_a_committed_revision() {
                 storage_error: fault
             }
         );
-        if fault == StorageError::WriteOutcomeUnknown {
-            assert_eq!(
-                mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
-                Err(NexusError::Conflict)
-            );
-        }
+        assert_eq!(
+            mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
         let retry = mgr
             .switch_source_durably(
                 &rt,
@@ -860,6 +873,14 @@ fn unknown_initial_write_blocks_profile_and_clean_exit_until_confirmed() {
         }
     );
     assert_eq!(rt.begin_dispatch(&work).err(), Some(NexusError::Forbidden));
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        mgr.record_initial_source_intent(&rt, &work),
+        Ok(current.clone())
+    );
     assert_eq!(
         mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
         Err(NexusError::Conflict)

@@ -306,6 +306,10 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
             ..
         }
     ));
+    assert_eq!(
+        fresh_mgr.mark_clean_exit(&rt6, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
     rt6.stop(ShutdownDeadline::from_millis(500)).unwrap();
 
     // (d) Missing record OR corrupted schema boots into CorruptedOrIncompleteIntent (never "never enabled").
@@ -322,6 +326,10 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
             ..
         }
     ));
+    assert_eq!(
+        empty_mgr.mark_clean_exit(&rt7, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
     empty_backend.configure_faults(|f| {
         f.schema_version_override = Some(999);
     });
