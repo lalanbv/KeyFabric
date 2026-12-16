@@ -1249,6 +1249,124 @@ fn startup_finishes_only_confirmed_pending_recovery_revocations() {
     }
 }
 
+/// <summary>启动拒绝的停用或删除记录不能通过显式重试消除矛盾的撤销待办。</summary>
+#[test]
+fn inconsistent_revocation_cannot_be_retried_after_restart() {
+    for state in [
+        PersistedEntryState::Disabled,
+        PersistedEntryState::DeletedPendingCleanup,
+        PersistedEntryState::DeletedCleaned,
+    ] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, _]) = runtime();
+        let saved = save(&store, &host, &profile, setting);
+        store
+            .apply_saved_credential(&host, &profile, setting, 1, 0)
+            .unwrap();
+        store
+            .approve_auto_recovery(&host, &profile, setting, 1)
+            .unwrap();
+        let approved = backend.get_entry(setting).unwrap().unwrap();
+        let mut invalid = approved.clone();
+        invalid.state = state;
+        backend.put_entry(invalid.clone()).unwrap();
+        assert_eq!(
+            store.revoke_auto_recovery(setting),
+            Err(StorageError::CorruptedOrUnknownSchema)
+        );
+        assert_eq!(backend.get_entry(setting).unwrap().unwrap(), invalid);
+        backend.put_entry(approved).unwrap();
+        store.metadata().interrupt_write(2, false);
+        assert_eq!(
+            store.revoke_auto_recovery(setting),
+            Err(StorageError::Unavailable)
+        );
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        drop(store);
+        let mut inconsistent = backend.get_entry(setting).unwrap().unwrap();
+        inconsistent.state = state;
+        backend.put_entry(inconsistent).unwrap();
+        let restarted = manager(&backend);
+        let (fresh, _, _) = runtime();
+        let report = restarted.recover_on_startup(&fresh).unwrap();
+        assert_eq!(
+            report.entries,
+            [EntryRecoveryOutcome::BlockedError {
+                setting_id: setting,
+                storage_error: Some(StorageError::CorruptedOrUnknownSchema),
+                runtime_error: None,
+            }]
+        );
+        let mut pending = backend.get_entry(setting).unwrap().unwrap();
+        assert_eq!(
+            restarted.revoke_auto_recovery(setting),
+            Err(StorageError::LockConflict)
+        );
+        assert_eq!(backend.get_entry(setting).unwrap().unwrap(), pending);
+        assert_eq!(
+            restarted.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
+        pending.state = PersistedEntryState::SavedAndApplied;
+        backend.put_entry(pending).unwrap();
+        restarted.revoke_auto_recovery(setting).unwrap();
+        let confirmed = backend.get_entry(setting).unwrap().unwrap();
+        assert_eq!(confirmed.storage_rev, 2);
+        assert!(confirmed.pending_intent.is_none());
+        assert_eq!(confirmed.active_secret_ref, saved.active_secret_ref);
+        assert!(backend.vault_contains(saved.active_secret_ref.unwrap()));
+        restarted
+            .mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
+}
+
+/// <summary>撤销待办与停用状态矛盾时，批量清理必须在删除第一个退役引用前停止。</summary>
+#[test]
+fn inconsistent_revocation_stops_cleanup_before_deletion() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let old = save(&store, &host, &profile, setting)
+        .active_secret_ref
+        .unwrap();
+    backend.configure_faults(|faults| {
+        faults.next_vault_delete_err = Some(StorageError::Unavailable);
+    });
+    let saved = save(&store, &host, &profile, setting);
+    assert_eq!(saved.pending_cleanup_refs, [old]);
+    let mut inconsistent = saved.clone();
+    inconsistent.state = PersistedEntryState::Disabled;
+    inconsistent.pending_intent = Some(PendingStorageIntent {
+        task_id: StorageTaskId::from_bytes([8; 16]),
+        setting_id: setting,
+        expected_storage_rev: saved.storage_rev,
+        kind: PendingStorageOpKind::RevokeAutoRecovery,
+        outcome_unknown: true,
+    });
+    backend.put_entry(inconsistent.clone()).unwrap();
+    assert_eq!(
+        store.reconcile_pending_cleanups(),
+        Err(StorageError::CorruptedOrUnknownSchema)
+    );
+    assert_eq!(backend.get_entry(setting).unwrap().unwrap(), inconsistent);
+    assert!(backend.vault_contains(old));
+    inconsistent.state = saved.state;
+    backend.put_entry(inconsistent).unwrap();
+    store.revoke_auto_recovery(setting).unwrap();
+    assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+    assert!(!backend.vault_contains(old));
+    assert!(backend.vault_contains(saved.active_secret_ref.unwrap()));
+    let confirmed = backend.get_entry(setting).unwrap().unwrap();
+    assert_eq!(confirmed.storage_rev, saved.storage_rev);
+    assert!(confirmed.pending_intent.is_none());
+    assert!(confirmed.pending_cleanup_refs.is_empty());
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
 /// <summary>中断保存的待办必须和原记录精确对应。核验失败时新旧版本都保留，修复后只清理未发布版本。</summary>
 #[test]
 fn interrupted_save_requires_the_original_setting_and_revision() {

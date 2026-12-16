@@ -516,12 +516,17 @@ fn pending_save_ref(record: &PersistedMetadataRecord) -> Option<SecretRefId> {
 }
 
 /// <summary>撤销待办仅能接续当前版本，或确认本版本已撤销的批准。重试与清理共用同一条件。</summary>
+/// <remarks>只有保存状态可以承载撤销待办。停用和删除有独立的终态，不能由撤销覆盖。</remarks>
 fn pending_revocation_matches(
     record: &PersistedMetadataRecord,
     intent: PendingStorageIntent,
 ) -> bool {
     matches!(intent.kind, PendingStorageOpKind::RevokeAutoRecovery)
         && intent.setting_id == record.setting_id
+        && matches!(
+            record.state,
+            PersistedEntryState::SavedUnapplied | PersistedEntryState::SavedAndApplied
+        )
         && (record.storage_rev.checked_add(1) == Some(intent.expected_storage_rev)
             || (record.storage_rev == intent.expected_storage_rev
                 && record.auto_recovery.is_none()))
@@ -1720,6 +1725,10 @@ where
                     kind: PendingStorageOpKind::RevokeAutoRecovery,
                     outcome_unknown: true,
                 };
+                // 首次登记与重启、显式重试使用同一条件，避免持久化无法收尾的待办。
+                if !pending_revocation_matches(&record, intent) {
+                    return Err(StorageError::CorruptedOrUnknownSchema);
+                }
                 self.flag_unconfirmed_recovery(setting_id)?;
                 record.pending_intent = Some(intent);
                 self.metadata.put_entry(record.clone())?;
@@ -1935,11 +1944,7 @@ where
                 .filter(|intent| intent.kind == PendingStorageOpKind::RevokeAutoRecovery)
             {
                 let setting_id = record.setting_id;
-                let result = if pending_revocation_matches(&record, intent)
-                    && matches!(
-                        record.state,
-                        PersistedEntryState::SavedUnapplied | PersistedEntryState::SavedAndApplied
-                    ) {
+                let result = if pending_revocation_matches(&record, intent) {
                     self.revoke_recovery_record(record)
                 } else {
                     Err(StorageError::CorruptedOrUnknownSchema)
