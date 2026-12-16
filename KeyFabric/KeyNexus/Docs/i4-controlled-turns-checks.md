@@ -41,6 +41,8 @@
 | 直接批准 | 仅接受空闲或等待迁移确认的对话，且没有待决提议。批准对象须是当前固定目标或组首选。批准不能解除取消、未知投递或换钥阻断。 |
 | 开轮 | 在槽内复核一次性同意。换钥、停用后重新启用、成员移除后同名重加都会使旧同意失效。上轮同一接收方换钥优先返回 `Conflict`（版本冲突），须确认新上下文。跨接收方缺少匹配的同意时返回 `Forbidden`（拒绝），进入等待迁移确认。 |
 
+选择和已结算历史各自保留 `u64::MAX`，最后一个可提交版本是 `u64::MAX - 1`。检查点改选耗尽时返回 `Unavailable`（不可用），目标、版本、阻断原因和待决提议均不变；不改选仍可明确确认。历史版本耗尽后不再开轮，避免执行工具后无法提交新的历史版本。原对话仍可关闭。复跑 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib exhaustion_`，用合成对话分别核对最后一次提交和下一次拒绝。
+
 ## 工具与关停
 
 `close_conversation`（关闭对话）只回收空闲或已阻断的对话。刚开轮和两次调用之间即使没有在途工作，关闭仍返回 `Busy`（忙），原轮和未过期的票据继续有效。正常完成回合后可关闭。取消后须等在途步骤和工具全部结清，转为阻断后可关闭，历史版本不增加。重复关闭返回 `NotFound`（未找到）。
@@ -54,6 +56,12 @@
 在 `KeyFabric/KeyNexus/` 下运行 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib turn_completion_cannot_advance_history_after_host_gate_stops`，确定性检查两种顺序：先完成只推进一次历史；先停止宿主门控则保留回合和票据，随后关停清退票据而不提交第二轮。
 
 停止已关闭宿主许可但尚未封闭对话时，先前已登记的步骤准备、工具登记与票据签发若收到 `RuntimeStopping`，不会把原轮误记为撤权或提前清退其未过期票据。由宿主关停统一通知原尝试和清退票据，已登记的工具仍按原回合结算。仅控制代际停止不适用此规则。复跑命令：`cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib turn_rechecks_leave_sealing_to_host_shutdown`。
+
+回合依赖控制授权时，控制就绪检查也可能先看到宿主门控关闭。三个入口仍应返回 `RuntimeStopping`，由宿主封闭回合。若仅控制代际停止而宿主继续运行，依赖该授权的回合返回 `Forbidden`（拒绝），清退该轮票据并按 `AuthorityRevoked`（授权已撤销）排空；原工具仍可结算，两种顺序都不提交历史。用本地合成凭证与实际登记的合成授权复跑：`cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --lib grant_dependent_turn_rechecks -- --test-threads=1`。
+
+已准备的步骤在最终认证准入时也按相同规则处理。宿主许可与控制许可都可能返回 `RuntimeStopping`，此时不复制认证、不更新准入观测。宿主先停止时，原轮和未过期票据由宿主统一封闭和清退；仅控制期停止时，依赖该授权的回合仍以撤权原因排空。原工具只能结算，不提交历史。以合成连接证据复跑：`cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --lib turn_admission -- --test-threads=1`。
+
+控制期登记满额时，步骤准备、工具登记和票据签发返回 `CapacityExhausted`（容量耗尽），保留原轮、未过期票据及已准备步骤。归还名额后要重新核验；满额既不是撤权，也不代表权限已通过。复跑 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --lib grant_dependent_turn_rechecks_preserve_turn_on_control_capacity`，核对拒绝不增加在途登记、名额归还后三入口成功、原票据仍可单次准入，以及原轮只提交一次历史。
 
 ## 条件票据签发复核
 

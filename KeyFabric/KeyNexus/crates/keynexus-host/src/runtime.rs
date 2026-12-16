@@ -44,7 +44,7 @@ use crate::catalog::{
 use crate::control::{ControlRuntime, ControlRuntimeInner, ControlStartConfig};
 use crate::conversation::{
     ActiveTurnState, CommittedTargetIdentity, ConversationManager, ConversationManagerInner,
-    TurnRecipient, TurnStepPin, TurnStepToken, TurnTool,
+    TurnRecipient, TurnStepPin, TurnStepToken, TurnTool, next_conversation_rev,
 };
 use crate::directory::{
     ModelEntry, ModelSpec, ProfileDirectory, ProfileInner, ResolvedDispatchRef, SelectionSnapshot,
@@ -1758,6 +1758,7 @@ impl LocalNexusRuntime {
     /// `useAuthId`, live `credentialRev`, and (when following a group) `routeRev` + `routeMemberUseId`
     /// under strict `ConversationManager -> ProfileDirectory -> single SlotCore -> CommitPermit(s)`
     /// ordering without copying secret bytes (`21-conversation-continuity.md` §3.3).
+    /// <summary>无可提交的下一历史版本时返回 [`NexusError::Unavailable`]，不启动新轮或消费同意。</summary>
     pub fn open_conversation_turn(
         &self,
         conversation_id: ConversationId,
@@ -2082,6 +2083,7 @@ impl LocalNexusRuntime {
 
     /// Explicitly confirms a blocked conversation checkpoint (e.g. after key rotation, cancel,
     /// revocation, or unknown delivery) to return the conversation to `Idle`.
+    /// <summary>改选版本耗尽时返回 [`NexusError::Unavailable`]，保留原目标、阻断与提议；不改选的确认不消耗版本。</summary>
     pub fn acknowledge_blocked_turn_checkpoint(
         &self,
         conversation_id: ConversationId,
@@ -2332,11 +2334,7 @@ impl LocalNexusRuntime {
             return Err(NexusError::Forbidden);
         }
 
-        let next_sel_rev = conv
-            .selection_rev
-            .checked_add(1)
-            .filter(|&r| r < u64::MAX)
-            .ok_or(NexusError::Unavailable)?;
+        let next_sel_rev = next_conversation_rev(conv.selection_rev)?;
         let guard = slot.lock(&reg)?;
         let current = candidate.recipient(guard.credential_rev());
         if current != pending.recipient {
@@ -2481,7 +2479,7 @@ impl LocalNexusRuntime {
     }
 
     /// <summary>回合核验发现换钥或失权时封闭原轮和票据。宿主正在停止则由关停路径统一封闭。</summary>
-    /// <remarks>仅控制代际停止而宿主仍在运行时，不得把控制失权当成宿主停止。</remarks>
+    /// <remarks>容量耗尽不表示失权；仅控制代际停止而宿主仍在运行时，不得把控制失权当成宿主停止。</remarks>
     fn seal_turn_after_recheck_error(
         &self,
         inner: &mut ConversationManagerInner,
@@ -2490,7 +2488,9 @@ impl LocalNexusRuntime {
         error: NexusError,
         reason: TurnBlockedReason,
     ) {
-        if error == NexusError::RuntimeStopping && self.host_gate.is_stop_requested() {
+        if error == NexusError::CapacityExhausted
+            || (error == NexusError::RuntimeStopping && self.host_gate.is_stop_requested())
+        {
             return;
         }
         if let Some(conv) = inner.conversations.get_mut(&conversation_id) {
@@ -2655,6 +2655,7 @@ impl LocalNexusRuntime {
         })
     }
 
+    /// <summary>为依赖控制期的回合核验取得登记，区分宿主停止与控制失权。</summary>
     #[cfg(feature = "control")]
     fn prepare_turn_slot_control_op(
         &self,
@@ -2676,12 +2677,13 @@ impl LocalNexusRuntime {
                     return Err(NexusError::Forbidden);
                 }
             }
-            let (rt, reg, cg) = ctrl.register_control_op().map_err(|err| {
-                if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
-                    NexusError::Forbidden
-                } else {
-                    err
+            let (rt, reg, cg) = ctrl.register_control_op().map_err(|error| match error {
+                // 控制就绪检查也会因宿主门控关闭返回 Unavailable。此时由宿主负责封闭回合。
+                NexusError::Unavailable if self.host_gate.is_stop_requested() => {
+                    NexusError::RuntimeStopping
                 }
+                NexusError::Unavailable if required_use_grant.is_some() => NexusError::Forbidden,
+                other => other,
             })?;
             Ok(Some((rt, reg, cg, required_use_grant.map(|(_, g)| g))))
         } else {
@@ -3024,14 +3026,13 @@ impl LocalNexusRuntime {
                         NexusError::Conflict => TurnBlockedReason::KeyRotated,
                         _ => TurnBlockedReason::AuthorityRevoked,
                     };
-                    if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
-                        conv.seal_active_turn(reason);
-                    }
-                    if !conv_inner.conditional_tickets.is_empty() {
-                        conv_inner
-                            .conditional_tickets
-                            .retain(|t| t.turn_id != pin.turn_id);
-                    }
+                    self.seal_turn_after_recheck_error(
+                        &mut conv_inner,
+                        pin.conversation_id,
+                        pin.turn_id,
+                        err,
+                        reason,
+                    );
                     return Err(err);
                 }
             }
@@ -6161,6 +6162,13 @@ mod setting_commit_tests {
 
     /// <summary>建立有合成凭证的固定对话，供宿主停止与对话封闭的交错回归使用。</summary>
     fn runtime_with_fixed_conversation() -> (LocalNexusRuntime, ConversationId) {
+        fixed_conversation_with_authority(|_, _, _| {})
+    }
+
+    /// <summary>在建立固定对话前配置该设置的运行使用权。</summary>
+    fn fixed_conversation_with_authority(
+        configure: impl FnOnce(&LocalNexusRuntime, &ProfileId, &RegisteredLocalSetting),
+    ) -> (LocalNexusRuntime, ConversationId) {
         let (runtime, profile, setting, _) = two_local_settings();
         let operation = OperationKind::OpenAiResponses;
         let snapshot = runtime
@@ -6184,6 +6192,7 @@ mod setting_commit_tests {
             .unwrap()
             .set_local(0, SecretInput::from_bytes(b"synthetic-turn").unwrap())
             .unwrap();
+        configure(&runtime, &profile, &setting);
         let leaf = ConversationLeaf {
             setting_id: setting.setting_id,
             model_entry_id: model,
@@ -6193,6 +6202,152 @@ mod setting_commit_tests {
             .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
             .unwrap();
         (runtime, id)
+    }
+
+    /// <summary>保留本地凭证，并把回合使用权绑定到当前控制期的合成授权。</summary>
+    #[cfg(feature = "control")]
+    fn runtime_with_grant_dependent_conversation() -> (LocalNexusRuntime, ConversationId) {
+        use keynexus_core::ManualClock;
+        use keynexus_types::{CertFingerprint, GrantCapabilities, OfferId, PairingOffer};
+
+        fixed_conversation_with_authority(|runtime, profile, setting| {
+            let control = runtime
+                .start_control(ControlStartConfig {
+                    clock: ManualClock::new(1_000),
+                    server_ca_der: vec![0x30, 0x82, 0x01, 0x0a],
+                    server_leaf_sha256: CertFingerprint::from_bytes([0xaa; 32]),
+                    registry_label: None,
+                })
+                .unwrap();
+            let epoch = control.control_runtime_id();
+            control.mark_listener_ready(epoch).unwrap();
+            let admin = runtime.local_admin(setting.slot_id).unwrap();
+            admin
+                .set_access_policy(
+                    admin.snapshot().unwrap().rev,
+                    SlotAccessPolicy {
+                        pair: true,
+                        inspect: true,
+                        ..SlotAccessPolicy::private()
+                    },
+                )
+                .unwrap();
+            let pending = control
+                .import_pairing_offer(
+                    profile,
+                    setting.slot_id,
+                    PairingOffer {
+                        offer_id: OfferId::from_bytes([1; 16]),
+                        instance_id: epoch.instance_id,
+                        epoch: epoch.epoch,
+                        client_ca_der: vec![0x30, 0x82, 0x01, 0x0b],
+                        client_leaf_sha256: CertFingerprint::from_bytes([2; 32]),
+                    },
+                    GrantCapabilities {
+                        inspect: true,
+                        ..GrantCapabilities::empty()
+                    },
+                    30_000,
+                    None,
+                )
+                .unwrap();
+            let (_, material) = control.approve_grant(&pending).unwrap();
+            let binding = runtime.slot_bindings.read().unwrap()[&setting.slot_id].clone();
+            runtime
+                .approve_setting_binding_and_use(
+                    profile,
+                    setting.setting_id,
+                    binding,
+                    setting.slot_id,
+                    Some((epoch, material.approval.grant_id)),
+                )
+                .unwrap();
+        })
+    }
+
+    /// <summary>检查点改选失败时，原选择、阻断原因与待决提议必须一同保留。</summary>
+    #[test]
+    fn turn_checkpoint_selection_exhaustion_keeps_original_target() {
+        let (runtime, conversation) = runtime_with_fixed_conversation();
+        let original = runtime.conversation_state(conversation).unwrap();
+        let ConversationTargetMode::FixedLeaf(leaf) = original.target_mode else {
+            panic!("预期固定目标");
+        };
+        let group = runtime
+            .register_route_group(&original.profile_id, vec![leaf])
+            .unwrap();
+        let follow = ConversationTargetMode::FollowRouteGroup {
+            group_id: group.group_id,
+        };
+        {
+            let mut inner = runtime.conversations.inner.lock().unwrap();
+            let record = inner.conversations.get_mut(&conversation).unwrap();
+            record.selection_rev = u64::MAX - 2;
+        }
+        let first = runtime.open_conversation_turn(conversation).unwrap();
+        runtime
+            .cancel_conversation_turn(conversation, first.turn_id)
+            .unwrap();
+        assert_eq!(
+            runtime.acknowledge_blocked_turn_checkpoint(conversation, Some(follow), true),
+            Ok(u64::MAX - 1)
+        );
+        let second = runtime.open_conversation_turn(conversation).unwrap();
+        runtime
+            .cancel_conversation_turn(conversation, second.turn_id)
+            .unwrap();
+        runtime
+            .propose_conversation_switch(
+                conversation,
+                original.target_mode,
+                MigrationContextPolicy::EmptyContext,
+                false,
+            )
+            .unwrap();
+        let blocked = runtime.conversation_state(conversation).unwrap();
+        assert_eq!(blocked.target_mode, follow);
+        assert_eq!(
+            runtime.acknowledge_blocked_turn_checkpoint(
+                conversation,
+                Some(original.target_mode),
+                true,
+            ),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), blocked);
+        assert_eq!(
+            runtime.acknowledge_blocked_turn_checkpoint(conversation, None, true),
+            Ok(u64::MAX - 1)
+        );
+        let idle = runtime.conversation_state(conversation).unwrap();
+        assert_eq!(idle.target_mode, follow);
+        assert_eq!(idle.turn_state, TurnState::Idle);
+        assert!(idle.pending_proposal.is_none());
+        runtime.close_conversation(conversation).unwrap();
+    }
+
+    /// <summary>最后一个可用历史版本只提交一次，后续开轮不得复用版本或占用活动名额。</summary>
+    #[test]
+    fn turn_history_exhaustion_rejects_open_before_new_work() {
+        let (runtime, conversation) = runtime_with_fixed_conversation();
+        {
+            let mut inner = runtime.conversations.inner.lock().unwrap();
+            let record = inner.conversations.get_mut(&conversation).unwrap();
+            record.settled_history_rev = u64::MAX - 2;
+        }
+        let last = runtime.open_conversation_turn(conversation).unwrap();
+        assert_eq!(
+            runtime.complete_conversation_turn(conversation, last.turn_id),
+            Ok(u64::MAX - 1)
+        );
+        let idle = runtime.conversation_state(conversation).unwrap();
+        assert_eq!(idle.turn_state, TurnState::Idle);
+        assert_eq!(
+            runtime.open_conversation_turn(conversation),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), idle);
+        runtime.close_conversation(conversation).unwrap();
     }
 
     /// <summary>只关闭宿主门控，暂不封闭对话，确定性覆盖停止与回合排空之间的窗口。</summary>
@@ -6255,6 +6410,235 @@ mod setting_commit_tests {
     /// <summary>停止先关宿主门控时，回合入口不能将拒绝新工作误记成撤权或抢先清退票据。</summary>
     #[test]
     fn turn_rechecks_leave_sealing_to_host_shutdown() {
+        assert_turn_rechecks_on_stop(
+            runtime_with_fixed_conversation,
+            |runtime| runtime.host_gate.request_stop(),
+            None,
+        );
+    }
+
+    /// <summary>依赖控制授权的回合也应把宿主停机与授权撤销分开。</summary>
+    #[cfg(feature = "control")]
+    #[test]
+    fn grant_dependent_turn_rechecks_leave_sealing_to_host_shutdown() {
+        assert_turn_rechecks_on_stop(
+            runtime_with_grant_dependent_conversation,
+            |runtime| runtime.host_gate.request_stop(),
+            None,
+        );
+    }
+
+    /// <summary>仅关闭控制期时，回合核验必须封闭受影响的回合，并允许原工作结算。</summary>
+    #[cfg(feature = "control")]
+    #[test]
+    fn grant_dependent_turn_rechecks_seal_on_control_only_stop() {
+        assert_turn_rechecks_on_stop(
+            runtime_with_grant_dependent_conversation,
+            |runtime| runtime.active_control().unwrap().request_stop(),
+            Some(NexusError::Forbidden),
+        );
+    }
+
+    /// <summary>宿主先关闭许可时，已准备步骤不能输出认证或抢先封闭本地回合。</summary>
+    #[test]
+    fn turn_admission_leaves_sealing_to_host_shutdown() {
+        check_turn_admission_on_stop(runtime_with_fixed_conversation, None);
+    }
+
+    /// <summary>两级准入须区分宿主停止和仅控制期停止，即使短许可报相同错误。</summary>
+    #[cfg(feature = "control")]
+    #[test]
+    fn grant_dependent_turn_admission_distinguishes_host_and_control_shutdown() {
+        check_turn_admission_on_stop(runtime_with_grant_dependent_conversation, None);
+        check_turn_admission_on_stop(
+            runtime_with_grant_dependent_conversation,
+            Some(|runtime| runtime.active_control().unwrap().request_stop()),
+        );
+    }
+
+    /// <summary>控制期登记满额只拒绝新工作，原轮、票据与步骤可在名额释放后继续使用。</summary>
+    #[cfg(feature = "control")]
+    #[test]
+    fn grant_dependent_turn_rechecks_preserve_turn_on_control_capacity() {
+        use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_CONTROL_REGISTRATIONS};
+
+        let (runtime, conversation) = runtime_with_grant_dependent_conversation();
+        let binding = runtime.open_conversation_turn(conversation).unwrap();
+        let turn = binding.turn_id;
+        let original_step = runtime.prepare_turn_step(conversation, turn).unwrap();
+        assert!(original_step.holds_control_resources());
+        let ticket = runtime
+            .issue_conditional_turn_ticket(conversation, turn, 100, 50)
+            .unwrap();
+        let control = runtime.active_control().unwrap();
+        let held: Vec<_> = (1..MAX_CONTROL_REGISTRATIONS)
+            .map(|_| control.register_control_op().unwrap().1)
+            .collect();
+        assert_eq!(
+            control.register_control_op().err(),
+            Some(NexusError::CapacityExhausted)
+        );
+        let baseline = runtime.active_registrations();
+        let before = runtime.conversation_state(conversation).unwrap();
+
+        assert_eq!(
+            runtime.prepare_turn_step(conversation, turn).err(),
+            Some(NexusError::CapacityExhausted)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), before);
+        assert_eq!(
+            runtime.register_turn_tool_action(conversation, turn),
+            Err(NexusError::CapacityExhausted)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), before);
+        assert_eq!(
+            runtime.issue_conditional_turn_ticket(conversation, turn, 101, 50),
+            Err(NexusError::CapacityExhausted)
+        );
+        assert_eq!(runtime.conversation_state(conversation).unwrap(), before);
+        assert!(!original_step.is_cancelled());
+        assert_eq!(runtime.active_registrations(), baseline);
+        assert_eq!(
+            runtime.profile_in_flight_dispatches(&binding.profile_id),
+            Ok(1)
+        );
+
+        drop(held);
+        runtime
+            .prepare_turn_step(conversation, turn)
+            .unwrap()
+            .finish();
+        let tool = runtime
+            .register_turn_tool_action(conversation, turn)
+            .unwrap();
+        let replacement = runtime
+            .issue_conditional_turn_ticket(conversation, turn, 102, 50)
+            .unwrap();
+        assert_ne!(replacement.ticket_id, ticket.ticket_id);
+        let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        let (attempt, admitted) = runtime
+            .admit_conditional_turn_ticket_guarded_into(
+                &ticket,
+                binding.destination.clone(),
+                binding.destination.tls_server_name(),
+                true,
+                103,
+                &mut auth,
+            )
+            .unwrap();
+        assert_eq!(admitted.admission.credential_rev, binding.credential_rev);
+        assert_eq!(auth.as_bytes(), b"synthetic-turn");
+        auth.clear();
+        attempt.finish();
+        original_step.finish();
+        assert_eq!(
+            runtime.settle_turn_tool_action(conversation, turn, tool, ToolActionOutcome::Succeeded),
+            Ok(TurnState::Active { turn_id: turn })
+        );
+        assert_eq!(
+            runtime.complete_conversation_turn(conversation, turn),
+            Ok(1)
+        );
+        assert_eq!(runtime.active_registrations(), 0);
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+
+    /// <summary>在连接证据已构造、认证尚未复制时关闭门控，直接核对原轮与原登记的归属。</summary>
+    fn check_turn_admission_on_stop(
+        make_runtime: impl FnOnce() -> (LocalNexusRuntime, ConversationId),
+        stop_control_only: Option<fn(&LocalNexusRuntime)>,
+    ) {
+        let (runtime, conversation) = make_runtime();
+        let binding = runtime.open_conversation_turn(conversation).unwrap();
+        let turn = binding.turn_id;
+        let attempt = runtime.prepare_turn_step(conversation, turn).unwrap();
+        let tool = runtime
+            .register_turn_tool_action(conversation, turn)
+            .unwrap();
+        let ticket = runtime
+            .issue_conditional_turn_ticket(conversation, turn, 100, 50)
+            .unwrap();
+        let verified = VerifiedConnection::verify(
+            &attempt,
+            binding.destination.clone(),
+            binding.destination.tls_server_name(),
+            true,
+        )
+        .unwrap();
+        let admin = runtime.local_admin(binding.slot_id).unwrap();
+        let before = admin.snapshot().unwrap();
+        let registrations = runtime.active_registrations();
+        if let Some(stop_control) = stop_control_only {
+            stop_control(&runtime);
+        } else {
+            runtime.host_gate.request_stop();
+        }
+
+        let mut out = AuthBuffer::<{ keynexus_types::limits::MAX_API_KEY_LEN }>::new();
+        assert_eq!(
+            runtime.admit_prepared_auth_record_into(&attempt, &verified, &mut out),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert!(out.is_empty());
+        assert_eq!(admin.snapshot().unwrap(), before);
+        assert_eq!(runtime.active_registrations(), registrations);
+        let reason = if stop_control_only.is_some() {
+            assert!(!runtime.host_gate.is_stop_requested());
+            TurnBlockedReason::AuthorityRevoked
+        } else {
+            assert_eq!(
+                runtime.conversation_state(conversation).unwrap().turn_state,
+                TurnState::Active { turn_id: turn }
+            );
+            assert!(!attempt.is_cancelled());
+            assert_eq!(
+                runtime
+                    .conversations
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .conditional_tickets,
+                [ticket]
+            );
+            runtime.request_stop();
+            TurnBlockedReason::Cancelled
+        };
+        assert!(attempt.is_cancelled());
+        assert!(
+            runtime
+                .conversations
+                .inner
+                .lock()
+                .unwrap()
+                .conditional_tickets
+                .is_empty()
+        );
+        assert_eq!(
+            runtime.conversation_state(conversation).unwrap().turn_state,
+            TurnState::Draining { turn_id: turn }
+        );
+        attempt.finish();
+        assert_eq!(
+            runtime.settle_turn_tool_action(conversation, turn, tool, ToolActionOutcome::Succeeded),
+            Ok(TurnState::Blocked { reason })
+        );
+        assert_eq!(
+            runtime
+                .conversation_state(conversation)
+                .unwrap()
+                .settled_history_rev,
+            0
+        );
+        assert_eq!(runtime.active_registrations(), 0);
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+
+    /// <summary>先登记再暂停入口，分别核对宿主停机和控制失权后的拒绝、封闭与排空。</summary>
+    fn assert_turn_rechecks_on_stop(
+        make_runtime: impl Fn() -> (LocalNexusRuntime, ConversationId),
+        close_gate: impl Fn(&LocalNexusRuntime),
+        control_error: Option<NexusError>,
+    ) {
         type Recheck = fn(&LocalNexusRuntime, ConversationId, TurnId) -> Result<(), NexusError>;
         let rechecks: [(&str, Recheck); 3] = [
             ("准备步骤", |runtime, conversation, turn| {
@@ -6273,7 +6657,7 @@ mod setting_commit_tests {
         ];
 
         for (label, recheck) in rechecks {
-            let (runtime, conversation) = runtime_with_fixed_conversation();
+            let (runtime, conversation) = make_runtime();
             let turn = runtime
                 .open_conversation_turn(conversation)
                 .unwrap()
@@ -6296,35 +6680,40 @@ mod setting_commit_tests {
                     std::thread::yield_now();
                 }
                 let registered = runtime.active_registrations();
-                runtime.host_gate.request_stop();
+                close_gate(&runtime);
                 drop(inner);
                 assert_eq!(registered, baseline + 1, "{label}未登记");
                 assert_eq!(
                     call.join().unwrap(),
-                    Err(NexusError::RuntimeStopping),
+                    Err(control_error.unwrap_or(NexusError::RuntimeStopping)),
                     "{label}"
                 );
             });
 
             assert_eq!(runtime.active_registrations(), baseline, "{label}");
-            assert_eq!(
-                runtime.conversation_state(conversation).unwrap().turn_state,
-                TurnState::Active { turn_id: turn },
-                "{label}改变了原轮状态"
-            );
-            assert!(!pending.is_cancelled(), "{label}抢先封闭了原轮");
-            assert_eq!(
-                runtime
-                    .conversations
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .conditional_tickets,
-                [ticket],
-                "{label}抢先清退了原票据"
-            );
-
-            runtime.request_stop();
+            let reason = if control_error.is_some() {
+                assert!(!runtime.host_gate.is_stop_requested());
+                TurnBlockedReason::AuthorityRevoked
+            } else {
+                assert_eq!(
+                    runtime.conversation_state(conversation).unwrap().turn_state,
+                    TurnState::Active { turn_id: turn },
+                    "{label}改变了原轮状态"
+                );
+                assert!(!pending.is_cancelled(), "{label}抢先封闭了原轮");
+                assert_eq!(
+                    runtime
+                        .conversations
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .conditional_tickets,
+                    [ticket],
+                    "{label}抢先清退了原票据"
+                );
+                runtime.request_stop();
+                TurnBlockedReason::Cancelled
+            };
             assert!(pending.is_cancelled());
             assert!(
                 runtime
@@ -6340,9 +6729,7 @@ mod setting_commit_tests {
                 TurnState::Draining { turn_id: turn }
             );
             pending.finish();
-            let blocked = TurnState::Blocked {
-                reason: TurnBlockedReason::Cancelled,
-            };
+            let blocked = TurnState::Blocked { reason };
             assert_eq!(
                 runtime.settle_turn_tool_action(
                     conversation,
