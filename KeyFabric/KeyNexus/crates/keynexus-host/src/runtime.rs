@@ -2951,6 +2951,12 @@ impl LocalNexusRuntime {
             // already-prepared attempt captured before the reorder (`prepared_route_rev != group.route_rev`)
             // MUST NOT be admitted; return `Conflict` WITHOUT sealing the turn so the caller can
             // safely re-prepare a fresh step for the same member A under the new `route_rev`.
+            let verified_ref = VerifiedDestinationRef {
+                host_run_id: self.host_run_id,
+                slot_id: attempt.slot_id,
+                binding_id: attempt.binding_id,
+            };
+            let mut reason = TurnBlockedReason::AuthorityRevoked;
             let recheck = (|| {
                 let mut stale_route_prep = false;
                 if let (Some(gid), Some(mid)) = (pin.route_group_id, pin.route_member_use_id) {
@@ -2975,6 +2981,18 @@ impl LocalNexusRuntime {
                 {
                     return Err(NexusError::Conflict);
                 }
+                // <summary>旧准备永不准入。只核验当前槽与原登记，不复制凭证或推进发送观测。</summary>
+                if stale_route_prep {
+                    let current_rev = slot.verify_turn_credential_state(
+                        &attempt.registration,
+                        attempt.control_admission_context(),
+                        verified_ref,
+                    )?;
+                    if current_rev != pin.pinned_credential_rev {
+                        reason = TurnBlockedReason::KeyRotated;
+                        return Err(NexusError::Conflict);
+                    }
+                }
                 Ok(stale_route_prep)
             })();
             match recheck {
@@ -2987,17 +3005,12 @@ impl LocalNexusRuntime {
                         pin.conversation_id,
                         pin.turn_id,
                         err,
-                        TurnBlockedReason::AuthorityRevoked,
+                        reason,
                     );
                     return Err(err);
                 }
             }
 
-            let verified_ref = VerifiedDestinationRef {
-                host_run_id: self.host_run_id,
-                slot_id: attempt.slot_id,
-                binding_id: attempt.binding_id,
-            };
             let admission_res = slot.admit_attempt_auth_with_observation_into(
                 &attempt.registration,
                 attempt.control_admission_context(),

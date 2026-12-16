@@ -634,6 +634,17 @@ fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_repre
 /// <summary>偏好重排只有在原叶子仍可用时才允许重准备，不能遮住同时发生的停用。</summary>
 #[test]
 fn stale_preparation_still_detects_disabled_setting() {
+    check_stale_preparation(TurnBlockedReason::AuthorityRevoked);
+}
+
+/// <summary>只有偏好变化时可以重准备；槽版本也变化时必须封闭当前回合。</summary>
+#[test]
+fn stale_preparation_still_detects_key_rotation() {
+    check_stale_preparation(TurnBlockedReason::KeyRotated);
+}
+
+/// <summary>在原准备之后同时发布偏好和硬中断，按原轮的停止信号与最终原因核对。</summary>
+fn check_stale_preparation(reason: TurnBlockedReason) {
     let (runtime, profile, setting, _, leaf_a, leaf_b) = setup_two_model_runtime();
     let group = runtime
         .register_route_group(&profile, vec![leaf_a, leaf_b])
@@ -661,15 +672,25 @@ fn stale_preparation_still_detects_disabled_setting() {
             &[second.member_use_id, first.member_use_id],
         )
         .unwrap();
-    runtime
-        .set_setting_disabled(&profile, setting.setting_id, true)
-        .unwrap();
+    let error = if reason == TurnBlockedReason::KeyRotated {
+        runtime
+            .local_admin(setting.slot_id)
+            .unwrap()
+            .set_local(1, SecretInput::from_bytes(b"synthetic-key-a-v2").unwrap())
+            .unwrap();
+        NexusError::Conflict
+    } else {
+        runtime
+            .set_setting_disabled(&profile, setting.setting_id, true)
+            .unwrap();
+        NexusError::Forbidden
+    };
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     assert_eq!(
         runtime
             .admit_prepared_auth_into(&step, &conn, &mut auth)
             .err(),
-        Some(NexusError::Forbidden)
+        Some(error)
     );
     assert!(auth.is_empty());
     assert!(step.is_cancelled());
@@ -682,12 +703,7 @@ fn stale_preparation_still_detects_disabled_setting() {
     step.finish();
     let state = runtime.conversation_state(id).unwrap();
     assert_eq!(state.settled_history_rev, 0);
-    assert_eq!(
-        state.turn_state,
-        TurnState::Blocked {
-            reason: TurnBlockedReason::AuthorityRevoked
-        }
-    );
+    assert_eq!(state.turn_state, TurnState::Blocked { reason });
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
