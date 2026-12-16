@@ -4,8 +4,9 @@
 //! reply decoding correlated with the pending request (`credential-responses-4`).
 //! A sans-I/O `TargetSession` keeps the grant's `seq`, the single pending write, its
 //! `write-recovery-2` recovery and the latest snapshot. `pairing` reads and checks the
-//! `pairing-materials-1` documents that produce a session's target. `GetKey` delivery and
-//! transport come later.
+//! `pairing-materials-1` documents that produce a session's target. The session also hands
+//! over one approved `GetKey` reply per view, unless the view was cancelled or expired
+//! first. Transport comes later.
 
 mod frame;
 mod json;
@@ -32,8 +33,9 @@ pub use response::{
 };
 pub use reveal::{MAX_KEY_BYTES, RevealBuffer};
 pub use session::{
-    Connection, MAX_RECOVERY_QUERIES, RECOVERY_WINDOW_MS, ReadIntent, RecoveryClock,
-    RecoveryStatus, Reply, SessionError, TargetSession, WriteIntent, WriteState,
+    Connection, KeyReadApproval, KeyReply, KeyView, MAX_KEY_VIEW_MS, MAX_RECOVERY_QUERIES,
+    RECOVERY_WINDOW_MS, ReadIntent, RecoveryClock, RecoveryStatus, Reply, SessionError,
+    TargetSession, WriteIntent, WriteState,
 };
 
 /// The write recovery contract revision `TargetSession` follows.
