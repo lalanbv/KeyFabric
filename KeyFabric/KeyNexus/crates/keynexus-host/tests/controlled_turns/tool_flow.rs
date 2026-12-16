@@ -8,7 +8,10 @@ use keynexus_types::{
     ConversationTargetMode, NexusError, ShutdownDeadline, ToolActionOutcome, TurnState,
 };
 
-use super::setup_two_model_runtime;
+use super::https::{Exchange, FakeHttpsUpstream, send_turn_step_over_https};
+use super::{
+    assert_single_a_request, setup_two_model_runtime, setup_two_model_runtime_with_destinations,
+};
 
 /// <summary>测试侧保留独占文件句柄。上游只能传入数字，不能指定文件名或操作。</summary>
 struct LocalTool {
@@ -43,6 +46,103 @@ impl Drop for LocalTool {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// <summary>仅接受一条完整的夹具调用，首尾参数必须相同，不能从中断或重复事件派生动作。</summary>
+fn append_argument(events: &str) -> Option<u8> {
+    let value = events
+        .strip_prefix("data: append-")?
+        .split_once("-first\n\n")?
+        .0
+        .parse::<u8>()
+        .ok()?;
+    let expected =
+        format!("data: append-{value}-first\n\ndata: append-{value}-last\n\ndata: [DONE]\n\n");
+    (events == expected).then_some(value)
+}
+
+/// <summary>首轮响应驱动工具，待其副作用完成后改变组首选。原轮的实际结果仍只发给原叶子。</summary>
+#[test]
+fn file_result_follows_the_original_member_after_reorder() {
+    let upstream = FakeHttpsUpstream::start_controlled(
+        "tool-flow",
+        vec![
+            Exchange::Stream("append-73", None),
+            Exchange::Stream("final", None),
+        ],
+    );
+    let other = FakeHttpsUpstream::start("other");
+    let (runtime, profile, _, _, original, alternate) =
+        setup_two_model_runtime_with_destinations(&upstream.base_url(), &other.base_url());
+    let group = runtime
+        .register_route_group(&profile, vec![original, alternate])
+        .unwrap();
+    let mode = ConversationTargetMode::FollowRouteGroup {
+        group_id: group.group_id,
+    };
+    let id = runtime.create_conversation(&profile, mode).unwrap();
+    let turn = runtime.open_conversation_turn(id).unwrap();
+    let first = runtime.prepare_turn_step(id, turn.turn_id).unwrap();
+    let attempt = first.attempt_id();
+    let body = r#"{"model":"model-a","input":"append-request"}"#;
+    let (rev, events) = send_turn_step_over_https(&runtime, &first, &upstream, body, None).unwrap();
+    first.finish();
+    assert_eq!(rev, turn.credential_rev);
+    assert_single_a_request(&upstream, body);
+    let mut tool = LocalTool::new();
+    let value = append_argument(&events).unwrap();
+    let action = runtime.register_turn_tool_action(id, turn.turn_id).unwrap();
+    let output = tool.execute(value);
+    let reordered = runtime
+        .reorder_route_group_preferences(
+            &profile,
+            group.group_id,
+            &[
+                group.members[1].member_use_id,
+                group.members[0].member_use_id,
+            ],
+        )
+        .unwrap();
+    assert_eq!(reordered.route_rev, group.route_rev + 1);
+    assert_eq!(reordered.members[0].leaf, alternate);
+    runtime
+        .settle_turn_tool_action(id, turn.turn_id, action, ToolActionOutcome::Succeeded)
+        .unwrap();
+    let step = runtime.prepare_turn_step(id, turn.turn_id).unwrap();
+    assert_ne!(step.attempt_id(), attempt);
+    assert_eq!(step.setting_id(), original.setting_id);
+    assert_eq!(step.selection_rev(), turn.conversation_selection_rev);
+    assert_eq!(step.dispatch_rev(), turn.dispatch_rev);
+    let result = format!(
+        r#"{{"model":"model-a","input":[{{"type":"function_call_output","call_id":"append","output":"{output}"}}]}}"#
+    );
+    let (rev, events) =
+        send_turn_step_over_https(&runtime, &step, &upstream, &result, None).unwrap();
+    step.finish();
+    assert_eq!(rev, turn.credential_rev);
+    assert_eq!(
+        events,
+        "data: final-first\n\ndata: final-last\n\ndata: [DONE]\n\n"
+    );
+    assert_eq!(runtime.complete_conversation_turn(id, turn.turn_id), Ok(1));
+    let received = upstream.recorded();
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[1].path, "/v1/responses");
+    assert_eq!(
+        received[1].credential_header_name.as_deref(),
+        Some("authorization")
+    );
+    assert_eq!(
+        received[1].credential_header_value.as_deref(),
+        Some("Bearer synthetic-key-a-v1")
+    );
+    assert_eq!(
+        received[1].body,
+        r#"{"model":"model-a","input":[{"type":"function_call_output","call_id":"append","output":"record-1-73"}]}"#
+    );
+    assert_eq!(fs::read(&tool.path).unwrap(), [73]);
+    assert!(other.recorded().is_empty());
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
 /// <summary>实际写入后只回报一次，重复结算不得再次执行工具或提交历史。</summary>
