@@ -67,6 +67,8 @@
 
 控制期登记满额时，步骤准备、工具登记和票据签发返回 `CapacityExhausted`（容量耗尽），保留原轮、未过期票据及已准备步骤。归还名额后要重新核验；满额既不是撤权，也不代表权限已通过。复跑 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --lib grant_dependent_turn_rechecks_preserve_turn_on_control_capacity`，核对拒绝不增加在途登记、名额归还后三入口成功、原票据仍可单次准入，以及原轮只提交一次历史。
 
+消费票据发生在准备步骤之前。若此时控制登记满额，这张票据已经按单次使用被消费，但没有认证或工作发出；调用方必须按当前回合重新签发。既有未过期票据不由满额失败清退或重放。
+
 ## 条件票据签发复核
 
 `LocalNexusRuntime::issue_conditional_turn_ticket` 在持有对话锁和槽内回合提交守卫时，按活动回合的固定绑定重新核验目标、模型、设置投影、使用权身份与实时授权、路由组成员身份及槽内凭证版本。偏好重排后仍按原成员签发，并把当前路由版本写入新票据。核验发现目标失效或授权撤销时封闭该轮并清除该轮既有票据；凭证版本变化时以 `Conflict`（版本冲突）封闭该轮并清除票据。

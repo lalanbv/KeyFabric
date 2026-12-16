@@ -1,6 +1,6 @@
 # KeyScout 应用 API
 
-以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复与快照，见下文“当前实现”）、配对材料核对（`PendingOffer` 等，见下文“配对材料当前实现”）与 `keyscout-types` 中的取值类型。
+以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复、快照与 `GetKey` 交付，见下文“当前实现”）、配对材料核对（`PendingOffer` 等，见下文“配对材料当前实现”）与 `keyscout-types` 中的取值类型。
 
 ```rust
 let scout = ScoutBuilder::new().runtime_limits(limits).build()?;
@@ -53,6 +53,25 @@ let committed = session.acquire(AcquireRequest {
 - **决定。** 查询或重发得到 `complete`（含 `CONFLICT`）即结算。`outcomeExpired` 使原序号算作已用，之后须读到新快照，并调用 `confirm_new_intent` 确认新意图，才能用下一序号。`notSeen` 保持未知。重发被拒保持未知，在剩余额度内仍可再查询。查询得 `FORBIDDEN` 即失去查询权。
 - **结束。** 额度用尽、窗口到期或失去查询权后，清除输入，未知写一直阻断本会话，交可信宿主核实。窗口到期后到达的应答只返回 `WindowClosed`，不作决定。`abandon_input` 撤掉重发资格，但不影响查询。会话关闭后 `confirm_new_intent` 返回 `false`，不改变已记录的写入状态。
 
+取钥按 [`get-key.md`](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/get-key.md) 实现。它是独立的单次读取，不占写序号，不改快照，未知写期间也可进行，但不会解除写阻断：
+
+```rust
+let mut reveal = RevealBuffer::new();
+let view = session.get_key(conn, approval, timeout_ms, &mut reveal, &mut out)?; // approval 来自宿主当次批准
+transport.send(out.as_bytes())?;
+let reply = session.receive_key(conn, &mut frame, &mut reveal)?; // frame 总会清零
+if matches!(reply, KeyReply::Delivered { view: shown, .. } if shown == current_view) {
+    trusted_ui.show(reveal.as_bytes());
+}
+reveal.clear(); // 关闭查看时
+```
+
+- **发起。** `get_key` 先清空 `RevealBuffer`，即使随后被拒也一样。缓冲固定为 4 096 字节，所以没有短缓冲的情形，也不会暴露 Key 长度。
+- **时限。** 与恢复共用 `RecoveryClock`。`timeout_ms` 最长按 `MAX_KEY_VIEW_MS`（30 000 ms，宿主批准的最长有效期）计。读不到时钟时返回 `ClockUnavailable`，不发请求。
+- **取消。** 关闭或切换查看视图时调用 `cancel_key(view)`。返回 `true` 表示取消先于交付，迟到应答只清理；返回 `false` 表示查看已经结束，若已交付，由调用方清空缓冲。`KeyView` 在进程内唯一，旧视图的句柄不能取消新的查看。
+- **交付。** `receive_key` 核对连接、请求 `id` 与凭证版本，解码后再读一次时钟，查看仍有效且未到期才交付。否则返回 `Cancelled`、`Expired` 或 `Invalid`，缓冲为空。无论结果如何，应答帧都会清零；唯一例外是连接正在等别的应答时，返回 `NoKeyView` 并保留原帧，应改交 `receive`。反过来，等待取钥应答时把帧交给 `receive` 会返回 `KeyReplyExpected`，不改状态。
+- **之后。** 取消或到期后，连接收完迟到应答仍可使用；应答无法核对时断开连接。会话不重试，断线、取消或到期后再看，须取得新批准。宿主拒绝为 `BUSY` 或 `LIMIT_EXCEEDED` 时批准未消费，可由用户在有效期内再次发起。
+
 ## 配对材料当前实现
 
 按 [`pairing-materials-1`](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md) 实现，不含 I/O，也不读写文件：
@@ -73,7 +92,7 @@ let session = TargetSession::new(paired.target, clock);
 - **导入。** 两份材料先各自解码，超限为 `LIMIT_EXCEEDED`，不合规为 `BAD_REQUEST`。之后才核对关联：批准须与可信目标的实例、epoch、profile、slot 以及当前提议的 `offerId` 一致；绑定说明须与批准的上述各项及 `grantId` 一致。批准含 `write` 或 `get_key` 时必须有绑定说明。不一致或缺少时为 `FORBIDDEN`。绑定说明须经可信渠道取得，`import` 只核对它与批准是否对应。
 - **结果。** 导入得到 `PairedGrant`：会话目标 `Target`、能力、期限、服务端证书固定值（根证书与 leaf 的 SHA-256，供握手使用），以及绑定说明。导入成功后由调用方丢弃提议；失败时提议保留，可改用正确的材料再导入。错误不带材料内容，证书的 `Debug` 只显示长度。
 
-尚未实现：`GetKey` 交付与取消；传输、证书生成与 TLS；登记目录扫描与运行目录核验（KF-12）；提议的持久保存与过期清理。
+尚未实现：传输、证书生成与 TLS；登记目录扫描与运行目录核验（KF-12）；提议的持久保存与过期清理。
 
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 

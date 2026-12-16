@@ -7,8 +7,9 @@ pub const MAX_KEY_BYTES: usize = 4_096;
 ///
 /// Allocated once. The decoder clears it before writing and again if the reply turns out
 /// invalid, so it never holds a key from a rejected frame. Wiped on [`Self::clear`] and on
-/// drop; `Debug` shows nothing. The session layer (not yet implemented) decides when the
-/// key may be shown and must clear it afterwards.
+/// drop; `Debug` shows nothing. It always has room for the longest allowed key, so no key
+/// fails to fit. `TargetSession::receive_key` decides whether the key is handed over; the
+/// caller clears it when the view ends.
 pub struct RevealBuffer {
     bytes: Box<[u8]>,
     len: usize,

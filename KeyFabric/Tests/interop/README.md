@@ -28,6 +28,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `two_target_sessions_against_the_keynexus_control_runtime` | `keyscout_core::TargetSession` 对 `ControlRuntime::dispatch_wire_frame` | 见下方“KeyScout 会话” |
 | `target_session_recovery_against_the_keynexus_control_runtime` | 同上，未知写恢复 | 见下方“KeyScout 恢复” |
 | `recovery_poll_and_final_disconnect_do_not_allocate` | `TargetSession` 恢复轮询与最后一次断线 | 使用运行期夹具的线程分配计数器，分别核对已初始化的开窗轮询 1 024 次、额度耗尽断线清理 1 次、关窗轮询 1 024 次。每次均不得分配，不含连接、编解码、宿主处理和传输。 |
+| `key_views_against_the_keynexus_control_runtime` | `TargetSession` 的取钥交付与取消，对 `ControlRuntime` 的批准与发送准入 | 见下方“KeyScout 取钥” |
 | `every_pairing_vector_is_judged_like_the_contract` | `keyscout_core` 的配对材料解码、`TrustedTarget` 与 `PendingOffer` | 见下方“KeyScout 配对” |
 | `scout_offer_to_host_approval_to_bound_session` 等 2 项 | 同上，对 `ControlRuntime` 的配对导入与批准 | 见下方“KeyScout 配对” |
 
@@ -120,11 +121,26 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
   - 宿主重新交付（`redeliver_grant_material`）的原材料导入结果不变；
   - 宿主的登记候选经 KeyScout 读取后，与定向材料指向同一运行期。
 
+**KeyScout 取钥。** 依据 [取钥](../../Docs/Contracts/0/get-key.md) 与 [协议](../../Docs/04-protocol.md#4-getkey) §4。两个会话各持一个 grant，宿主用 `approve_key_read` 逐次批准，应答帧来自宿主的两道栅栏。每次交回后都核对应答帧已清零，且只有交付成功时缓冲才有内容。共 10 步：
+
+1. 一份批准交付一次，内容与写入的 key 相同（含须转义的字符），写序号与 `rev` 不变。
+2. 重复使用同一批准得 `FORBIDDEN`。
+3. 另一 grant 不能使用这份批准，也不会消费它；原 grant 随后仍可读取。
+4. 两个会话同时取钥，一方取消。两种应答顺序下，取消方只清理，另一方照常交付；被取消的批准不恢复。
+5. 控制方时钟到达查看时限：应答只清理，批准已消费。
+6. 宿主时钟经过 30 秒：批准到期，得 `FORBIDDEN`。
+7. 应答丢失：重连不补发，旧批准不能再用。
+8. 批准消费之后、发送准入之前凭证被替换：宿主不发应答并关闭连接，批准不恢复。
+9. 写结果未知期间仍可取钥，写阻断不变。
+10. 先关闭会话，迟到应答只清理。
+
+时钟不可信、应答关联失败、句柄混用、时钟回调中断等情形，由 KeyScout 自己的 `get_key` 测试覆盖。
+
 ## 未覆盖
 
 - **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
 - **KeyNexus 侧捆绑规则。** KeyNexus 单文档对照只计数的 17 条捆绑向量，已由 KeyScout 配对对照判定；宿主导入流程对这些向量的判定未单独对照。
-- **KeyScout 取钥。** `TargetSession` 尚无 `GetKey` 交付与取消；对应对照随后续部分补上。
+- **取钥应答的实际传输。** 测试把宿主的专用帧直接交回会话；TLS 写出、半途中断和发送队列属于 KF-12。
 - **配对的连接与证书。** 握手、证书生成与固定、登记目录扫描属于 KF-12，本目录只核对材料。
 - **原写与重发都到达宿主。** 宿主对每个 grant 只允许一条已绑定连接，单线程脚本无法让原写在查询之后才到达。同一输入只生效一次，由契约恢复测试 `Tests/contract/tests/recovery.rs` 覆盖。
 - **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
