@@ -133,6 +133,12 @@ impl AttemptAdmission {
     }
 
     fn commit(&self, revision: u64) -> Result<(), NexusError> {
+        // 先检查是否已取消或已准入，再检查超时，避免取消/重放与截止点竞态时误报 Busy。
+        match self.revision.load(Ordering::Acquire) {
+            0 => {}
+            CLOSED_REV => return Err(NexusError::Forbidden),
+            _ => return Err(NexusError::AlreadyExists),
+        }
         // 等待槽锁与核验授权也计入尝试耗时。普通请求跳过取时，超时不修改准入观测。
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(NexusError::Busy);
@@ -500,6 +506,7 @@ impl SlotCore {
                 inner.external_writes_control_runtime = None;
             }
         }
+        drop(_permit);
         drop(inner);
         drop(retired);
         Ok(())
@@ -1482,7 +1489,7 @@ impl SlotCore {
         }
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+        let (h_permit, c_permit) = acquire_dual_permits(host_reg, control_reg)?;
         inner.require_open()?;
         let sample = clock.sample_verified()?;
         inner.settle_expired(sample, &mut retired)?;
@@ -1498,7 +1505,12 @@ impl SlotCore {
         {
             return Err(NexusError::Forbidden);
         }
-        Ok((*grant.original_material).clone())
+        // 在释放双短许可后再复制材料，避免 CommitPermit 期间堆分配。
+        drop((c_permit, h_permit));
+        let material = (*grant.original_material).clone();
+        drop(inner);
+        drop(retired);
+        Ok(material)
     }
 
     /// Authorizes a `BindTarget` first request against exact `(control_runtime, peer, grant_id)`.
@@ -1547,47 +1559,71 @@ impl SlotCore {
             return Err(NexusError::WrongTarget);
         }
         let mut retired = RetiredGrants::new();
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
-        if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
-            return Err(NexusError::Forbidden);
-        }
-        if !inner.organization_allows {
-            return Err(NexusError::Forbidden);
-        }
-        let sample = clock.sample_verified()?;
-        inner.settle_expired(sample, &mut retired)?;
-        let Some(idx) = inner
-            .control
-            .find_grant_index(peer.control_runtime(), grant_id)
-        else {
-            return Err(NexusError::Forbidden);
-        };
-        let grant = inner.control.grants[idx].as_ref().unwrap();
-        if grant.client_leaf_sha256 != peer.client_leaf_sha256
-            || !sample.is_before(grant.deadline_ms)
-            || !inner.access_policy.inspect
-            || !grant.capabilities.inspect
-        {
-            return Err(NexusError::Forbidden);
-        }
-        let lease = if inner.state == SlotStateKind::Leased {
-            inner.control.active_lease.map(|active| {
-                let remaining_ms = sample
-                    .remaining_ms(active.deadline_ms)
-                    .min(MAX_LEASE_TTL_MS);
-                if active.grant_id == grant_id {
-                    LeaseProjection::SelfLease {
-                        lease_id: active.lease_id,
-                        remaining_ms,
+        let (
+            state,
+            rev,
+            policy_rev,
+            credential_rev,
+            last_admitted_credential_rev,
+            capabilities,
+            external_writes_allowed,
+            lease,
+        ) = {
+            let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+            if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+                return Err(NexusError::Forbidden);
+            }
+            if !inner.organization_allows {
+                return Err(NexusError::Forbidden);
+            }
+            let sample = clock.sample_verified()?;
+            inner.settle_expired(sample, &mut retired)?;
+            let Some(idx) = inner
+                .control
+                .find_grant_index(peer.control_runtime(), grant_id)
+            else {
+                return Err(NexusError::Forbidden);
+            };
+            let grant = inner.control.grants[idx].as_ref().unwrap();
+            if grant.client_leaf_sha256 != peer.client_leaf_sha256
+                || !sample.is_before(grant.deadline_ms)
+                || !inner.access_policy.inspect
+                || !grant.capabilities.inspect
+            {
+                return Err(NexusError::Forbidden);
+            }
+            let lease = if inner.state == SlotStateKind::Leased {
+                inner.control.active_lease.map(|active| {
+                    let remaining_ms = sample
+                        .remaining_ms(active.deadline_ms)
+                        .min(MAX_LEASE_TTL_MS);
+                    if active.grant_id == grant_id {
+                        LeaseProjection::SelfLease {
+                            lease_id: active.lease_id,
+                            remaining_ms,
+                        }
+                    } else {
+                        LeaseProjection::OtherLease { remaining_ms }
                     }
-                } else {
-                    LeaseProjection::OtherLease { remaining_ms }
-                }
-            })
-        } else {
-            None
+                })
+            } else {
+                None
+            };
+            (
+                inner.state,
+                inner.rev,
+                inner.policy_rev,
+                inner.credential_rev,
+                inner.last_admitted_credential_rev,
+                grant.capabilities,
+                inner.external_writes_allowed
+                    && inner.organization_allows
+                    && inner.access_policy.allows_external_credential_write(),
+                lease,
+            )
         };
+        drop(retired);
         Ok(ExternalSlotSnapshot {
             instance_id: peer.instance_id,
             epoch: peer.epoch,
@@ -1601,15 +1637,13 @@ impl SlotCore {
             provider_id: self.spec.provider_id.clone(),
             endpoint_id: self.spec.endpoint_id.clone(),
             auth_mode: self.spec.auth_mode,
-            state: inner.state,
-            rev: inner.rev,
-            policy_rev: inner.policy_rev,
-            credential_rev: inner.credential_rev,
-            last_admitted_credential_rev: inner.last_admitted_credential_rev,
-            capabilities: grant.capabilities,
-            external_writes_allowed: inner.external_writes_allowed
-                && inner.organization_allows
-                && inner.access_policy.allows_external_credential_write(),
+            state,
+            rev,
+            policy_rev,
+            credential_rev,
+            last_admitted_credential_rev,
+            capabilities,
+            external_writes_allowed,
             lease,
         })
     }
@@ -2382,61 +2416,65 @@ impl SlotCore {
             return Err(NexusError::WrongTarget);
         }
         let mut retired = RetiredGrants::new();
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
-        inner.require_open()?;
-        let sample = clock.sample_verified()?;
-        inner.settle_expired(sample, &mut retired)?;
+        let read_id = {
+            let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+            inner.require_open()?;
+            let sample = clock.sample_verified()?;
+            inner.settle_expired(sample, &mut retired)?;
 
-        if !matches!(inner.access_policy.visibility, SlotVisibility::Public)
-            || !inner.access_policy.get_key
-            || !inner.organization_allows
-        {
-            return Err(NexusError::Forbidden);
-        }
-        if inner.policy_rev != expected_policy_rev {
-            return Err(NexusError::Conflict);
-        }
-        let current_cred = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
-        if current_cred != expected_credential_rev {
-            return Err(NexusError::Conflict);
-        }
-        let lease_deadline = inner
-            .control
-            .active_lease
-            .map(|lease| lease.deadline_ms)
-            .unwrap_or(u64::MAX);
+            if !matches!(inner.access_policy.visibility, SlotVisibility::Public)
+                || !inner.access_policy.get_key
+                || !inner.organization_allows
+            {
+                return Err(NexusError::Forbidden);
+            }
+            if inner.policy_rev != expected_policy_rev {
+                return Err(NexusError::Conflict);
+            }
+            let current_cred = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
+            if current_cred != expected_credential_rev {
+                return Err(NexusError::Conflict);
+            }
+            let lease_deadline = inner
+                .control
+                .active_lease
+                .map(|lease| lease.deadline_ms)
+                .unwrap_or(u64::MAX);
 
-        let Some(grant_idx) = inner.control.find_grant_index(control_runtime, grant_id) else {
-            return Err(NexusError::Forbidden);
+            let Some(grant_idx) = inner.control.find_grant_index(control_runtime, grant_id) else {
+                return Err(NexusError::Forbidden);
+            };
+            let grant = inner.control.grants[grant_idx].as_mut().unwrap();
+            if !grant.capabilities.get_key || !sample.is_before(grant.deadline_ms) {
+                return Err(NexusError::Forbidden);
+            }
+            if grant
+                .pending_key_read
+                .is_some_and(|pending| sample.is_before(pending.deadline_ms))
+            {
+                return Err(NexusError::Busy);
+            }
+
+            let approval_deadline = clock
+                .deadline_after(sample, KEY_READ_APPROVAL_WINDOW_MS)?
+                .min(grant.deadline_ms)
+                .min(lease_deadline);
+            if !sample.is_before(approval_deadline) {
+                return Err(NexusError::Forbidden);
+            }
+
+            let read_id = issue_read_id()?;
+            grant.pending_key_read = Some(PendingKeyReadApproval {
+                read_id,
+                client_leaf_sha256: grant.client_leaf_sha256,
+                policy_rev: expected_policy_rev,
+                credential_rev: expected_credential_rev,
+                deadline_ms: approval_deadline,
+            });
+            read_id
         };
-        let grant = inner.control.grants[grant_idx].as_mut().unwrap();
-        if !grant.capabilities.get_key || !sample.is_before(grant.deadline_ms) {
-            return Err(NexusError::Forbidden);
-        }
-        if grant
-            .pending_key_read
-            .is_some_and(|pending| sample.is_before(pending.deadline_ms))
-        {
-            return Err(NexusError::Busy);
-        }
-
-        let approval_deadline = clock
-            .deadline_after(sample, KEY_READ_APPROVAL_WINDOW_MS)?
-            .min(grant.deadline_ms)
-            .min(lease_deadline);
-        if !sample.is_before(approval_deadline) {
-            return Err(NexusError::Forbidden);
-        }
-
-        let read_id = issue_read_id()?;
-        grant.pending_key_read = Some(PendingKeyReadApproval {
-            read_id,
-            client_leaf_sha256: grant.client_leaf_sha256,
-            policy_rev: expected_policy_rev,
-            credential_rev: expected_credential_rev,
-            deadline_ms: approval_deadline,
-        });
+        drop(retired);
         Ok(KeyReadApprovalToken {
             target: TargetAddress {
                 instance_id: control_runtime.instance_id,

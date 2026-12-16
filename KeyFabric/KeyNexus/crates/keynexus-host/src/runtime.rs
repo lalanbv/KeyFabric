@@ -1527,20 +1527,23 @@ impl LocalNexusRuntime {
         bindings_guard.insert(slot_id, canonical_binding);
         profile_inner.selection_rev = next_selection_rev;
         profile_inner.previous_before_switch = None;
-        profile_inner.source_state =
-            keynexus_types::SourceIntentState::Active(SelectedSource::Nexus {
-                setting_id,
-                model_entry_id: selected_model_id,
-                operation,
-            });
-        let record = SourceIntentRecord {
-            profile_id: profile_id.clone(),
-            selection_rev: next_selection_rev,
-            state: profile_inner.source_state.clone(),
-        };
+        let source_state = keynexus_types::SourceIntentState::Active(SelectedSource::Nexus {
+            setting_id,
+            model_entry_id: selected_model_id,
+            operation,
+        });
+        profile_inner.source_state = source_state.clone();
+        // 严格按 LIFO 释放短许可与写锁，再执行非秘密克隆与订阅通知。
+        drop(_permit);
+        drop(bindings_guard);
         drop(slots_guard);
         drop(profile_inner);
 
+        let record = SourceIntentRecord {
+            profile_id: profile_id.clone(),
+            selection_rev: next_selection_rev,
+            state: source_state,
+        };
         self.subscriptions.notify_change();
         Ok((
             RegisteredLocalSetting {
@@ -1821,11 +1824,13 @@ impl LocalNexusRuntime {
         // Step 4: Enforce key-rotation & cross-recipient migration boundaries (`21` §3.5, §4).
         let approved = conv.approved_next_recipient.take();
         let previous = conv.last_committed_target;
-        // Same setting/model/binding/slot, but credential rotated! 同一目标换钥必须先确认新上下文。
+        // Same setting/model/binding/slot, but credential rotated! 同一目标换钥必须先确认新上下文；
+        // 若已对当前精确凭证版本明确批准迁移或下一轮同意，则消费该批准并放行。
         if previous.is_some_and(|prev| {
             prev.same_recipient(&recipient.identity)
                 && prev.credential_rev != recipient.identity.credential_rev
-        }) {
+        }) && approved != Some(recipient)
+        {
             conv.turn_state = TurnState::Blocked {
                 reason: TurnBlockedReason::KeyRotated,
             };
@@ -1901,26 +1906,55 @@ impl LocalNexusRuntime {
         let prepared = (|| {
             // Re-verify pinned leaf + route member ID and capture live `prepared_route_rev` under profile lock.
             let candidate = TurnCandidate::pinned(&profile_inner, binding)?;
-            let slot = self.prepare_turn_slot(&candidate.target)?;
+            let slot = self.slot(candidate.target.slot_id)?;
+            let (slot_state, _) = slot.state_and_credential_rev()?;
+            let required_use_grant = required_use_grant_of(candidate.target.use_authority);
+            let control = if slot_state == SlotStateKind::Leased || required_use_grant.is_some() {
+                let (control_runtime, control_registration, control_attempt_lease, clock_guard) =
+                    self.reserve_control_for_grant(required_use_grant)?;
+                Some(PreparedControlAttempt {
+                    control_runtime,
+                    control_registration,
+                    _control_attempt_lease: control_attempt_lease,
+                    clock_guard,
+                    required_use_grant: required_use_grant.map(|(_, gid)| gid),
+                })
+            } else {
+                None
+            };
+            let attempt_lease = self.attempt_pool.try_reserve()?;
+            let attempt_id = AttemptId::from_bytes(next_attempt_bytes(self.host_run_id)?);
             // 活动或排空回合禁止改选，旧回合尝试会先被回合身份检查拦截。
             // 叶子解析默认带出工作区版本，回合步骤和同轮续试必须沿用开轮时的对话版本。
             // 对话选择版本比对提供额外防线，避免工作区选择变更改写已开轮的绑定。
             let mut resolved = candidate.target.to_owned();
             resolved.selection_rev = binding.conversation_selection_rev;
             let route_rev = candidate.route_rev;
+            let verified = VerifiedDestinationRef {
+                host_run_id: self.host_run_id,
+                slot_id: resolved.slot_id,
+                binding_id: resolved.binding_id,
+            };
+            let ctx = control.as_ref().map(|c| ControlAdmissionContext {
+                control_registration: &c.control_registration,
+                control_runtime: c.control_runtime,
+                clock: &c.clock_guard,
+                required_use_grant: c.required_use_grant,
+            });
             // Verify slot credential has NOT rotated or been revoked before handing out PreparedAttempt.
-            let guard = slot.lock(&registration)?;
+            let guard = slot.lock_for_turn_commit(&registration, ctx, verified)?;
             if guard.credential_rev() != binding.credential_rev {
                 reason = TurnBlockedReason::KeyRotated;
                 return Err(NexusError::Conflict);
             }
-            // 两项计数在同一个短许可内完成，随后由各自的令牌负责归还。
+            // 两项计数在同一个短许可内完成，随后由各自的令牌负责归还；此后构造 PreparedAttempt 不再失败。
             profile_inner.in_flight_dispatches = next_dispatches;
             active.in_flight_steps = next_steps;
-            Ok((resolved, route_rev))
+            drop(guard);
+            Ok((resolved, route_rev, control, attempt_lease, attempt_id))
         })();
         drop(profile_inner);
-        let (resolved, prepared_route_rev) = match prepared {
+        let (resolved, prepared_route_rev, control, attempt_lease, attempt_id) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => {
                 self.seal_turn_after_recheck_error(
@@ -1952,14 +1986,28 @@ impl LocalNexusRuntime {
         };
         drop(conv_inner);
 
-        self.build_prepared_attempt(
-            &profile_id,
+        Ok(PreparedAttempt {
+            host_run_id: self.host_run_id,
+            attempt_id,
+            profile_id,
+            setting_id: resolved.setting_id,
+            model_entry_id: resolved.model_entry_id,
+            provider_model_id: resolved.provider_model_id,
+            slot_id: resolved.slot_id,
+            binding_id: resolved.binding_id,
+            destination: resolved.destination,
+            operation: resolved.operation,
+            selection_rev: resolved.selection_rev,
+            dispatch_rev: resolved.dispatch_rev,
+            use_auth_id: resolved.use_authority.use_auth_id(),
+            credential_rev: Some(credential_rev),
             registration,
-            profile_dispatch,
-            resolved,
-            Some(pin),
-            Some(credential_rev),
-        )
+            _attempt_lease: attempt_lease,
+            _profile_dispatch: profile_dispatch,
+            control,
+            turn_pin: Some(pin),
+            admission: keynexus_core::AttemptAdmission::default(),
+        })
     }
 
     /// Registers a tool call action inside an active turn after re-verifying the turn's pinned
@@ -2394,10 +2442,6 @@ impl LocalNexusRuntime {
             .inner
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
-        // 先在對話鎖內清理過期票據，避免把過期項目帶入後續容量判定。
-        conv_inner
-            .conditional_tickets
-            .retain(|item| now_ms < item.ticket.deadline_ms);
         let (profile_id, binding) = {
             let conv = conv_inner
                 .conversations
@@ -2440,6 +2484,14 @@ impl LocalNexusRuntime {
                 return Err(err);
             }
         };
+        if self.host_gate.is_stop_requested() {
+            return Err(NexusError::RuntimeStopping);
+        }
+        // 在核验回合与槽位有效且宿主未停机后，再在槽内短许可之前清理过期票据，
+        // 避免无效请求或关停路径误改共享票据表，也不在短许可内释放字符串。
+        conv_inner
+            .conditional_tickets
+            .retain(|item| now_ms < item.ticket.deadline_ms);
         // 在槽内短许可前完成票据正文和存储副本，避免短许可内复制字符串或分配容器。
         let returned_ticket = ConditionalTurnTicket {
             ticket_id,
@@ -4511,12 +4563,12 @@ impl LocalNexusRuntime {
                 return Err(NexusError::Forbidden);
             }
         }
-        ctrl.reserve_dispatch_control().map_err(|err| {
-            if required_use_grant.is_some() && matches!(err, NexusError::Unavailable) {
-                NexusError::Forbidden
-            } else {
-                err
+        ctrl.reserve_dispatch_control().map_err(|err| match err {
+            NexusError::Unavailable if self.host_gate.is_stop_requested() => {
+                NexusError::RuntimeStopping
             }
+            NexusError::Unavailable if required_use_grant.is_some() => NexusError::Forbidden,
+            other => other,
         })
     }
 

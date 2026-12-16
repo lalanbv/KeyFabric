@@ -54,24 +54,28 @@ impl core::fmt::Display for ExchangeError {
 impl std::error::Error for ExchangeError {}
 
 /// The reply frame, prefix included. Wiped when dropped; it may hold a key.
-pub struct ReplyFrame<'a>(&'a mut [u8]);
+pub struct ReplyFrame<'a> {
+    bytes: &'a mut [u8],
+    dirty: &'a mut usize,
+}
 
 impl Deref for ReplyFrame<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        self.0
+        self.bytes
     }
 }
 
 impl DerefMut for ReplyFrame<'_> {
     fn deref_mut(&mut self) -> &mut [u8] {
-        self.0
+        self.bytes
     }
 }
 
 impl Drop for ReplyFrame<'_> {
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.bytes.zeroize();
+        *self.dirty = 0;
     }
 }
 
@@ -81,11 +85,21 @@ impl core::fmt::Debug for ReplyFrame<'_> {
     }
 }
 
+struct WipeGuard<'a>(&'a mut [u8]);
+
+impl Drop for WipeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// A connection that carries one exchange at a time.
 pub struct FrameConnection<S> {
     /// `None` once closed. Taken out during I/O, so a panicking stream also leaves it closed.
     stream: Option<S>,
     reply: Box<[u8]>,
+    /// Length of the previously handed-out reply if its [`ReplyFrame`] was forgotten.
+    dirty: usize,
 }
 
 impl<S: TimedStream> FrameConnection<S> {
@@ -95,6 +109,7 @@ impl<S: TimedStream> FrameConnection<S> {
         Self {
             stream: Some(stream),
             reply: vec![0; MAX_FRAME_BYTES].into_boxed_slice(),
+            dirty: 0,
         }
     }
 
@@ -125,21 +140,31 @@ impl<S: TimedStream> FrameConnection<S> {
             return Err(ExchangeError::InvalidRequest);
         }
         let mut stream = self.stream.take().ok_or(ExchangeError::Closed)?;
-        // Whatever an interrupted exchange left behind goes first.
-        self.reply.zeroize();
+        // 仅清理被遗忘的旧应答长度；正常释放的 ReplyFrame 已经清零自身切片。
+        if self.dirty > 0 {
+            self.reply[..self.dirty].zeroize();
+            self.dirty = 0;
+        }
         let deadline = Deadline::after(timeout);
         // Wipes the buffer on failure, and when the stream panics.
-        let guard = ReplyFrame(&mut self.reply);
+        let guard = WipeGuard(&mut self.reply);
         let len = transfer(&mut stream, request, guard.0, &deadline)?;
         self.stream = Some(stream);
         std::mem::forget(guard);
-        Ok(ReplyFrame(&mut self.reply[..len]))
+        self.dirty = len;
+        Ok(ReplyFrame {
+            bytes: &mut self.reply[..len],
+            dirty: &mut self.dirty,
+        })
     }
 }
 
 impl<S> Drop for FrameConnection<S> {
     fn drop(&mut self) {
-        self.reply.zeroize();
+        if self.dirty > 0 {
+            self.reply[..self.dirty].zeroize();
+            self.dirty = 0;
+        }
     }
 }
 

@@ -2180,3 +2180,112 @@ fn check_tool_roundtrip(reorder_at: ReorderAt) {
     );
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+/// <summary>同目标换钥后，已明确批准并应用的 ApprovedLocalSummary 切换应放行对应的新凭证版本。</summary>
+#[test]
+fn approved_local_summary_switch_honors_rotated_key_on_same_target() {
+    let (runtime, profile, reg_a, _reg_b, leaf_a, _leaf_b) = setup_two_model_runtime();
+    let conv = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let t1 = runtime.open_conversation_turn(conv).unwrap();
+    assert_eq!(t1.credential_rev, 1);
+    assert_eq!(runtime.complete_conversation_turn(conv, t1.turn_id), Ok(1));
+
+    // 同槽换钥至 credential_rev = 2。
+    runtime
+        .local_admin(reg_a.slot_id)
+        .unwrap()
+        .set_local(1, SecretInput::from_bytes(b"synthetic-key-a-v2").unwrap())
+        .unwrap();
+
+    let proposal = runtime
+        .propose_conversation_switch(
+            conv,
+            ConversationTargetMode::FixedLeaf(leaf_a),
+            MigrationContextPolicy::ApprovedLocalSummary {
+                approved_categories: vec!["summary".to_string()],
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.apply_conversation_switch(conv, proposal.proposal_id),
+        Ok(1)
+    );
+
+    let t2 = runtime.open_conversation_turn(conv).unwrap();
+    assert_eq!(t2.credential_rev, 2);
+    assert_eq!(runtime.complete_conversation_turn(conv, t2.turn_id), Ok(2));
+
+    // 再次换钥至 credential_rev = 3 且未经新确认时，仍应阻断为 KeyRotated。
+    runtime
+        .local_admin(reg_a.slot_id)
+        .unwrap()
+        .set_local(2, SecretInput::from_bytes(b"synthetic-key-a-v3").unwrap())
+        .unwrap();
+    assert_eq!(
+        runtime.open_conversation_turn(conv),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        runtime.conversation_state(conv).unwrap().turn_state,
+        TurnState::Blocked {
+            reason: TurnBlockedReason::KeyRotated,
+        }
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>无效对话的条件票据签发请求不得修改或清理其它活动对话的票据表。</summary>
+#[test]
+fn invalid_conditional_ticket_request_does_not_prune_other_conversations_tickets() {
+    let (runtime, profile, _reg_a, _reg_b, leaf_a, _leaf_b) = setup_two_model_runtime();
+    let conv = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(conv).unwrap();
+    let ticket = runtime
+        .issue_conditional_turn_ticket(conv, turn.turn_id, 100, 50)
+        .unwrap();
+
+    // 伪造不存在的对话与过大的 now_ms，失败返回 NotFound，不应清理原对话的有效票据。
+    let bogus_conv = keynexus_types::ConversationId::from_bytes([0xEE; 16]);
+    assert_eq!(
+        runtime.issue_conditional_turn_ticket(bogus_conv, turn.turn_id, 999_999, 50),
+        Err(NexusError::NotFound)
+    );
+
+    let mut out = AuthBuffer::<256>::new();
+    let admitted = runtime
+        .admit_conditional_turn_ticket_into(
+            &ticket,
+            ticket.destination.clone(),
+            ticket.destination.host(),
+            true,
+            120,
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(admitted.admission.credential_rev, 1);
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>向已有路由组添加重复叶子成员时应拒绝，防止同一叶子出现多个活跃成员标识。</summary>
+#[test]
+fn add_route_group_member_rejects_duplicate_leaf() {
+    let (runtime, profile, _reg_a, _reg_b, leaf_a, leaf_b) = setup_two_model_runtime();
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a])
+        .unwrap();
+    assert_eq!(
+        runtime.add_route_group_member(&profile, group.group_id, leaf_a, 1),
+        Err(NexusError::AlreadyExists)
+    );
+    assert!(
+        runtime
+            .add_route_group_member(&profile, group.group_id, leaf_b, 1)
+            .is_ok()
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

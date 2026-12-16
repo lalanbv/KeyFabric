@@ -349,18 +349,23 @@ impl ResponseDecoder {
         if is_key {
             reveal.clear();
         }
-        let result = self.decode_inner(frame, pending, reveal);
+        let result = self.decode_inner(frame, pending, Some(reveal));
         if is_key && !matches!(result, Ok(Response::KeyRead { .. })) {
             reveal.clear();
         }
         result
     }
 
+    /// Decodes a non-`GetKey` reply frame without allocating or passing a [`RevealBuffer`].
+    pub(crate) fn decode_non_key(&mut self, frame: &[u8], pending: &Pending) -> R<Response> {
+        self.decode_inner(frame, pending, None)
+    }
+
     fn decode_inner(
         &mut self,
         frame: &[u8],
         pending: &Pending,
-        reveal: &mut RevealBuffer,
+        reveal: Option<&mut RevealBuffer>,
     ) -> R<Response> {
         let (prefix, body) = frame.split_at_checked(4).ok_or(DecodeError::Invalid)?;
         let declared = u32::from_be_bytes(prefix.try_into().map_err(|_| DecodeError::Invalid)?);
@@ -513,7 +518,12 @@ impl Reader<'_, '_, '_> {
         }
     }
 
-    fn result(&self, result: NodeId, expect: &Expect, reveal: &mut RevealBuffer) -> R<Response> {
+    fn result(
+        &self,
+        result: NodeId,
+        expect: &Expect,
+        reveal: Option<&mut RevealBuffer>,
+    ) -> R<Response> {
         match *expect {
             Expect::Bind => {
                 self.doc.exact::<0>(result, [])?;
@@ -522,7 +532,10 @@ impl Reader<'_, '_, '_> {
             Expect::Slot(target) => self
                 .slot(result, &target)
                 .map(|s| Response::Slot(Box::new(s))),
-            Expect::Key(expected) => self.key_read(result, expected, reveal),
+            Expect::Key(expected) => {
+                let reveal = reveal.ok_or(DecodeError::Invalid)?;
+                self.key_read(result, expected, reveal)
+            }
             Expect::List(page) => {
                 self.page_budget(result)?;
                 let [items, next] = self

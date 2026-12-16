@@ -2274,3 +2274,226 @@ fn stale_cleanup_snapshot_never_deletes_the_published_reference() {
         .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
         .unwrap();
 }
+
+/// <summary>启动标记写入回执丢失后，同一运行的读写、应用、批准与外部放行都必须失败闭合。</summary>
+#[test]
+fn lost_startup_ack_blocks_subsequent_storage_operations_on_same_run() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store
+        .apply_saved_credential(&host, &profile, setting, 1, 0)
+        .unwrap();
+    store
+        .approve_auto_recovery(&host, &profile, setting, 1)
+        .unwrap();
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+
+    let restarted = manager(&backend);
+    let (fresh, profile, _) = runtime();
+    *restarted.metadata().lose_startup_ack.lock().unwrap() = true;
+    let report = restarted.recover_on_startup(&fresh).unwrap();
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::WaitingExplicitUserApply {
+            setting_id: setting,
+            storage_rev: 1,
+            reason: RecoveryHoldReason::StartupMarkerWriteFailed,
+        }]
+    );
+    assert_eq!(
+        restarted.apply_saved_credential(&fresh, &profile, setting, 1, 0),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(
+        restarted.save_local_credential(
+            &fresh,
+            &profile,
+            setting,
+            SecretInput::from_bytes(b"synthetic-blocked-after-lost-ack").unwrap(),
+        ),
+        Err(StorageError::LockConflict)
+    );
+    assert_eq!(
+        restarted.approve_auto_recovery(&fresh, &profile, setting, 1),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(
+        restarted.allow_external_checked(&fresh, saved.slot_id, 0),
+        Err(NexusError::Unavailable)
+    );
+    fresh.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>覆盖已批准条目的保存提交回执丢失后，先阻断退场与重批，经显式撤销后可清理并重新批准。</summary>
+#[test]
+fn unknown_save_commit_over_approved_entry_blocks_until_revoked_then_unwedges() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store
+        .apply_saved_credential(&host, &profile, setting, 1, 0)
+        .unwrap();
+    store
+        .approve_auto_recovery(&host, &profile, setting, 1)
+        .unwrap();
+
+    // 第 2 次写元数据（提交新版本 rev=2）落盘但回执丢失。
+    store.metadata().interrupt_write(2, true);
+    assert_eq!(
+        store.save_local_credential(
+            &host,
+            &profile,
+            setting,
+            SecretInput::from_bytes(b"synthetic-key-v2-lost-ack").unwrap(),
+        ),
+        Err(StorageError::WriteOutcomeUnknown)
+    );
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        store.allow_external_checked(&host, saved.slot_id, 1),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        store.apply_saved_credential(&host, &profile, setting, 2, 1),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        store.approve_auto_recovery(&host, &profile, setting, 2),
+        Err(NexusError::Conflict)
+    );
+
+    // 显式撤销确认磁盘上无有效批准后，释放残留屏障，随后清理旧密文、应用并重新批准新版本。
+    store.revoke_auto_recovery(setting).unwrap();
+    assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+    assert_eq!(
+        store.apply_saved_credential(&host, &profile, setting, 2, 1),
+        Ok(2)
+    );
+    let approved_v2 = store
+        .approve_auto_recovery(&host, &profile, setting, 2)
+        .unwrap();
+    assert_eq!(approved_v2.storage_rev, 2);
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>启动恢复对损坏的停用/删除待办仍落实运行阻断，并允许忽略新运行期未登记的已删条目。</summary>
+#[test]
+fn startup_recovery_blocks_corrupted_block_intent_and_ignores_unregistered_deleted_setting() {
+    // 场景 A：已停用记录携带损坏的 Disable 待办，重启后仍必须阻断运行期设置。
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, sibling]) = runtime();
+    let _ = save(&store, &host, &profile, setting);
+    store.disable_saved_entry(&host, &profile, setting).unwrap();
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+
+    let mut corrupted = backend.get_entry(setting).unwrap().unwrap();
+    corrupted.pending_intent = Some(PendingStorageIntent {
+        task_id: keynexus_types::StorageTaskId::from_bytes([0x55; 16]),
+        setting_id: setting,
+        expected_storage_rev: corrupted.storage_rev + 99,
+        kind: PendingStorageOpKind::Disable,
+        outcome_unknown: true,
+    });
+    backend.put_entry(corrupted).unwrap();
+
+    let restarted = manager(&backend);
+    let (fresh, _, _) = runtime();
+    let report = restarted.recover_on_startup(&fresh).unwrap();
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::BlockedError {
+            setting_id: setting,
+            storage_error: Some(StorageError::CorruptedOrUnknownSchema),
+            runtime_error: None,
+        }]
+    );
+    assert!(
+        fresh
+            .setting_snapshot(&profile, setting)
+            .unwrap()
+            .local_disabled
+    );
+    assert!(
+        !fresh
+            .setting_snapshot(&profile, sibling)
+            .unwrap()
+            .local_disabled
+    );
+    fresh.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+    // 场景 B：删除待清理记录在重启后的新运行期未再登记该设置，应报告 DeletedIgnored 而非 NotFound 失败。
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let _ = save(&store, &host, &profile, setting);
+    backend.configure_faults(|f| f.next_vault_delete_err = Some(StorageError::Unavailable));
+    assert!(matches!(
+        store.delete_saved_entry(&host, &profile, setting, false),
+        Ok(PersistenceStageOutcome::DurablyDeletedPendingCleanup { .. })
+    ));
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+
+    let restarted = manager(&backend);
+    let mut builder = NexusBuilder::new(ApplicationId::new("com.example.cleanup").unwrap());
+    builder
+        .register_profile(profile.clone(), DisplayLabel::new("Local").unwrap())
+        .unwrap();
+    let empty_runtime = builder.start_local().unwrap().runtime;
+    let report = restarted.recover_on_startup(&empty_runtime).unwrap();
+    assert!(matches!(
+        report.entries.as_slice(),
+        [EntryRecoveryOutcome::DeletedIgnored { setting_id, .. }] if *setting_id == setting
+    ));
+    empty_runtime
+        .stop(ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>未确认删除重试在运行期校验失败时，不得清除已有的未确认阻断记录。</summary>
+#[test]
+fn failed_retry_of_unconfirmed_delete_preserves_block_fence() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let host = Arc::new(host);
+    let _ = save(&store, &host, &profile, setting);
+
+    backend.configure_faults(|f| f.schema_version_override = Some(999));
+    assert!(matches!(
+        store.delete_saved_entry(&host, &profile, setting, false),
+        Ok(PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { .. })
+    ));
+
+    // 在重试检查 schema 之后移除运行期设置，使 block_saved_setting_snapshot 返回 NotFound；
+    // 原有未确认阻断记录必须保留，继续阻断完整退场。
+    let host_ref = Arc::clone(&host);
+    let profile_ref = profile.clone();
+    *store.metadata().after_schema_read.lock().unwrap() = Some(Box::new(move || {
+        let _ = host_ref.delete_setting(&profile_ref, setting);
+    }));
+    assert_eq!(
+        store.delete_saved_entry(&host, &profile, setting, false),
+        Err(NexusError::NotFound)
+    );
+    backend.configure_faults(|f| f.schema_version_override = None);
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

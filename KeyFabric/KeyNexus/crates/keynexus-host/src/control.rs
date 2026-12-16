@@ -1582,6 +1582,7 @@ impl ControlRuntime {
         let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let lease_id_candidate = random_id()?;
         let lease_id_capacity_available = self.inner.issued_lease_ids.has_capacity();
         let res = slot.external_credential_write_with_lease_issuer(
             &host_reg,
@@ -1604,9 +1605,12 @@ impl ControlRuntime {
             || {
                 self.inner
                     .issued_lease_ids
-                    .issue()
+                    .issue_with_candidate(lease_id_candidate)
                     .map(LeaseId::from_bytes)
-                    .map_err(|_| NexusError::LimitExceeded)
+                    .map_err(|err| match err {
+                        NexusError::CapacityExhausted => NexusError::LimitExceeded,
+                        other => other,
+                    })
             },
             |owner_id, receipt| {
                 verify_setting_receipt_access(
@@ -2578,6 +2582,7 @@ impl ControlRuntime {
         self.inner
             .audit_log
             .verify_external_get_key_policy(&self.inner.host_gate)?;
+        let read_id_candidate = random_id()?;
         slot.approve_external_key_read_with(
             &host_reg,
             &control_reg,
@@ -2589,9 +2594,12 @@ impl ControlRuntime {
             || {
                 self.inner
                     .issued_read_ids
-                    .issue()
+                    .issue_with_candidate(read_id_candidate)
                     .map(ReadId::from_bytes)
-                    .map_err(|_| NexusError::LimitExceeded)
+                    .map_err(|err| match err {
+                        NexusError::CapacityExhausted => NexusError::LimitExceeded,
+                        other => other,
+                    })
             },
         )
     }

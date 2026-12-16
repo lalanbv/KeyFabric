@@ -504,9 +504,6 @@ pub struct TargetSession {
     /// Highest clock reading seen; a lower one is not trusted.
     clock_floor: u64,
     decoder: ResponseDecoder,
-    /// Passed to the decoder for other replies, which never write it. Keys go to the
-    /// caller's buffer.
-    no_reveal: RevealBuffer,
     closed: bool,
     link: Option<Link>,
     /// Highest `seq` this session saw the host accept; `0` before the first.
@@ -540,7 +537,6 @@ impl TargetSession {
             clock,
             clock_floor: 0,
             decoder: ResponseDecoder::new(),
-            no_reveal: RevealBuffer::new(),
             closed: false,
             link: None,
             settled: 0,
@@ -697,9 +693,9 @@ impl TargetSession {
         if !self.ready_link(conn)?.bound {
             return Err(SessionError::NotBound);
         }
-        self.window_open();
-        let deadline = self
-            .read_clock()
+        let now = self.read_clock();
+        self.check_window_at(now);
+        let deadline = now
             .and_then(|now| now.checked_add(u64::from(timeout_ms.get().min(MAX_KEY_VIEW_MS))))
             .ok_or(SessionError::ClockUnavailable)?;
         let request = Request::GetKey {
@@ -764,11 +760,12 @@ impl TargetSession {
         let query = RequestId::new(1)
             .ok()
             .and_then(|id| Pending::for_query(id, &request).ok());
-        self.send(conn, &request, Sent::Write(seq), out)?;
-        self.ledger = Ledger::InFlight(seq);
+        // 先读取外部时钟再编码并登记状态，避免时钟实现 panic 时遗留未清理的明文帧或半成品状态。
         let deadline = self
             .read_clock()
             .and_then(|now| now.checked_add(RECOVERY_WINDOW_MS));
+        self.send(conn, &request, Sent::Write(seq), out)?;
+        self.ledger = Ledger::InFlight(seq);
         self.recovery = Recovery {
             deadline,
             queries: 0,
@@ -805,11 +802,7 @@ impl TargetSession {
             return Err(SessionError::RecoveryClosed);
         }
         if !usable {
-            return Err(if self.recovery.queries < MAX_RECOVERY_QUERIES {
-                SessionError::NotRecoveryConnection
-            } else {
-                SessionError::RecoveryClosed
-            });
+            return Err(SessionError::NotRecoveryConnection);
         }
         let id = self.send(conn, &Request::GetOperation { seq }, Sent::Query(seq), out)?;
         if let Some(link) = self.link.as_mut() {
@@ -905,12 +898,17 @@ impl TargetSession {
             self.drop_link(None);
             return Ok(Reply::Invalid);
         };
-        let decoded = self.decoder.decode(frame, &pending, &mut self.no_reveal);
+        let decoded = self.decoder.decode_non_key(frame, &pending);
         let late = matches!(sent, Sent::Query(_) | Sent::Resend(_))
             && decoded.is_ok()
             && !self.window_open();
         let reply = match (sent, decoded) {
-            _ if late => Reply::WindowClosed,
+            _ if late => {
+                if matches!(sent, Sent::Resend(_)) {
+                    self.snapshot = None;
+                }
+                Reply::WindowClosed
+            }
             (Sent::Bind, Ok(Response::Bound)) => {
                 if let Some(link) = self.link.as_mut() {
                     link.bound = true;
@@ -1048,11 +1046,15 @@ impl TargetSession {
             self.drop_link(None);
             return Ok(KeyReply::Invalid);
         };
+        let mut checked_clock = false;
         let reply = match self.decoder.decode(guard.frame, &pending, guard.reveal) {
             Ok(Response::Error(code)) => KeyReply::Refused(code),
             Ok(Response::KeyRead { .. }) if cancelled => KeyReply::Cancelled,
             Ok(Response::KeyRead { credential_rev }) => {
-                if self.read_clock().is_some_and(|now| now < deadline) {
+                let now = self.read_clock();
+                self.check_window_at(now);
+                checked_clock = true;
+                if now.is_some_and(|now| now < deadline) {
                     guard.delivered = true;
                     KeyReply::Delivered {
                         view: KeyView {
@@ -1073,6 +1075,9 @@ impl TargetSession {
         if last_id == u64::MAX {
             // The host closes after answering the last representable id.
             self.drop_link(None);
+        } else if !checked_clock && self.link.is_some() {
+            // 拒绝或已取消的查看应答期间也可能跨过恢复截止点。
+            self.window_open();
         }
         Ok(reply)
     }
@@ -1167,17 +1172,26 @@ impl TargetSession {
         Some(now)
     }
 
+    /// Applies an already-sampled clock reading to the recovery window.
+    fn check_window_at(&mut self, now: Option<u64>) {
+        if self
+            .recovery
+            .deadline
+            .is_some_and(|deadline| now.is_none_or(|now| now >= deadline))
+        {
+            self.close_window();
+        }
+    }
+
     /// Whether the recovery window is still open. Closing it wipes the retained input.
     fn window_open(&mut self) -> bool {
         // 未建立窗口或窗口已关闭时，不取时、不重复清理；只有新写才能建立下一窗口。
-        let Some(deadline) = self.recovery.deadline else {
+        if self.recovery.deadline.is_none() {
             return false;
-        };
-        if self.read_clock().is_some_and(|now| now < deadline) {
-            return true;
         }
-        self.close_window();
-        false
+        let now = self.read_clock();
+        self.check_window_at(now);
+        self.recovery.deadline.is_some()
     }
 
     /// <summary>结束自动恢复并清除重试数据，保留查询计数和未知写状态，不再读取外部时钟。</summary>
@@ -1392,7 +1406,7 @@ mod tests {
             s.receive_key(conn, &mut reply, &mut reveal),
             Ok(KeyReply::Delivered { .. })
         ));
-        assert!(!reveal.is_empty() && s.no_reveal.is_empty());
+        assert!(!reveal.is_empty());
         assert!(s.link.is_none());
     }
 
@@ -1551,6 +1565,202 @@ mod tests {
         assert_eq!(
             s.write(conn, release, &mut out),
             Err(SessionError::WriteBlocked(WriteState::Exhausted))
+        );
+    }
+
+    #[test]
+    fn receive_key_closes_recovery_window_on_clock_failure_and_expiry() {
+        use std::sync::Mutex;
+
+        struct StepClock(Mutex<Option<u64>>);
+        impl RecoveryClock for StepClock {
+            fn now_ms(&self) -> Option<u64> {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        let clock = Arc::new(StepClock(Mutex::new(Some(10_000))));
+        let mut s = session();
+        s.clock = clock.clone();
+        let mut out = FrameBuffer::new();
+        let mut reveal = RevealBuffer::new();
+        let c1 = bound(&mut s, &mut out);
+        let acquire = WriteIntent::Acquire {
+            if_rev: Rev(7),
+            mode: AcquireMode::Unleased,
+            ttl: LeaseTtl::from_millis(60_000).unwrap(),
+            api_key: ApiKeyRef::new(b"kf-unit-synthetic-key").unwrap(),
+        };
+        s.write(c1, acquire, &mut out).unwrap();
+        s.connection_lost(c1);
+        assert!(s.recovery.deadline == Some(20_000) && !s.key.is_empty());
+
+        // 子场景 A：receive_key 时钟不可用应立即关闭写恢复窗口并清理保留密钥。
+        *clock.0.lock().unwrap() = Some(15_000);
+        let c2 = bound(&mut s, &mut out);
+        let approval = KeyReadApproval {
+            read_id: Id16::from_bytes([6; 16]),
+            expected_credential_rev: CredentialRev::new(7).unwrap(),
+        };
+        s.get_key(
+            c2,
+            approval,
+            NonZeroU32::new(20_000).unwrap(),
+            &mut reveal,
+            &mut out,
+        )
+        .unwrap();
+        *clock.0.lock().unwrap() = None;
+        let mut reply =
+            frame(r#"{"id":"2","result":{"credentialRev":"7","apiKey":"kf-unit-revealed-key"}}"#);
+        assert_eq!(
+            s.receive_key(c2, &mut reply, &mut reveal),
+            Ok(KeyReply::Expired)
+        );
+        *clock.0.lock().unwrap() = Some(16_000);
+        assert!(s.recovery.deadline.is_none() && s.key.is_empty());
+        assert_eq!(
+            s.recovery().map(|r| (r.window_open, r.input_retained)),
+            Some((false, false))
+        );
+
+        // 子场景 B：写恢复窗口到期但查看视图仍在期限内，交付密钥时必须同时关窗并清密。
+        let clock = Arc::new(StepClock(Mutex::new(Some(10_000))));
+        let mut s = session();
+        s.clock = clock.clone();
+        let c1 = bound(&mut s, &mut out);
+        s.write(c1, acquire, &mut out).unwrap();
+        s.connection_lost(c1);
+        *clock.0.lock().unwrap() = Some(15_000);
+        let c2 = bound(&mut s, &mut out);
+        s.get_key(
+            c2,
+            approval,
+            NonZeroU32::new(20_000).unwrap(),
+            &mut reveal,
+            &mut out,
+        )
+        .unwrap();
+        *clock.0.lock().unwrap() = Some(25_000);
+        let mut reply =
+            frame(r#"{"id":"2","result":{"credentialRev":"7","apiKey":"kf-unit-revealed-key"}}"#);
+        assert!(matches!(
+            s.receive_key(c2, &mut reply, &mut reveal),
+            Ok(KeyReply::Delivered { .. })
+        ));
+        assert!(!reveal.is_empty());
+        assert!(s.recovery.deadline.is_none() && s.key.is_empty());
+    }
+
+    #[test]
+    fn duplicate_query_on_final_attempt_keeps_resend_window_open() {
+        let mut s = session();
+        let mut out = FrameBuffer::new();
+        let c1 = bound(&mut s, &mut out);
+        let release = WriteIntent::Release {
+            if_rev: Rev(7),
+            lease_id: Id16::from_bytes([1; 16]),
+        };
+        let seq = s.write(c1, release, &mut out).unwrap();
+        s.connection_lost(c1);
+
+        // 消耗前两次恢复尝试，进入第 3 次（最后一次）尝试。
+        for _ in 0..2 {
+            let c = bound(&mut s, &mut out);
+            s.connection_lost(c);
+        }
+        let c_last = bound(&mut s, &mut out);
+        s.query(c_last, &mut out).unwrap();
+        let not_seen = frame(r#"{"id":"2","result":{"status":"notSeen","seq":"1"}}"#);
+        assert_eq!(
+            s.receive(c_last, &not_seen),
+            Ok(Reply::NotSeen { seq, resend: true })
+        );
+        // 同一连接再次调用 query 应返回 NotRecoveryConnection，且不误报 RecoveryClosed 或破坏重发机会。
+        assert_eq!(
+            s.query(c_last, &mut out),
+            Err(SessionError::NotRecoveryConnection)
+        );
+        assert!(
+            s.recovery()
+                .is_some_and(|r| r.window_open && r.resend_ready)
+        );
+        assert!(s.resend(c_last, &mut out).is_ok());
+    }
+
+    #[test]
+    fn late_resend_reply_clears_cached_snapshot() {
+        let mut s = session();
+        let mut out = FrameBuffer::new();
+        let c1 = bound(&mut s, &mut out);
+        let release = WriteIntent::Release {
+            if_rev: Rev(7),
+            lease_id: Id16::from_bytes([1; 16]),
+        };
+        s.write(c1, release, &mut out).unwrap();
+        s.connection_lost(c1);
+
+        let c2 = bound(&mut s, &mut out);
+        s.read(c2, ReadIntent::GetSlot, &mut out).unwrap();
+        let slot_reply = frame(concat!(
+            r#"{"id":"2","result":{"#,
+            r#""instanceId":"AQEBAQEBAQEBAQEBAQEBAQ","epoch":"AgICAgICAgICAgICAgICAg","#,
+            r#""profileId":"prod.main","slotId":"AwMDAwMDAwMDAwMDAwMDAw","#,
+            r#""applicationId":"app","displayName":"","applicationVersion":null,"#,
+            r#""keynexusSdkVersion":null,"slotLabel":null,"providerId":"openai","endpointId":"primary","#,
+            r#""authMode":"api-key","state":"blocked","rev":"7","policyRev":"1","#,
+            r#""credentialRev":null,"lastAdmittedCredentialRev":null,"#,
+            r#""capabilities":["inspect","write"],"externalWritesAllowed":true,"lease":null}}"#
+        ));
+        assert!(matches!(s.receive(c2, &slot_reply), Ok(Reply::Slot(_))));
+        assert!(s.snapshot().is_some());
+
+        s.query(c2, &mut out).unwrap();
+        let not_seen = frame(r#"{"id":"3","result":{"status":"notSeen","seq":"1"}}"#);
+        assert!(matches!(
+            s.receive(c2, &not_seen),
+            Ok(Reply::NotSeen { resend: true, .. })
+        ));
+        s.resend(c2, &mut out).unwrap();
+        // 模拟重发应答在窗口关闭后抵达。
+        s.recovery.deadline = Some(0);
+        let complete = frame(
+            r#"{"id":"4","result":{"status":"complete","seq":"1","outcome":{"result":{"rev":"8"}}}}"#,
+        );
+        assert_eq!(s.receive(c2, &complete), Ok(Reply::WindowClosed));
+        assert!(s.snapshot().is_none());
+    }
+
+    #[test]
+    fn panicking_clock_in_write_leaves_buffer_empty_and_ledger_idle() {
+        struct PanickingClock;
+        impl RecoveryClock for PanickingClock {
+            fn now_ms(&self) -> Option<u64> {
+                panic!("clock boom")
+            }
+        }
+
+        let mut s = session();
+        s.clock = Arc::new(PanickingClock);
+        let mut out = FrameBuffer::new();
+        let conn = bound(&mut s, &mut out);
+        out.clear();
+        let acquire = WriteIntent::Acquire {
+            if_rev: Rev(7),
+            mode: AcquireMode::Unleased,
+            ttl: LeaseTtl::from_millis(60_000).unwrap(),
+            api_key: ApiKeyRef::new(b"kf-unit-synthetic-key").unwrap(),
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = s.write(conn, acquire, &mut out);
+        }));
+        assert!(panicked.is_err());
+        assert!(out.is_empty());
+        assert_eq!(
+            s.write_state(),
+            WriteState::Ready {
+                next: Seq::new(1).unwrap()
+            }
         );
     }
 }

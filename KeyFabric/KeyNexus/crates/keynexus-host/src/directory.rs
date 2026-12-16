@@ -1806,21 +1806,24 @@ impl ProfileDirectory {
                 return Err(NexusError::InvalidArgument);
             }
         }
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
-        if inner.route_groups.len() >= keynexus_types::limits::MAX_ROUTE_GROUPS_PER_PROFILE {
-            return Err(NexusError::LimitExceeded);
-        }
+        // 锁外预先生成全部随机标识与成员容器，避免在配置锁和短许可内做熵系统调用。
+        let group_id = RouteGroupId::from_bytes(random_id()?);
         let mut members = Vec::with_capacity(leaves.len());
         for (idx, leaf) in leaves.into_iter().enumerate() {
-            let _ = resolve_leaf_in_profile(&inner, leaf)?;
             members.push(RouteGroupMember {
                 member_use_id: RouteMemberUseId::from_bytes(random_id()?),
                 leaf,
                 priority: idx as u32,
             });
         }
-        let group_id = RouteGroupId::from_bytes(random_id()?);
+        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let _permit = reg.try_permit()?;
+        if inner.route_groups.len() >= keynexus_types::limits::MAX_ROUTE_GROUPS_PER_PROFILE {
+            return Err(NexusError::LimitExceeded);
+        }
+        for member in &members {
+            let _ = resolve_leaf_ref_in_profile(&inner, member.leaf)?;
+        }
         let entry = RouteGroupEntry {
             group_id,
             route_rev: 0,
@@ -1884,12 +1887,13 @@ impl ProfileDirectory {
             .route_groups
             .get_mut(&group_id)
             .ok_or(NexusError::NotFound)?;
-        let before = group.members.len();
-        group.members.retain(|m| m.member_use_id != member_use_id);
-        if group.members.len() == before {
-            return Err(NexusError::NotFound);
-        }
+        let pos = group
+            .members
+            .iter()
+            .position(|m| m.member_use_id == member_use_id)
+            .ok_or(NexusError::NotFound)?;
         let next_rev = bump_rev(group.route_rev)?;
+        group.members.remove(pos);
         group.route_rev = next_rev;
         Ok(group.snapshot())
     }
@@ -1903,18 +1907,21 @@ impl ProfileDirectory {
         leaf: ConversationLeaf,
         priority: u32,
     ) -> Result<(RouteMemberUseId, RouteGroupSnapshot), NexusError> {
+        let member_use_id = RouteMemberUseId::from_bytes(random_id()?);
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let _permit = reg.try_permit()?;
-        let _ = resolve_leaf_in_profile(&inner, leaf)?;
+        let _ = resolve_leaf_ref_in_profile(&inner, leaf)?;
         let group = inner
             .route_groups
             .get_mut(&group_id)
             .ok_or(NexusError::NotFound)?;
+        if group.members.iter().any(|m| m.leaf == leaf) {
+            return Err(NexusError::AlreadyExists);
+        }
         if group.members.len() >= MAX_MEMBERS_PER_ROUTE_GROUP {
             return Err(NexusError::LimitExceeded);
         }
         let next_rev = bump_rev(group.route_rev)?;
-        let member_use_id = RouteMemberUseId::from_bytes(random_id()?);
         group.members.push(RouteGroupMember {
             member_use_id,
             leaf,
