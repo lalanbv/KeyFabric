@@ -2260,14 +2260,18 @@ impl ProfileDirectory {
         }
         // Never blindly resume an Active source that no longer validates against this startup's
         // registered entries/bindings/operations; fail closed into BlockedPendingConfirmation.
+        // 持久恢复或备份事务可能已把受管目标转为重启待确认。仍要核对原目标，不能覆盖未决切换的原因。
         let effective_state = match state {
-            SourceIntentState::Active(src) => match inner.validate_source(&src) {
-                Ok(()) => SourceIntentState::Active(src),
-                Err(_) => SourceIntentState::BlockedPendingConfirmation {
+            SourceIntentState::Active(src)
+            | SourceIntentState::BlockedPendingConfirmation {
+                reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+                last_intended: Some(src @ SelectedSource::Nexus { .. }),
+            } if inner.validate_source(&src).is_err() => {
+                SourceIntentState::BlockedPendingConfirmation {
                     reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
                     last_intended: Some(src),
-                },
-            },
+                }
+            }
             other => other,
         };
         // 直接传入的受管目标先核实目录身份，再按重启规则阻断。缺失目标仍报告记录不完整。

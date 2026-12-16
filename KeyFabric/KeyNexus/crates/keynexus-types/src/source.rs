@@ -63,7 +63,7 @@ pub enum SelectedSource {
 /// Reason why a profile is blocked awaiting explicit user confirmation instead of falling back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum BlockedConfirmationReason {
-    /// Host restarted while this profile targeted a KeyNexus source (`14-existing-app-integration.md` §4).
+    /// The persisted source requires a new selection after restart (`14-existing-app-integration.md` §4).
     RestartRequiresConfirmation,
     /// A scoped source switch experienced an unknown persistence or crash outcome before commit.
     SwitchOutcomeUnknown,
@@ -103,7 +103,9 @@ pub struct SourceIntentRecord {
 impl SourceIntentRecord {
     /// Derives the safe post-restart state from a persisted non-secret [`SourceIntentRecord`]
     /// (`14-existing-app-integration.md` §4):
-    /// - `Unselected` and `Active(Existing | NoAuth)` resume directly without enabling control.
+    /// - `Unselected` and `Active(Existing | NoAuth)` retain their state without enabling control.
+    ///   This record-only conversion does not verify startup or exit markers. A mixed-source host
+    ///   must verify previous clean exit and confirm its own durable startup before dispatch.
     /// - `Active(Nexus)` and `PendingSwitch` and `BlockedPendingConfirmation` boot into
     ///   `BlockedPendingConfirmation` and NEVER silently fall back to `Existing`.
     #[must_use]
