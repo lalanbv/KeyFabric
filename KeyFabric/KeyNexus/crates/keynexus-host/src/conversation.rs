@@ -177,10 +177,25 @@ impl ConversationRecord {
     }
 }
 
+/// <summary>签发时间只由宿主保存，公开票据仍沿用原有字段。</summary>
+#[derive(Debug, PartialEq)]
+pub(crate) struct IssuedTicket {
+    pub(crate) ticket: ConditionalTurnTicket,
+    pub(crate) issued_at_ms: u64,
+}
+
 pub(crate) struct ConversationManagerInner {
     pub(crate) conversations: BTreeMap<ConversationId, ConversationRecord>,
     /// 固定容量票據表。容量在管理器建立時預留，短許可內只能移動已構造的票據。
-    pub(crate) conditional_tickets: Vec<ConditionalTurnTicket>,
+    pub(crate) conditional_tickets: Vec<IssuedTicket>,
+}
+
+impl ConversationManagerInner {
+    /// <summary>封闭或完成回合时一并移除票据及其签发时间，不影响其他回合。</summary>
+    pub(crate) fn retire_turn_tickets(&mut self, turn_id: TurnId) {
+        self.conditional_tickets
+            .retain(|item| item.ticket.turn_id != turn_id);
+    }
 }
 
 /// Bounded host conversation manager.
@@ -309,7 +324,7 @@ impl ConversationManager {
         let registration = tool.registration.take();
         let state = if outcome == ToolActionOutcome::Unknown {
             let state = conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown);
-            inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
+            inner.retire_turn_tickets(turn_id);
             state
         } else {
             conv.maybe_finish_drain();
@@ -338,7 +353,7 @@ impl ConversationManager {
             return Err(NexusError::Forbidden);
         }
         let state = conv.seal_active_turn(TurnBlockedReason::Cancelled);
-        inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
+        inner.retire_turn_tickets(turn_id);
         Ok(state)
     }
 
@@ -360,7 +375,7 @@ impl ConversationManager {
             return Err(NexusError::Forbidden);
         }
         let state = conv.seal_active_turn(TurnBlockedReason::DeliveryUnknown);
-        inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
+        inner.retire_turn_tickets(turn_id);
         Ok(state)
     }
 
@@ -413,7 +428,7 @@ impl ConversationManager {
             Ok(conv.settled_history_rev)
         };
         drop(permit);
-        inner.conditional_tickets.retain(|t| t.turn_id != turn_id);
+        inner.retire_turn_tickets(turn_id);
         drop(inner);
         drop(retired_turn);
         result
@@ -424,15 +439,15 @@ impl ConversationManager {
     ///
     /// Resets `last_committed_target` when `start_fresh_upstream_context == true` (the default
     /// safe recovery when credentials rotated or the previous turn failed/cancelled).
+    /// <summary>调用者持有对话锁；有改选时还须持有已核验的配置锁。</summary>
     pub(crate) fn acknowledge_blocked_checkpoint(
-        &self,
+        inner: &mut ConversationManagerInner,
         reg: &keynexus_core::Registration,
         conversation_id: ConversationId,
         target_mode_override: Option<ConversationTargetMode>,
         start_fresh_upstream_context: bool,
     ) -> Result<u64, NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let _permit = reg.try_permit()?;
+        let permit = reg.try_permit()?;
         let conv = inner
             .conversations
             .get_mut(&conversation_id)
@@ -453,12 +468,14 @@ impl ConversationManager {
             conv.last_committed_target = None;
         }
         conv.approved_next_recipient = None;
-        conv.pending_proposal = None;
+        let retired = conv.pending_proposal.take();
         conv.turn_state = TurnState::Idle;
         let rev = conv.selection_rev;
+        drop(permit);
+        drop(retired);
         inner
             .conditional_tickets
-            .retain(|t| t.conversation_id != conversation_id);
+            .retain(|item| item.ticket.conversation_id != conversation_id);
         Ok(rev)
     }
 
@@ -493,6 +510,7 @@ impl ConversationManager {
     pub(crate) fn issue_conditional_ticket_locked(
         inner: &mut ConversationManagerInner,
         ticket: ConditionalTurnTicket,
+        issued_at_ms: u64,
     ) -> Result<(), NexusError> {
         // 調用方在持有同一對話鎖期間已清理過期票據，這裡不在槽內短許可中重複掃描或釋放票據。
         let conv = inner
@@ -532,7 +550,10 @@ impl ConversationManager {
         if inner.conditional_tickets.len() >= MAX_CONDITIONAL_TURN_TICKETS {
             return Err(NexusError::CapacityExhausted);
         }
-        inner.conditional_tickets.push(ticket);
+        inner.conditional_tickets.push(IssuedTicket {
+            ticket,
+            issued_at_ms,
+        });
         Ok(())
     }
 
@@ -550,7 +571,7 @@ impl ConversationManager {
     }
 
     /// Atomically consumes a single-use conditional ticket and verifies the turn is still
-    /// active and unexpired (`now_ms < deadline_ms`).
+    /// active and unexpired (`issued_at_ms <= now_ms < deadline_ms`).
     pub(crate) fn consume_conditional_ticket(
         &self,
         ticket: &ConditionalTurnTicket,
@@ -560,10 +581,11 @@ impl ConversationManager {
         let index = inner
             .conditional_tickets
             .iter()
-            .position(|stored| stored.ticket_id == ticket.ticket_id)
+            .position(|item| item.ticket.ticket_id == ticket.ticket_id)
             .ok_or(NexusError::Forbidden)?;
-        let stored = inner.conditional_tickets.remove(index);
-        if stored != *ticket || now_ms >= stored.deadline_ms {
+        let issued = inner.conditional_tickets.swap_remove(index);
+        let stored = issued.ticket;
+        if stored != *ticket || !(issued.issued_at_ms..stored.deadline_ms).contains(&now_ms) {
             return Err(NexusError::Forbidden);
         }
         let conv = inner
@@ -635,7 +657,7 @@ impl ConversationManager {
         inner.conversations.remove(&conversation_id);
         inner
             .conditional_tickets
-            .retain(|t| t.conversation_id != conversation_id);
+            .retain(|item| item.ticket.conversation_id != conversation_id);
         Ok(())
     }
 

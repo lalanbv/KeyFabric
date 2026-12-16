@@ -1991,9 +1991,6 @@ impl LocalNexusRuntime {
         if binding.turn_id != turn_id || active.sealed_reason.is_some() {
             return Err(NexusError::Forbidden);
         }
-        if active.tool_actions.len() >= MAX_TOOL_ACTIONS_PER_TURN {
-            return Err(NexusError::LimitExceeded);
-        }
         let action_id = ToolActionId::from_bytes(next_attempt_bytes(self.host_run_id)?);
         let profile = self.profile(&binding.profile_id)?;
         let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
@@ -2006,6 +2003,10 @@ impl LocalNexusRuntime {
                 reason = TurnBlockedReason::KeyRotated;
                 return Err(NexusError::Conflict);
             }
+            // <summary>先核验原轮，再拒绝超额动作。单纯满额不封闭回合，也不占用登记。</summary>
+            if active.tool_actions.len() >= MAX_TOOL_ACTIONS_PER_TURN {
+                return Ok(None);
+            }
             // 开轮已为所有工具预留空间。先在槽锁内提交，再把许可借用的登记移入原位置。
             let index = active.tool_actions.len();
             active.tool_actions.push(TurnTool {
@@ -2013,11 +2014,12 @@ impl LocalNexusRuntime {
                 outcome: ToolActionOutcome::InFlight,
                 registration: None,
             });
-            Ok(index)
+            Ok(Some(index))
         })();
         drop(profile_inner);
         match registered {
-            Ok(index) => {
+            Ok(None) => Err(NexusError::LimitExceeded),
+            Ok(Some(index)) => {
                 active.tool_actions[index].registration = Some(host_reg);
                 Ok(action_id)
             }
@@ -2091,13 +2093,25 @@ impl LocalNexusRuntime {
         start_fresh_upstream_context: bool,
     ) -> Result<u64, NexusError> {
         let reg = self.host_gate.register()?;
+        let mut inner = self
+            .conversations
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        // <summary>改选与创建对话采用相同锁序。保持配置锁直到原阻断与新选择一起提交。</summary>
+        let profile;
+        let profile_inner;
         if let Some(mode) = target_mode_override {
-            let state = self.conversations.conversation_state(conversation_id)?;
-            let profile = self.profile(&state.profile_id)?;
-            let profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            let conv = inner
+                .conversations
+                .get(&conversation_id)
+                .ok_or(NexusError::NotFound)?;
+            profile = self.profile(&conv.profile_id)?;
+            profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             TurnCandidate::resolve(&profile_inner, mode)?;
         }
-        self.conversations.acknowledge_blocked_checkpoint(
+        ConversationManager::acknowledge_blocked_checkpoint(
+            &mut inner,
             &reg,
             conversation_id,
             target_mode_override,
@@ -2358,6 +2372,7 @@ impl LocalNexusRuntime {
     }
 
     /// <summary>签发前复核回合固定目标、当前权限和槽内凭证版本，核验通过后才占用有界票据容量。</summary>
+    /// <remarks>签发和消费须使用同一单调时钟。早于签发或已到截止的消费均拒绝并清退该票据。</remarks>
     /// <remarks>失权或换钥会封闭回合并清除该轮票据。容量耗尽只拒绝新票据，并保留仍有效的活动回合。</remarks>
     pub fn issue_conditional_turn_ticket(
         &self,
@@ -2382,7 +2397,7 @@ impl LocalNexusRuntime {
         // 先在對話鎖內清理過期票據，避免把過期項目帶入後續容量判定。
         conv_inner
             .conditional_tickets
-            .retain(|ticket| now_ms < ticket.deadline_ms);
+            .retain(|item| now_ms < item.ticket.deadline_ms);
         let (profile_id, binding) = {
             let conv = conv_inner
                 .conversations
@@ -2472,8 +2487,11 @@ impl LocalNexusRuntime {
             );
             return Err(NexusError::Conflict);
         }
-        let result =
-            ConversationManager::issue_conditional_ticket_locked(&mut conv_inner, stored_ticket);
+        let result = ConversationManager::issue_conditional_ticket_locked(
+            &mut conv_inner,
+            stored_ticket,
+            now_ms,
+        );
         drop(guard);
         result.map(|()| returned_ticket)
     }
@@ -2496,9 +2514,7 @@ impl LocalNexusRuntime {
         if let Some(conv) = inner.conversations.get_mut(&conversation_id) {
             if conv.turn_state == (TurnState::Active { turn_id }) {
                 conv.seal_active_turn(reason);
-                inner
-                    .conditional_tickets
-                    .retain(|ticket| ticket.turn_id != turn_id);
+                inner.retire_turn_tickets(turn_id);
             }
         }
     }
@@ -2949,8 +2965,14 @@ impl LocalNexusRuntime {
             // already-prepared attempt captured before the reorder (`prepared_route_rev != group.route_rev`)
             // MUST NOT be admitted; return `Conflict` WITHOUT sealing the turn so the caller can
             // safely re-prepare a fresh step for the same member A under the new `route_rev`.
-            let mut stale_route_prep = false;
-            let leaf_ok = (|| -> Result<(), NexusError> {
+            let verified_ref = VerifiedDestinationRef {
+                host_run_id: self.host_run_id,
+                slot_id: attempt.slot_id,
+                binding_id: attempt.binding_id,
+            };
+            let mut reason = TurnBlockedReason::AuthorityRevoked;
+            let recheck = (|| {
+                let mut stale_route_prep = false;
                 if let (Some(gid), Some(mid)) = (pin.route_group_id, pin.route_member_use_id) {
                     let group = profile_inner
                         .route_groups
@@ -2960,13 +2982,9 @@ impl LocalNexusRuntime {
                     if member.leaf != leaf {
                         return Err(NexusError::Forbidden);
                     }
-                    if pin
+                    stale_route_prep = pin
                         .prepared_route_rev
-                        .is_some_and(|prep_rev| group.route_rev != prep_rev)
-                    {
-                        stale_route_prep = true;
-                        return Err(NexusError::Conflict);
-                    }
+                        .is_some_and(|prep_rev| group.route_rev != prep_rev);
                 }
                 let current = resolve_leaf_ref_in_profile(&profile_inner, leaf)?;
                 if current.dispatch_rev != attempt.dispatch_rev
@@ -2977,28 +2995,36 @@ impl LocalNexusRuntime {
                 {
                     return Err(NexusError::Conflict);
                 }
-                Ok(())
-            })();
-            if let Err(err) = leaf_ok {
-                drop(profile_inner);
-                if !stale_route_prep {
-                    if let Some(conv) = conv_inner.conversations.get_mut(&pin.conversation_id) {
-                        conv.seal_active_turn(TurnBlockedReason::AuthorityRevoked);
-                    }
-                    if !conv_inner.conditional_tickets.is_empty() {
-                        conv_inner
-                            .conditional_tickets
-                            .retain(|t| t.turn_id != pin.turn_id);
+                // <summary>旧准备永不准入。只核验当前槽与原登记，不复制凭证或推进发送观测。</summary>
+                if stale_route_prep {
+                    let current_rev = slot.verify_turn_credential_state(
+                        &attempt.registration,
+                        attempt.control_admission_context(),
+                        verified_ref,
+                    )?;
+                    if current_rev != pin.pinned_credential_rev {
+                        reason = TurnBlockedReason::KeyRotated;
+                        return Err(NexusError::Conflict);
                     }
                 }
-                return Err(err);
+                Ok(stale_route_prep)
+            })();
+            match recheck {
+                Ok(false) => {}
+                Ok(true) => return Err(NexusError::Conflict),
+                Err(err) => {
+                    drop(profile_inner);
+                    self.seal_turn_after_recheck_error(
+                        &mut conv_inner,
+                        pin.conversation_id,
+                        pin.turn_id,
+                        err,
+                        reason,
+                    );
+                    return Err(err);
+                }
             }
 
-            let verified_ref = VerifiedDestinationRef {
-                host_run_id: self.host_run_id,
-                slot_id: attempt.slot_id,
-                binding_id: attempt.binding_id,
-            };
             let admission_res = slot.admit_attempt_auth_with_observation_into(
                 &attempt.registration,
                 attempt.control_admission_context(),
@@ -6384,7 +6410,10 @@ mod setting_commit_tests {
                 .lock()
                 .unwrap()
                 .conditional_tickets,
-            [ticket]
+            [crate::conversation::IssuedTicket {
+                ticket,
+                issued_at_ms: 100,
+            }]
         );
 
         runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
@@ -6598,7 +6627,10 @@ mod setting_commit_tests {
                     .lock()
                     .unwrap()
                     .conditional_tickets,
-                [ticket]
+                [crate::conversation::IssuedTicket {
+                    ticket,
+                    issued_at_ms: 100,
+                }]
             );
             runtime.request_stop();
             TurnBlockedReason::Cancelled
@@ -6708,7 +6740,10 @@ mod setting_commit_tests {
                         .lock()
                         .unwrap()
                         .conditional_tickets,
-                    [ticket],
+                    [crate::conversation::IssuedTicket {
+                        ticket,
+                        issued_at_ms: 100,
+                    }],
                     "{label}抢先清退了原票据"
                 );
                 runtime.request_stop();

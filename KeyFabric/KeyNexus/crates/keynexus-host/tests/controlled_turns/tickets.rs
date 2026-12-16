@@ -578,6 +578,44 @@ fn rotation_at_capacity_seals_the_turn_and_releases_only_its_tickets() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>签发时刻可用，截止时刻不可用；早于签发时刻的读数同样拒绝并消费原票据。</summary>
+#[test]
+fn ticket_accepts_only_samples_inside_its_original_time_window() {
+    let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime();
+    let id = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(id).unwrap();
+    for (now, valid) in [(99, false), (100, true), (109, true), (110, false)] {
+        let ticket = runtime
+            .issue_conditional_turn_ticket(id, turn.turn_id, 100, 10)
+            .unwrap();
+        let before = runtime.active_registrations();
+        let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        let result = runtime.admit_conditional_turn_ticket_guarded_into(
+            &ticket,
+            ticket.destination.clone(),
+            ticket.destination.tls_server_name(),
+            true,
+            now,
+            &mut auth,
+        );
+        if valid {
+            let (attempt, _) = result.unwrap();
+            assert_eq!(auth.as_bytes(), b"synthetic-key-a-v1");
+            auth.clear();
+            attempt.finish();
+        } else {
+            assert_eq!(result.err(), Some(NexusError::Forbidden));
+            assert!(auth.is_empty());
+        }
+        assert_eq!(runtime.active_registrations(), before);
+        assert_retired(&runtime, &ticket);
+    }
+    assert_eq!(runtime.complete_conversation_turn(id, turn.turn_id), Ok(1));
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>期限尚未到时票据继续占用容量，到期时签发入口清理旧副本并回收容量。</summary>
 #[test]
 fn expired_tickets_are_pruned_before_capacity_check() {

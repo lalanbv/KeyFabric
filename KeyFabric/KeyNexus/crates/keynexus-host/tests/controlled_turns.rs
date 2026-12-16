@@ -10,6 +10,8 @@ mod https;
 mod recovery;
 #[path = "controlled_turns/tickets.rs"]
 mod tickets;
+#[path = "controlled_turns/tool_flow.rs"]
+mod tool_flow;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -631,6 +633,82 @@ fn preference_reorder_between_tls_and_admission_rejects_stale_attempt_then_repre
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>偏好重排只有在原叶子仍可用时才允许重准备，不能遮住同时发生的停用。</summary>
+#[test]
+fn stale_preparation_still_detects_disabled_setting() {
+    check_stale_preparation(TurnBlockedReason::AuthorityRevoked);
+}
+
+/// <summary>只有偏好变化时可以重准备；槽版本也变化时必须封闭当前回合。</summary>
+#[test]
+fn stale_preparation_still_detects_key_rotation() {
+    check_stale_preparation(TurnBlockedReason::KeyRotated);
+}
+
+/// <summary>在原准备之后同时发布偏好和硬中断，按原轮的停止信号与最终原因核对。</summary>
+fn check_stale_preparation(reason: TurnBlockedReason) {
+    let (runtime, profile, setting, _, leaf_a, leaf_b) = setup_two_model_runtime();
+    let group = runtime
+        .register_route_group(&profile, vec![leaf_a, leaf_b])
+        .unwrap();
+    let mode = ConversationTargetMode::FollowRouteGroup {
+        group_id: group.group_id,
+    };
+    let id = runtime.create_conversation(&profile, mode).unwrap();
+    let turn = runtime.open_conversation_turn(id).unwrap();
+    let step = runtime.prepare_turn_step(id, turn.turn_id).unwrap();
+    let conn = VerifiedConnection::verify(
+        &step,
+        turn.destination.clone(),
+        turn.destination.tls_server_name(),
+        true,
+    )
+    .unwrap();
+    let [first, second] = group.members[..] else {
+        panic!("夹具应有两个候选成员");
+    };
+    runtime
+        .reorder_route_group_preferences(
+            &profile,
+            group.group_id,
+            &[second.member_use_id, first.member_use_id],
+        )
+        .unwrap();
+    let error = if reason == TurnBlockedReason::KeyRotated {
+        runtime
+            .local_admin(setting.slot_id)
+            .unwrap()
+            .set_local(1, SecretInput::from_bytes(b"synthetic-key-a-v2").unwrap())
+            .unwrap();
+        NexusError::Conflict
+    } else {
+        runtime
+            .set_setting_disabled(&profile, setting.setting_id, true)
+            .unwrap();
+        NexusError::Forbidden
+    };
+    let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    assert_eq!(
+        runtime
+            .admit_prepared_auth_into(&step, &conn, &mut auth)
+            .err(),
+        Some(error)
+    );
+    assert!(auth.is_empty());
+    assert!(step.is_cancelled());
+    assert_eq!(
+        runtime.conversation_state(id).unwrap().turn_state,
+        TurnState::Draining {
+            turn_id: turn.turn_id
+        }
+    );
+    step.finish();
+    let state = runtime.conversation_state(id).unwrap();
+    assert_eq!(state.settled_history_rev, 0);
+    assert_eq!(state.turn_state, TurnState::Blocked { reason });
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>在實際准入交接前移除固定葉子的路由授權，驗證撤權後兩條假上游均無收件。</summary>
 #[test]
 fn removing_pinned_member_between_tls_and_admission_blocks_the_turn_without_egress() {
@@ -885,6 +963,45 @@ fn rejected_switch_releases_the_original_conversation() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>停用先提交则检查点原样保留；改选先提交则后续停用在开轮时生效。</summary>
+#[test]
+fn checkpoint_reselection_and_disabling_observe_commit_order() {
+    let (runtime, profile, _, setting, leaf_a, leaf_b) = setup_two_model_runtime();
+    let id = runtime
+        .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf_a))
+        .unwrap();
+    let turn = runtime.open_conversation_turn(id).unwrap();
+    runtime.cancel_conversation_turn(id, turn.turn_id).unwrap();
+    let target = ConversationTargetMode::FixedLeaf(leaf_b);
+    runtime
+        .propose_conversation_switch(id, target, MigrationContextPolicy::EmptyContext, false)
+        .unwrap();
+    let blocked = runtime.conversation_state(id).unwrap();
+    let disable = |value| {
+        runtime
+            .set_setting_disabled(&profile, setting.setting_id, value)
+            .unwrap();
+    };
+    let recover = || runtime.acknowledge_blocked_turn_checkpoint(id, Some(target), true);
+    disable(true);
+    assert_eq!(recover(), Err(NexusError::Forbidden));
+    assert_eq!(runtime.conversation_state(id).unwrap(), blocked);
+    disable(false);
+    assert_eq!(recover(), Ok(1));
+    let idle = runtime.conversation_state(id).unwrap();
+    assert_eq!(idle.target_mode, target);
+    assert_eq!(idle.turn_state, TurnState::Idle);
+    assert!(idle.pending_proposal.is_none());
+    disable(true);
+    assert_eq!(
+        runtime.open_conversation_turn(id),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(runtime.conversation_state(id).unwrap(), idle);
+    runtime.close_conversation(id).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>额度按一轮累计登记数计算。满额后错误、重复和跨轮回报不能提前归还其他登记。</summary>
 #[test]
 fn tool_capacity_is_per_turn_and_drain_needs_every_original_action() {
@@ -945,6 +1062,17 @@ fn tool_capacity_is_per_turn_and_drain_needs_every_original_action() {
 /// <summary>工具先于下一次模型调用发现换钥或成员失效时，只允许之前已登记的动作结算。</summary>
 #[test]
 fn tool_registration_rechecks_the_pinned_member_and_key_before_dispatch() {
+    check_tool_recheck(1);
+}
+
+/// <summary>已用满工具额度时仍要识别硬中断，未结算的最后一个动作继续负责排空。</summary>
+#[test]
+fn full_tool_table_does_not_hide_rotation_or_member_loss() {
+    check_tool_recheck(MAX_TOOL_ACTIONS_PER_TURN);
+}
+
+/// <summary>分别保留一个在途动作和若干已结算动作，核对新登记失败后的原轮状态。</summary>
+fn check_tool_recheck(used: usize) {
     for rotate in [true, false] {
         let (runtime, profile, a, _, leaf_a, leaf_b) = setup_two_model_runtime();
         let group = runtime
@@ -964,6 +1092,12 @@ fn tool_registration_rechecks_the_pinned_member_and_key_before_dispatch() {
             .reorder_route_group_preferences(&profile, gid, &[bid, aid])
             .unwrap();
         let existing = runtime.register_turn_tool_action(conv, turn).unwrap();
+        for _ in 1..used {
+            let action = runtime.register_turn_tool_action(conv, turn).unwrap();
+            runtime
+                .settle_turn_tool_action(conv, turn, action, ToolActionOutcome::Succeeded)
+                .unwrap();
+        }
         let (error, reason) = if rotate {
             runtime
                 .local_admin(a.slot_id)
