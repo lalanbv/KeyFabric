@@ -594,6 +594,133 @@ fn corrupted_exit_marker_is_remembered_during_source_restoration() {
     fresh.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>普通重启和备份恢复均须核对受管目标，只有目标失效才额外阻断完整退场。</summary>
+#[test]
+fn restored_managed_target_controls_clean_exit_but_never_opens_dispatch() {
+    for backup in [false, true] {
+        check_managed_restore(backup, true);
+        check_managed_restore(backup, false);
+    }
+}
+
+/// <summary>用本次目录的精确目标或缺失设置构造旧记录，验证恢复结果和显式了结范围。</summary>
+fn check_managed_restore(backup: bool, registered: bool) {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (rt, work, other, reg) = host();
+    let target = if registered {
+        managed(&reg)
+    } else {
+        SelectedSource::Nexus {
+            setting_id: SettingId::from_bytes([0xde; 16]),
+            model_entry_id: reg.model_entry_ids[0],
+            operation: OP,
+        }
+    };
+    let saved = SourceIntentRecord {
+        profile_id: work.clone(),
+        selection_rev: 1,
+        state: SourceIntentState::Active(target.clone()),
+    };
+    store.put_source_intent(saved).unwrap();
+    store
+        .write_exit_marker(CleanExitMarker {
+            last_host_run_id: HostRunId::from_bytes([0x21; 16]),
+            state: RunExitMarkerState::CleanExit,
+            restored_from_backup: false,
+        })
+        .unwrap();
+    if backup {
+        store.backend.simulate_backup_restore();
+    }
+    assert_eq!(
+        mgr.recover_on_startup(&rt).unwrap().clean_previous_exit,
+        !backup
+    );
+    let durable = store.get_source_intent(&work).unwrap().unwrap();
+    rt.confirm_source_selection(&other, 0, legacy()).unwrap();
+
+    let reason = if registered {
+        BlockedConfirmationReason::RestartRequiresConfirmation
+    } else {
+        BlockedConfirmationReason::CorruptedOrIncompleteIntent
+    };
+    assert_eq!(
+        mgr.restore_mixed_source_intent_on_startup(&rt, &work),
+        Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+            record: SourceIntentRecord {
+                state: SourceIntentState::BlockedPendingConfirmation {
+                    reason,
+                    last_intended: Some(target),
+                },
+                ..durable.clone()
+            },
+            reason,
+        })
+    );
+    assert_eq!(rt.begin_dispatch(&work).err(), Some(NexusError::Forbidden));
+    assert_eq!(store.get_source_intent(&work).unwrap(), Some(durable));
+    if registered {
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
+            .unwrap();
+        return;
+    }
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    drop(rt.begin_dispatch(&other).unwrap());
+    assert!(matches!(
+        mgr.switch_source_durably(&rt, &work, 1, local(), ShutdownDeadline::from_millis(50)),
+        Ok(DurableSourceSwitchOutcome::Committed(_))
+    ));
+    mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>旧切换待办不能覆盖较新目标或选择版本，仍要保留阻断的具体原因。</summary>
+#[test]
+fn stale_pending_restore_preserves_newer_target_and_specific_hold_reason() {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (rt, work, _, _) = host();
+    assert!(!mgr.recover_on_startup(&rt).unwrap().clean_previous_exit);
+    rt.apply_restored_source_intent(&work, SourceIntentState::Active(local()), 4)
+        .unwrap();
+    let pending = SourceIntentRecord {
+        profile_id: work.clone(),
+        selection_rev: 1,
+        state: SourceIntentState::PendingSwitch {
+            switch_id: keynexus_types::SwitchId::from_bytes([9; 16]),
+            target: legacy(),
+        },
+    };
+    store.put_source_intent(pending.clone()).unwrap();
+    let reason = BlockedConfirmationReason::SwitchOutcomeUnknown;
+    let blocked = SourceIntentRecord {
+        profile_id: work.clone(),
+        selection_rev: 4,
+        state: SourceIntentState::BlockedPendingConfirmation {
+            reason,
+            last_intended: Some(local()),
+        },
+    };
+    assert_eq!(
+        mgr.restore_mixed_source_intent_on_startup(&rt, &work),
+        Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+            record: blocked,
+            reason,
+        })
+    );
+    assert_eq!(rt.begin_dispatch(&work).err(), Some(NexusError::Forbidden));
+    assert_eq!(store.get_source_intent(&work).unwrap(), Some(pending));
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
+    rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 /// <summary>同一配置在初始写入和两阶段切换时都应拒绝重复保存、启动恢复及抢占。其他配置继续工作。</summary>
 #[test]
 fn storage_callbacks_cannot_take_over_the_same_profile() {
@@ -1149,7 +1276,7 @@ fn persisted_unresolved_source_keeps_clean_exit_blocked_after_restart() {
         (BlockedConfirmationReason::SwitchOutcomeUnknown, true),
     ] {
         let store = Arc::new(Store::default());
-        let (previous, work, _, _) = host();
+        let (previous, work, other, _) = host();
         let previous_mgr = manager(&store);
         previous
             .confirm_source_selection(&work, 0, legacy())
@@ -1164,10 +1291,14 @@ fn persisted_unresolved_source_keeps_clean_exit_blocked_after_restart() {
             previous_mgr.record_initial_source_intent(&previous, &work),
             Ok(held.clone())
         );
+        previous
+            .confirm_source_selection(&other, 0, legacy())
+            .unwrap();
         assert_eq!(
-            previous_mgr.mark_clean_exit(&previous, ShutdownDeadline::from_millis(0)),
+            previous_mgr.mark_clean_exit(&previous, ShutdownDeadline::from_millis(500)),
             Err(NexusError::Conflict)
         );
+        drop(previous.begin_dispatch(&other).unwrap());
         previous.stop(ShutdownDeadline::from_millis(500)).unwrap();
         if backup {
             store.backend.simulate_backup_restore();

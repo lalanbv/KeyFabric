@@ -191,9 +191,11 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
             .any(|e| e.action == HostAuditAction::SourceSwitch)
     );
 
-    // Simulate restart while Active(Nexus) is persisted: MUST boot blocked (RestartRequiresConfirmation)!
+    // Simulate restart while Active(Nexus) is persisted: MUST boot blocked.
+    // 同名设置经重新登记后标识已变，不能按原受管目标仍可核实的普通重启处理。
     rt1.stop(ShutdownDeadline::from_millis(500)).unwrap();
-    let (rt2, profile2, _reg2) = build_host_with_one_setting();
+    let (rt2, profile2, reg2) = build_host_with_one_setting();
+    assert_ne!(reg.setting_id, reg2.setting_id);
     assert!(
         !manager
             .recover_on_startup(&rt2)
@@ -203,13 +205,21 @@ fn durable_mixed_source_switch_faults_backup_and_startup_recovery() {
     let restored_nexus = manager
         .restore_mixed_source_intent_on_startup(&rt2, &profile2)
         .unwrap();
-    assert!(matches!(
+    let reason = BlockedConfirmationReason::CorruptedOrIncompleteIntent;
+    assert_eq!(
         restored_nexus,
         SourceIntentRestoreOutcome::BlockedPendingConfirmation {
-            reason: BlockedConfirmationReason::RestartRequiresConfirmation,
-            ..
+            reason,
+            record: SourceIntentRecord {
+                profile_id: profile2.clone(),
+                selection_rev: nexus_rec.selection_rev,
+                state: SourceIntentState::BlockedPendingConfirmation {
+                    reason,
+                    last_intended: Some(nexus.clone()),
+                },
+            },
         }
-    ));
+    );
     assert_eq!(
         rt2.begin_dispatch(&profile2).err(),
         Some(NexusError::Forbidden)
