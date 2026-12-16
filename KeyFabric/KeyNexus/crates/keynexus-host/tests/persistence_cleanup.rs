@@ -1264,9 +1264,57 @@ fn unknown_approval_write_requires_revocation_before_clean_exit() {
     assert!(revoked.auto_recovery.is_none());
     assert!(revoked.pending_intent.is_none());
     assert_eq!(revoked.active_secret_ref, saved.active_secret_ref);
+    // 重新批准必须能取得新屏障，避免只验证元数据清空而漏掉槽位仍被旧批准占用。
+    let renewed = store
+        .approve_auto_recovery(&host, &profile, setting, revoked.storage_rev)
+        .unwrap();
+    assert_ne!(renewed.approval_id, approval.approval_id);
+    assert_eq!(renewed.secret_ref_id, approval.secret_ref_id);
+    store.revoke_auto_recovery(setting).unwrap();
     store
         .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
         .unwrap();
+}
+
+/// <summary>后端未提交批准时，区分已知失败与结果未知，核实无批准后可按原版本重试。</summary>
+#[test]
+fn uncommitted_approval_write_only_needs_revocation_for_unknown_outcome() {
+    for fault in [StorageError::Unavailable, StorageError::WriteOutcomeUnknown] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, _]) = runtime();
+        save(&store, &host, &profile, setting);
+        store
+            .apply_saved_credential(&host, &profile, setting, 1, 0)
+            .unwrap();
+        let applied = backend.get_entry(setting).unwrap().unwrap();
+        backend.configure_faults(|faults| faults.next_metadata_put_err = Some(fault));
+        assert_eq!(
+            store.approve_auto_recovery(&host, &profile, setting, 1),
+            Err(NexusError::Unavailable)
+        );
+        if fault == StorageError::WriteOutcomeUnknown {
+            // 即使读到的记录不含批准，仍须由撤销流程核实并释放本次屏障。
+            assert_eq!(
+                store.approve_auto_recovery(&host, &profile, setting, 1),
+                Err(NexusError::Conflict)
+            );
+            assert_eq!(
+                store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+                Err(NexusError::Conflict)
+            );
+            store.revoke_auto_recovery(setting).unwrap();
+        }
+        assert_eq!(backend.get_entry(setting).unwrap(), Some(applied));
+        let approval = store
+            .approve_auto_recovery(&host, &profile, setting, 1)
+            .unwrap();
+        assert_eq!(approval.storage_rev, 1);
+        store.revoke_auto_recovery(setting).unwrap();
+        store
+            .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
 }
 
 /// <summary>批准写入已提交但回执丢失后崩溃，重启必须撤销旧批准并等待显式应用。</summary>

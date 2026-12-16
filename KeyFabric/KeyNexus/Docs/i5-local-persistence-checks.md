@@ -54,17 +54,17 @@
 
 - 版本修正后，未确认撤销前再次批准或完整退场均返回 `Conflict`（冲突），退场标记不变。重试确认撤销只推进元数据版本，随后可完整退场。
 - 未重试就停止宿主时，下次启动按非正常退场处理，撤销旧批准，保留已保存值并等待显式应用。没有恢复屏障的条目不会仅因版本检查失败而阻止后续完整退场。
-- 批准写入若在后端提交后丢失回执，仍保留恢复屏障和撤销未确认状态；再次批准与完整退场均被拒绝。显式撤销确认后推进版本并解除限制。未重试即崩溃重启时，启动事务撤销旧批准，保留保存值并等待显式应用。
+- 协调器在写入批准前登记一次恢复屏障。后端明确未提交时释放屏障，允许按原版本重试。写入结果未知时保留屏障并登记撤销未确认状态，再次批准与完整退场均被拒绝。
+- 显式撤销时，若核实原写入已终结且没有提交批准，则释放屏障，元数据版本不变。若批准已提交但回执丢失，则在撤销提交后推进版本并释放屏障。两种情况下都能按当前版本重新批准。已提交但回执丢失后直接崩溃重启时，启动事务撤销旧批准，保留保存值并等待显式应用。
 
 启动事务确认后，在同一存储范围的独占预留内，按原条目和预期版本收尾 `RevokeAutoRecovery`（撤销自动恢复）待办。终态确认后仍等待显式应用，不读取或删除保存值；版本不符或提交失败报告条目阻断，不把待办当成已撤销。修复后可显式重试撤销。后端必须先满足待决写入已终结或隔离的接口合同。复跑 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup startup_finishes_only_confirmed_pending_recovery_revocations`。
 
 撤销待办只能属于已保存的条目。若停用或删除状态与批准矛盾，不新建撤销待办；若已有矛盾的待办，启动先对已停用、已删除待清理或已删除且清理完毕的设置落实运行阻断，再报告 `BlockedError`（条目阻断）。同级设置不受影响，原待办、版本与保存引用不变。显式重试返回 `LockConflict`（锁冲突），批量清理在删除前拒绝，完整退场仍被阻断。核实并修复记录后，下一版本的待办只推进一次，已在当前版本撤销的待办不再递增。
 
-在 `KeyFabric/KeyNexus` 下单独复跑版本拒绝、重试与矛盾待办用例：
+在 `KeyFabric/KeyNexus` 下单独复跑持久化清理、版本拒绝、重试与矛盾待办用例：
 
 ```bash
-cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup -- \
-  revoke_recovery_preserves_unknown_schema rejected_revocation_without_ unknown_approval_write inconsistent_revocation --test-threads=1
+cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup -- --test-threads=1
 ```
 
 以上是参考后端的行为。对生产候选，取得写入权不代表旧的后端操作已终结。回收未发布引用时，在验证归属及无人引用之外，还须先确认原写入不会迟到；已发出删除时须确认删除终结，再按精确引用重读。确认不存在后才耐久清除待办，任何一步无法确认则保留待办。逐平台证据和故障用例见[威胁模型](22-local-persistence-threat-model.md#6-g13-逐后端验证计划)。
