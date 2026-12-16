@@ -516,12 +516,17 @@ fn pending_save_ref(record: &PersistedMetadataRecord) -> Option<SecretRefId> {
 }
 
 /// <summary>撤销待办仅能接续当前版本，或确认本版本已撤销的批准。重试与清理共用同一条件。</summary>
+/// <remarks>只有保存状态可以承载撤销待办。停用和删除有独立的终态，不能由撤销覆盖。</remarks>
 fn pending_revocation_matches(
     record: &PersistedMetadataRecord,
     intent: PendingStorageIntent,
 ) -> bool {
     matches!(intent.kind, PendingStorageOpKind::RevokeAutoRecovery)
         && intent.setting_id == record.setting_id
+        && matches!(
+            record.state,
+            PersistedEntryState::SavedUnapplied | PersistedEntryState::SavedAndApplied
+        )
         && (record.storage_rev.checked_add(1) == Some(intent.expected_storage_rev)
             || (record.storage_rev == intent.expected_storage_rev
                 && record.auto_recovery.is_none()))
@@ -669,6 +674,7 @@ where
     }
 
     /// <summary>单条目操作的写入权随存储范围一起归还。先释放条目，再允许启动或退场。</summary>
+    /// <remarks>首次后端调用前取得。即使只是读取元数据版本，后端也可能同步重入协调器。</remarks>
     fn acquire_setting_guard(
         &self,
         setting_id: SettingId,
@@ -834,10 +840,10 @@ where
         let _registration = runtime
             .register_storage_task()
             .map_err(|_| StorageError::Unavailable)?;
-        self.check_schema()?;
         let guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
+        self.check_schema()?;
         self.ensure_running_marker(runtime.host_run_id())?;
         self.save_local_credential_inner(runtime, profile_id, setting_id, secret, &guard)
             .map(|(record, _)| record)
@@ -982,10 +988,10 @@ where
         let registration = runtime
             .register_storage_task()
             .map_err(|_| StorageError::Unavailable)?;
-        self.check_schema()?;
         let guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
+        self.check_schema()?;
         self.ensure_running_marker(runtime.host_run_id())?;
         let (saved, dispatch_rev) = self.save_local_credential_inner(
             runtime,
@@ -1052,8 +1058,8 @@ where
         if_rev: u64,
     ) -> Result<u64, NexusError> {
         let registration = runtime.register_storage_task()?;
-        self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let _guard = self.acquire_setting_guard(setting_id)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
         self.ensure_running_marker(runtime.host_run_id())
             .map_err(|_| NexusError::Unavailable)?;
 
@@ -1606,8 +1612,8 @@ where
         expected_storage_rev: u64,
     ) -> Result<AutoRecoveryApproval, NexusError> {
         let registration = runtime.register_storage_task()?;
-        self.check_schema().map_err(|_| NexusError::Unavailable)?;
         let _guard = self.acquire_setting_guard(setting_id)?;
+        self.check_schema().map_err(|_| NexusError::Unavailable)?;
 
         let mut record = self
             .metadata
@@ -1682,10 +1688,12 @@ where
     ///
     /// If metadata write fails or is unknown, records an unconfirmed `RevokeAutoRecovery` intent
     /// that keeps external credential writes CLOSED and prevents recording `CleanExit` (`G13`)!
+    /// <remarks>未知元数据版本不允许发起耐久撤销。清空和急停的运行阻断不受此检查限制。</remarks>
     pub fn revoke_auto_recovery(&self, setting_id: SettingId) -> Result<(), StorageError> {
         let _guard = self
             .acquire_setting_guard(setting_id)
             .map_err(|_| StorageError::LockConflict)?;
+        self.check_schema()?;
         let record = self
             .metadata
             .get_entry(setting_id)?
@@ -1717,6 +1725,10 @@ where
                     kind: PendingStorageOpKind::RevokeAutoRecovery,
                     outcome_unknown: true,
                 };
+                // 首次登记与重启、显式重试使用同一条件，避免持久化无法收尾的待办。
+                if !pending_revocation_matches(&record, intent) {
+                    return Err(StorageError::CorruptedOrUnknownSchema);
+                }
                 self.flag_unconfirmed_recovery(setting_id)?;
                 record.pending_intent = Some(intent);
                 self.metadata.put_entry(record.clone())?;
@@ -1926,6 +1938,30 @@ where
         for record in records {
             if revoke_all {
                 self.release_recovery_fence(record.setting_id)?;
+            }
+            if let Some(intent) = record
+                .pending_intent
+                .filter(|intent| intent.kind == PendingStorageOpKind::RevokeAutoRecovery)
+            {
+                let setting_id = record.setting_id;
+                let result = if pending_revocation_matches(&record, intent) {
+                    self.revoke_recovery_record(record)
+                } else {
+                    Err(StorageError::CorruptedOrUnknownSchema)
+                };
+                outcomes.push(match result {
+                    Ok(()) => EntryRecoveryOutcome::WaitingExplicitUserApply {
+                        setting_id,
+                        storage_rev: intent.expected_storage_rev,
+                        reason: RecoveryHoldReason::ApprovalRevokedOrStale,
+                    },
+                    Err(error) => EntryRecoveryOutcome::BlockedError {
+                        setting_id,
+                        storage_error: Some(error),
+                        runtime_error: None,
+                    },
+                });
+                continue;
             }
             let pending_block = record.pending_intent.is_some_and(|intent| {
                 matches!(

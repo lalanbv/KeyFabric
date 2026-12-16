@@ -48,6 +48,14 @@
 
 运行标记的读取、核对与首次写入共用一个协调器级名额，不等待正在持有该名额的任务。保存遇到名额占用返回 `LockConflict`（锁冲突），未写条目待办、未访问密钥库，可在原任务结束后重试。`persistence_cleanup` 在后端读取标记时同步重入另一条目的保存，核对外层操作正常提交、内层不留状态、随后重试成功；这不代表跨进程锁或生产后端的重入保证。
 
+保存、保存并应用、显式应用与批准自动恢复，在首次读取元数据版本前取得条目和存储范围预留。读取中若同步重入同条目的保存或启动恢复，返回 `LockConflict`，完整退场返回 `Busy`（忙）且不请求宿主停止。拒绝未知版本时归还名额，不登记待办或写入密钥库。运行 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup schema_ -- --test-threads=1`，核对四个入口的预留、外层成功提交和未知版本修正后重试。
+
+直接撤销自动恢复前验证元数据版本。未知版本不写待办、不修改原批准，也不删除已保存值。清空和急停仍先阻断运行值，再返回耐久撤销未完成的错误。修正版本后确认撤销，只推进元数据版本；即使随后完整退场，旧批准也不会复活。复跑 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup revoke_recovery_preserves_unknown_schema -- --test-threads=1`。
+
+启动事务确认后，在同一存储范围的独占预留内，按原条目和预期版本收尾 `RevokeAutoRecovery`（撤销自动恢复）待办。终态确认后仍等待显式应用，不读取或删除保存值；版本不符或提交失败报告条目阻断，不把待办当成已撤销。修复后可显式重试撤销。后端必须先满足待决写入已终结或隔离的接口合同。复跑 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup startup_finishes_only_confirmed_pending_recovery_revocations`。
+
+撤销待办只能属于已保存的条目。若停用或删除状态与批准矛盾，不新建撤销待办；若已有矛盾的待办，启动报告条目阻断，显式重试返回 `LockConflict`（锁冲突），批量清理在删除前拒绝，完整退场仍被阻断。核实并修复记录后，下一版本的待办只推进一次，已在当前版本撤销的待办不再递增。复跑 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup inconsistent_revocation -- --test-threads=1`。
+
 以上是参考后端的行为。对生产候选，取得写入权不代表旧的后端操作已终结。回收未发布引用时，在验证归属及无人引用之外，还须先确认原写入不会迟到；已发出删除时须确认删除终结，再按精确引用重读。确认不存在后才耐久清除待办，任何一步无法确认则保留待办。逐平台证据和故障用例见[威胁模型](22-local-persistence-threat-model.md#6-g13-逐后端验证计划)。
 
 回退前先阻断受影响条目，核实未确认写入，保留删除标记和待办。按已确认的版本完成清理后再回退宿主。恢复时重新核对绑定和版本，已撤销的自动恢复批准需要用户重新授权。
