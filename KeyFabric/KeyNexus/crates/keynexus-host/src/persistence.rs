@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, TryLockError, Weak};
 
 use keynexus_core::{SecretBuffer, SecretInput, SlotCore};
 use keynexus_types::{
@@ -707,11 +707,12 @@ where
         Ok(())
     }
 
+    /// <summary>串行核对并初始化运行标记。后端同步重入或其他任务正在核对时，明确返回锁冲突。</summary>
     fn ensure_running_marker(&self, host_run_id: HostRunId) -> Result<(), StorageError> {
-        let _marker = self
-            .run_marker
-            .lock()
-            .map_err(|_| StorageError::Unavailable)?;
+        let _marker = self.run_marker.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => StorageError::LockConflict,
+            TryLockError::Poisoned(_) => StorageError::Unavailable,
+        })?;
         match self.metadata.read_exit_marker()? {
             Some(marker)
                 if marker.last_host_run_id == host_run_id
