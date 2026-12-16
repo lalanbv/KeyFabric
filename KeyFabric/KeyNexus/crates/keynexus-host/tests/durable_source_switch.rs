@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
-    DispatchedRoute, InMemoryPersistenceBackend, LocalNexusRuntime, LocalPersistenceManager,
-    LocalSettingSpec, MetadataStoreBackend, ModelSpec, NexusBuilder, RegisteredLocalSetting,
-    VerifiedConnection, compile_route_projection,
+    DispatchedRoute, HostAuditSink, InMemoryPersistenceBackend, LocalNexusRuntime,
+    LocalPersistenceManager, LocalSettingSpec, MetadataStoreBackend, ModelSpec, NexusBuilder,
+    RegisteredLocalSetting, VerifiedConnection, compile_route_projection,
 };
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
@@ -21,8 +21,8 @@ use keynexus_types::{
     SourceIntentRecord, SourceIntentRestoreOutcome, SourceIntentState, StorageError,
 };
 use keynexus_types::{
-    IntegrationLevel, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft, RouteId,
-    RouteLeafTarget, RouteMode, VersionLabel,
+    HostAuditAction, HostAuditEvent, IntegrationLevel, RouteAdapterId, RouteAliasDef,
+    RouteAliasTarget, RouteDraft, RouteId, RouteLeafTarget, RouteMode, VersionLabel,
 };
 
 const OP: OperationKind = OperationKind::OpenAiResponses;
@@ -114,6 +114,28 @@ struct Store {
 
 type WriteHook = Box<dyn FnOnce(&SourceIntentRecord) + Send>;
 type Manager = LocalPersistenceManager<Arc<InMemoryPersistenceBackend>, Arc<Store>>;
+type AuditHook = Box<dyn FnOnce(&HostAuditEvent) + Send>;
+
+/// <summary>在终态发布后的审计回调中启动下一次切换，确定性复现连续切换交错。</summary>
+struct SwitchAuditHook(Mutex<Option<AuditHook>>);
+
+impl HostAuditSink for SwitchAuditHook {
+    /// <summary>只模拟回调，不提供审计持久性。</summary>
+    fn is_durable(&self) -> bool {
+        false
+    }
+
+    /// <summary>只调用一次测试钩子，先释放锁再执行回调。</summary>
+    fn record(&self, event: &HostAuditEvent) -> Result<(), NexusError> {
+        if event.action == HostAuditAction::SourceSwitch {
+            let hook = self.0.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(event);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// <summary>测试只写非秘密意图，安全库存储始终为空。</summary>
 fn manager(store: &Arc<Store>) -> Arc<Manager> {
@@ -318,6 +340,10 @@ fn managed_switch_must_keep_its_dispatch_revision_through_both_writes() {
             let durable = store.get_source_intent(&work).unwrap().unwrap();
             assert_eq!(durable.selection_rev, u64::from(during_final));
             assert_held(&rt, &work, target, durable.selection_rev);
+            assert_eq!(
+                mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(0)),
+                Err(NexusError::Conflict)
+            );
             assert!(matches!(
                 mgr.switch_source_durably(
                     &rt,
@@ -485,6 +511,65 @@ fn storage_callbacks_cannot_take_over_the_same_profile() {
         mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
             .unwrap();
     }
+}
+
+/// <summary>先前切换的成功不能抹掉下一次切换在审计回调期间登记的退场阻断。</summary>
+#[test]
+fn published_switch_does_not_clear_a_reentrant_switch_hold() {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (rt, work, _, _) = host();
+    let nested_runtime = Arc::downgrade(&rt);
+    let nested_store = Arc::clone(&store);
+    let nested_mgr = Arc::clone(&mgr);
+    let nested_profile = work.clone();
+    let hook: AuditHook = Box::new(move |event| {
+        assert_eq!(event.rev, Some(1));
+        let runtime = nested_runtime.upgrade().unwrap();
+        assert_eq!(
+            nested_mgr.mark_clean_exit(&runtime, ShutdownDeadline::from_millis(0)),
+            Err(NexusError::Busy)
+        );
+        nested_store.fail_next_put.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            nested_mgr.switch_source_durably(
+                &runtime,
+                &nested_profile,
+                1,
+                local(),
+                ShutdownDeadline::from_millis(50)
+            ),
+            Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
+                storage_error: StorageError::WriteOutcomeUnknown,
+                ..
+            })
+        ));
+    });
+    rt.set_host_audit_sink(Some(Arc::new(SwitchAuditHook(Mutex::new(Some(hook))))))
+        .unwrap();
+
+    assert!(matches!(
+        mgr.switch_source_durably(&rt, &work, 0, legacy(), ShutdownDeadline::from_millis(50)),
+        Ok(DurableSourceSwitchOutcome::Committed(record)) if record.selection_rev == 1
+    ));
+    assert_held(&rt, &work, local(), 1);
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
+    assert!(matches!(
+        store.read_exit_marker().unwrap(),
+        Some(CleanExitMarker {
+            state: RunExitMarkerState::Running,
+            ..
+        })
+    ));
+    assert!(matches!(
+        mgr.switch_source_durably(&rt, &work, 1, local(), ShutdownDeadline::from_millis(50)),
+        Ok(DurableSourceSwitchOutcome::Committed(record)) if record.selection_rev == 2
+    ));
+    mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
+        .unwrap();
 }
 
 /// <summary>初始来源写入期间，路由不能新建尝试，已准备的尝试也不能取得认证。写入结束后恢复准入。</summary>

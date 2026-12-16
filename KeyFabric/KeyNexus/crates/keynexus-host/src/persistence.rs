@@ -2432,16 +2432,19 @@ where
                 storage_error,
             });
         }
-        match runtime.finalize_durable_source_switch(&handle, rev) {
-            Ok(committed) => {
-                self.confirm_source_write(profile_id)
-                    .map_err(|_| NexusError::Unavailable)?;
-                Ok(DurableSourceSwitchOutcome::Committed(committed))
-            }
+        // 仍在待切换态时结算本轮标记；发布后订阅或审计可启动下一轮。范围读锁始终挡住完整退场。
+        let publication = self
+            .confirm_source_write(profile_id)
+            .map_err(|_| NexusError::Unavailable)
+            .and_then(|()| runtime.finalize_durable_source_switch(&handle, rev));
+        match publication {
+            Ok(committed) => Ok(DurableSourceSwitchOutcome::Committed(committed)),
             Err(error) => {
                 // 终态已确认，但锁外写入期间目标可能失效。保留该选择版本，等待新的明确决定；
                 // 未完成明确重试前，不记录完整退场。
+                let blocked_exit = self.flag_unconfirmed_source(profile_id);
                 runtime.hold_interrupted_switch(handle, Some(rev))?;
+                blocked_exit.map_err(|_| NexusError::Unavailable)?;
                 Err(error)
             }
         }
