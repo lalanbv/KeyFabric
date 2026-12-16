@@ -1,0 +1,12 @@
+[package]
+name = "keyscout-transport"
+description = "KeyScout endpoint names and the one-request-at-a-time keyfabric/0 frame exchange."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+keyscout-core.workspace = true
+keyscout-types.workspace = true
+zeroize.workspace = true

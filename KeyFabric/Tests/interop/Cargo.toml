@@ -20,6 +20,7 @@ keynexus-host = { path = "../../KeyNexus/crates/keynexus-host", features = ["con
 keynexus-runtime-check = { path = "../../KeyNexus/Tests/runtime" }
 keynexus-types = { path = "../../KeyNexus/crates/keynexus-types" }
 keyscout-core = { path = "../../KeyScout/crates/keyscout-core" }
+keyscout-transport = { path = "../../KeyScout/crates/keyscout-transport" }
 keyscout-types = { path = "../../KeyScout/crates/keyscout-types" }
 # 独立参照实现，只用于计算对照 MAC。
 hmac = "0.12.1"

@@ -1,6 +1,6 @@
 # 跨 SDK 向量对照
 
-用公共契约向量和 B 侧独立解码器核对 KeyNexus 与 KeyScout 的公开线协议接口，属于 KF-04 独立互操作对照和 KF-11 的 Scout 侧验收。A 线检查页 [I7 线协议桥接](../../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 与 [I7 应答核对](../../KeyNexus/Docs/i7-subscription-policy-impact-and-wire-response-checks.md) 记录的“请求向量 197/197、配对单文档 108/108、真实线帧 20/20”是线下核对结果。本目录把这些核对，以及写入 MAC 的对照，放进 CI，每个 PR 都会复跑。
+用公共契约向量和 B 侧独立解码器核对 KeyNexus 与 KeyScout 的公开线协议接口，属于 KF-04 独立互操作对照、KF-11 的 Scout 侧验收和 KF-12 的收发帧部分。A 线检查页 [I7 线协议桥接](../../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 与 [I7 应答核对](../../KeyNexus/Docs/i7-subscription-policy-impact-and-wire-response-checks.md) 记录的“请求向量 197/197、配对单文档 108/108、真实线帧 20/20”是线下核对结果。本目录把这些核对，以及写入 MAC 的对照，放进 CI，每个 PR 都会复跑。
 
 请求与配对材料的预期取自 `KeyFabric/Contracts/keyfabric/0/` 的向量文件。向量集不能为空，每条配对向量至少包含一份文档。应答帧由 `KeyFabric/Tests/contract` 的独立解码器按 `credential-responses-4` 判定，每步的预期种类由契约文字推出。两者都不从 KeyNexus 的输出反推。输出只打印向量或步骤名称，不打印帧、规范字节、MAC 或密钥。
 
@@ -136,14 +136,19 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 时钟不可信、应答关联失败、句柄混用、时钟回调中断等情形，由 KeyScout 自己的 `get_key` 测试覆盖。
 
+**KeyScout 收发帧。** 依据 [协议](../../Docs/04-protocol.md#2-帧与数据类型) §2 与 [拒绝与分帧](../../Docs/Contracts/0/pairing.md#拒绝与分帧)。控制方用 `keyscout_transport::FrameConnection` 收发，宿主用自己的 `FrameReadAccumulator` 收帧并受理。中间是一段内存字节流，不是 IPC，也没有 TLS。两项：
+
+- 每次分别最多搬运 1、3、1 000 字节或不限，绑定、读快照、写入和取钥的结果都相同。
+- 写入的应答在前缀之前、前缀中间或正文中间断线或超时：连接关闭，写转为“结果未知”；重连后查询原 `seq`，得原回执并结算。
+
 ## 未覆盖
 
 - **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
 - **KeyNexus 侧捆绑规则。** KeyNexus 单文档对照只计数的 17 条捆绑向量，已由 KeyScout 配对对照判定；宿主导入流程对这些向量的判定未单独对照。
-- **取钥应答的实际传输。** 测试把宿主的专用帧直接交回会话；TLS 写出、半途中断和发送队列属于 KF-12。
+- **取钥应答的实际传输。** 取钥测试把宿主的专用帧直接交回会话，收发帧测试经过内存字节流；TLS 写出和发送队列属于 KF-12 后续部分。
 - **配对的连接与证书。** 握手、证书生成与固定、登记目录扫描属于 KF-12，本目录只核对材料。
 - **原写与重发都到达宿主。** 宿主对每个 grant 只允许一条已绑定连接，单线程脚本无法让原写在查询之后才到达。同一输入只生效一次，由契约恢复测试 `Tests/contract/tests/recovery.rs` 覆盖。
-- **连接级行为。** 拆包合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
+- **连接级行为。** 宿主侧的合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 
 ## 修订号
 
