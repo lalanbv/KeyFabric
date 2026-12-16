@@ -574,3 +574,15 @@ fn catalog_close_checks_host_and_stop_without_blocking_emergency_close() {
     slot.close_slot().unwrap();
     assert_eq!(slot.snapshot().unwrap().state, SlotStateKind::Closed);
 }
+
+#[test]
+fn closed_slot_remains_closed_through_repeated_shutdown_cleanup() {
+    let gate = RuntimeGate::new(1);
+    let slot = make_slot(1, 2, 3, &gate);
+    slot.close_slot().unwrap();
+    gate.request_stop();
+    for _ in 0..2 {
+        assert_eq!(slot.clear_for_host_shutdown(), Err(NexusError::Closed));
+        assert_eq!(slot.close_slot(), Err(NexusError::Closed));
+    }
+}

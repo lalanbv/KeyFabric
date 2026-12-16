@@ -65,12 +65,23 @@ struct ReentrantStopPlugin {
     runtime: Arc<LocalNexusRuntime>,
 }
 
+impl ReentrantStopPlugin {
+    fn assert_stop_is_rejected(&self) {
+        assert_eq!(
+            self.runtime.stop(ShutdownDeadline::from_millis(0)),
+            Err(NexusError::CallbackReentrancy)
+        );
+    }
+}
+
 impl HostPluginAdapter for ReentrantStopPlugin {
     fn integration_level(&self) -> IntegrationLevel {
+        self.assert_stop_is_rejected();
         IntegrationLevel::NexusHost
     }
 
     fn proves_verified_request_boundary(&self) -> bool {
+        self.assert_stop_is_rejected();
         true
     }
 
@@ -80,8 +91,7 @@ impl HostPluginAdapter for ReentrantStopPlugin {
         _auth_bytes: &[u8],
         _cancel: &PluginCancellationToken<'_>,
     ) -> Result<PluginAdmissionOutcome, NexusError> {
-        let stop_res = self.runtime.stop(ShutdownDeadline::from_millis(50));
-        assert_eq!(stop_res, Err(NexusError::CallbackReentrancy));
+        self.assert_stop_is_rejected();
         Ok(PluginAdmissionOutcome::Delivered)
     }
 }
@@ -332,7 +342,7 @@ fn host_plugin_enforces_boundary_downgrade_transient_buffer_and_reentrancy() {
     assert_eq!(outcome_r, PluginAdmissionOutcome::Delivered);
     route_attempt.finish();
 
-    // 4. Plugin synchronously calling runtime.stop() inside callback receives CallbackReentrancy.
+    // 4. Neither the plugin descriptor nor the send callback can drain its own host.
     let reentrant_attempt = runtime.prepare_selected_dispatch(&p1).unwrap();
     let reentrant_conn = VerifiedConnection::verify(
         &reentrant_attempt,
@@ -352,6 +362,16 @@ fn host_plugin_enforces_boundary_downgrade_transient_buffer_and_reentrancy() {
         )
         .unwrap();
     assert_eq!(outcome, PluginAdmissionOutcome::Delivered);
+    runtime.request_stop();
+    // The existing attempt keeps a registration, but no new plugin call starts after stop.
+    assert!(matches!(
+        runtime.execute_plugin_dispatch::<MAX_API_KEY_LEN>(
+            &reentrant_plugin,
+            &reentrant_attempt,
+            &reentrant_conn,
+        ),
+        Err(NexusError::RuntimeStopping)
+    ));
     reentrant_attempt.finish();
 
     runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();

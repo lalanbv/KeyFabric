@@ -158,6 +158,58 @@ fn route_audit_cannot_drain_its_own_host() {
     runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
 }
 
+struct BlockingProjectionAudit {
+    entered: std::sync::mpsc::Sender<()>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl HostAuditSink for BlockingProjectionAudit {
+    fn is_durable(&self) -> bool {
+        false
+    }
+
+    fn record(&self, event: &HostAuditEvent) -> Result<(), NexusError> {
+        if event.action == HostAuditAction::SettingProjectionPublish {
+            self.entered.send(()).unwrap();
+            self.resume.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn setting_projection_audit_finishes_before_host_drain() {
+    let (runtime, draft) = grouped_route(1);
+    let RouteGroupMemberRef::Leaf(leaf) = draft.groups[0].members[0] else {
+        panic!("expected a direct leaf");
+    };
+    let ticket = runtime
+        .begin_setting_projection_update(&draft.profile_id, leaf.setting_id)
+        .unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    runtime
+        .set_host_audit_sink(Some(Arc::new(BlockingProjectionAudit {
+            entered: entered_tx,
+            resume: std::sync::Mutex::new(resume_rx),
+        })))
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let runtime = &runtime;
+        let publish = scope.spawn(move || runtime.publish_setting_projection(ticket));
+        let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let registrations = runtime.active_registrations();
+        let stop = runtime.stop(ShutdownDeadline::from_millis(0));
+        let _ = resume_tx.send(());
+        assert_eq!(entered, Ok(()));
+        assert_eq!(registrations, 1);
+        assert_eq!(stop, Err(NexusError::ShutdownTimeout));
+        publish.join().unwrap().unwrap();
+    });
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
 /// <summary>安装必须核对原始期限、偏好标志与字节预算，拒绝时保留原票据。</summary>
 #[test]
 fn route_install_checks_approved_ticket_and_projection_budget_before_consumption() {

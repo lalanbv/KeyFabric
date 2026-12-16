@@ -725,6 +725,35 @@ fn receipt_pool_idempotency_seq_rules_pause_and_expiry() {
 }
 
 #[test]
+fn pairing_rejects_an_unprovable_window_without_faulting_the_control_epoch() {
+    let (runtime, ctrl, clock, profile_id, managed, _) =
+        start_host_and_control(5_000, public_full_policy());
+    let offer = make_offer(ctrl.control_runtime_id(), 1, 31);
+    let caps = GrantCapabilities {
+        inspect: true,
+        ..GrantCapabilities::empty()
+    };
+    let import = || {
+        ctrl.import_pairing_offer(
+            &profile_id,
+            managed.slot_id,
+            offer.clone(),
+            caps,
+            60_000,
+            None,
+        )
+    };
+    clock
+        .set_interval(5_000, 5_000 + CONFIRMATION_WINDOW_MS)
+        .unwrap();
+    assert_eq!(import(), Err(NexusError::Forbidden));
+    clock.set_exact(5_000 + CONFIRMATION_WINDOW_MS);
+    let pending = import().unwrap();
+    assert_eq!(pending.deadline_ms, 5_000 + 2 * CONFIRMATION_WINDOW_MS);
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+#[test]
 fn pairing_confirmation_limits_used_identities_redelivery_and_connection_pools() {
     let (runtime, ctrl, clock, profile_id, managed, _local) =
         start_host_and_control(5_000, public_full_policy());

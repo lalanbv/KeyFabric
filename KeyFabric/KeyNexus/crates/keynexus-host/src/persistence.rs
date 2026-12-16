@@ -502,6 +502,12 @@ enum SourceStartupStatus {
     CleanPreviousExit,
 }
 
+/// <summary>首次初始化可重试明确未提交的写入；显式恢复失败时保持原有阻断。</summary>
+enum SourceStartupTransition {
+    Initialize,
+    Recover(Option<keynexus_types::CleanExitMarker>),
+}
+
 /// <summary>区分本协调器暂时忙碌和后端无法确认当前运行。</summary>
 enum RunningMarkerError {
     InProgress,
@@ -795,11 +801,50 @@ where
             }
             Some(_) => Err(RunningMarkerError::Storage(StorageError::LockConflict)),
             None => self
-                .metadata
-                .atomic_startup_transition(host_run_id, true)
+                .start_run(host_run_id, SourceStartupTransition::Initialize)
                 .map(|_| ())
                 .map_err(RunningMarkerError::Storage),
         }
+    }
+
+    /// 启动、首次写入和空库退场共用同一事务边界。调用方已持有标记名额或范围写锁。
+    /// 不持证据锁调用后端；只有确认提交才发布本代证据。无旧标记时不得恢复旧选择。
+    fn start_run(
+        &self,
+        run: HostRunId,
+        transition: SourceStartupTransition,
+    ) -> Result<Vec<PersistedMetadataRecord>, StorageError> {
+        let clean = match transition {
+            SourceStartupTransition::Initialize => false,
+            SourceStartupTransition::Recover(previous) => {
+                previous.is_some_and(is_clean_source_exit)
+            }
+        };
+        let prior = self
+            .source_startup
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?
+            .replace((run, SourceStartupStatus::Unconfirmed));
+        let result = self.metadata.atomic_startup_transition(run, !clean);
+        let mut status = self
+            .source_startup
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?;
+        match &result {
+            Ok(_) => {
+                let confirmed = if clean {
+                    SourceStartupStatus::CleanPreviousExit
+                } else {
+                    SourceStartupStatus::ReconfirmationRequired
+                };
+                *status = Some((run, confirmed));
+            }
+            // 明确未提交时可重试空库初始化；不能用后续一次失败消除旧的未决状态。
+            Err(StorageError::WriteOutcomeUnknown) => {}
+            Err(_) if matches!(transition, SourceStartupTransition::Initialize) => *status = prior,
+            Err(_) => {}
+        }
+        result
     }
 
     /// <summary>只读取与本次宿主运行匹配的启动证据，不沿用协调器此前运行的结果。</summary>
@@ -2023,12 +2068,6 @@ where
         if prev_marker.is_some_and(|marker| marker.last_host_run_id == runtime.host_run_id()) {
             return Err(StorageError::LockConflict);
         }
-        // 启动事务会覆盖原标记。回执丢失时，即使读到新标记也不能恢复旧来源。
-        *self
-            .source_startup
-            .lock()
-            .map_err(|_| StorageError::Unavailable)? =
-            Some((runtime.host_run_id(), SourceStartupStatus::Unconfirmed));
         let (clean_previous_exit, hold_reason) = match prev_marker {
             Some(m) if m.restored_from_backup => (false, RecoveryHoldReason::RestoredFromBackup),
             Some(m) if m.state == RunExitMarkerState::CleanExit => {
@@ -2039,10 +2078,10 @@ where
         };
 
         let revoke_all = !clean_previous_exit;
-        let records = match self
-            .metadata
-            .atomic_startup_transition(runtime.host_run_id(), revoke_all)
-        {
+        let records = match self.start_run(
+            runtime.host_run_id(),
+            SourceStartupTransition::Recover(prev_marker),
+        ) {
             Ok(recs) => recs,
             Err(_) => {
                 // Startup marker write failed -> hold ALL entries blocked without auto-applying!
@@ -2064,15 +2103,6 @@ where
         };
 
         // 复用协调器时，只有本次启动事务确认成功后才可以登记本次运行的证据。
-        let source_status = if clean_previous_exit {
-            SourceStartupStatus::CleanPreviousExit
-        } else {
-            SourceStartupStatus::ReconfirmationRequired
-        };
-        *self
-            .source_startup
-            .lock()
-            .map_err(|_| StorageError::Unavailable)? = Some((runtime.host_run_id(), source_status));
         self.source_writes
             .lock()
             .map_err(|_| StorageError::Unavailable)?
@@ -2387,8 +2417,7 @@ where
             if !entries.is_empty() {
                 return Err(NexusError::Conflict);
             }
-            self.metadata
-                .atomic_startup_transition(runtime.host_run_id(), true)
+            self.start_run(runtime.host_run_id(), SourceStartupTransition::Initialize)
                 .map_err(|_| NexusError::Unavailable)?;
         }
 

@@ -479,7 +479,8 @@ impl LocalNexusRuntime {
             ticket.task_seq,
             &self.retired_projection_pool,
         )?;
-        drop(ticket);
+        // The build is finished, but its registration still covers notification and audit.
+        drop(ticket._build_lease);
         self.subscriptions.notify_change();
         self.audit_log.record_best_effort(HostAuditEvent {
             host_run_id: self.host_run_id,
@@ -556,16 +557,16 @@ impl LocalNexusRuntime {
             return Err(NexusError::Busy);
         }
 
-        let instance_id = InstanceId::from_bytes(
-            self.issued_instance_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
-        let epoch = EpochId::from_bytes(
-            self.issued_epoch_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
+        let instance_reservation = self
+            .issued_instance_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let instance_id = InstanceId::from_bytes(instance_reservation.id());
+        let epoch_reservation = self
+            .issued_epoch_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let epoch = EpochId::from_bytes(epoch_reservation.id());
 
         let inner = ControlRuntimeInner::new(
             self.host_run_id,
@@ -588,6 +589,8 @@ impl LocalNexusRuntime {
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?;
             let _permit = registration.try_permit()?;
+            instance_reservation.commit();
+            epoch_reservation.commit();
             active.replace(Arc::clone(&inner))
         };
         drop(previous);
@@ -1354,16 +1357,16 @@ impl LocalNexusRuntime {
                 return Err(NexusError::LimitExceeded);
             }
         }
-        let slot_id = SlotId::from_bytes(
-            self.issued_slot_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
-        let setting_id = SettingId::from_bytes(
-            self.issued_setting_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
+        let slot_reservation = self
+            .issued_slot_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let slot_id = SlotId::from_bytes(slot_reservation.id());
+        let setting_reservation = self
+            .issued_setting_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let setting_id = SettingId::from_bytes(setting_reservation.id());
         let slot_spec = SlotSpec {
             profile_id: profile_id.clone(),
             binding_id: spec.binding.binding_id,
@@ -1423,9 +1426,11 @@ impl LocalNexusRuntime {
             if inner.selection_rev != expected_selection_rev {
                 return Err(NexusError::Conflict);
             }
-            let prev = inner.source_state.clone();
-            inner.previous_before_switch = Some(prev);
-            inner.source_state = keynexus_types::SourceIntentState::PendingSwitch {
+            // PendingSwitch is observable during drain: its IDs must not be reused,
+            // even if the switch later times out and restores the old selection.
+            slot_reservation.commit();
+            setting_reservation.commit();
+            let pending = keynexus_types::SourceIntentState::PendingSwitch {
                 switch_id,
                 target: SelectedSource::Nexus {
                     setting_id,
@@ -1433,6 +1438,8 @@ impl LocalNexusRuntime {
                     operation,
                 },
             };
+            inner.previous_before_switch =
+                Some(std::mem::replace(&mut inner.source_state, pending));
         }
 
         // Wait for in-flight legacy dispatches on this profile to drain.
@@ -1526,7 +1533,7 @@ impl LocalNexusRuntime {
         slots_guard.insert(slot_id, slot);
         bindings_guard.insert(slot_id, canonical_binding);
         profile_inner.selection_rev = next_selection_rev;
-        profile_inner.previous_before_switch = None;
+        let previous_source = profile_inner.previous_before_switch.take();
         let source_state = keynexus_types::SourceIntentState::Active(SelectedSource::Nexus {
             setting_id,
             model_entry_id: selected_model_id,
@@ -1538,6 +1545,7 @@ impl LocalNexusRuntime {
         drop(bindings_guard);
         drop(slots_guard);
         drop(profile_inner);
+        drop(previous_source);
 
         let record = SourceIntentRecord {
             profile_id: profile_id.clone(),
@@ -5629,10 +5637,10 @@ impl LocalNexusRuntime {
         attempt: &PreparedAttempt,
         verified_conn: &VerifiedConnection,
     ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
-        let level = validate_plugin_boundary(plugin)?;
         if attempt.host_run_id != self.host_run_id {
             return Err(NexusError::WrongTarget);
         }
+        let level = self.validate_dispatch_plugin(plugin)?;
         let auth_mode = self.slot(attempt.slot_id)?.spec().auth_mode;
         let mut auth_buf = AuthBuffer::<N>::new();
         let admitted = self.admit_prepared_auth_into(attempt, verified_conn, &mut auth_buf)?;
@@ -5654,10 +5662,10 @@ impl LocalNexusRuntime {
         attempt: &PreparedRouteAttempt,
         verified_conn: &VerifiedConnection,
     ) -> Result<(AdmittedDispatch, PluginAdmissionOutcome), NexusError> {
-        let level = validate_plugin_boundary(plugin)?;
         if attempt.host_run_id != self.host_run_id {
             return Err(NexusError::WrongTarget);
         }
+        let level = self.validate_dispatch_plugin(plugin)?;
         let auth_mode = self.slot(attempt.slot_id)?.spec().auth_mode;
         let mut auth_buf = AuthBuffer::<N>::new();
         let admitted = self.admit_route_attempt_into(attempt, verified_conn, &mut auth_buf)?;
@@ -5669,6 +5677,17 @@ impl LocalNexusRuntime {
             AttemptCancellationProbe::Route(attempt),
             &mut auth_buf,
         )
+    }
+
+    /// <summary>尝试持有宿主登记，插件描述回调同样不得等待自身排空。</summary>
+    fn validate_dispatch_plugin(
+        &self,
+        plugin: &dyn HostPluginAdapter,
+    ) -> Result<keynexus_types::IntegrationLevel, NexusError> {
+        if self.host_gate.is_stop_requested() {
+            return Err(NexusError::RuntimeStopping);
+        }
+        self.enter_callback_scope(|| validate_plugin_boundary(plugin))
     }
 
     /// <summary>仅向插件借出当前尝试的只读取消信号和临时认证，返回后立即清理。</summary>

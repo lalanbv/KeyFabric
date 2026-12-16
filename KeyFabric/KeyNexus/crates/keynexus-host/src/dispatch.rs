@@ -23,13 +23,14 @@ pub(crate) struct PreparedControlAttempt {
     #[cfg_attr(not(feature = "control"), allow(dead_code))]
     pub(crate) control_runtime: ControlRuntimeId,
     #[cfg_attr(not(feature = "control"), allow(dead_code))]
-    pub(crate) control_registration: Registration,
-    #[cfg_attr(not(feature = "control"), allow(dead_code))]
     pub(crate) _control_attempt_lease: PoolLease,
     #[cfg_attr(not(feature = "control"), allow(dead_code))]
     pub(crate) clock_guard: Arc<ControlClockGuard>,
     #[cfg_attr(not(feature = "control"), allow(dead_code))]
     pub(crate) required_use_grant: Option<GrantId>,
+    // Return the attempt lease before allowing this control epoch to drain.
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
+    pub(crate) control_registration: Registration,
 }
 
 impl PreparedControlAttempt {
@@ -409,8 +410,9 @@ pub struct ExistingDispatchHandle {
     pub(crate) profile_id: ProfileId,
     pub(crate) selection_rev: u64,
     pub(crate) target: ExistingTarget,
-    pub(crate) _registration: Registration,
     pub(crate) _profile_dispatch: ProfileDispatchToken,
+    // Host drain must not finish before the profile dispatch count is released.
+    pub(crate) _registration: Registration,
 }
 
 impl ExistingDispatchHandle {
@@ -448,8 +450,9 @@ pub struct NoAuthDispatchHandle {
     pub(crate) profile_id: ProfileId,
     pub(crate) selection_rev: u64,
     pub(crate) target: NoAuthTarget,
-    pub(crate) _registration: Registration,
     pub(crate) _profile_dispatch: ProfileDispatchToken,
+    // Host drain must not finish before the profile dispatch count is released.
+    pub(crate) _registration: Registration,
 }
 
 impl NoAuthDispatchHandle {

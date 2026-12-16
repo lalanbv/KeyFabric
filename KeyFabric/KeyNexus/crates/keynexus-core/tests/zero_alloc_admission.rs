@@ -561,3 +561,22 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
     assert_eq!(res, Err(NexusError::NoCurrentValue));
     assert_eq!(counts.total(), 0);
 }
+
+#[test]
+fn partitioned_registration_and_permits_do_not_allocate() {
+    let gate = RuntimeGate::new_partitioned(1, 1);
+    for _ in 0..256 {
+        let ((), counts) = count_window(|| {
+            let local = gate.register().unwrap();
+            let linked = gate.register_control_linked().unwrap();
+            assert_eq!(gate.active_local_registrations(), 1);
+            assert_eq!(gate.active_control_linked_registrations(), 1);
+            assert_eq!(gate.register().err(), Some(NexusError::CapacityExhausted));
+            let _permit = local.try_permit().unwrap();
+            let _second = linked.try_permit().unwrap();
+        });
+        assert_eq!(counts.total(), 0);
+        assert_eq!(gate.active_permits(), 0);
+        assert_eq!(gate.active_registrations(), 0);
+    }
+}
