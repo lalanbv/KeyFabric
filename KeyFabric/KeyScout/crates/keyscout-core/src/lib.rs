@@ -6,7 +6,7 @@
 //! `write-recovery-2` recovery and the latest snapshot. `pairing` reads and checks the
 //! `pairing-materials-1` documents that produce a session's target. The session also hands
 //! over one approved `GetKey` reply per view, unless the view was cancelled or expired
-//! first. Transport comes later.
+//! first. The byte stream itself belongs to `keyscout-transport`.
 
 mod frame;
 mod json;

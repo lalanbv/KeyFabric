@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/keyscout-types",
     "crates/keyscout-core",
+    "crates/keyscout-transport",
 ]
 
 [workspace.package]
@@ -12,5 +13,6 @@ rust-version = "1.85"
 publish = false
 
 [workspace.dependencies]
+keyscout-core = { path = "crates/keyscout-core" }
 keyscout-types = { path = "crates/keyscout-types" }
 zeroize = { version = "1.8.1", default-features = false }

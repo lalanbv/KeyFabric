@@ -119,6 +119,7 @@ dependencies = [
  "keynexus-runtime-check",
  "keynexus-types",
  "keyscout-core",
+ "keyscout-transport",
  "keyscout-types",
  "serde_json",
  "sha2",
@@ -162,6 +163,15 @@ version = "0.0.0"
 name = "keyscout-core"
 version = "0.0.0"
 dependencies = [
+ "keyscout-types",
+ "zeroize",
+]
+
+[[package]]
+name = "keyscout-transport"
+version = "0.0.0"
+dependencies = [
+ "keyscout-core",
  "keyscout-types",
  "zeroize",
 ]

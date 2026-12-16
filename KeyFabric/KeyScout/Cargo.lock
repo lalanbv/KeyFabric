@@ -11,6 +11,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyscout-transport"
+version = "0.0.0"
+dependencies = [
+ "keyscout-core",
+ "keyscout-types",
+ "zeroize",
+]
+
+[[package]]
 name = "keyscout-types"
 version = "0.0.0"
 

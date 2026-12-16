@@ -1,6 +1,6 @@
 # KeyScout 应用 API
 
-以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复、快照与 `GetKey` 交付，见下文“当前实现”）、配对材料核对（`PendingOffer` 等，见下文“配对材料当前实现”）与 `keyscout-types` 中的取值类型。
+以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复、快照与 `GetKey` 交付，见下文“当前实现”）、配对材料核对（`PendingOffer` 等，见下文“配对材料当前实现”）、`keyscout-transport` 的端点名称与收发帧（见下文“传输当前实现”）与 `keyscout-types` 中的取值类型。
 
 ```rust
 let scout = ScoutBuilder::new().runtime_limits(limits).build()?;
@@ -92,7 +92,26 @@ let session = TargetSession::new(paired.target, clock);
 - **导入。** 两份材料先各自解码，超限为 `LIMIT_EXCEEDED`，不合规为 `BAD_REQUEST`。之后才核对关联：批准须与可信目标的实例、epoch、profile、slot 以及当前提议的 `offerId` 一致；绑定说明须与批准的上述各项及 `grantId` 一致。批准含 `write` 或 `get_key` 时必须有绑定说明。不一致或缺少时为 `FORBIDDEN`。绑定说明须经可信渠道取得，`import` 只核对它与批准是否对应。
 - **结果。** 导入得到 `PairedGrant`：会话目标 `Target`、能力、期限、服务端证书固定值（根证书与 leaf 的 SHA-256，供握手使用），以及绑定说明。导入成功后由调用方丢弃提议；失败时提议保留，可改用正确的材料再导入。错误不带材料内容，证书的 `Debug` 只显示长度。
 
-尚未实现：传输、证书生成与 TLS；登记目录扫描与运行目录核验（KF-12）；提议的持久保存与过期清理。
+尚未实现：证书生成与 TLS；登记目录扫描与运行目录核验（KF-12）；提议的持久保存与过期清理。
+
+## 传输当前实现
+
+`keyscout-transport` 目前只有两部分，都不打开端点，也不核验对端：
+
+```rust
+let path = socket_path(run_dir, &instance_id, SUN_PATH_CAPACITY_LINUX)?; // Windows 用 pipe_name(&instance_id)
+let mut link = FrameConnection::new(verified_tls_stream); // 已通过端点、对端身份与 TLS 核验的流
+match link.exchange(out.as_bytes(), timeout) {
+    Ok(frame) => handle(session.receive(conn, &frame)?), // GetKey 应答改交 receive_key
+    Err(_) => session.connection_lost(conn),             // 在途写转为“结果未知”
+}
+```
+
+- **端点名称。** 只由可信的 `instanceId` 推导：Windows 为 `\\.\pipe\keyfabric-<32 位小写十六进制>`，Linux 为运行目录下的 `sock/<同上>.sock`。Linux 路径按原始字节数加结尾 NUL 核对 `sun_path` 容量，超长即拒绝，不截断、不改名。能连上端点不代表对端可信。
+- **一次收发。** `exchange` 发送一个完整的请求帧，再读取一个应答帧。先收满 4 字节长度前缀并核对 `1..16384`，合格才读正文；拆包可以跨多次读取，也不会多读下一帧的字节。请求本身不是完整的一帧时返回 `InvalidRequest`，什么都不发送，连接不变。
+- **时限。** `timeout` 覆盖整次收发，对端逐字节拖延也不会延长。它只约束本次等待，不是恢复时钟，也不说明宿主是否已受理。
+- **失败。** 流出错、提前结束、超时、长度越界，或流的实现中断（panic）时，都丢弃流并保持关闭，之后的调用返回 `Closed`。调用方须报告 `connection_lost`，未知写按上文恢复；传输层不重连，也不重发。
+- **清理。** 应答放在固定缓冲里，`ReplyFrame` 释放、收发失败或中断时清零。错误值不带流的原始错误文本。流的实现须自行清理 TLS 与系统调用用过的副本。
 
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 
