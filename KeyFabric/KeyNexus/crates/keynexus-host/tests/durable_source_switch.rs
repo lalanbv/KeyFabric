@@ -400,6 +400,92 @@ fn stale_restore_does_not_reopen_the_previous_source() {
     rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>本代明确确认并耐久写入后，再调用启动恢复不得撤掉已通过的选择。</summary>
+#[test]
+fn startup_restore_cannot_replace_a_current_durable_selection() {
+    for use_switch in [false, true] {
+        let store = Arc::new(Store::default());
+        let mgr = manager(&store);
+        let (rt, work, _, _) = host();
+        assert!(!mgr.recover_on_startup(&rt).unwrap().clean_previous_exit);
+        let selected = if use_switch {
+            let DurableSourceSwitchOutcome::Committed(record) = mgr
+                .switch_source_durably(&rt, &work, 0, local(), ShutdownDeadline::from_millis(50))
+                .unwrap()
+            else {
+                panic!("首次耐久切换应确认终态");
+            };
+            record
+        } else {
+            rt.confirm_source_selection(&work, 0, legacy()).unwrap();
+            mgr.record_initial_source_intent(&rt, &work).unwrap()
+        };
+        assert_eq!(
+            mgr.restore_mixed_source_intent_on_startup(&rt, &work),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(rt.source_intent_record(&work).unwrap(), selected);
+        assert_eq!(
+            store.get_source_intent(&work).unwrap(),
+            Some(selected.clone())
+        );
+        drop(rt.begin_dispatch(&work).unwrap());
+        mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
+            .unwrap();
+
+        let (next, _, _, _) = host();
+        assert!(mgr.recover_on_startup(&next).unwrap().clean_previous_exit);
+        assert_eq!(
+            mgr.restore_mixed_source_intent_on_startup(&next, &work),
+            Ok(SourceIntentRestoreOutcome::Resumed(selected))
+        );
+        next.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>新一代复用协调器时不继承旧运行的内存阻断，耐久待办仍由后端检查。</summary>
+#[test]
+fn reused_manager_does_not_inherit_previous_run_source_hold() {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (previous, work, other, _) = host();
+    assert!(
+        !mgr.recover_on_startup(&previous)
+            .unwrap()
+            .clean_previous_exit
+    );
+    assert!(matches!(
+        mgr.restore_mixed_source_intent_on_startup(&previous, &work),
+        Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            ..
+        })
+    ));
+    assert_eq!(
+        mgr.mark_clean_exit(&previous, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
+    previous.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(store.get_source_intent(&work).unwrap(), None);
+
+    let mut builder = NexusBuilder::new(ApplicationId::new("com.example.sources").unwrap());
+    builder
+        .register_profile(other, DisplayLabel::new("Other").unwrap())
+        .unwrap();
+    let next = builder.start_local().unwrap().runtime;
+    assert!(!mgr.recover_on_startup(&next).unwrap().clean_previous_exit);
+    mgr.mark_clean_exit(&next, ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(
+        store.read_exit_marker().unwrap(),
+        Some(CleanExitMarker {
+            last_host_run_id: next.host_run_id(),
+            state: RunExitMarkerState::CleanExit,
+            restored_from_backup: false,
+        })
+    );
+}
+
 /// <summary>损坏的退场标记被本次运行标记覆盖后，原有来源仍须等待用户确认。</summary>
 #[test]
 fn corrupted_exit_marker_is_remembered_during_source_restoration() {
@@ -529,6 +615,10 @@ fn published_switch_does_not_clear_a_reentrant_switch_hold() {
         assert_eq!(
             nested_mgr.mark_clean_exit(&runtime, ShutdownDeadline::from_millis(0)),
             Err(NexusError::Busy)
+        );
+        assert_eq!(
+            nested_mgr.restore_mixed_source_intent_on_startup(&runtime, &nested_profile),
+            Err(NexusError::Conflict)
         );
         nested_store.fail_next_put.store(true, Ordering::SeqCst);
         assert!(matches!(

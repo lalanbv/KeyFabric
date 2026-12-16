@@ -490,8 +490,8 @@ pub struct LocalPersistenceManager<V, M> {
     unconfirmed_blocks: Mutex<HashMap<SettingId, (SavedEntryBlock, SlotId)>>,
     /// <summary>在启动事务覆盖上次运行标记前记录核对状态。证据只适用于当前宿主运行。</summary>
     source_startup: Mutex<Option<(HostRunId, SourceStartupStatus)>>,
-    /// <summary>按配置保留未决来源的退场阻断，直到明确选择已耐久提交。</summary>
-    source_unconfirmed: Mutex<HashSet<ProfileId>>,
+    /// <summary>按配置和宿主运行保留来源写入结论。未决状态阻断退场，耐久终态阻止同一代重复执行启动恢复。</summary>
+    source_writes: Mutex<HashMap<ProfileId, SourceWriteStatus>>,
 }
 
 /// <summary>区分未确认的启动事务、必须重新确认的来源和能够验证上次完整退场的运行。</summary>
@@ -500,6 +500,13 @@ enum SourceStartupStatus {
     Unconfirmed,
     ReconfirmationRequired,
     CleanPreviousExit,
+}
+
+/// <summary>运行态写入证据不跨宿主代际；跨代有效的未决记录留在存储中。</summary>
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SourceWriteStatus {
+    Unconfirmed(HostRunId),
+    Confirmed(HostRunId),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -678,7 +685,7 @@ where
             recovery: Mutex::new(RecoveryState::default()),
             unconfirmed_blocks: Mutex::new(HashMap::new()),
             source_startup: Mutex::new(None),
-            source_unconfirmed: Mutex::new(HashSet::new()),
+            source_writes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1389,20 +1396,34 @@ where
     }
 
     /// <summary>登记未决或不可核实的来源，阻止该配置确认前记录完整退场。</summary>
-    fn flag_unconfirmed_source(&self, profile_id: &ProfileId) -> Result<(), StorageError> {
-        self.source_unconfirmed
+    fn flag_unconfirmed_source(
+        &self,
+        profile_id: &ProfileId,
+        host_run_id: HostRunId,
+    ) -> Result<(), StorageError> {
+        self.source_writes
             .lock()
             .map_err(|_| StorageError::Unavailable)?
-            .insert(profile_id.clone());
+            .insert(
+                profile_id.clone(),
+                SourceWriteStatus::Unconfirmed(host_run_id),
+            );
         Ok(())
     }
 
-    /// <summary>确认终态已耐久提交后，解除该配置的退场阻断。</summary>
-    fn confirm_source_write(&self, profile_id: &ProfileId) -> Result<(), StorageError> {
-        self.source_unconfirmed
+    /// <summary>终态耐久提交后解除退场阻断，后续启动恢复不得覆盖该代明确选择。</summary>
+    fn confirm_source_write(
+        &self,
+        profile_id: &ProfileId,
+        host_run_id: HostRunId,
+    ) -> Result<(), StorageError> {
+        self.source_writes
             .lock()
             .map_err(|_| StorageError::Unavailable)?
-            .remove(profile_id);
+            .insert(
+                profile_id.clone(),
+                SourceWriteStatus::Confirmed(host_run_id),
+            );
         Ok(())
     }
 
@@ -2000,6 +2021,14 @@ where
             .source_startup
             .lock()
             .map_err(|_| StorageError::Unavailable)? = Some((runtime.host_run_id(), source_status));
+        self.source_writes
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?
+            .retain(|_, status| match status {
+                SourceWriteStatus::Confirmed(run_id) | SourceWriteStatus::Unconfirmed(run_id) => {
+                    *run_id == runtime.host_run_id()
+                }
+            });
         let mut outcomes = Vec::with_capacity(records.len());
         self.unconfirmed_blocks
             .lock()
@@ -2280,11 +2309,12 @@ where
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?
                 .is_empty()
-            || !self
-                .source_unconfirmed
+            || self
+                .source_writes
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?
-                .is_empty()
+                .values()
+                .any(|status| *status == SourceWriteStatus::Unconfirmed(runtime.host_run_id()))
         {
             return Err(NexusError::Conflict);
         }
@@ -2343,17 +2373,18 @@ where
         let _registration = runtime.register_storage_task()?;
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         let snapshot = runtime.reserve_source_snapshot(profile_id)?;
+        let host_run_id = runtime.host_run_id();
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
-        self.ensure_running_marker(runtime.host_run_id())
+        self.ensure_running_marker(host_run_id)
             .map_err(|_| NexusError::Unavailable)?;
         let record = runtime.source_intent_record(profile_id)?;
         if unresolved_source_reason(&record.state).is_some() {
-            self.flag_unconfirmed_source(profile_id)
+            self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }
         if let Err(storage_error) = self.metadata.put_source_intent(record.clone()) {
             if storage_error == StorageError::WriteOutcomeUnknown {
-                self.flag_unconfirmed_source(profile_id)
+                self.flag_unconfirmed_source(profile_id, host_run_id)
                     .map_err(|_| NexusError::Unavailable)?;
                 snapshot.block(BlockedConfirmationReason::CorruptedOrIncompleteIntent)?;
             }
@@ -2363,7 +2394,7 @@ where
             record.state,
             SourceIntentState::Active(_) | SourceIntentState::Unselected
         ) {
-            self.confirm_source_write(profile_id)
+            self.confirm_source_write(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }
         Ok(record)
@@ -2393,8 +2424,9 @@ where
     ) -> Result<DurableSourceSwitchOutcome, NexusError> {
         let _registration = runtime.register_storage_task()?;
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
+        let host_run_id = runtime.host_run_id();
         self.check_schema().map_err(|_| NexusError::Unavailable)?;
-        self.ensure_running_marker(runtime.host_run_id())
+        self.ensure_running_marker(host_run_id)
             .map_err(|_| NexusError::Unavailable)?;
 
         let (handle, pending_record) =
@@ -2403,7 +2435,7 @@ where
         if let Err(storage_error) = self.metadata.put_source_intent(pending_record) {
             return match storage_error {
                 StorageError::WriteOutcomeUnknown => {
-                    self.flag_unconfirmed_source(profile_id)
+                    self.flag_unconfirmed_source(profile_id, host_run_id)
                         .map_err(|_| NexusError::Unavailable)?;
                     let blocked = runtime.mark_source_switch_unknown(handle)?;
                     Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
@@ -2421,7 +2453,7 @@ where
             };
         }
 
-        self.flag_unconfirmed_source(profile_id)
+        self.flag_unconfirmed_source(profile_id, host_run_id)
             .map_err(|_| NexusError::Unavailable)?;
         let proposed_committed_record =
             match runtime.drain_source_switch_for_durable_commit(&handle, drain_deadline) {
@@ -2447,7 +2479,7 @@ where
         }
         // 仍在待切换态时结算本轮标记；发布后订阅或审计可启动下一轮。范围读锁始终挡住完整退场。
         let publication = self
-            .confirm_source_write(profile_id)
+            .confirm_source_write(profile_id, host_run_id)
             .map_err(|_| NexusError::Unavailable)
             .and_then(|()| runtime.finalize_durable_source_switch(&handle, rev));
         match publication {
@@ -2455,7 +2487,7 @@ where
             Err(error) => {
                 // 终态已确认，但锁外写入期间目标可能失效。保留该选择版本，等待新的明确决定；
                 // 未完成明确重试前，不记录完整退场。
-                let blocked_exit = self.flag_unconfirmed_source(profile_id);
+                let blocked_exit = self.flag_unconfirmed_source(profile_id, host_run_id);
                 runtime.hold_interrupted_switch(handle, Some(rev))?;
                 blocked_exit.map_err(|_| NexusError::Unavailable)?;
                 Err(error)
@@ -2476,6 +2508,8 @@ where
     /// - `Active(Existing | NoAuth)` resumes only after [`Self::recover_on_startup`]
     ///   verifies the previous clean exit and durably establishes the current `Running` marker.
     ///   `Unselected` does not open dispatch.
+    ///
+    /// <remarks>本次运行中已耐久确认的配置返回 Conflict；启动恢复不能替换当代用户选择。</remarks>
     pub fn restore_mixed_source_intent_on_startup(
         &self,
         runtime: &LocalNexusRuntime,
@@ -2484,8 +2518,18 @@ where
         let _registration = runtime.register_storage_task()?;
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         let snapshot = runtime.reserve_source_snapshot(profile_id)?;
+        let host_run_id = runtime.host_run_id();
+        if self
+            .source_writes
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?
+            .get(profile_id)
+            == Some(&SourceWriteStatus::Confirmed(host_run_id))
+        {
+            return Err(NexusError::Conflict);
+        }
         let invalid = || {
-            self.flag_unconfirmed_source(profile_id)
+            self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
             let reason = BlockedConfirmationReason::CorruptedOrIncompleteIntent;
             let record = snapshot.block(reason)?;
@@ -2498,11 +2542,11 @@ where
             return invalid();
         };
         let startup = self
-            .source_startup_status(runtime.host_run_id())
+            .source_startup_status(host_run_id)
             .map_err(|_| NexusError::Unavailable)?;
         // 旧完整退场标记不能用于派发；必须证明当前运行已消费该标记并耐久写入 Running。
         let current_marker = marker.is_some_and(|marker| {
-            marker.last_host_run_id == runtime.host_run_id()
+            marker.last_host_run_id == host_run_id
                 && marker.state == RunExitMarkerState::Running
                 && !marker.restored_from_backup
         });
@@ -2517,7 +2561,7 @@ where
         }
         let unresolved_reason = unresolved_source_reason(&saved.state);
         if unresolved_reason.is_some() {
-            self.flag_unconfirmed_source(profile_id)
+            self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }
 
@@ -2540,7 +2584,7 @@ where
             result => result?,
         };
         if unresolved_reason.is_none() && unresolved_source_reason(&applied.state).is_some() {
-            self.flag_unconfirmed_source(profile_id)
+            self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }
         let outcome = match &applied.state {
