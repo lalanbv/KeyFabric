@@ -216,6 +216,62 @@ fn cancellation_on_either_side_of_the_effect_waits_for_the_original_report() {
     }
 }
 
+/// <summary>工具已写入但回报丢失，两个结算顺序都保留未知原因，拒绝旧准备和重复执行。</summary>
+#[test]
+fn lost_tool_result_seals_the_original_step_even_when_cancelled() {
+    for cancel_first in [false, true] {
+        let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime();
+        let id = runtime
+            .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+            .unwrap();
+        let turn = runtime.open_conversation_turn(id).unwrap().turn_id;
+        let action = runtime.register_turn_tool_action(id, turn).unwrap();
+        let step = runtime.prepare_turn_step(id, turn).unwrap();
+        let mut tool = LocalTool::new();
+        tool.execute(83);
+        let draining = TurnState::Draining { turn_id: turn };
+        let cancel = || assert_eq!(runtime.cancel_conversation_turn(id, turn), Ok(draining));
+        let unknown = || {
+            assert_eq!(
+                runtime.settle_turn_tool_action(id, turn, action, ToolActionOutcome::Unknown),
+                Ok(draining)
+            );
+        };
+        if cancel_first {
+            cancel();
+            unknown();
+        } else {
+            unknown();
+            cancel();
+        }
+        assert!(step.is_cancelled());
+        assert_eq!(
+            runtime.settle_turn_tool_action(id, turn, action, ToolActionOutcome::Succeeded),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(
+            runtime.register_turn_tool_action(id, turn),
+            Err(NexusError::Forbidden)
+        );
+        step.finish();
+        let state = runtime.conversation_state(id).unwrap();
+        assert_eq!(
+            state.turn_state,
+            TurnState::Blocked {
+                reason: TurnBlockedReason::DeliveryUnknown
+            }
+        );
+        assert_eq!(state.settled_history_rev, 0);
+        assert_eq!(
+            runtime.open_conversation_turn(id),
+            Err(NexusError::Forbidden)
+        );
+        assert_eq!(fs::read(&tool.path).unwrap(), [83]);
+        runtime.close_conversation(id).unwrap();
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
 /// <summary>实际写入后只回报一次，重复结算不得再次执行工具或提交历史。</summary>
 #[test]
 fn one_local_effect_survives_duplicate_settlement_without_reexecution() {
