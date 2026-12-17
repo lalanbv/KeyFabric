@@ -20,10 +20,10 @@ use keynexus_types::{
 use crate::clock::{ClockSample, ControlClockGuard};
 use crate::control::{
     ActiveLease, ConfirmationMatch, ExternalSettingGrantContext, ExternalWriteCommand,
-    KeyReadConnection, OperationReceipt, PendingConfirmationInfo, PendingKeyReadApproval,
-    PendingSlotConfirmation, PreparedExternalKeyRead, PreparedGrantApproval, RetiredGrants,
-    SlotControlState, SlotGrantRecord, has_any_current_write_permission,
-    method_permitted_ignoring_pause, validate_lease_ttl_ms,
+    KeyReadConnection, OnboardingWindow, OperationReceipt, PendingConfirmationInfo,
+    PendingKeyReadApproval, PendingSlotConfirmation, PreparedExternalKeyRead,
+    PreparedGrantApproval, RetiredGrants, SlotControlState, SlotGrantRecord,
+    has_any_current_write_permission, method_permitted_ignoring_pause, validate_lease_ttl_ms,
 };
 use crate::crypto::{WriteMethodKind, constant_time_eq_32};
 use crate::gate::{CommitPermit, Registration, RuntimeGate, acquire_dual_permits};
@@ -1478,6 +1478,37 @@ impl SlotCore {
         binding_confirmed: bool,
         prepared: PreparedGrantApproval,
     ) -> Result<u64, NexusError> {
+        // 兼容直接提交单个新槽的旧入口。宿主批量审核使用下方的同一窗口入口。
+        self.commit_initial_onboarding_grant_in_window(
+            host_reg,
+            control_reg,
+            &mut OnboardingWindow {
+                clock,
+                deadline_ms: None,
+            },
+            control_runtime,
+            client_leaf_sha256,
+            capabilities,
+            grant_ttl_ms,
+            binding_confirmed,
+            prepared,
+        )
+    }
+
+    /// <summary>持有新槽锁及两级短许可时复核批次。到期返回 Forbidden，销毁未提交的准备对象，不发布授权或推进版本。</summary>
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_initial_onboarding_grant_in_window(
+        &self,
+        host_reg: &Registration,
+        control_reg: &Registration,
+        window: &mut OnboardingWindow<'_>,
+        control_runtime: ControlRuntimeId,
+        client_leaf_sha256: CertFingerprint,
+        capabilities: GrantCapabilities,
+        grant_ttl_ms: u64,
+        binding_confirmed: bool,
+        prepared: PreparedGrantApproval,
+    ) -> Result<u64, NexusError> {
         capabilities.validate()?;
         if !(MIN_GRANT_TTL_MS..=MAX_GRANT_TTL_MS).contains(&grant_ttl_ms) {
             return Err(NexusError::InvalidArgument);
@@ -1490,7 +1521,8 @@ impl SlotCore {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
         inner.require_open()?;
-        let sample = clock.sample_verified()?;
+        let sample = window.sample_for_commit()?;
+        let clock = window.clock;
         inner.settle_expired(sample, &mut retired)?;
 
         if !inner.organization_allows

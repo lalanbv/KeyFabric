@@ -58,3 +58,13 @@ control.mark_listener_ready(id)?;
 - 可信导入方负责验证专用根的 X.509 格式及用途。宿主在待确认记录中固定根证书和六项绑定说明的联合摘要，预检和最终提交分别核对。普通批准和逐行建档都随授权保留公开根，每份至多 4096 字节，128 份共至多 512 KiB 证书正文，另计索引、引用、准备对象和握手副本。已用指纹索引仅保存原槽和授权编号，撤权后仍防止本代际重复配对。
 - `client_ca_der` 每次返回独立副本。未知指纹、组织禁止、撤权、截止、时钟失信、停机或无法复核均返回 `None`。查询按同一采样结算槽内到期项，时钟区间收窄也不会恢复旧授权和租约。关闭新配对不影响既有有效授权。传输层逐次验证证书链、用途、期限与私钥持有，握手后仍须由宿主判定 `BindTarget` 和逐请求权限。不得把查询结果作为下次握手的缓存。
 - 从本 SDK 根目录执行 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --test control_admission`。其中 `transport_identity` 以合成材料核对签发失败与重试、停机、替换、同槽撤权、到期和重开，逐行建档用例同时核对失败行没有可查根证书。实际端点与跨进程对照由 [KF-12 传输验收](i7-host-transport-checks.md) 另验，复跑时须确认使用了上述入口，未在测试中替换批准字段或另建证书表。
+
+## KF-10 逐行建档的并发与截止
+
+可信宿主在调用前核对每行的提议、审批人、绑定、目标及确认是否仍然有效。两个建档入口均为提交接口，不能把调用前已过期的界面确认作为新审批传入。
+
+- `approve_config_targets` 和 `approve_config_targets_with_owner` 在同一控制期合计最多审核八行。空批次返回 `InvalidArgument`，单批超过八行返回 `LimitExceeded`。合法批次若放不进剩余额度，整批返回 `Busy`，不执行其中任何一行。两级登记不足同样在开始逐行处理前返回。受理后保留整批额度及两级登记，覆盖未处理行、结果和锁外通知，直至交付或异常退出。
+- 受理时以首个可信采样下界加 60 秒确定本次调用的最晚提交时间。等待其他行、等待锁及前一行的回调均不续期。每行独立提交，新槽在同一次采样中核对窗口并起算该行授权。采样上界达到截止即拒绝，未提交的有效行返回 `Forbidden`，即使后续区间收窄也不再批准。时钟失信返回 `ClockFault` 并封闭本控制期的新审批。
+- 未提交行撤下暂存的设置、槽与绑定，归还编号和授权名额。已提交行不会因其他行失败、停机或回调异常而回滚。停止控制期仍按原规则清理授权。核心单行接口保持兼容，批量入口通过 `OnboardingWindow` 复用同一截止。公共协议、固定向量及 C 接口没有变化。
+
+在 KeyNexus 根目录运行 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --test control_admission onboarding:: -- --test-threads=1`。用[建档回归](../crates/keynexus-host/tests/control_admission/onboarding.rs)在第一行提交后重入另一入口或改变合成时钟，核对总数恰好八行与越界、截止前一毫秒与跨界、失信、行间停止及回调展开。
