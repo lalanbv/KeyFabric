@@ -1070,3 +1070,34 @@ fn lifecycle_stop_waits_for_transport_cleanup_at_each_stage() {
         fixture.assert_drained();
     }
 }
+
+/// <summary>手工构造不连续帧核对接收端容错。已越过的编号不得补发，新连接重新从一绑定。</summary>
+#[test]
+fn lifecycle_skipped_request_ids_cannot_be_backfilled_or_replayed() {
+    for invalid in [2, 7] {
+        let fixture = Fixture::new();
+        let mut connection = fixture.bound();
+        connection.receive(&fixture.frame(7, "GetSlot")).unwrap();
+        let response = reply(&mut connection);
+        assert!(response.contains(r#""id":"7""#));
+        assert!(response.contains("result"));
+        connection.finish_write().unwrap();
+        connection
+            .receive(&fixture.frame(invalid, "GetSlot"))
+            .unwrap();
+        assert!(matches!(
+            connection.dispatch(),
+            Ok(WireDispatchAction::CloseConnection)
+        ));
+        assert_eq!(connection.phase(), WirePhase::Closed);
+        drop(connection);
+        fixture.assert_drained();
+
+        let mut fresh = fixture.bound();
+        fresh.receive(&fixture.frame(2, "GetSlot")).unwrap();
+        assert!(reply(&mut fresh).contains(r#""id":"2""#));
+        fresh.finish_write().unwrap();
+        drop(fresh);
+        fixture.assert_drained();
+    }
+}

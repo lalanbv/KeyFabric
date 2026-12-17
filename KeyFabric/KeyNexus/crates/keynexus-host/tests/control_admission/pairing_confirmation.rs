@@ -411,3 +411,57 @@ fn check_commit_sample(
     let uncertainty = sample.latest_ms() - sample.earliest_ms();
     assert_eq!(grants[0].remaining_ms, pending.grant_ttl_ms - uncertainty);
 }
+
+/// <summary>满槽暂拒不消费确认。到期释放同槽名额时版本改变，即使确认仍在原窗口内也须重新导入。</summary>
+#[test]
+fn slot_capacity_freed_by_expiry_requires_a_new_confirmation() {
+    let fixture = Fixture::new(public_full_policy());
+    let control = &fixture.control;
+    let admin = fixture.host.local_admin(fixture.slot).unwrap();
+    let full_rev = MAX_GRANTS_PER_SLOT as u64;
+    for index in 1..=MAX_GRANTS_PER_SLOT {
+        let seed = u8::try_from(index).unwrap();
+        let ttl = if index == MAX_GRANTS_PER_SLOT {
+            30_000
+        } else {
+            3_600_000
+        };
+        let pending = control
+            .import_pairing_offer(
+                &fixture.profile,
+                fixture.slot,
+                make_offer(control.control_runtime_id(), seed, seed),
+                GrantCapabilities {
+                    inspect: true,
+                    ..GrantCapabilities::empty()
+                },
+                ttl,
+                None,
+            )
+            .unwrap();
+        control.approve_grant(&pending).unwrap();
+    }
+    let pending = fixture.inspect(100, 100).unwrap();
+    assert_eq!(pending.observed_rev, full_rev);
+    fixture.clock.advance(29_999);
+    assert_eq!(
+        control.approve_grant(&pending),
+        Err(NexusError::LimitExceeded)
+    );
+    assert_eq!(fixture.inspect(101, 101), Err(NexusError::Busy));
+    assert_eq!(admin.snapshot().unwrap().rev, full_rev);
+    let before = control.resource_watermarks().unwrap();
+
+    // 确认本身尚余三十秒，拒绝来自原先看到的槽版本已经失效。
+    fixture.clock.advance(1);
+    fixture.assert_retired(&pending, full_rev + 1, MAX_GRANTS_PER_SLOT - 1);
+    let after = control.resource_watermarks().unwrap();
+    assert_eq!(after.used_offers, before.used_offers);
+    assert_eq!(after.used_client_leaves, before.used_client_leaves);
+    assert_eq!(after.issued_grant_ids, before.issued_grant_ids);
+    let fresh = fixture.inspect(100, 100).unwrap();
+    assert_ne!(fresh.ticket, pending.ticket);
+    assert_eq!(fresh.observed_rev, full_rev + 1);
+    assert_eq!(control.approve_grant(&fresh).unwrap().0, full_rev + 2);
+    assert_eq!(admin.list_grants().unwrap().len(), MAX_GRANTS_PER_SLOT);
+}
