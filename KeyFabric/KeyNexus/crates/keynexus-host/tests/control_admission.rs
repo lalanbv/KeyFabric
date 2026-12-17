@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use keynexus_core::{AuthBuffer, ManualClock, RevealBuffer, SecretInput};
+#[path = "control_admission/pairing_confirmation.rs"]
+mod pairing_confirmation;
+
+use keynexus_core::{AuthBuffer, ManualClock, MonotonicClock, RevealBuffer, SecretInput};
 use keynexus_host::{
     BindingDisclosureSpec, ConfigTargetRowSpec, ControlRuntime, ControlStartConfig,
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
@@ -84,6 +87,7 @@ fn public_full_policy() -> SlotAccessPolicy {
     }
 }
 
+/// <summary>使用可手动推进的精确时钟启动宿主与控制期。</summary>
 fn start_host_and_control(
     initial_ms: u64,
     policy: SlotAccessPolicy,
@@ -91,6 +95,22 @@ fn start_host_and_control(
     LocalNexusRuntime,
     ControlRuntime,
     Arc<ManualClock>,
+    ProfileId,
+    RegisteredLocalSetting,
+    RegisteredLocalSetting,
+) {
+    let clock = ManualClock::new(initial_ms);
+    let (host, control, profile, managed, local) = start_host_with_clock(policy, clock.clone());
+    (host, control, clock, profile, managed, local)
+}
+
+/// <summary>共享宿主配置，允许用确定性时钟分别驱动配对预检和最终提交。</summary>
+fn start_host_with_clock(
+    policy: SlotAccessPolicy,
+    clock: Arc<dyn MonotonicClock>,
+) -> (
+    LocalNexusRuntime,
+    ControlRuntime,
     ProfileId,
     RegisteredLocalSetting,
     RegisteredLocalSetting,
@@ -143,25 +163,17 @@ fn start_host_and_control(
         .unwrap();
 
     let started = builder.start_local().unwrap();
-    let clock = ManualClock::new(initial_ms);
     let ctrl = started
         .runtime
         .start_control(ControlStartConfig {
-            clock: clock.clone(),
+            clock,
             server_ca_der: vec![0x30, 0x82, 0x01, 0x05],
             server_leaf_sha256: CertFingerprint::from_bytes([0xf0; 32]),
             registry_label: Some(DisplayLabel::new("KF10 Candidate").unwrap()),
         })
         .unwrap();
     ctrl.mark_listener_ready(ctrl.control_runtime_id()).unwrap();
-    (
-        started.runtime,
-        ctrl,
-        clock,
-        profile_id,
-        managed,
-        local_only,
-    )
+    (started.runtime, ctrl, profile_id, managed, local_only)
 }
 
 #[allow(clippy::too_many_arguments)]
