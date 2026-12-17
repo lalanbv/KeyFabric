@@ -116,6 +116,190 @@ fn continuation_matches_the_last_accepted_page_even_for_direct_drafts() {
     assert_eq!(complete.completeness, CatalogCompleteness::CompleteEmpty);
 }
 
+/// <summary>首个非尾页必须给出令牌。拒绝后原页仍可提交，缓存和并发名额不变。</summary>
+#[test]
+fn continuation_is_required_for_nonfinal_first_page() {
+    let (runtime, setting) = fixture();
+    let profile = &setting.profile_id;
+    let id = setting.setting_id;
+    let mut ticket = runtime
+        .begin_catalog_refresh(profile, id, CatalogQueryScope::public_reference(None))
+        .unwrap();
+    let attempt = runtime.prepare_catalog_page_attempt(&ticket, None).unwrap();
+    let before = attempt.remaining_budget();
+    assert_eq!(
+        runtime.commit_catalog_refresh_page(&mut ticket, page(0, None), false),
+        Err(NexusError::InvalidArgument)
+    );
+    assert_eq!(runtime.catalog_snapshot(profile, id), Ok(None));
+    assert_eq!(runtime.catalog_cached_bytes(), Ok(0));
+    assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((1, 1)));
+    assert_eq!(
+        runtime.prepare_catalog_page_attempt(&ticket, None).err(),
+        Some(NexusError::Conflict)
+    );
+    let after = attempt.remaining_budget();
+    assert!(!after.is_zero() && after <= before);
+
+    attempt.finish();
+    let complete = runtime
+        .commit_catalog_refresh_page(&mut ticket, page(0, None), true)
+        .unwrap();
+    assert_eq!(complete.completeness, CatalogCompleteness::CompleteEmpty);
+    assert_eq!(complete.pages_fetched, 1);
+    assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+}
+
+/// <summary>中间页缺令牌时保留已发布前缀和待提交页，并验证正确续页与主动截断。</summary>
+#[test]
+fn continuation_is_required_without_consuming_the_followup_page() {
+    use keynexus_types::{CatalogModelItem, ProviderModelId};
+
+    let (runtime, setting) = fixture();
+    let profile = &setting.profile_id;
+    let id = setting.setting_id;
+    let mut ticket = runtime
+        .begin_catalog_refresh(profile, id, CatalogQueryScope::public_reference(None))
+        .unwrap();
+    let mut first = page(0, Some("next"));
+    first.items.push(CatalogModelItem::new(
+        ProviderModelId::new("prefix").unwrap(),
+        None,
+        AllowedOperations::single(OperationKind::OpenAiResponses),
+    ));
+    let prefix = runtime
+        .commit_catalog_refresh_page(&mut ticket, first, false)
+        .unwrap();
+    let expected = UpstreamPageToken::new("next").unwrap();
+    let attempt = runtime
+        .prepare_catalog_page_attempt(&ticket, Some(&expected))
+        .unwrap();
+    assert_eq!(attempt.page_index(), 1);
+    assert_eq!(
+        runtime.commit_catalog_refresh_page(&mut ticket, page(1, None), false),
+        Err(NexusError::InvalidArgument)
+    );
+    assert_eq!(runtime.catalog_cached_bytes(), Ok(prefix.cached_bytes));
+    assert_eq!(runtime.catalog_snapshot(profile, id), Ok(Some(prefix)));
+    assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((1, 1)));
+    attempt.finish();
+
+    let middle = runtime
+        .commit_catalog_refresh_page(&mut ticket, page(1, Some("later")), false)
+        .unwrap();
+    assert_eq!(middle.completeness, CatalogCompleteness::Loading);
+    assert_eq!(middle.pages_fetched, 2);
+    assert_eq!(
+        runtime.prepare_catalog_page_attempt(&ticket, None).err(),
+        Some(NexusError::Conflict)
+    );
+    let later = UpstreamPageToken::new("later").unwrap();
+    let next_attempt = runtime
+        .prepare_catalog_page_attempt(&ticket, Some(&later))
+        .unwrap();
+    assert_eq!(next_attempt.page_index(), 2);
+    next_attempt.finish();
+    let partial = runtime
+        .commit_catalog_refresh_page(&mut ticket, page(2, Some("unread")), true)
+        .unwrap();
+    assert_eq!(partial.completeness, CatalogCompleteness::PartialTruncated);
+    assert_eq!(partial.pages_fetched, 3);
+    assert_eq!(partial.items.len(), 1);
+    assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+}
+
+/// <summary>触达轮次页数上限时可以封存部分结果，适配器无需提供后继令牌。</summary>
+#[test]
+fn continuation_is_optional_when_the_page_budget_ends_the_round() {
+    let (runtime, setting) = fixture();
+    let profile = &setting.profile_id;
+    let id = setting.setting_id;
+    let mut ticket = runtime
+        .begin_catalog_refresh(profile, id, CatalogQueryScope::public_reference(None))
+        .unwrap();
+    let cap = keynexus_types::limits::MAX_CATALOG_PAGES_PER_ROUND;
+    for index in 0..(cap - 1) {
+        let token = format!("page-{}", index + 1);
+        let current = runtime
+            .commit_catalog_refresh_page(&mut ticket, page(index, Some(&token)), false)
+            .unwrap();
+        assert_eq!(current.completeness, CatalogCompleteness::Loading);
+    }
+    let partial = runtime
+        .commit_catalog_refresh_page(&mut ticket, page(cap - 1, None), false)
+        .unwrap();
+    assert_eq!(partial.completeness, CatalogCompleteness::PartialTruncated);
+    assert_eq!(partial.pages_fetched, cap);
+    assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+    assert_eq!(
+        runtime.prepare_catalog_page_attempt(&ticket, None).err(),
+        Some(NexusError::Conflict)
+    );
+}
+
+/// <summary>前缀和本页正好填满缓存时结束刷新；只有已到末页才标完整。</summary>
+#[test]
+fn exact_cache_ceiling_ends_the_round_without_requiring_a_continuation() {
+    use keynexus_types::{CatalogModelItem, ProviderModelId};
+
+    for (is_final, next_token, completeness) in [
+        (false, None, CatalogCompleteness::PartialTruncated),
+        (false, Some("unused"), CatalogCompleteness::PartialTruncated),
+        (true, None, CatalogCompleteness::CompleteNonEmpty),
+    ] {
+        let (runtime, setting) = fixture();
+        let profile = &setting.profile_id;
+        let setting_id = setting.setting_id;
+        let first = CatalogModelItem::new(
+            ProviderModelId::new("prefix").unwrap(),
+            None,
+            AllowedOperations::single(OperationKind::OpenAiResponses),
+        );
+        let second = CatalogModelItem::new(
+            ProviderModelId::new("last-fit").unwrap(),
+            None,
+            AllowedOperations::single(OperationKind::OpenAiResponses),
+        );
+        let ceiling = first.minimum_bytes() + second.minimum_bytes();
+        runtime.set_catalog_cache_limit_for_test(ceiling).unwrap();
+        let mut ticket = runtime
+            .begin_catalog_refresh(
+                profile,
+                setting_id,
+                CatalogQueryScope::public_reference(None),
+            )
+            .unwrap();
+        let mut initial = page(0, Some("next"));
+        initial.items.push(first.clone());
+        let prefix = runtime
+            .commit_catalog_refresh_page(&mut ticket, initial, false)
+            .unwrap();
+        assert_eq!(prefix.completeness, CatalogCompleteness::Loading);
+
+        let mut tail = page(1, next_token);
+        tail.items.push(second.clone());
+        let result = runtime
+            .commit_catalog_refresh_page(&mut ticket, tail, is_final)
+            .unwrap();
+        assert_eq!(result.completeness, completeness);
+        assert_eq!(result.pages_fetched, 2);
+        assert_eq!(result.items, [first, second]);
+        assert_eq!(result.cached_bytes, ceiling);
+        assert_eq!(
+            runtime.catalog_snapshot(profile, setting_id),
+            Ok(Some(result))
+        );
+        assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+        let unused = UpstreamPageToken::new("unused").unwrap();
+        assert_eq!(
+            runtime
+                .prepare_catalog_page_attempt(&ticket, Some(&unused))
+                .err(),
+            Some(NexusError::Conflict)
+        );
+    }
+}
+
 /// <summary>同页竞争只有一个准备者可以领取尝试，首个无令牌页也受约束。</summary>
 #[test]
 fn concurrent_preparations_share_one_page_reservation() {
