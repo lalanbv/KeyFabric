@@ -1,6 +1,6 @@
 # KF-07 · I0 冻结候选与放行记录
 
-**I0 / M0 待冻结。** A 线交接输入及结果见 [2026-12-17 同源复跑](#2026-12-17-同源复跑)。2026-12-09 的固定候选和 2026-12-10 的集成候选各自保留原证据。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
+**I0 / M0 待冻结。** A 线最新交接输入及结果见 [2026-12-18 同源复跑](#2026-12-18-同源复跑)。2026-12-09 的固定候选和 2026-12-10 的集成候选各自保留原证据。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
 
 ## 源版本与公共制品
 
@@ -184,6 +184,21 @@ java -XX:+UseParallelGC -Xmx2g -cp <JAR> tlc2.TLC -workers 2 -fp 0 -seed 2026121
 | KF-03、KF-05 | B 同源核对 RT-01 至 RT-05、配对确认清退、保留及原截止，复核各池占额和释放点。生产运行的 RSS、峰值、调度时延及长跑继续按适用门禁取证。 [运行时 #7](https://github.com/lalanbv/KeyFabric/issues/7) · [配对 #67](https://github.com/lalanbv/KeyFabric/issues/67) |
 | KF-06、KF-12 | B 补支持范围内的实机挂起、登录会话和可信时间误差界。实际身份核验、TLS 1.3／ALPN 与双进程联调在 KF-12 按同源验证。保持尚无证据的环境关闭相关外部控制。 [平台 #5](https://github.com/lalanbv/KeyFabric/issues/5) · [接线 #58](https://github.com/lalanbv/KeyFabric/issues/58) |
 | KF-07 | B 同源复跑 G1 模型并核对模型前提和实现映射。A 整合双方确认、适用的独立评审和前置证据。当前交接源没有冻结结论；收齐材料后在最终合入源复验并登记版本、摘要和支持范围。 [冻结工作单 #73](https://github.com/lalanbv/KeyFabric/issues/73) |
+
+## 2026-12-18 同源复跑
+
+本次交接源为 [b70cd122dcb9916e3dc0bfc9b089a3ada46c1222](https://github.com/lalanbv/KeyFabric/commit/b70cd122dcb9916e3dc0bfc9b089a3ada46c1222)。[候选检查](https://github.com/lalanbv/KeyFabric/actions/runs/50114760583)与[合入检查](https://github.com/lalanbv/KeyFabric/actions/runs/50116373292)分别覆盖 Ubuntu、Windows 和 Rust 1.85。候选 `c75f39d` 与合入源的文件树均为 `50dba70b6a267ae0b070c51f8c57bbcd7a009467`。本节只登记 A 线复跑，尚未冻结。
+
+A 从候选用 `git archive` 导出干净源码，在 macOS 27.2.1 arm64 上按[上次记录](#同源检查与范围)的入口复跑本节所列检查，Rust 使用锁定依赖离线运行。两套 Rust 工具链为 1.100.1 和 1.85.0，另用 Python 3.11.18、.NET SDK 11.0.101。复核合入树时，六份制品与 `f5a3856` 的[原始字节摘要](#公共制品与摘要)一致，`keyfabric/0` 与 `write-recovery-2` 版本不变。
+
+| 范围 | 复跑结果 | 解释与限制 |
+|---|---|---|
+| 契约与互操作 | 请求三实现各 200，应答双实现各 367，配对双实现各 129。契约 36、互操作 17。 | 固定字节与离线检查通过。真实 Windows、Linux 双进程仍须接入按实例签发的身份和宿主按授权提供的信任根。[接线 #58](https://github.com/lalanbv/KeyFabric/issues/58) |
+| 模型与运行时 | G1 生成 1,529,882 个状态，345,864 个不同状态，队列清空，深度 29，无错误。按[模型说明](../Tests/model/README.md)分别改动五份临时副本，均检出预期违例（StepSafety 退出码 13，另四项均为 12）。本地槽模型 9、并发关停 5、运行时 93、宿主独立核对 26、RT-02 回环 5。 | RT-02 仅已交接场景收件一次。模型的假设和实现映射仍待 B 复核。运行时套件有一处独立预期冲突，见下文。 |
+| 两套 SDK | 两套工具链各通过 KeyNexus 默认 285、全功能 443 和 KeyScout 全功能 141。 | macOS 存在平台传输依赖未使用的警告。登记满额后禁止重放已答复编号，未加载配置的损坏来源版本阻止完整退场。后者限内存参考后端。[持久化 #32](https://github.com/lalanbv/KeyFabric/issues/32) |
+| 宿主性能 | 候选工作区分别运行 [全量准入样本](../KeyNexus/Docs/i7-release-and-perf-checks.md)。每套工具链预热后 740,384 次操作未检测到分配，故意分配的对照均检出 100/100。256 字节单线程成功路径五轮最差 p99 均为 0.08 微秒。 | 只覆盖该机器和被计数的路径。进程内存峰值、持续负载、端到端时延仍待实测。 |
+
+**配对待核对。** 同槽八份授权占满时，短授权到期前一毫秒只拒绝容量，保留旧确认。到期时版本由 8 推进至 9，旧确认失效，重新导入并批准后版本为 10。B 的独立模型仍期望到期不变更版本，允许旧确认获批。两套测试分别通过，不能据此判定双方一致。详见[对应回归和处置 #7](https://github.com/lalanbv/KeyFabric/issues/7#issuecomment-7814491428)。[冻结前交接](#冻结前交接)继续适用，独立复跑以本节源提交为准。
 
 ## 冻结决定与下一阶段
 
