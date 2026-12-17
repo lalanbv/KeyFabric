@@ -1,6 +1,6 @@
 # KF-07 · I0 冻结候选与放行记录
 
-**I0 / M0 待冻结。** 2026-12-09（北京时间）的 A 线候选包含主线已合入的 PR #13、#14、#15。它的证据保留在本页，最新输入及结果见 [集成候选复跑](#集成候选复跑)。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
+**I0 / M0 待冻结。** A 线交接输入及结果见 [2026-12-17 同源复跑](#2026-12-17-同源复跑)。2026-12-09 的固定候选和 2026-12-10 的集成候选各自保留原证据。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
 
 ## 源版本与公共制品
 
@@ -138,6 +138,42 @@ KF-05 性能方法已合入本地候选，包含逐操作分配计数和独立�
 - `CreateSetting` 保留原字符序列。预组与分解形式的标签分别产生不同的规范字节和 MAC。标签中的 U+200D 保留。
 - 错误码在 JSON 解码后匹配。快照的 `displayName` 可含 U+200D，`slotLabel` 可含 U+2028。非尾页重复请求游标时拒绝整条应答。
 - 按[公共契约复跑命令](i0-contract-checks.md)核对三套请求和两套应答检查器。再按[跨 SDK 向量对照](../Tests/interop/README.md)核对两侧。预期接受 51 条请求，其中 36 条写入还要核对规范字节与 MAC。
+
+## 2026-12-17 同源复跑
+
+A 线从已合入提交 `f5a3856dfa667743acef6c808161e4f577424570` 分别导出整仓和两个 SDK。该源包含 #63、#65、#66、#68。取证环境为 macOS 27.2.1 arm64、Rust 1.100.1／1.85.0、Python 3.11.18、.NET SDK 11.0.101。Rust 测试使用锁定依赖离线运行。下一次独立复跑从同一 SHA 取源码；若更换基线，重新核对受影响的证据。 [A 线工作单](https://github.com/lalanbv/KeyFabric/issues/73)
+
+### 公共制品与摘要
+
+传输协议候选为 `keyfabric/0`，恢复候选为 `write-recovery-2`。下表为上述源的 [六份机器可读制品](../Contracts/keyfabric/0)原始字节 SHA-256。用 `git show <源提交>:KeyFabric/Contracts/keyfabric/0/<文件名>` 取得待核对的字节，避免检出换行设置影响摘要。
+
+| 候选版本 | 文件 | 向量数 | SHA-256 |
+|---|---|---:|---|
+| `credential-requests-4` | `request-schema.json` | — | `0fb488ab561082b816b0dc2c5efdd09db41dcb22478adc7ddc4a8be2c216b4bc` |
+| `credential-requests-4` | `request-vectors.json` | 200 | `b23b1b9b21866066ab240b765489dd0aeedfda3c267f960f19a210f62c973e41` |
+| `credential-responses-4` | `response-schema.json` | — | `27dd93c3321209baa8aa66e9a78102eed12bb1f7693786f2334f75b0b520d75a` |
+| `credential-responses-4` | `response-vectors.json` | 367 | `ae61b31b19eeafebc8fdfd1e48d030758cc2203590c6203d5d070adfc163ff25` |
+| `pairing-materials-1` | `pairing-schema.json` | — | `44961fe6e55f8092c64c11f2d129897e5d83a4b03d39709a17b785af1bc45e02` |
+| `pairing-materials-1` | `pairing-vectors.json` | 129 | `bc9e4ea23ad57cf4a8dd4b7277acf7042f13a4be9d8586f91e71d1d75232d2f7` |
+
+### 同源检查与范围
+
+| 关联门禁 | 观察结果与复跑入口 |
+|---|---|
+| G1 · 顺序与关停 | 两版 Rust 各通过公共契约 36 项、本地状态模型 9 项、Loom 关停模型 5 项。TLC 搜索结果沿用[集成候选记录](#集成候选复跑)，本次未重新运行 TLC。 [模型](../Tests/model/README.md) · [契约测试](i0-contract-checks.md#rust-恢复验收) |
+| G2 · 公共字节与互操作 | Rust 两版、Python、C# 分别通过请求 200 条。Rust 两版与 Python 分别通过应答 367 条、配对材料 129 条。两版 Rust 的跨 SDK 对照各通过 17 项，覆盖固定向量、规范字节及合成流式收发。 [解码器命令](i0-contract-checks.md) · [跨 SDK 命令](../Tests/interop/README.md) |
+| G4 · 准入与资源 | 两版 Rust 各通过运行时 85 项和宿主独立夹具 26 项。稳定版优化构建的 `zero_alloc_admission` 和 `zero_alloc_route_admission` 共 6 项通过，计量范围限于各用例的初始化后路径。RT-02 五项均通过。本机成功交接协商 TLS 1.2，接收端只在交接后的用例收到一条带认证头的请求。 [运行时命令](../KeyNexus/Docs/i0-runtime-checks.md) · [资源量测命令](../KeyNexus/Docs/i7-release-and-perf-checks.md#复跑命令) |
+| SDK 独立构建 | 分别在各自导出的子树运行 `cargo test --workspace --locked --offline` 及适用的 `--all-features`。Rust 1.100.1、1.85.0 各通过 Nexus 默认 273 项和全功能 397 项，Scout 全功能各 124 项。 |
+| 托管平台 | 同一源的 Ubuntu、Windows、Rust 1.85 检查全部通过，Linux 和 Windows 探针日志分别记录 0 项 `FAIL`。Linux 是无挂起对照。Windows 管道的另一账户、跨交互会话和远程连接仍列为人工检查。本机未执行两个目标平台的探针。 [同源 CI 和探针日志](https://github.com/lalanbv/KeyFabric/actions/runs/49952110283) |
+
+### 冻结前交接
+
+| 边界 | 下一项证据 |
+|---|---|
+| KF-01、KF-02、KF-04 | B 从同源干净检出复跑请求、应答、配对和恢复，复核七条补充向量。Nexus 与 Scout 各确认当前候选接口。补齐代班、权限和独立审查者登记。 [基线 #3](https://github.com/lalanbv/KeyFabric/issues/3) · [向量 #4](https://github.com/lalanbv/KeyFabric/issues/4) |
+| KF-03、KF-05 | B 同源核对 RT-01 至 RT-05、配对确认清退、保留及原截止，复核各池占额和释放点。生产运行的 RSS、峰值、调度时延及长跑继续按适用门禁取证。 [运行时 #7](https://github.com/lalanbv/KeyFabric/issues/7) · [配对 #67](https://github.com/lalanbv/KeyFabric/issues/67) |
+| KF-06、KF-12 | B 补支持范围内的实机挂起、登录会话和可信时间误差界。实际身份核验、TLS 1.3／ALPN 与双进程联调在 KF-12 按同源验证。保持尚无证据的环境关闭相关外部控制。 [平台 #5](https://github.com/lalanbv/KeyFabric/issues/5) · [接线 #58](https://github.com/lalanbv/KeyFabric/issues/58) |
+| KF-07 | A 整合双方确认、适用的独立评审和前置证据。当前交接源没有冻结结论；收齐材料后在最终合入源复验并登记版本、摘要和支持范围。 [冻结工作单 #73](https://github.com/lalanbv/KeyFabric/issues/73) |
 
 ## 冻结决定与下一阶段
 
