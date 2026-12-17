@@ -1,5 +1,6 @@
 //! KeyScout 与 KeyNexus 经真实端点的对照（KF-12）：真实的命名管道或 Unix socket、同用户核验、
-//! TLS 1.3 与双方证书核对，宿主一侧是真实的 `ControlRuntime`。两侧在同一进程的不同线程中运行。
+//! TLS 1.3 与双方证书核对，宿主一侧是真实的 `ControlRuntime`。
+//! 前五个场景中两侧在同一进程的不同线程里运行，最后一个场景的宿主在另一个进程里。
 //!
 //! 配对材料全部经双方公开的编解码函数交换。`start_control` 目前要求先给证书、后生成实例 ID，
 //! 所以批准材料中的两项服务端证书字段由测试在编码前换成为该实例生成的证书；控制方的根证书由
@@ -16,14 +17,17 @@ mod nexus_host;
 mod scout_controller;
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::num::NonZeroU32;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use keynexus_host::wire::{
-    decode_pairing_offer_json, encode_binding_confirmation_json, encode_pairing_approval_json,
+    decode_pairing_offer_json, encode_binding_confirmation_json, encode_directed_target_json,
+    encode_pairing_approval_json,
 };
 use keynexus_host::{BindingDisclosureSpec, ControlRuntime};
 use keynexus_transport::{
@@ -37,7 +41,7 @@ use keynexus_types::{
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
     PendingOffer, ReadIntent, Reply, RevealBuffer, RuntimeId, SlotSnapshot, TargetSession,
-    TrustedTarget, WriteIntent, WriteState,
+    TrustedTarget, WriteIntent, WriteState, decode_directed_target,
 };
 use keyscout_transport::{
     ClientIdentity, ExchangeError, FrameConnection, LocalError, OpenError, SecureStream, discover,
@@ -101,9 +105,6 @@ impl Served {
 
     /// 完整配对一次，返回控制方导入的结果与它自己的身份。
     fn pair(&self) -> (PairedGrant, ClientIdentity, GrantId) {
-        static SEED: AtomicU8 = AtomicU8::new(1);
-        let seed = SEED.fetch_add(1, Ordering::Relaxed);
-        let identity = ClientIdentity::generate().unwrap();
         let id = self.host.control.control_runtime_id();
         let target = TrustedTarget {
             runtime: RuntimeId {
@@ -113,10 +114,17 @@ impl Served {
             profile_id: ProfileId::new(self.host.profile_id.as_str()).unwrap(),
             slot_id: Id16::from_bytes(*self.host.slot_id.as_bytes()),
         };
-        let offer = PendingOffer::new(target, Id16::from_bytes([seed; 16]), identity.pin().clone());
-        let read = decode_pairing_offer_json(&offer.encode()).unwrap();
-        let (leaf, root) = (read.client_leaf_sha256, read.client_ca_der.clone());
+        let (offer, identity) = propose(target);
+        let (approval, binding, grant_id) = self.approve(&offer.encode());
+        let grant = offer.import(&approval, Some(&binding)).unwrap();
+        (grant, identity, grant_id)
+    }
 
+    /// 宿主一侧：读入提议并批准，返回批准与绑定说明两份材料。
+    fn approve(&self, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
+        let read = decode_pairing_offer_json(offer).unwrap();
+        let (leaf, root) = (read.client_leaf_sha256, read.client_ca_der.clone());
+        let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
         let disclosure = BindingDisclosureSpec {
             audience: "api.example.invalid".to_owned(),
             dialect: ProviderId::new("openai").unwrap(),
@@ -138,18 +146,18 @@ impl Served {
         let pending = control
             .import_pairing_offer(profile, slot, read, capabilities, 600_000, Some(disclosure))
             .unwrap();
-        let owner = OwnerId::from_bytes([seed; 16]);
         let (_, mut material) = control
             .approve_grant_with_owner(&pending, Some(owner))
             .unwrap();
         self.roots.lock().unwrap().insert(leaf, root);
         material.approval.server_ca_der = self.identity.ca_der().to_vec();
         material.approval.server_leaf_sha256 = self.identity.leaf_sha256();
-        let approval = encode_pairing_approval_json(&material.approval).unwrap();
         let binding = material.binding_confirmation.as_ref().unwrap();
-        let binding = encode_binding_confirmation_json(binding).unwrap();
-        let grant = offer.import(&approval, Some(&binding)).unwrap();
-        (grant, identity, material.approval.grant_id)
+        (
+            encode_pairing_approval_json(&material.approval).unwrap(),
+            encode_binding_confirmation_json(binding).unwrap(),
+            material.approval.grant_id,
+        )
     }
 
     fn last_end(&self, count: usize) -> Result<(), ServeError> {
@@ -195,6 +203,15 @@ fn listen(
     });
 }
 
+/// 控制方一侧：新身份与新提议。
+fn propose(target: TrustedTarget) -> (PendingOffer, ClientIdentity) {
+    static SEED: AtomicU8 = AtomicU8::new(1);
+    let seed = SEED.fetch_add(1, Ordering::Relaxed);
+    let identity = ClientIdentity::generate().unwrap();
+    let offer = PendingOffer::new(target, Id16::from_bytes([seed; 16]), identity.pin().clone());
+    (offer, identity)
+}
+
 /// 控制方：会话加上一条真实连接。
 struct Scout {
     grant: PairedGrant,
@@ -206,6 +223,10 @@ struct Scout {
 
 impl Scout {
     fn new((grant, identity, _): (PairedGrant, ClientIdentity, GrantId)) -> Self {
+        Self::with(grant, identity)
+    }
+
+    fn with(grant: PairedGrant, identity: ClientIdentity) -> Self {
         Self {
             session: TargetSession::new(grant.target, ScoutClock::at(100_000)),
             grant,
@@ -345,6 +366,199 @@ fn inner() {
     everything();
 }
 
+/// 子进程输出中属于协议的行。测试框架自己的输出没有这个前缀。
+const MARK: &str = "KFHOST ";
+
+/// 独立进程中的宿主。从标准输入读命令：`offer <十六进制>` 批准一份提议，`quit` 正常停机。
+#[test]
+#[ignore = "由 a_host_process_comes_and_goes 在另一进程中运行"]
+fn host_process() {
+    let run = RunDirectory::open().unwrap();
+    let mut served = Served::start(&run);
+    let candidate = served.host.control.discovery_candidate().unwrap();
+    let published = run.publish(&candidate).unwrap();
+    let locator = served.host.control.directed_target().unwrap();
+    println!(
+        "\n{MARK}{} {} {}",
+        hex::encode(encode_directed_target_json(&locator).unwrap()),
+        served.host.profile_id.as_str(),
+        hex::encode(served.host.slot_id.as_bytes())
+    );
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        let Some(offer) = line.strip_prefix("offer ") else {
+            break;
+        };
+        let (approval, binding, _) = served.approve(&hex::decode(offer).unwrap());
+        let admin = served
+            .host
+            .runtime
+            .local_admin(served.host.slot_id)
+            .unwrap();
+        admin.allow_external(admin.snapshot().unwrap().rev).unwrap();
+        println!("\n{MARK}{} {}", hex::encode(approval), hex::encode(binding));
+    }
+    published.withdraw().unwrap();
+    let limit = ShutdownDeadline::from_millis(5_000);
+    served.host.runtime.stop(limit).unwrap();
+    served.close_listener();
+    println!("\n{MARK}stopped");
+}
+
+struct HostProcess {
+    child: Child,
+    input: ChildStdin,
+    output: std::io::Lines<BufReader<ChildStdout>>,
+    target: TrustedTarget,
+}
+
+impl HostProcess {
+    fn start() -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host_process", "--ignored", "--nocapture"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let words = next_words(&mut output);
+        let [locator, profile, slot] = &words[..] else {
+            panic!("宿主没有给出定向材料");
+        };
+        let slot: [u8; 16] = hex::decode(slot).unwrap().try_into().unwrap();
+        let target = TrustedTarget {
+            runtime: decode_directed_target(&hex::decode(locator).unwrap()).unwrap(),
+            profile_id: ProfileId::new(profile).unwrap(),
+            slot_id: Id16::from_bytes(slot),
+        };
+        Self {
+            child,
+            input,
+            output,
+            target,
+        }
+    }
+
+    fn pair(&mut self) -> Scout {
+        let (offer, identity) = propose(self.target);
+        writeln!(self.input, "offer {}", hex::encode(offer.encode())).unwrap();
+        let words = next_words(&mut self.output);
+        let [approval, binding] = [&words[0], &words[1]].map(|text| hex::decode(text).unwrap());
+        Scout::with(offer.import(&approval, Some(&binding)).unwrap(), identity)
+    }
+
+    fn is_listed(&self) -> bool {
+        let found = discover().unwrap().candidates;
+        found.iter().any(|c| c.runtime == self.target.runtime)
+    }
+
+    fn file_name(&self) -> String {
+        hex::encode(self.target.runtime.instance_id.as_bytes())
+    }
+}
+
+impl Drop for HostProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn next_words(output: &mut std::io::Lines<BufReader<ChildStdout>>) -> Vec<String> {
+    let line = output
+        .map(Result::unwrap)
+        .find_map(|line| line.strip_prefix(MARK).map(str::to_owned))
+        .expect("宿主进程提前结束");
+    line.split(' ').map(str::to_owned).collect()
+}
+
+/// 崩溃的宿主留下的文件。SDK 有意不清理，由测试自己删除。
+struct Residue(String);
+
+impl Residue {
+    fn files(&self) -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, stem: &str, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    walk(&path, stem, found);
+                } else if path.file_stem().is_some_and(|name| name == stem) {
+                    found.push(path);
+                }
+            }
+        }
+        let base = if cfg!(windows) {
+            std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("KeyFabric")
+        } else {
+            std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("keyfabric")
+        };
+        let mut found = Vec::new();
+        walk(&base, &self.0, &mut found);
+        found
+    }
+}
+
+impl Drop for Residue {
+    fn drop(&mut self) {
+        for file in self.files() {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// 宿主在另一个进程里：正常使用、突然崩溃、换一个新宿主、正常停机。
+fn a_host_process_comes_and_goes() {
+    let mut first = HostProcess::start();
+    let residue = Residue(first.file_name());
+    assert!(first.is_listed());
+    let mut scout = first.pair();
+    assert!(matches!(scout.bind(), Ok(Reply::Bound)));
+    let rev = scout.slot().rev;
+    assert!(matches!(scout.acquire(rev), Outcome::Acquired { .. }));
+    let rev = scout.slot().rev;
+
+    // 崩溃时还有一笔写入没有应答：结果未知，不会自行重发。
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    let conn = scout.conn();
+    let release = WriteIntent::Release {
+        if_rev: Rev(rev),
+        lease_id: Id16::from_bytes([1; 16]),
+    };
+    scout.session.write(conn, release, &mut scout.out).unwrap();
+    assert_eq!(scout.exchange().err(), Some(ExchangeError::Lost));
+    assert_eq!(
+        scout.session.write_state(),
+        WriteState::Unknown { seq: seq(2) }
+    );
+
+    // 登记文件留了下来，仍会被列为候选，但端点没有人。
+    assert!(first.is_listed());
+    assert!(!residue.files().is_empty());
+    let again = open(&scout.grant, &scout.identity, LIMIT);
+    assert_eq!(again.err(), Some(OpenError::Local(LocalError::NotFound)));
+
+    // 新宿主是另一个实例。旧授权不随之恢复，旧的外部值也不在了。
+    let mut second = HostProcess::start();
+    assert_ne!(second.target.runtime, first.target.runtime);
+    assert!(first.is_listed() && second.is_listed());
+    assert!(open(&scout.grant, &scout.identity, LIMIT).is_err());
+    let mut fresh = second.pair();
+    assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
+    assert_eq!(fresh.slot().credential_rev, None);
+
+    // 正常停机：撤下自己的登记，不碰别人留下的；连接由宿主结束。
+    writeln!(second.input, "quit").unwrap();
+    assert_eq!(next_words(&mut second.output), ["stopped"]);
+    assert!(second.child.wait().unwrap().success());
+    assert_eq!(fresh.read_slot().err(), Some(ExchangeError::Lost));
+    assert!(first.is_listed() && !second.is_listed());
+    assert!(Residue(second.file_name()).files().is_empty());
+    drop(residue);
+    assert!(!first.is_listed());
+}
+
 fn everything() {
     let _cleanup = Cleanup::new();
     let run = RunDirectory::open().unwrap();
@@ -353,7 +567,9 @@ fn everything() {
     everyone_gets_a_turn(&run);
     nobody_else_gets_in(&run);
     the_host_ends_what_it_no_longer_allows(&run);
-    println!("KeyScout over the real endpoint vs KeyNexus control runtime: 5/5 scenes");
+    drop(run);
+    a_host_process_comes_and_goes();
+    println!("KeyScout over the real endpoint vs KeyNexus control runtime: 6/6 scenes");
 }
 
 fn registration_comes_and_goes(run: &RunDirectory) {

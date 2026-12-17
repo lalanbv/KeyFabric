@@ -62,11 +62,10 @@ cargo test --manifest-path Cargo.toml --locked -p keynexus-transport --features 
 cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked --test scout_host_transport -- --nocapture
 ```
 
-该对照会在本用户真实的运行目录中短暂发布一份合成登记，结束时撤下，并删除由它新建的空目录。构建需要 C 编译器，因为依赖 `ring`。
+对照包含宿主在另一个进程中运行、被强制结束和正常停机。它会在本用户真实的运行目录中短暂发布一份合成登记，结束时撤下，并删除由它新建的空目录。构建需要 C 编译器，因为依赖 `ring`。
 
 ## 未验证
 
-- 宿主与控制方在两个进程中运行。现有对照在同一进程的不同线程中进行。
 - 真实的另一账户、另一登录会话、提升权限的宿主。测试以改动过的身份代替。
-- 真实的平台时钟、挂起与休眠；对照使用手动时钟。
+- 真实的平台时钟、挂起与休眠；对照使用手动时钟。因此两进程对照还不是 I2 的完整验收。
 - 长时间运行、满负载下的时延与资源占用。
