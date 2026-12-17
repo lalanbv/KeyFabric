@@ -160,11 +160,21 @@ A 线从已合入提交 `f5a3856dfa667743acef6c808161e4f577424570` 分别导出�
 
 | 关联门禁 | 观察结果与复跑入口 |
 |---|---|
-| G1 · 顺序与关停 | 两版 Rust 各通过公共契约 36 项、本地状态模型 9 项、Loom 关停模型 5 项。TLC 搜索结果沿用[集成候选记录](#集成候选复跑)，本次未重新运行 TLC。 [模型](../Tests/model/README.md) · [契约测试](i0-contract-checks.md#rust-恢复验收) |
+| G1 · 顺序与关停 | 两版 Rust 各通过公共契约 36 项、本地状态模型 9 项、Loom 关停模型 5 项。同源 TLC 搜索无反例，五项临时改动各触发预期违例。 [模型复跑](#g1-顺序模型复跑) · [契约测试](i0-contract-checks.md#rust-恢复验收) |
 | G2 · 公共字节与互操作 | Rust 两版、Python、C# 分别通过请求 200 条。Rust 两版与 Python 分别通过应答 367 条、配对材料 129 条。两版 Rust 的跨 SDK 对照各通过 17 项，覆盖固定向量、规范字节及合成流式收发。 [解码器命令](i0-contract-checks.md) · [跨 SDK 命令](../Tests/interop/README.md) |
 | G4 · 准入与资源 | 两版 Rust 各通过运行时 85 项和宿主独立夹具 26 项。稳定版优化构建的 `zero_alloc_admission` 和 `zero_alloc_route_admission` 共 6 项通过，计量范围限于各用例的初始化后路径。RT-02 五项均通过。本机成功交接协商 TLS 1.2，接收端只在交接后的用例收到一条带认证头的请求。 [运行时命令](../KeyNexus/Docs/i0-runtime-checks.md) · [资源量测命令](../KeyNexus/Docs/i7-release-and-perf-checks.md#复跑命令) |
 | SDK 独立构建 | 分别在各自导出的子树运行 `cargo test --workspace --locked --offline` 及适用的 `--all-features`。Rust 1.100.1、1.85.0 各通过 Nexus 默认 273 项和全功能 397 项，Scout 全功能各 124 项。 |
 | 托管平台 | 同一源的 Ubuntu、Windows、Rust 1.85 检查全部通过，Linux 和 Windows 探针日志分别记录 0 项 `FAIL`。Linux 是无挂起对照。Windows 管道的另一账户、跨交互会话和远程连接仍列为人工检查。本机未执行两个目标平台的探针。 [同源 CI 和探针日志](https://github.com/lalanbv/KeyFabric/actions/runs/49952110283) |
+
+### G1 顺序模型复跑
+
+从上述源直接导出 `KeyFabricI0.tla` 和 `KeyFabricI0.cfg`，使用已校验摘要的 TLC 2.19（`5a47802`）及 Temurin 21.0.8+9。首次运行和固定状态指纹参数的复跑均生成 1,529,882 个状态，其中 345,864 个不同状态，最大深度 29，队列归零，退出码为 0。复跑命令从模型目录执行，路径参数替换为本地绝对路径。
+
+```text
+java -XX:+UseParallelGC -Xmx2g -cp <JAR> tlc2.TLC -workers 2 -fp 0 -seed 20261217 -metadir <状态目录> -config KeyFabricI0.cfg KeyFabricI0.tla
+```
+
+单独更改一条规则的五个临时副本在两次运行中均触发对应违例。`StepSafety` 退出码为 13，`StopSafety`、`SingleRead`、`SingleCommit`、`LocalReadyAfterStop` 均为 12。此前 Java 25 运行在队列归零后因 `ArithmeticException: Division by zero` 异常退出，未计入通过结果。两次通过均为 A 线的有限模型检查，B 线仍需同源独立复核。 [模型范围与改动](../Tests/model/README.md) · [首次复跑记录](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-7798527919)
 
 ### 冻结前交接
 
@@ -173,7 +183,7 @@ A 线从已合入提交 `f5a3856dfa667743acef6c808161e4f577424570` 分别导出�
 | KF-01、KF-02、KF-04 | B 从同源干净检出复跑请求、应答、配对和恢复，复核七条补充向量。Nexus 与 Scout 各确认当前候选接口。补齐代班、权限和独立审查者登记。 [基线 #3](https://github.com/lalanbv/KeyFabric/issues/3) · [向量 #4](https://github.com/lalanbv/KeyFabric/issues/4) |
 | KF-03、KF-05 | B 同源核对 RT-01 至 RT-05、配对确认清退、保留及原截止，复核各池占额和释放点。生产运行的 RSS、峰值、调度时延及长跑继续按适用门禁取证。 [运行时 #7](https://github.com/lalanbv/KeyFabric/issues/7) · [配对 #67](https://github.com/lalanbv/KeyFabric/issues/67) |
 | KF-06、KF-12 | B 补支持范围内的实机挂起、登录会话和可信时间误差界。实际身份核验、TLS 1.3／ALPN 与双进程联调在 KF-12 按同源验证。保持尚无证据的环境关闭相关外部控制。 [平台 #5](https://github.com/lalanbv/KeyFabric/issues/5) · [接线 #58](https://github.com/lalanbv/KeyFabric/issues/58) |
-| KF-07 | A 整合双方确认、适用的独立评审和前置证据。当前交接源没有冻结结论；收齐材料后在最终合入源复验并登记版本、摘要和支持范围。 [冻结工作单 #73](https://github.com/lalanbv/KeyFabric/issues/73) |
+| KF-07 | B 同源复跑 G1 模型并核对模型前提和实现映射。A 整合双方确认、适用的独立评审和前置证据。当前交接源没有冻结结论；收齐材料后在最终合入源复验并登记版本、摘要和支持范围。 [冻结工作单 #73](https://github.com/lalanbv/KeyFabric/issues/73) |
 
 ## 冻结决定与下一阶段
 
