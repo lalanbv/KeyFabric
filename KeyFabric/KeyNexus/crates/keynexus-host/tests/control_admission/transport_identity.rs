@@ -312,3 +312,109 @@ fn pairing_confirmation_binds_every_disclosed_field() {
     assert_eq!(ctrl.resource_watermarks().unwrap().issued_grant_ids, 0);
     assert_eq!(ctrl.approve_grant(&pending).unwrap().0, 1);
 }
+
+/// <summary>模拟可信适配器在身份销毁时尝试排空宿主，记录同步拒绝的结果。</summary>
+struct StopOnDrop<'a> {
+    host: &'a LocalNexusRuntime,
+    outcome: &'a std::cell::Cell<Option<Result<(), NexusError>>>,
+}
+
+impl Drop for StopOnDrop<'_> {
+    /// <summary>使用短截止，避免错误实现长期等待自身登记。</summary>
+    fn drop(&mut self) {
+        self.outcome
+            .set(Some(self.host.stop(ShutdownDeadline::from_millis(5))));
+    }
+}
+
+/// <summary>验证配置拒绝和发布被停机抢先时，清理回调都不能等待自己的登记。</summary>
+#[test]
+fn failed_identity_cleanup_cannot_drain_its_own_registration() {
+    for stop_first in [false, true] {
+        let (host, _, _, _, _, _) = start_host_and_control(1_000, public_full_policy());
+        host.stop_control(ShutdownDeadline::from_millis(500))
+            .unwrap();
+        let outcome = std::cell::Cell::new(None);
+        let result = host.start_control_with_identity(|id| {
+            let mut cfg = config(id);
+            if stop_first {
+                host.request_stop();
+            } else {
+                cfg.server_ca_der.clear();
+            }
+            Ok((
+                cfg,
+                StopOnDrop {
+                    host: &host,
+                    outcome: &outcome,
+                },
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(outcome.get(), Some(Err(NexusError::CallbackReentrancy)));
+        assert_eq!(host.active_registrations(), 0);
+        if !stop_first {
+            assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+            host.start_control_with_identity(|id| Ok((config(id), ())))
+                .unwrap();
+        }
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>材料拒绝和并发重复建档均不消耗未发布的槽与授权编号，只有胜出行留下信任根。</summary>
+#[test]
+fn onboarding_rechecks_identity_and_returns_unpublished_ids() {
+    let (host, ctrl, _, profile, _, _) = start_host_and_control(1_000, public_full_policy());
+    let original = host.resource_watermarks().unwrap().issued_slot_ids;
+    let row = ConfigTargetRowSpec {
+        profile_id: profile,
+        setting_label: DisplayLabel::new("Synthetic").unwrap(),
+        slot_label: None,
+        binding: make_binding(0x61, "https://onboard.example.test/v1"),
+        access_policy: public_full_policy(),
+        initial_models: vec![],
+        offer: make_offer(ctrl.control_runtime_id(), 30, 31),
+        capabilities: GrantCapabilities::empty(),
+        grant_ttl_ms: 1_000,
+        binding_disclosure: None,
+    };
+    let mut invalid = row.clone();
+    invalid.grant_ttl_ms = 0;
+    assert_eq!(
+        ctrl.approve_config_targets(vec![invalid]).unwrap()[0],
+        Err(NexusError::InvalidArgument)
+    );
+    assert_eq!(
+        host.resource_watermarks().unwrap().issued_slot_ids,
+        original
+    );
+    assert_eq!(ctrl.resource_watermarks().unwrap().issued_grant_ids, 0);
+    assert_eq!(ctrl.client_ca_der(&row.offer.client_leaf_sha256), None);
+
+    let start = std::sync::Barrier::new(2);
+    let attempt = || {
+        start.wait();
+        ctrl.approve_config_targets(vec![row.clone()])
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let other = scope.spawn(attempt);
+        (attempt(), other.join().unwrap())
+    });
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err(NexusError::Forbidden)) | (Err(NexusError::Forbidden), Ok(_))
+    ));
+    assert_eq!(
+        host.resource_watermarks().unwrap().issued_slot_ids,
+        original + 1
+    );
+    assert_eq!(ctrl.resource_watermarks().unwrap().issued_grant_ids, 1);
+    assert_eq!(
+        ctrl.client_ca_der(&row.offer.client_leaf_sha256),
+        Some(row.offer.client_ca_der)
+    );
+}

@@ -596,35 +596,37 @@ impl LocalNexusRuntime {
         let epoch = EpochId::from_bytes(epoch_reservation.id());
 
         // 签发不持有活动控制期锁或提交许可。停机能立即封闭后续发布。
-        let (config, identity) =
-            self.enter_callback_scope(|| prepare(ControlRuntimeId { instance_id, epoch }))?;
-        let inner = ControlRuntimeInner::new(
-            self.host_run_id,
-            instance_id,
-            epoch,
-            self.host_meta.clone(),
-            config,
-            Arc::clone(&self.host_gate),
-            Arc::clone(&self.issued_slot_ids),
-            Arc::clone(&self.issued_setting_ids),
-            Arc::clone(&self.slots),
-            Arc::clone(&self.slot_bindings),
-            Arc::clone(&self.profiles),
-            Arc::clone(&self.subscriptions),
-            Arc::clone(&self.audit_log),
-        )?;
-        let previous = {
-            let mut active = self
-                .active_control
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?;
-            let _permit = registration.try_permit()?;
-            instance_reservation.commit();
-            epoch_reservation.commit();
-            active.replace(Arc::clone(&inner))
-        };
-        drop(previous);
-        Ok((ControlRuntime { inner }, identity))
+        // 回调返回的身份及配置也可能在析构时重入停机，失败清理须处于同一保护范围。
+        self.enter_callback_scope(|| {
+            let (config, identity) = prepare(ControlRuntimeId { instance_id, epoch })?;
+            let inner = ControlRuntimeInner::new(
+                self.host_run_id,
+                instance_id,
+                epoch,
+                self.host_meta.clone(),
+                config,
+                Arc::clone(&self.host_gate),
+                Arc::clone(&self.issued_slot_ids),
+                Arc::clone(&self.issued_setting_ids),
+                Arc::clone(&self.slots),
+                Arc::clone(&self.slot_bindings),
+                Arc::clone(&self.profiles),
+                Arc::clone(&self.subscriptions),
+                Arc::clone(&self.audit_log),
+            )?;
+            let previous = {
+                let mut active = self
+                    .active_control
+                    .lock()
+                    .map_err(|_| NexusError::Unavailable)?;
+                let _permit = registration.try_permit()?;
+                instance_reservation.commit();
+                epoch_reservation.commit();
+                active.replace(Arc::clone(&inner))
+            };
+            drop(previous);
+            Ok((ControlRuntime { inner }, identity))
+        })
     }
 
     /// Returns the currently active control runtime handle, if any.

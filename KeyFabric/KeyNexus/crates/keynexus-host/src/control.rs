@@ -1160,37 +1160,42 @@ impl ControlRuntime {
             }
         }
 
-        // Lock order: pairing_coordinator -> profile -> new slot -> dual permits.
-        let mut coord = self
-            .inner
-            .coordinator
-            .lock()
-            .map_err(|_| NexusError::Unavailable)?;
-        if !coord.identity_is_unused(row.offer.offer_id, row.offer.client_leaf_sha256) {
-            return Err(NexusError::Forbidden);
-        }
-        if !coord.has_used_identity_capacity() {
-            return Err(NexusError::LimitExceeded);
-        }
+        // 先拒绝已用身份。材料和证书准备期间释放协调锁，避免阻塞其他连接的握手。
+        let check_identity = || {
+            let coord = self
+                .inner
+                .coordinator
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            if !coord.identity_is_unused(row.offer.offer_id, row.offer.client_leaf_sha256) {
+                return Err(NexusError::Forbidden);
+            }
+            if !coord.has_used_identity_capacity() {
+                return Err(NexusError::LimitExceeded);
+            }
+            Ok(coord)
+        };
+        drop(check_identity()?);
 
-        let slot_id = SlotId::from_bytes(
-            self.inner
-                .issued_slot_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
-        let setting_id = SettingId::from_bytes(
-            self.inner
-                .issued_setting_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
-        let grant_id = GrantId::from_bytes(
-            self.inner
-                .issued_grant_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
+        // 并发建档可能在锁外准备期间获胜，未发布的标识随失败行自动归还。
+        let slot_reservation = self
+            .inner
+            .issued_slot_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let setting_reservation = self
+            .inner
+            .issued_setting_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let grant_reservation = self
+            .inner
+            .issued_grant_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let slot_id = SlotId::from_bytes(slot_reservation.id());
+        let setting_id = SettingId::from_bytes(setting_reservation.id());
+        let grant_id = GrantId::from_bytes(grant_reservation.id());
 
         let material = build_approved_material(
             self.inner.control_runtime_id,
@@ -1266,6 +1271,9 @@ impl ControlRuntime {
             issued_models,
         )?;
 
+        // Lock order: pairing_coordinator -> profile -> new slot -> dual permits.
+        // 第二次检查与记录已用身份之间保持同一把锁。
+        let mut coord = check_identity()?;
         // Commit initial grant on the new slot before publishing into profile/slots maps.
         // `commit_initial_onboarding_grant` acquires its own short dual permits under `slot.inner`.
         let slot_rev = slot.commit_initial_onboarding_grant(
@@ -1301,6 +1309,9 @@ impl ControlRuntime {
             if profile_inner.settings.contains_key(&setting_id) {
                 return Err(NexusError::AlreadyExists);
             }
+            slot_reservation.commit();
+            setting_reservation.commit();
+            grant_reservation.commit();
             profile_inner.settings.insert(setting_id, setting_entry);
             profile_inner.bump_visible_rev_for_setting(setting_id, slot_id, owner);
             slots_guard.insert(slot_id, slot);
