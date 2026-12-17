@@ -49,6 +49,19 @@ cargo run --locked --release --all-features --example perf_nexus_latency
   - G18 过载下本地急停 `BlockAndDisarm`：**0.12 μs**（最大 0.25 μs）
   - Route 准入（64 路由 × 1 成员 / 64 路由 × 64 成员）：**0.17 μs / 0.12 μs**，相对等价直连额外 p99 **0.00 μs**（候选门槛 ≤ 5.00 μs）
 
+## 本地急停审计入环分配复核
+
+`perf_nexus_alloc -- --quick` 分别计量 `LocalSlotAdmin::block_and_disarm` 在审计环有空位与满环覆盖时的调用。计量窗口只包围急停入口，宿主构建、槽初始化与事件排出均在窗口外。每种场景以 2,000 次合成急停检查 `alloc`、`alloc_zeroed` 与 `realloc`；此项记录须随候选 SHA 和工具链复跑，不沿用 2026-12-12 的历史分配总量。
+
+本地复核使用 Rust 1.100.1（`stable`）与 Rust 1.85.0，运行于 macOS/aarch64，候选基于 `040ab81`。两种急停路径在两个工具链上均各执行 2,000 次，`alloc`、`alloc_zeroed` 与 `realloc` 均为 0。
+
+| 急停场景 | 操作次数 | alloc | alloc_zeroed | realloc |
+|---|---:|---:|---:|---:|
+| 审计环有空位，写入事件 | 2,000 | 0 | 0 | 0 |
+| 审计环已满，覆盖最旧事件 | 2,000 | 0 | 0 | 0 |
+
+复现命令：`cargo +stable run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml -p keynexus-host --features control --example perf_nexus_alloc -- --quick`，将 `+stable` 替换为 `+1.85.0` 可复核另一工具链。候选提交 SHA 与基准代码一并记录在关联 PR 中。
+
 ## 边界说明
 
 - 本页核对 A 线持有的宿主权威状态、权限边界、过载保护与生产准入性能；不宣称已完成 Windows/Linux 实机挂起时钟、真实双进程 IPC/mTLS、KeyScout 实现、第三方真实上游试点或正式发行签名/SBOM/镜像推送（归 B 线 KF-11/KF-12/KF-14/KF-17/KF-18/KF-20 与发行维护者）。

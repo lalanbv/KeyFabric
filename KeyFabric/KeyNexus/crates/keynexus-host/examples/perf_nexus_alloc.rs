@@ -25,7 +25,8 @@ use keynexus_host::{
     WireMethodRequest, WireRequest, compile_route_projection, encode_frame_bytes,
 };
 use keynexus_types::limits::{
-    MAX_API_KEY_LEN, MAX_KEY_READ_AUDIT_EVENTS, MAX_MEMBERS_PER_ROUTE_GROUP, MAX_ROUTES_PER_PROFILE,
+    MAX_API_KEY_LEN, MAX_HOST_AUDIT_EVENTS, MAX_KEY_READ_AUDIT_EVENTS, MAX_MEMBERS_PER_ROUTE_GROUP,
+    MAX_ROUTES_PER_PROFILE,
 };
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
@@ -826,6 +827,43 @@ fn main() -> ExitCode {
         "Route 准入（64 路由 x 64 成员组成功）",
         route_ops,
         route_ok_counts,
+        true,
+        &mut failures,
+    );
+
+    let emergency_admin = runtime.local_admin(registered[63].slot_id).unwrap();
+    black_box(emergency_admin.block_and_disarm().unwrap());
+    let _ = runtime.drain_host_audit_events().unwrap();
+
+    let mut emergency_enqueue_counts = AllocCounts::default();
+    for _ in 0..single_ops {
+        let _ = runtime.drain_host_audit_events().unwrap();
+        let (_, counts) = count_window(|| black_box(emergency_admin.block_and_disarm().unwrap()));
+        emergency_enqueue_counts.alloc += counts.alloc;
+        emergency_enqueue_counts.alloc_zeroed += counts.alloc_zeroed;
+        emergency_enqueue_counts.realloc += counts.realloc;
+    }
+    record_row(
+        "LocalNexusRuntime::block_and_disarm（事件入环）",
+        single_ops,
+        emergency_enqueue_counts,
+        true,
+        &mut failures,
+    );
+
+    let _ = runtime.drain_host_audit_events().unwrap();
+    for _ in 0..MAX_HOST_AUDIT_EVENTS {
+        black_box(emergency_admin.block_and_disarm().unwrap());
+    }
+    let (_, emergency_overflow_counts) = count_window(|| {
+        for _ in 0..single_ops {
+            black_box(emergency_admin.block_and_disarm().unwrap());
+        }
+    });
+    record_row(
+        "LocalNexusRuntime::block_and_disarm（满环覆盖）",
+        single_ops,
+        emergency_overflow_counts,
         true,
         &mut failures,
     );
