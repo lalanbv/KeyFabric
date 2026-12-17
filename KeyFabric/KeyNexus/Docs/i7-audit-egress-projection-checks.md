@@ -10,6 +10,7 @@
   - 在 `keynexus-host::audit` 新增 `HostAuditSink` trait 与固定上限 `BoundedHostAuditLog`（`MAX_HOST_AUDIT_EVENTS = 256`），所有审计记录严格发生在槽位锁之外，并在 `HostResourceWatermarks` 中报告 `audit_dropped_events` 与 `audit_sink_failures`。
   - 新增 `LocalNexusRuntime::set_host_audit_sink`、`set_require_durable_audit_for_get_key` 与 `drain_host_audit_events`。当组织策略要求持久化审计时，外部 `GetKey` 在 `approve_key_read` 与 `commit_get_key` 两阶段均拒绝依赖不可用的持久化后端。提交阶段持久化失败时拒绝返回明文并立即清零缓冲。
   - 本地 `BlockAndDisarm` 提交并释放槽锁后，只尝试写入预分配审计环，无需等待环锁或调用外部后端。环锁不可用时丢弃当前事件，环满时覆盖最早事件，两种情况均增加 `audit_dropped_events`。可信宿主可通过 `drain_host_audit_events` 取出事件，再交给独立归档流程。
+  - 持续归档可用 `LocalNexusRuntime::drain_host_audit_events_into` 复用预留缓冲：按先入先出顺序追加，批大小不超过输出剩余容量，返回移出条数。满缓冲返回零，未取出的事件仍占用环容量并遵守覆盖规则。先完成排出，再在环锁外归档、清空输出并复用。此路径不扩容、不调用审计后端，不能替代外部取钥的强制持久审计；既有一次性排出入口仍可用。
 - **出站 IP 分类、代理/TLS 边界、重定向禁止、连接池纪元与 `NoAuth` 回环 HTTP（`16-provider-catalog.md` §认证绑定）**
   - 在 `keynexus-types::binding` 新增 `IpAddressClass`、`classify_ip_addr`（显式拆包 IPv4-mapped IPv6 `::ffff:a.b.c.d`，防止绕过回环/私网/链路本地/CGNAT 策略）、`EgressNetworkPolicy` 与 `NoAuthDestination`（独立类型，仅允许明确 `NoAuth` 本地源使用 `http://127.0.0.1` / `http://[::1]` / `http://localhost`，与受管 API Key 的 `CanonicalDestination` 强隔离）。
   - 在 `keynexus-host::dispatch` 新增 `DialedConnectionEvidence`、`VerifiedConnection::verify_with_egress_policy` 与 `verify_route_with_egress_policy`，在发送准入前统一核对实际解析 IP 类别、批准的代理/TLS 终止边界、零重定向与连接池策略纪元一致性。

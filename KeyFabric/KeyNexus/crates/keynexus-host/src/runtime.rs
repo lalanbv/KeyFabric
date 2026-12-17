@@ -429,6 +429,16 @@ impl LocalNexusRuntime {
         self.audit_log.drain()
     }
 
+    /// <summary>按 FIFO（先入先出）向调用方缓冲追加无秘密审计事件，返回本批移走的条数。</summary>
+    /// <remarks>不扩容、不清除输出中已有记录、不调用审计后端。缓冲已满时返回零，未取出的事件
+    /// 继续留在环中，仍适用现有覆盖规则。归档由宿主在本次调用返回后执行。</remarks>
+    pub fn drain_host_audit_events_into(
+        &self,
+        output: &mut Vec<HostAuditEvent>,
+    ) -> Result<usize, NexusError> {
+        self.audit_log.drain_into(output)
+    }
+
     /// Begins a two-stage setting projection rebuild (`15-visibility-getkey-sharing-hotreload.md` §通知与热更新).
     ///
     /// Atomically advances `dispatch_rev`, transitions the setting to `PendingApply` (immediately
