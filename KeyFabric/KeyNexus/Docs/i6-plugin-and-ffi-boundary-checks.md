@@ -5,10 +5,11 @@
 ## 已实现范围
 
 - **最小权限请求准入句柄（`RequestAdmitter`）**
-  - `LocalNexusRuntime::request_admitter(slot_id)` 返回仅限单 slot 本地 `Baseline` 凭证准入的 `RequestAdmitter`（`admit_auth_into` / `admit_auth_with_rev_into`），静态隔离策略修改、`GetKey`、grant 审批与路由配置入口；校验 `host_run_id`、`slot_id`、`binding_id` 与可选 `expected_credential_rev`，所有失败路径均清空 `AuthBuffer`。
+  - `LocalNexusRuntime::request_admitter(slot_id)` 返回单槽 `RequestAdmitter`，支持本地 `Baseline`（自设值）及启用 `control` 后的有效 `Leased`（租用值）。准入校验 `host_run_id`、`slot_id`、`binding_id` 和可选 `expected_credential_rev`，失败时清空调用者的 `AuthBuffer`。该句柄只提供认证准入，类型上隔离策略、取钥、授权与路由配置。需要跟踪外部传输交接时，使用 `admit_auth_guarded_into` 返回的 `AdmittedSlotGuard` 持有宿主登记，租用值还保留对应控制登记，直至交接或清理并清空缓冲。
 - **宿主插件边界（`keynexus-host::plugin`）**
   - 定义 `HostPluginAdapter`、`PluginAdmissionRequest`、`PluginCancellationToken`、`PluginAdmissionOutcome` 与 `validate_plugin_boundary`。
-  - `LocalNexusRuntime::execute_plugin_dispatch` 与 `execute_plugin_route_dispatch` 在准入前校验插件是否真实证明请求边界（无法证明者最高只能为 `Bridge`，拒绝冒充 `NexusHost`/`RouteEgress` 并禁止取钥），在宿主内部分配固定容量 `AuthBuffer` 并在 `enter_callback_scope` 内调用插件（阻断回调重入 `stop()` 死锁），返回后无条件清零秘密缓冲。
+  - `LocalNexusRuntime::execute_plugin_dispatch` 与 `execute_plugin_route_dispatch` 在准入前校验插件是否证明请求边界（无法证明者最高只能为 `Bridge`，拒绝冒充 `NexusHost`/`RouteEgress` 并禁止取钥）。宿主持有固定容量 `AuthBuffer`，在 `enter_callback_scope` 内借出只读认证片段，阻断回调同步等待自己的 `stop()`。正常或错误返回时清零，Rust 展开时由缓冲析构清零。
+  - 展开回归在发送回调收到合成认证后触发异常，检查已准入尝试无法再次触发发送、回调作用域已释放、原尝试仍保留宿主登记。外层停机在剩余登记归还前保持 `Draining`（排空中）。该用例核对 Rust 作用域及准入状态，缓冲清零另由核心缓冲测试验证。
 - **FFI / 外部回调注销排空守卫（`ExternalCallbackHandle`）**
   - `LocalNexusRuntime::register_external_callback_handle()` 持有宿主 `Registration` 直至显式 `unregister()` 或 `Drop`；任一回调句柄未注销前，宿主停机保持 `Draining` 绝不报告 `Stopped` 或允许卸载；`invoke` 校验 `host_run_id` 并在回调作用域内拦截同步停机重入。
 
