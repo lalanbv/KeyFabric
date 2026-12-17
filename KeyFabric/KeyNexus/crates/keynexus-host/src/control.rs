@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
-use keynexus_core::control::{ExternalSettingGrantContext, KeyReadConnection};
+use keynexus_core::control::{
+    ExternalSettingGrantContext, KeyReadConnection, PairingDisclosure, pairing_material_digest,
+};
 use keynexus_core::{
     BoundedPool, ConfirmationMatch, ControlClockGuard, EpochMacKey, ExternalWriteCommand,
     HostSlotMetadata, MonotonicClock, OperationReceipt, PendingConfirmationInfo, PoolLease,
@@ -65,6 +67,20 @@ pub struct BindingDisclosureSpec {
     pub auth_scheme: AuthScheme,
     pub scope: Option<String>,
     pub tls_boundary: TlsBoundary,
+}
+
+impl<'a> From<&'a BindingDisclosureSpec> for PairingDisclosure<'a> {
+    /// <summary>确认时固定宿主展示的完整内容，不只记录是否提供说明。</summary>
+    fn from(spec: &'a BindingDisclosureSpec) -> Self {
+        Self {
+            audience: &spec.audience,
+            dialect: &spec.dialect,
+            api_version: spec.api_version.as_ref(),
+            auth_scheme: spec.auth_scheme,
+            scope: spec.scope.as_deref(),
+            tls_boundary: spec.tls_boundary,
+        }
+    }
 }
 
 /// One independent row reviewed by the trusted host in `ApproveConfigTargets` (`04-protocol.md` §1).
@@ -695,7 +711,7 @@ impl ControlRuntime {
 
     /// <summary>按客户端叶证书指纹取得本控制期有效授权的专用公开根证书，供传输层逐次握手验证。</summary>
     /// <remarks>未就绪、未知身份、授权失效、时钟失信或无法完成复核均返回 None。
-    /// 结果是本次握手的快照，不能缓存为授权。绑定与后续操作仍须复核。</remarks>
+    /// 按当前采样结算原槽的到期项。结果是本次握手的快照，不能缓存为授权。绑定与后续操作仍须复核。</remarks>
     #[must_use]
     pub fn client_ca_der(&self, leaf: &CertFingerprint) -> Option<Vec<u8>> {
         self.inner.require_ready().ok()?;
@@ -853,7 +869,10 @@ impl ControlRuntime {
             capabilities,
             grant_ttl_ms,
             binding_confirmed,
-            Some(keynexus_core::sha256(&offer.client_ca_der)),
+            Some(pairing_material_digest(
+                &offer.client_ca_der,
+                binding_disclosure.as_ref().map(Into::into),
+            )),
         )?;
 
         Ok(PendingPairingConfirmation {
@@ -901,6 +920,9 @@ impl ControlRuntime {
             return Err(NexusError::Forbidden);
         }
         confirmation.capabilities.validate()?;
+        if let Some(disclosure) = &confirmation.binding_disclosure {
+            validate_binding_disclosure(disclosure)?;
+        }
 
         let slot = self.slot_in_profile(&confirmation.profile_id, confirmation.slot_id)?;
         let binding_info =
@@ -939,7 +961,10 @@ impl ControlRuntime {
             &self.inner.clock_guard,
             expected,
             pre_identity_unused,
-            Some(keynexus_core::sha256(&confirmation.offer.client_ca_der)),
+            Some(pairing_material_digest(
+                &confirmation.offer.client_ca_der,
+                confirmation.binding_disclosure.as_ref().map(Into::into),
+            )),
         )?;
         if !pre_used_capacity {
             return Err(NexusError::LimitExceeded);

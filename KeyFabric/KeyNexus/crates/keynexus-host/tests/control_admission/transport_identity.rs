@@ -210,3 +210,105 @@ fn reopened_epoch_never_revives_old_roots() {
     assert_eq!(next.client_ca_der(&leaf), Some(fresh.offer.client_ca_der));
     assert_eq!(ctrl.client_ca_der(&leaf), None);
 }
+
+/// <summary>同一时钟样本发现租约和持有者到期时只结算一次，误差收窄不能恢复凭证。</summary>
+#[test]
+fn handshake_settles_holder_and_lease_once_before_clock_interval_narrows() {
+    let (host, ctrl, clock, profile, managed, _) =
+        start_host_and_control(1_000, public_full_policy());
+    let admin = host.local_admin(managed.slot_id).unwrap();
+    admin.allow_external(0).unwrap();
+    let (grant, conn, offer) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        10,
+        11,
+        GrantCapabilities {
+            inspect: true,
+            write: true,
+            ..GrantCapabilities::empty()
+        },
+        1_000,
+        true,
+    );
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    ctrl.acquire(
+        conn,
+        &target,
+        grant,
+        1,
+        2,
+        AcquireMode::Unleased,
+        1_000,
+        SecretInput::from_bytes(b"synthetic-timed").unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(admin.snapshot().unwrap().state, SlotStateKind::Leased);
+    clock.set_interval(1_999, 2_000).unwrap();
+    assert_eq!(ctrl.client_ca_der(&offer.client_leaf_sha256), None);
+    clock.set_exact(1_999);
+    assert_eq!(ctrl.client_ca_der(&offer.client_leaf_sha256), None);
+    let snapshot = admin.snapshot().unwrap();
+    assert_eq!(snapshot.rev, 4);
+    assert_eq!(snapshot.state, SlotStateKind::Blocked);
+    assert_eq!(snapshot.credential_rev, None);
+    assert!(admin.list_grants().unwrap().is_empty());
+}
+
+/// <summary>保留相同的票据、根和叶指纹，逐字段替换绑定说明也必须拒绝。</summary>
+#[test]
+fn pairing_confirmation_binds_every_disclosed_field() {
+    let (_host, ctrl, _, profile, managed, _) = start_host_and_control(1_000, public_full_policy());
+    let spec = make_disclosure("api.example.test");
+    let pending = ctrl
+        .import_pairing_offer(
+            &profile,
+            managed.slot_id,
+            make_offer(ctrl.control_runtime_id(), 21, 22),
+            GrantCapabilities {
+                inspect: true,
+                write: true,
+                ..GrantCapabilities::empty()
+            },
+            10_000,
+            Some(spec.clone()),
+        )
+        .unwrap();
+    for changed in [
+        BindingDisclosureSpec {
+            audience: "other.example.test".into(),
+            ..spec.clone()
+        },
+        BindingDisclosureSpec {
+            dialect: ProviderId::new("other").unwrap(),
+            ..spec.clone()
+        },
+        BindingDisclosureSpec {
+            api_version: None,
+            ..spec.clone()
+        },
+        BindingDisclosureSpec {
+            auth_scheme: AuthScheme::XApiKey,
+            ..spec.clone()
+        },
+        BindingDisclosureSpec {
+            scope: None,
+            ..spec.clone()
+        },
+        BindingDisclosureSpec {
+            tls_boundary: TlsBoundary::ApprovedTermination,
+            ..spec.clone()
+        },
+    ] {
+        let mut forged = pending.clone();
+        forged.binding_disclosure = Some(changed);
+        assert!(matches!(
+            ctrl.approve_grant(&forged),
+            Err(NexusError::Forbidden)
+        ));
+    }
+    assert_eq!(ctrl.resource_watermarks().unwrap().issued_grant_ids, 0);
+    assert_eq!(ctrl.approve_grant(&pending).unwrap().0, 1);
+}

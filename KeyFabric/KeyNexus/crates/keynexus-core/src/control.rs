@@ -37,7 +37,7 @@ pub(crate) struct PendingSlotConfirmation {
     pub(crate) control_runtime: ControlRuntimeId,
     pub(crate) offer_id: OfferId,
     pub(crate) client_leaf_sha256: CertFingerprint,
-    pub(crate) client_ca_sha256: Option<[u8; 32]>,
+    pub(crate) pairing_sha256: Option<[u8; 32]>,
     pub(crate) rev: u64,
     pub(crate) deadline_ms: u64,
     pub(crate) grant_ttl_ms: u64,
@@ -77,10 +77,45 @@ pub(crate) struct PendingKeyReadApproval {
     pub(crate) deadline_ms: u64,
 }
 
+/// <summary>本机确认票据核对的六项披露字段。借用导入或最终批准中的原始值。</summary>
+pub struct PairingDisclosure<'a> {
+    pub audience: &'a str,
+    pub dialect: &'a keynexus_types::ProviderId,
+    pub api_version: Option<&'a keynexus_types::VersionLabel>,
+    pub auth_scheme: keynexus_types::AuthScheme,
+    pub scope: Option<&'a str>,
+    pub tls_boundary: keynexus_types::TlsBoundary,
+}
+
+/// <summary>在锁外绑定原根证书与已校验的披露字段。摘要仅在本地确认期间使用，不上协议。</summary>
+#[must_use]
+pub fn pairing_material_digest(der: &[u8], disclosure: Option<PairingDisclosure<'_>>) -> [u8; 32] {
+    // 根和每个字段独占固定长度位置。存在位区分缺省值与空串，避免相邻字段拼接歧义。
+    let mut input = [0u8; 32 + 6 * 33];
+    input[..32].copy_from_slice(&crate::sha256(der));
+    if let Some(spec) = disclosure {
+        let fields = [
+            Some(spec.audience),
+            Some(spec.dialect.as_str()),
+            spec.api_version.map(keynexus_types::VersionLabel::as_str),
+            Some(spec.auth_scheme.as_wire_str()),
+            spec.scope,
+            Some(spec.tls_boundary.as_wire_str()),
+        ];
+        for (item, field) in input[32..].chunks_exact_mut(33).zip(fields) {
+            if let Some(text) = field {
+                item[0] = 1;
+                item[1..].copy_from_slice(&crate::sha256(text.as_bytes()));
+            }
+        }
+    }
+    crate::sha256(&input)
+}
+
 /// Lock-outside prepared resources for atomically approving a grant inside a slot lock.
 pub struct PreparedGrantApproval {
     pub(crate) client_ca_der: Option<Arc<[u8]>>,
-    pub(crate) client_ca_sha256: Option<[u8; 32]>,
+    pub(crate) pairing_sha256: Option<[u8; 32]>,
     pub(crate) grant_id: GrantId,
     pub(crate) owner_id: Option<OwnerId>,
     pub(crate) material: Arc<ApprovedGrantMaterial>,
@@ -95,7 +130,19 @@ impl PreparedGrantApproval {
             return Err(NexusError::InvalidArgument);
         }
         // 在批准协调锁外从实际保留的材料计算，最终提交只比较固定长度摘要。
-        self.client_ca_sha256 = Some(crate::sha256(der));
+        let disclosure =
+            self.material
+                .binding_confirmation
+                .as_ref()
+                .map(|spec| PairingDisclosure {
+                    audience: &spec.audience,
+                    dialect: &spec.dialect,
+                    api_version: spec.api_version.as_ref(),
+                    auth_scheme: spec.auth_scheme,
+                    scope: spec.scope.as_deref(),
+                    tls_boundary: spec.tls_boundary,
+                });
+        self.pairing_sha256 = Some(pairing_material_digest(der, disclosure));
         self.client_ca_der = Some(Arc::from(der));
         Ok(self)
     }
@@ -127,7 +174,7 @@ impl PreparedGrantApproval {
             grant_id,
             owner_id,
             client_ca_der: None,
-            client_ca_sha256: None,
+            pairing_sha256: None,
             material: Arc::new(material),
             receipts,
             grant_pool_lease,
