@@ -11,7 +11,7 @@
 | [耐久切换与恢复](i7-source-intent-and-route-lifecycle-checks.md#来源切换与恢复判定) | `switch_source_durably` 在终态写入确认、受管目标复核通过后才开放派发。待办已提交后排空超时，该配置等待确认，排空后按当前版本明确重试。 |
 | 禁止静默回退 | 受管槽到期、撤权、停机、切换结果未知（`mark_source_switch_unknown`）或宿主重启恢复到 `Nexus`/`PendingSwitch`/损坏意图时，一律保持阻断等待用户确认，绝不静默退回 `Existing`。 |
 | 重试与错目的地栅栏 | `reprepare_retry` 与 `admit_prepared_auth_with_rev_into` 复核原 `selection_rev`、`dispatch_rev`、绑定与 `credential_rev`，密钥轮换或目的地不符时拒绝且零发送。 |
-| 交接前取消 | 在已完成 TLS 握手、受管凭证已准入后取消。夹具确认仍持有控制登记，只发 TLS 关闭通知，不写 HTTP；清理后才归还控制登记。随后新的独立请求在假上游恰好收件一次。 |
+| 交接前取消 | 在已完成 TLS 握手、受管凭证已准入后取消。夹具确认仍持有控制登记，只交换 TLS 关闭通知，不写 HTTP；双方确认关闭并清理后才归还控制登记。随后新的独立请求在假上游恰好收件一次。 |
 | 可选采用原有条目 | `adopt_existing_entry` 先排空原派发再原子发布新设置与槽位；排空超时或提交前失败则完整恢复原有 `Existing` 状态。 |
 
 ## 复跑命令

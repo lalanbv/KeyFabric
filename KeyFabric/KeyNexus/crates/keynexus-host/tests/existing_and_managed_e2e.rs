@@ -114,7 +114,10 @@ impl FakeHttpsUpstream {
                         let mut reader = BufReader::new(&mut stream);
                         let request = match reader.fill_buf() {
                             Ok([]) => {
-                                tls_only_closes_bg.fetch_add(1, Ordering::Relaxed);
+                                stream.conn.send_close_notify();
+                                if stream.flush().is_ok() {
+                                    tls_only_closes_bg.fetch_add(1, Ordering::Relaxed);
+                                }
                                 None
                             }
                             Ok(_) => read_http_request(&mut reader),
@@ -276,7 +279,7 @@ fn send_nexus_attempt(
     .map(|revision| revision.expect("未注入取消的回环请求应完成交接"))
 }
 
-/// <summary>在准入与写入之间注入动作。成功取消只发 TLS 关闭通知，先清理再归还控制登记。</summary>
+/// <summary>在准入与写入之间注入动作。成功取消双向确认 TLS 关闭，先清理再归还控制登记。</summary>
 fn send_nexus_attempt_at_handoff(
     runtime: &LocalNexusRuntime,
     attempt: &mut keynexus_host::PreparedAttempt,
@@ -317,10 +320,12 @@ fn send_nexus_attempt_at_handoff(
     if attempt.is_cancelled() {
         auth.clear();
         stream.conn.send_close_notify();
-        let closed = stream.flush();
+        let closed = stream.flush().and_then(|()| stream.read(&mut [0u8; 1]));
         drop(stream);
         attempt.release_control_resources();
-        return closed.map(|()| None).map_err(|_| NexusError::Unavailable);
+        let application_bytes = closed.map_err(|_| NexusError::Unavailable)?;
+        assert_eq!(application_bytes, 0, "未交接请求却收到应用数据");
+        return Ok(None);
     }
 
     let body = format!("{{\"model\":\"{}\"}}", admitted.provider_model_id);
@@ -666,8 +671,8 @@ fn existing_local_managed_and_no_auth_coexist_with_scoped_drain_and_no_silent_fa
     .unwrap();
     assert_eq!(admitted_rev1, rev_v1);
     assert!(!attempt1.holds_control_resources());
-    assert_eq!(managed_upstream.tls_only_closes.load(Ordering::Relaxed), 1);
     assert_eq!(managed_upstream.recorded().len(), 1);
+    assert_eq!(managed_upstream.tls_only_closes.load(Ordering::Relaxed), 1);
     assert_eq!(
         managed_upstream.recorded()[0].authorization.as_deref(),
         Some("Bearer synthetic-managed-key-v1")
