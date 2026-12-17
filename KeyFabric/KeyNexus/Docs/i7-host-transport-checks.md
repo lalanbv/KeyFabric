@@ -1,0 +1,72 @@
+# I7 · 宿主端点、对端身份与控制 TLS
+
+本页说明 `keynexus-transport` 在 Windows 与 Linux 上的实现、复跑方法和未验证范围（KF-12，B 线）。分帧、时限、轮次与授权由宿主的 `WireConnection` 判定，见 [宿主传输交接](i7-wire-plugin-and-feature-checks.md#kf-12-宿主传输交接)。规则来自 [本机协议](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md) §1、§2 与 [配对与平台约束](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/05-security.md#配对与平台约束)。
+
+只有开启 `control` 特性并在 Windows 或 Linux 上构建时，才提供下列接口。其他系统不提供。
+
+## 用法
+
+```rust
+let run = RunDirectory::open()?;                          // 建立并核对本用户的运行目录
+let identity = ServerIdentity::generate(&instance_id)?;   // 每个控制期一份
+let acceptor = TlsAcceptor::new(runtime_id, &identity, client_roots)?;
+let mut listener = Listener::bind(&run, &instance_id)?;
+control.mark_listener_ready(runtime_id)?;
+let published = control.discovery_candidate().map(|c| run.publish(&c)).transpose()?;
+
+while serving() {
+    match listener.accept(Duration::from_millis(100)) {
+        // 每条连接一个线程；结束时缓冲、连接和宿主登记已依次清理
+        Ok(client) => spawn(|| acceptor.serve(&control, client)),
+        Err(EndpointError::TimedOut) => {}
+        Err(error) => return Err(error),
+    }
+}
+```
+
+**目前还不能直接接到 `start_control` 上**，有两处宿主接口待补，见 [#58](https://github.com/lalanbv/KeyFabric/issues/58)：
+
+- 叶证书的名称含实例 ID，而 `ControlStartConfig` 要求先给证书、后生成实例 ID。
+- 批准后没有接口能按叶证书指纹取回控制方的根证书，即上面的 `client_roots`。
+
+跨 SDK 对照在测试中绕开了这两处，其余部分使用真实的 `ControlRuntime`。
+
+## 行为
+
+- **运行目录。** 缺少的目录会新建，已有的逐级按句柄核对，不跟随链接或 junction。不合格时返回 `NotPrivate`，不修复、不删除。
+  - Windows：每级都写明受保护的访问控制列表，只含当前用户，不继承上级权限。`KeyFabric` 与 `run` 若已存在，允许其他主体只读。使用期间目录不能被改名或替换。
+  - Linux：各级为 `0700`，归当前用户。未设置 `$XDG_RUNTIME_DIR` 时返回 `Unsupported`，不改用临时目录。
+- **登记文件。** 先写临时文件，再以不覆盖的方式换成正式名称，读取方看不到半份内容。撤下时只删除本进程写的那个文件，同名的其他文件不动。崩溃后文件会留下，控制方只把它当作无人应答的候选。
+- **监听。** 名称已被占用时返回 `AlreadyExists`，不接管、不删除。
+  - Windows：管道只授权给本登录会话，可读写、可增加实例，不能改权限；拒绝远程客户端。
+  - Linux：绑定后先设为 `0600` 并回读确认，再开始监听，在此之前连接一律被拒。路径超过 `sun_path` 时在绑定前拒绝。不修改进程的 `umask`。
+- **对端身份。** 在处理客户端的任何数据之前核对。Linux 用 `SO_PEERCRED`。Windows 须先读到一个字节，系统才给出客户端令牌；核对用户与登录会话后，这个字节原样交给 TLS。核对在单独的线程中进行，万一恢复身份失败，不影响其他工作。客户端不允许被识别时拒绝。
+- **TLS。** 只用 TLS 1.3，ALPN 须为 `keyfabric/0`，不发会话票据，不接受 0-RTT。客户端证书须是已配对的叶证书，再以它自己的根核对签名链、有效期与客户端用途，并证明持有私钥。被拒的客户端只会看到连接结束。
+- **证书。** 每个控制期新建根证书、叶证书和私钥，根私钥签完即弃，叶私钥没有导出接口。有效期为创建前 1 天至创建后 365 天；控制期更长时须重启控制。
+- **一条连接。** `serve` 先向宿主预留名额，再读取任何数据。空闲时每 100 毫秒询问一次宿主，所以停机不会被空闲连接拖住。未轮到时保留原帧，1 毫秒后再试。取钥应答在发送前一刻才经宿主复核取得，发送后清零。
+- **清零。** 收发缓冲用过即清零。rustls 0.23 会把每条解密后的记录另存一份到自己的堆缓冲，释放时不清零，也没有接口可清理，因此 `Acquire` 与 `Rotate` 中的 Key 可能在已释放的内存中留下残留。
+
+`unsafe` 只出现在 `endpoint/windows.rs`、`endpoint/linux.rs` 和 Windows 测试中，每处都写明安全条件。crate 的其余部分仍禁止。
+
+## 复跑
+
+在 `KeyFabric/KeyNexus` 或独立镜像根目录：
+
+```bash
+cargo test --manifest-path Cargo.toml --locked -p keynexus-transport --features control
+```
+
+在主库根目录，与 KeyScout 对照：
+
+```bash
+cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked --test scout_host_transport -- --nocapture
+```
+
+该对照会在本用户真实的运行目录中短暂发布一份合成登记，结束时撤下，并删除由它新建的空目录。构建需要 C 编译器，因为依赖 `ring`。
+
+## 未验证
+
+- 宿主与控制方在两个进程中运行。现有对照在同一进程的不同线程中进行。
+- 真实的另一账户、另一登录会话、提升权限的宿主。测试以改动过的身份代替。
+- 真实的平台时钟、挂起与休眠；对照使用手动时钟。
+- 长时间运行、满负载下的时延与资源占用。

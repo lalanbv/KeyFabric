@@ -1,0 +1,239 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use keynexus_host::wire::decode_registry_candidate_json;
+use keynexus_types::EpochId;
+
+use super::*;
+use crate::stream::TimedStream;
+
+#[cfg(target_os = "linux")]
+#[path = "tests/linux.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "tests/windows.rs"]
+mod os;
+
+const LONG: Duration = Duration::from_secs(20);
+/// System waits may end a clock tick early, hence the halves below.
+const SHORT: Duration = Duration::from_millis(80);
+
+/// A synthetic instance no other test or run uses.
+fn fresh_id() -> InstanceId {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut bytes = [0; 16];
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    bytes[..8].copy_from_slice(&(now.as_nanos() as u64).to_le_bytes());
+    bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+    bytes[12..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    InstanceId::from_bytes(bytes)
+}
+
+fn candidate(id: InstanceId) -> RegistryCandidate {
+    RegistryCandidate {
+        instance_id: id,
+        epoch: EpochId::from_bytes([7; 16]),
+        label: None,
+    }
+}
+
+/// A temporary directory, removed with its contents.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("kf12h-{}", fresh_id().to_hex()));
+        os::private_dir(&path);
+        Self(path)
+    }
+
+    fn run(&self) -> RunDirectory {
+        RunDirectory(sys::RunDirectory::open_in(self).unwrap())
+    }
+
+    fn registry_names(&self) -> Vec<String> {
+        std::fs::read_dir(os::registry(self))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_run_directory_is_made_once_and_found_again() {
+    let base = Scratch::new();
+    let first = base.run();
+    os::assert_levels_private(&base);
+    // Another host of this user, at the same time.
+    let second = base.run();
+    let (a, b) = (fresh_id(), fresh_id());
+    let published = (
+        first.publish(&candidate(a)).unwrap(),
+        second.publish(&candidate(b)).unwrap(),
+    );
+    assert_eq!(base.registry_names().len(), 2);
+    drop(published);
+    assert!(base.registry_names().is_empty());
+}
+
+#[test]
+fn a_candidate_appears_whole_under_its_own_name() {
+    let base = Scratch::new();
+    let run = base.run();
+    let id = fresh_id();
+    let published = run.publish(&candidate(id)).unwrap();
+    let name = format!("{}.json", id.to_hex());
+    assert_eq!(base.registry_names(), [name.as_str()]);
+    let path = os::registry(&base).join(&name);
+    os::assert_file_private(&path);
+    let json = std::fs::read(&path).unwrap();
+    let read = decode_registry_candidate_json(&json, Some(&name)).unwrap();
+    assert_eq!(read.instance_id, id);
+
+    // The same instance a second time: refused, and the first file is untouched.
+    assert_eq!(
+        run.publish(&candidate(id)).err(),
+        Some(EndpointError::AlreadyExists)
+    );
+    assert_eq!(base.registry_names(), [name.as_str()]);
+    assert_eq!(std::fs::read(&path).unwrap(), json);
+
+    // A controller is reading while the host withdraws.
+    let mut reader = std::fs::File::open(&path).unwrap();
+    published.withdraw().unwrap();
+    assert!(base.registry_names().is_empty());
+    let mut seen = Vec::new();
+    reader.read_to_end(&mut seen).unwrap();
+    assert_eq!(seen, json);
+
+    drop(reader);
+    drop(run.publish(&candidate(id)).unwrap());
+    assert!(base.registry_names().is_empty());
+}
+
+#[test]
+fn files_of_others_stay_where_they_are() {
+    let base = Scratch::new();
+    let run = base.run();
+    let id = fresh_id();
+    let path = os::registry(&base).join(format!("{}.json", id.to_hex()));
+    for name in [path.clone(), path.with_extension("tmp")] {
+        std::fs::write(&name, "someone else's").unwrap();
+        assert_eq!(
+            run.publish(&candidate(id)).err(),
+            Some(EndpointError::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(&name).unwrap(), b"someone else's");
+        assert_eq!(base.registry_names().len(), 1);
+        std::fs::remove_file(&name).unwrap();
+    }
+
+    // The file was replaced after publishing.
+    let published = run.publish(&candidate(id)).unwrap();
+    let moved = path.with_extension("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::write(&path, "someone else's").unwrap();
+    drop(published);
+    assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+}
+
+#[test]
+fn one_listener_owns_the_name_until_it_is_dropped() {
+    let base = Scratch::new();
+    let run = base.run();
+    let id = fresh_id();
+    let mut listener = Listener::bind(&run, &id).unwrap();
+    assert_eq!(
+        Listener::bind(&run, &id).err(),
+        Some(EndpointError::AlreadyExists)
+    );
+    // The failed attempt left the first one working.
+    os::assert_endpoint_private(&base, &id);
+    // That connected and left, so the listener has to move on first.
+    let _ = listener.accept(SHORT);
+    drop(os::connect(&base, &id).unwrap());
+    drop(listener);
+    assert!(os::connect(&base, &id).is_err());
+    drop(Listener::bind(&run, &id).unwrap());
+}
+
+#[test]
+fn clients_are_served_while_others_are_connected_silent_or_gone() {
+    let base = Scratch::new();
+    let run = base.run();
+    let id = fresh_id();
+    let mut listener = Listener::bind(&run, &id).unwrap();
+    let start = Instant::now();
+    assert_eq!(listener.accept(SHORT).err(), Some(EndpointError::TimedOut));
+    assert!(start.elapsed() >= SHORT / 2 && start.elapsed() < LONG / 2);
+
+    // Gone before anyone looked.
+    drop(os::connect(&base, &id).unwrap());
+    // On Windows the listener only then offers a new instance; on Linux this returns it.
+    let _ = listener.accept(SHORT);
+    let mut open = Vec::new();
+    for n in 0..6u8 {
+        let mut client = os::connect(&base, &id).unwrap();
+        client.write_all(&[n, n + 100]).unwrap();
+        let mut stream = listener.accept(LONG).unwrap().verify(LONG).unwrap();
+        let mut first = [0];
+        assert_eq!(stream.read_within(&mut first, LONG).unwrap(), 1);
+        let mut second = [0];
+        assert_eq!(stream.read_within(&mut second, LONG).unwrap(), 1);
+        assert_eq!(
+            [first[0], second[0]],
+            [n, n + 100],
+            "nothing lost or reordered"
+        );
+        assert_eq!(stream.write_within(&[n], LONG).unwrap(), 1);
+        let mut answer = [0];
+        client.read_exact(&mut answer).unwrap();
+        assert_eq!(answer, [n]);
+        open.push((client, stream));
+    }
+}
+
+#[test]
+fn reads_and_writes_give_up_in_time() {
+    let base = Scratch::new();
+    let id = fresh_id();
+    let mut listener = Listener::bind(&base.run(), &id).unwrap();
+    let mut client = os::connect(&base, &id).unwrap();
+    client.write_all(b"x").unwrap();
+    let mut stream = listener.accept(LONG).unwrap().verify(LONG).unwrap();
+    assert_eq!(stream.read_within(&mut [0], LONG).unwrap(), 1);
+    let start = Instant::now();
+    let error = stream.read_within(&mut [0], SHORT).unwrap_err();
+    assert!(is_timeout(&error), "{error:?}");
+    // Nobody reads, so the buffers fill up.
+    let error = loop {
+        match stream.write_within(&[0; 4096], SHORT) {
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert!(is_timeout(&error), "{error:?}");
+    assert!(start.elapsed() < LONG);
+    drop(client);
+    assert!(!matches!(stream.read_within(&mut [0], LONG), Ok(1..)));
+}
+
+fn is_timeout(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    matches!(error.kind(), TimedOut | WouldBlock)
+}

@@ -26,9 +26,9 @@
 
 ## KF-12 宿主传输交接
 
-`keynexus-transport` 已加入独立工作区。默认构建没有宿主依赖。显式开启 `control`（控制功能）后，它重导出宿主的 `ControlRuntime`、`WireConnection`、`WirePhase`、收帧缓冲与应答动作，以及 `VerifiedPeerIdentity` 等对端类型和 `NexusError` 错误类型。A 维护宿主的分帧与时限判定。B 负责监听、平台身份核验、TLS 1.3、ALPN `keyfabric/0` 和实际读写。当前候选只提供无 I/O 入口，尚未接入系统端点或双进程调度。
+`keynexus-transport` 已加入独立工作区。默认构建没有宿主依赖。显式开启 `control`（控制功能）后，它重导出宿主的 `ControlRuntime`、`WireConnection`、`WirePhase`、收帧缓冲与应答动作，以及 `VerifiedPeerIdentity` 等对端类型和 `NexusError` 错误类型。A 维护宿主的分帧与时限判定。B 负责监听、平台身份核验、TLS 1.3、ALPN `keyfabric/0` 和实际读写。系统端点与 TLS 已有实现，尚未在双进程中验收。
 
-仅为传输 crate 开启 `control` 时，才启用对 `rustls`、`ring` 和 `rcgen` 的正常依赖。配置只选择 `ring` 作为加密后端，不启用 TLS 1.2 或 PEM；`rcgen` 启用私钥清零。`libc` 和 `windows-sys` 的直接依赖分别限定在 Linux 和 Windows。默认传输构建仍无运行依赖，独立使用 `keynexus-host` 不受影响。平台 API 特性须随真实调用按需启用；当前 crate 仍禁止不安全代码，登记依赖不代表监听、TLS 或平台验收完成。
+仅为传输 crate 开启 `control` 时，才启用对 `rustls`、`ring` 和 `rcgen` 的正常依赖。配置只选择 `ring` 作为加密后端，不启用 TLS 1.2 或 PEM；`rcgen` 启用私钥清零。`libc` 和 `windows-sys` 的直接依赖分别限定在 Linux 和 Windows。默认传输构建仍无运行依赖，独立使用 `keynexus-host` 不受影响。平台 API 特性随真实调用按需启用，不安全代码只限平台端点文件。监听、身份核验与 TLS 的实现和未验证范围见 [宿主端点与控制 TLS](i7-host-transport-checks.md)。
 
 ### 一条连接的调用顺序
 
