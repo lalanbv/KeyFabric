@@ -131,7 +131,7 @@ struct BoundEntry {
     bound_max_deadline_ms: u64,
     idle_deadline_ms: u64,
     last_request_id: u64,
-    lease: Arc<PoolLease>,
+    _lease: Arc<PoolLease>,
 }
 
 impl BoundEntry {
@@ -1326,20 +1326,6 @@ impl ControlRuntime {
         Ok(deadline)
     }
 
-    /// <summary>已绑定连接转池后，把同一名额交给传输持有至最后一次写入和清理结束。</summary>
-    pub(crate) fn bound_wire_lease(&self, conn_id: u64) -> Result<Arc<PoolLease>, NexusError> {
-        let coord = self
-            .inner
-            .coordinator
-            .lock()
-            .map_err(|_| NexusError::Unavailable)?;
-        let entry = coord
-            .bound_connections
-            .get(&conn_id)
-            .ok_or(NexusError::ConnectionClosed)?;
-        Ok(Arc::clone(&entry.lease))
-    }
-
     /// <summary>完整收帧时排到队尾。每份授权至多一条绑定，轮次随绑定回收，帧仍由传输连接独占。</summary>
     pub(crate) fn queue_wire_turn(&self, conn_id: u64) -> Result<(), NexusError> {
         let mut coord = self
@@ -1409,9 +1395,11 @@ impl ControlRuntime {
         grant_id: GrantId,
     ) -> Result<(), NexusError> {
         self.bind_target_with_initial_id(conn_id, peer, target, grant_id, 0)
+            .map(drop)
     }
 
     /// <summary>同时发布绑定和初始请求编号，直接调用绑定接口时用零表示未接收过线帧。</summary>
+    /// <remarks>在同一临界区取得传输可持有的名额，避免逻辑回收先于物理连接转池。</remarks>
     pub(crate) fn bind_target_with_initial_id(
         &self,
         conn_id: u64,
@@ -1419,7 +1407,7 @@ impl ControlRuntime {
         target: TargetAddress,
         grant_id: GrantId,
         initial_id: u64,
-    ) -> Result<(), NexusError> {
+    ) -> Result<Arc<PoolLease>, NexusError> {
         let mut coord = self
             .inner
             .coordinator
@@ -1483,11 +1471,12 @@ impl ControlRuntime {
             .clock_guard
             .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
             .min(bound_max_deadline_ms);
-        let bound_lease = self
-            .inner
-            .bound_pool
-            .try_reserve()
-            .map_err(|_| NexusError::Busy)?;
+        let bound_lease = Arc::new(
+            self.inner
+                .bound_pool
+                .try_reserve()
+                .map_err(|_| NexusError::Busy)?,
+        );
         coord.bound_connections.insert(
             conn_id,
             BoundEntry {
@@ -1500,10 +1489,10 @@ impl ControlRuntime {
                 bound_max_deadline_ms,
                 idle_deadline_ms,
                 last_request_id: initial_id,
-                lease: Arc::new(bound_lease),
+                _lease: Arc::clone(&bound_lease),
             },
         );
-        Ok(())
+        Ok(bound_lease)
     }
 
     /// Disconnects a pre-binding or bound connection, releasing its connection pool slot without

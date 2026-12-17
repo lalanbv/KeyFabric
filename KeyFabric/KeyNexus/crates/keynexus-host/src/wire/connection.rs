@@ -10,7 +10,7 @@ use keynexus_types::limits::{
 use keynexus_types::{NexusError, VerifiedPeerIdentity};
 
 use super::{
-    ControlRuntime, FrameReadAccumulator, MAX_WIRE_FRAME_BYTES, WireDispatchAction,
+    ControlRuntime, FrameReadAccumulator, MAX_WIRE_FRAME_BYTES, WireDispatchAction, WireReceipt,
     decode_frame_length,
 };
 
@@ -133,7 +133,7 @@ impl WireConnection {
     fn window(&self) -> Result<(ClockSample, u64), NexusError> {
         self.control.inner.require_ready()?;
         let mut deadline = self.deadline.unwrap_or(u64::MAX);
-        if self.bound && !self.terminal_write {
+        if self.bound {
             let (absolute, idle) = self
                 .control
                 .bound_connection_deadlines(self.conn_id)
@@ -192,14 +192,14 @@ impl WireConnection {
                 return Ok(0);
             }
             let tail = connection.tail.take();
-            let arrived = tail.map_or(arrival, |pending| pending.arrived);
+            let read_started_at = tail.map_or(arrival, |pending| pending.arrived);
             let complete_len = tail.and_then(|pending| pending.complete_len);
             if connection.input.buffered_len() == 0 && complete_len.is_none() {
                 let limit = connection
                     .control
                     .inner
                     .clock_guard
-                    .deadline_after(arrived, CONTROL_FRAME_READ_TIMEOUT_MS)?;
+                    .deadline_after(read_started_at, CONTROL_FRAME_READ_TIMEOUT_MS)?;
                 let deadline = connection.deadline.unwrap_or(limit).min(limit);
                 if !sample.is_before(deadline) {
                     return Err(NexusError::ConnectionClosed);
@@ -212,14 +212,20 @@ impl WireConnection {
                 return Err(NexusError::ConnectionClosed);
             }
             if complete {
+                // 只有上一批已完整到达的帧沿用旧处理起点。半帧补齐时以本次到达时间起算。
+                let received_at = if complete_len.is_some() {
+                    read_started_at
+                } else {
+                    arrival
+                };
                 connection.phase = WirePhase::Ready;
-                connection.received = Some(arrived);
+                connection.received = Some(received_at);
                 if connection.bound {
                     connection.control.queue_wire_turn(connection.conn_id)?;
                     connection.deadline = None;
                 }
                 if used < bytes.len() {
-                    connection.tail = Some(CoalescedTail::inspect(&bytes[used..], arrived));
+                    connection.tail = Some(CoalescedTail::inspect(&bytes[used..], received_at));
                 }
             }
             Ok(used)
@@ -231,18 +237,29 @@ impl WireConnection {
     /// 收到 `CloseConnection` 或错误时不写入。短写共享首个写入截止，禁止重发原请求。</remarks>
     pub fn dispatch(&mut self) -> Result<WireDispatchAction, NexusError> {
         self.step(WirePhase::Ready, |connection| {
-            let (_, previous_limit) = connection.window()?;
+            connection.window()?;
             // 未轮到时保留原帧、到达时间和编号。轮次不跨越解析、业务处理或写回。
             if connection.bound && !connection.control.try_take_wire_turn(connection.conn_id)? {
                 return Ok(None);
             }
+            let mut receipt = WireReceipt {
+                received_at: connection
+                    .received
+                    .take()
+                    .ok_or(NexusError::ConnectionClosed)?,
+                bound_lease: None,
+            };
             let action = connection.control.dispatch_received_wire_frame(
                 connection.conn_id,
                 connection.peer,
                 connection.input.buf.make_contiguous(),
-                connection.received.take(),
+                Some(&mut receipt),
             );
             connection.input.clear();
+            if let Some(lease) = receipt.bound_lease {
+                connection.lease = lease;
+                connection.bound = true;
+            }
             match &action {
                 WireDispatchAction::CloseConnection => {
                     connection.close();
@@ -254,20 +271,13 @@ impl WireConnection {
                 } => {
                     connection.terminal_write = *close_after_send;
                 }
-                WireDispatchAction::SendFrame(_) if !connection.bound => {
-                    connection.lease = connection.control.bound_wire_lease(connection.conn_id)?;
-                    connection.bound = true;
-                }
                 WireDispatchAction::SendFrame(_) => {}
             }
             let clock = &connection.control.inner.clock_guard;
             let started = clock.sample_verified()?;
-            let mut deadline = clock.deadline_after(started, CONTROL_FRAME_WRITE_TIMEOUT_MS)?;
-            if connection.terminal_write && connection.bound {
-                deadline = deadline.min(previous_limit);
-            }
             connection.phase = WirePhase::Writing;
-            connection.deadline = Some(deadline);
+            connection.deadline =
+                Some(clock.deadline_after(started, CONTROL_FRAME_WRITE_TIMEOUT_MS)?);
             connection.window()?;
             Ok(Some(action))
         })?
