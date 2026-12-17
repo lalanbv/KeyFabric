@@ -63,6 +63,21 @@ pub struct CatalogCommitGuard<'a> {
     _retired: RetiredGrants,
 }
 
+/// <summary>在原槽锁和两级短许可内完成连接转池。持有期间只允许有界内存判定及更新。</summary>
+#[must_use = "安装连接截止后才能释放授权守卫"]
+pub struct BindTargetCommitGuard<'a> {
+    _guard: CatalogCommitGuard<'a>,
+    sample: ClockSample,
+}
+
+impl BindTargetCommitGuard<'_> {
+    /// <summary>用授权决定的同一次采样核对预绑定截止并起算绑定窗口。</summary>
+    #[must_use]
+    pub fn sample(&self) -> ClockSample {
+        self.sample
+    }
+}
+
 /// <summary>持有槽锁和本次决定需要的短许可，只公开已核验的凭证版本。</summary>
 /// <remarks>限定在提交回合状态的临界区使用。持有期间禁止等待、分配、回调和再次进入槽位。</remarks>
 #[must_use = "回合状态提交后才能释放守卫"]
@@ -1641,19 +1656,45 @@ impl SlotCore {
         peer: VerifiedPeerIdentity,
         grant_id: GrantId,
     ) -> Result<(), NexusError> {
+        self.begin_bind_target_commit(host_reg, control_reg, clock, peer, grant_id)
+            .map(drop)
+    }
+
+    /// <summary>锁内复核对端及授权，成功时把本次决定的样本和保护范围交给连接表提交方。</summary>
+    pub fn begin_bind_target_commit<'a>(
+        &'a self,
+        host_reg: &'a Registration,
+        control_reg: &'a Registration,
+        clock: &ControlClockGuard,
+        peer: VerifiedPeerIdentity,
+        grant_id: GrantId,
+    ) -> Result<BindTargetCommitGuard<'a>, NexusError> {
         if !host_reg.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
         }
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
         if inner.state == SlotStateKind::Closed
             || inner.rev == CLOSED_REV
             || !inner.organization_allows
         {
             return Err(NexusError::Forbidden);
         }
-        let sample = clock.sample_verified()?;
+        // 取时不持短许可。适配器异常时先释放未变更的槽锁，再由调用方撤回连接表暂存。
+        let sample = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clock.sample_verified()
+        })) {
+            Ok(sample) => sample?,
+            Err(payload) => {
+                clock.latch_fault();
+                drop(inner);
+                std::panic::resume_unwind(payload);
+            }
+        };
+        let (host, control) = acquire_dual_permits(host_reg, control_reg)?;
+        if clock.is_faulted() {
+            return Err(NexusError::ClockFault);
+        }
         inner.settle_expired(sample, &mut retired)?;
         let ok = inner.control.grants.iter().flatten().any(|grant| {
             grant.control_runtime == peer.control_runtime()
@@ -1664,7 +1705,15 @@ impl SlotCore {
         if !ok {
             return Err(NexusError::Forbidden);
         }
-        Ok(())
+        Ok(BindTargetCommitGuard {
+            _guard: CatalogCommitGuard {
+                _control: Some(control),
+                _host: host,
+                inner,
+                _retired: retired,
+            },
+            sample,
+        })
     }
 
     /// External `GetSlot` projection (`Contracts/0/slot-snapshot.md`).
