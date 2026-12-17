@@ -37,6 +37,7 @@ pub(crate) struct PendingSlotConfirmation {
     pub(crate) control_runtime: ControlRuntimeId,
     pub(crate) offer_id: OfferId,
     pub(crate) client_leaf_sha256: CertFingerprint,
+    pub(crate) client_ca_sha256: Option<[u8; 32]>,
     pub(crate) rev: u64,
     pub(crate) deadline_ms: u64,
     pub(crate) grant_ttl_ms: u64,
@@ -78,6 +79,8 @@ pub(crate) struct PendingKeyReadApproval {
 
 /// Lock-outside prepared resources for atomically approving a grant inside a slot lock.
 pub struct PreparedGrantApproval {
+    pub(crate) client_ca_der: Option<Arc<[u8]>>,
+    pub(crate) client_ca_sha256: Option<[u8; 32]>,
     pub(crate) grant_id: GrantId,
     pub(crate) owner_id: Option<OwnerId>,
     pub(crate) material: Arc<ApprovedGrantMaterial>,
@@ -86,6 +89,17 @@ pub struct PreparedGrantApproval {
 }
 
 impl PreparedGrantApproval {
+    /// <summary>在槽锁外保留已验证提议的公开根证书。未提供证书的旧入口不能用于握手查询。</summary>
+    pub fn with_client_ca_der(mut self, der: &[u8]) -> Result<Self, NexusError> {
+        if der.is_empty() || der.len() > keynexus_types::limits::MAX_CA_DER_BYTES {
+            return Err(NexusError::InvalidArgument);
+        }
+        // 在批准协调锁外从实际保留的材料计算，最终提交只比较固定长度摘要。
+        self.client_ca_sha256 = Some(crate::sha256(der));
+        self.client_ca_der = Some(Arc::from(der));
+        Ok(self)
+    }
+
     /// Prepares grant storage and retains the instance-wide grant pool reservation outside any lock.
     #[must_use]
     pub fn new(
@@ -112,6 +126,8 @@ impl PreparedGrantApproval {
         Self {
             grant_id,
             owner_id,
+            client_ca_der: None,
+            client_ca_sha256: None,
             material: Arc::new(material),
             receipts,
             grant_pool_lease,
@@ -121,6 +137,7 @@ impl PreparedGrantApproval {
 
 /// One live authorization grant stored inline inside a slot's fixed-capacity table.
 pub(crate) struct SlotGrantRecord {
+    pub(crate) client_ca_der: Option<Arc<[u8]>>,
     pub(crate) control_runtime: ControlRuntimeId,
     pub(crate) grant_id: GrantId,
     pub(crate) owner_id: Option<OwnerId>,

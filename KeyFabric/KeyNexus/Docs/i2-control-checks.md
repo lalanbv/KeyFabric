@@ -28,3 +28,33 @@ cargo test --locked --release -p keynexus-core --test zero_alloc_admission
 - 取钥在宿主消费批准并复制，交给传输前再次复核。Scout 安全交付给调用者是第三个决定点，单独记录证据。 [运行时生命周期合同](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md)
 - `ListSettings`、`PreviewConfig`、`ListSettingModels`、`CreateSetting`、`CopySetting` 与 `UpdateOwnSetting` 的对象所有权、访问控制、共享与分页按 KF-15 的宿主用例复跑。 [设置所有权复跑](i3-setting-ownership-checks.md)
 - KF-12 的宿主传输入口提供分帧、连接时限、轮次与排空判定。Windows 和 Linux 的实际挂起时钟、平台身份与访问控制、系统端点及双进程 TLS 1.3 / ALPN 由 KF-06 和 KF-12 分别取得同源平台证据。 [宿主传输交接](i7-wire-plugin-and-feature-checks.md#kf-12-宿主传输交接)
+
+## KF-12 宿主身份与握手信任根
+
+启用 `control` 后，保留原有 `start_control(config)`。需要按实例签发证书的适配器使用 `start_control_with_identity`。以下片段适用于 Windows 和 Linux，假定已有本地宿主、经验证的控制时钟及已核验的运行目录。示例中的传输类型来自 `keynexus-transport`。
+
+```rust
+let (control, identity) = host.start_control_with_identity(|id| {
+    let identity = ServerIdentity::generate(&id.instance_id)
+        .map_err(|_| NexusError::Unavailable)?;
+    let config = ControlStartConfig {
+        clock,
+        server_ca_der: identity.ca_der().to_vec(),
+        server_leaf_sha256: identity.leaf_sha256(),
+        registry_label: None,
+    };
+    Ok((config, identity))
+})?;
+let id = control.control_runtime_id();
+let source = control.clone();
+let roots: Arc<dyn ClientRoots> =
+    Arc::new(move |leaf: &CertFingerprint| source.client_ca_der(leaf));
+let acceptor = TlsAcceptor::new(id, &identity, roots)?;
+let listener = Listener::bind(&run, &id.instance_id)?;
+control.mark_listener_ready(id)?;
+```
+
+- 回调拿到预留的实例和代际，只准备材料。签发失败、回调展开或宿主在发布前封闭提交时，未发布的两个标识均归还。成功时适配器持有私有身份。后续创建接收器、监听或标记就绪失败，调用方须关闭本次端点并停止该控制期。仅在就绪后发布发现登记。
+- 可信导入方负责验证专用根的 X.509 格式及用途。宿主在待确认记录中固定根证书的 SHA-256 摘要，预检和最终提交分别核对。普通批准和逐行建档都随授权保留公开根，每份至多 4096 字节，128 份共至多 512 KiB 证书正文，另计索引、引用、准备对象和握手副本。已用指纹索引仅保存原槽和授权编号，撤权后仍防止本代际重复配对。
+- `client_ca_der` 每次返回独立副本。未知指纹、组织禁止、撤权、截止、时钟失信、停机或无法复核均返回 `None`。关闭新配对不影响既有有效授权。传输层逐次验证证书链、用途、期限与私钥持有，握手后仍须由宿主判定 `BindTarget` 和逐请求权限。不得把查询结果作为下次握手的缓存。
+- 从本 SDK 根目录执行 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --test control_admission`。其中 `transport_identity` 以合成材料核对签发失败与重试、停机、替换、同槽撤权、到期和重开，逐行建档用例同时核对失败行没有可查根证书。实际端点与跨进程对照由 [KF-12 传输验收](i7-host-transport-checks.md) 另验，复跑时须确认使用了上述入口，未在测试中替换批准字段或另建证书表。

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -155,7 +155,8 @@ impl BoundEntry {
 
 struct PairingCoordinator {
     used_offers: HashSet<OfferId>,
-    used_client_leaves: HashSet<CertFingerprint>,
+    // 已用记录只定位原槽及授权，撤权后仍防重用。证书字节只随活跃授权保存。
+    used_client_leaves: HashMap<CertFingerprint, (SlotId, GrantId)>,
     max_used_identities: usize,
     prebind_connections: BTreeMap<u64, PrebindEntry>,
     bound_connections: BTreeMap<u64, BoundEntry>,
@@ -168,7 +169,7 @@ impl PairingCoordinator {
     fn new() -> Self {
         Self {
             used_offers: HashSet::new(),
-            used_client_leaves: HashSet::new(),
+            used_client_leaves: HashMap::new(),
             max_used_identities: MAX_USED_IDENTITIES_PER_EPOCH,
             prebind_connections: BTreeMap::new(),
             bound_connections: BTreeMap::new(),
@@ -201,7 +202,7 @@ impl PairingCoordinator {
     }
 
     fn identity_is_unused(&self, offer_id: OfferId, leaf: CertFingerprint) -> bool {
-        !self.used_offers.contains(&offer_id) && !self.used_client_leaves.contains(&leaf)
+        !self.used_offers.contains(&offer_id) && !self.used_client_leaves.contains_key(&leaf)
     }
 
     fn has_used_identity_capacity(&self) -> bool {
@@ -209,9 +210,15 @@ impl PairingCoordinator {
             && self.used_client_leaves.len() < self.max_used_identities
     }
 
-    fn record_used_identity(&mut self, offer_id: OfferId, leaf: CertFingerprint) {
+    fn record_used_identity(
+        &mut self,
+        offer_id: OfferId,
+        leaf: CertFingerprint,
+        slot_id: SlotId,
+        grant_id: GrantId,
+    ) {
         self.used_offers.insert(offer_id);
-        self.used_client_leaves.insert(leaf);
+        self.used_client_leaves.insert(leaf, (slot_id, grant_id));
     }
 
     fn record_audit_event(&mut self, event: KeyReadAuditEvent, lease: PoolLease) {
@@ -686,6 +693,34 @@ impl ControlRuntime {
         })
     }
 
+    /// <summary>按客户端叶证书指纹取得本控制期有效授权的专用公开根证书，供传输层逐次握手验证。</summary>
+    /// <remarks>未就绪、未知身份、授权失效、时钟失信或无法完成复核均返回 None。
+    /// 结果是本次握手的快照，不能缓存为授权。绑定与后续操作仍须复核。</remarks>
+    #[must_use]
+    pub fn client_ca_der(&self, leaf: &CertFingerprint) -> Option<Vec<u8>> {
+        self.inner.require_ready().ok()?;
+        let host_reg = self.inner.host_gate.register_control_linked().ok()?;
+        let control_reg = self.inner.control_gate.register().ok()?;
+        // 先释放索引和槽表锁，随后在原槽的撤权决定点复核。锁外才复制证书字节。
+        let (slot_id, grant_id) = *self
+            .inner
+            .coordinator
+            .lock()
+            .ok()?
+            .used_client_leaves
+            .get(leaf)?;
+        let slot = self.inner.slots.read().ok()?.get(&slot_id)?.clone();
+        let root = slot.client_ca_for_handshake(
+            &host_reg,
+            &control_reg,
+            &self.inner.clock_guard,
+            self.control_runtime_id(),
+            grant_id,
+            *leaf,
+        )?;
+        Some(root.to_vec())
+    }
+
     /// Reaps expired pre-binding (2 s) and bound (30 s idle / 60 s max) connections using a
     /// verified monotonic clock sample (`04-protocol.md` §7).
     ///
@@ -807,7 +842,7 @@ impl ControlRuntime {
         let ticket = ConfirmationTicketId::from_bytes(random_id()?);
         let binding_confirmed = binding_disclosure.is_some();
 
-        let info: PendingConfirmationInfo = slot.open_pairing_confirmation(
+        let info: PendingConfirmationInfo = slot.open_pairing_confirmation_with_root(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
@@ -818,6 +853,7 @@ impl ControlRuntime {
             capabilities,
             grant_ttl_ms,
             binding_confirmed,
+            Some(keynexus_core::sha256(&offer.client_ca_der)),
         )?;
 
         Ok(PendingPairingConfirmation {
@@ -861,6 +897,9 @@ impl ControlRuntime {
         let started = std::time::Instant::now();
         self.inner.require_ready()?;
         confirmation.offer.validate()?;
+        if confirmation.offer.control_runtime() != self.control_runtime_id() {
+            return Err(NexusError::Forbidden);
+        }
         confirmation.capabilities.validate()?;
 
         let slot = self.slot_in_profile(&confirmation.profile_id, confirmation.slot_id)?;
@@ -896,7 +935,12 @@ impl ControlRuntime {
                 coord.has_used_identity_capacity(),
             )
         };
-        slot.precheck_pending_confirmation(&self.inner.clock_guard, expected, pre_identity_unused)?;
+        slot.precheck_pending_confirmation_with_root(
+            &self.inner.clock_guard,
+            expected,
+            pre_identity_unused,
+            Some(keynexus_core::sha256(&confirmation.offer.client_ca_der)),
+        )?;
         if !pre_used_capacity {
             return Err(NexusError::LimitExceeded);
         }
@@ -933,7 +977,8 @@ impl ControlRuntime {
             owner_id,
             material.clone(),
             grant_pool_lease,
-        );
+        )
+        .with_client_ca_der(&confirmation.offer.client_ca_der)?;
 
         // Lock order: pairing_coordinator -> single slot -> dual permits (Host -> Control).
         let mut coord = self
@@ -959,6 +1004,8 @@ impl ControlRuntime {
         coord.record_used_identity(
             confirmation.offer.offer_id,
             confirmation.offer.client_leaf_sha256,
+            confirmation.slot_id,
+            grant_id,
         );
         drop(coord);
 
@@ -1139,7 +1186,8 @@ impl ControlRuntime {
             owner_id,
             material.clone(),
             grant_pool_lease,
-        );
+        )
+        .with_client_ca_der(&row.offer.client_ca_der)?;
 
         let slot_spec = SlotSpec {
             profile_id: row.profile_id.clone(),
@@ -1234,7 +1282,12 @@ impl ControlRuntime {
             bindings_guard.insert(slot_id, canonical_binding);
         }
 
-        coord.record_used_identity(row.offer.offer_id, row.offer.client_leaf_sha256);
+        coord.record_used_identity(
+            row.offer.offer_id,
+            row.offer.client_leaf_sha256,
+            slot_id,
+            grant_id,
+        );
         drop(coord);
         self.inner.subscriptions.notify_change();
         self.inner.audit_log.record_best_effort(HostAuditEvent {
