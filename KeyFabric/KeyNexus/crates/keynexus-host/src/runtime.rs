@@ -3832,7 +3832,7 @@ impl LocalNexusRuntime {
     /// single SlotCore -> CommitPermit(s)` before publishing into the bounded reference cache.
     /// 接受可信适配器直接提供的类型化页，仍复核期限、页码和重复令牌。
     /// 仍需续页时必须附后继令牌，否则返回 [`NexusError::InvalidArgument`]，可在原期限内更正同一页。
-    /// 已达页数或缓存上限时可直接封存部分结果。
+    /// 已达页数或缓存上限时可直接封存部分结果。正好填满缓存的末页若无截断或后继令牌，仍判为完整。
     /// 超时或取消后返回 [`NexusError::Conflict`]，调用方负责释放旧票据和尝试。
     pub fn commit_catalog_refresh_page(
         &self,

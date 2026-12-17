@@ -565,18 +565,21 @@ impl CatalogManager {
         let mut items =
             Vec::<CatalogModelItem>::with_capacity(previous.len() + page_draft.items.len());
         let mut cached_bytes = 0usize;
-        let mut hit_cache_cap = false;
+        let mut dropped_for_cache_cap = false;
         // If max_cache_bytes shrank since an earlier page, trim tail items to stay within cap.
         // 从头计量并在首个放不下的模型处停止，防止跳过被裁掉的旧项再追加新项。
         for item in previous.iter().cloned().chain(page_draft.items) {
             let next_bytes = cached_bytes.saturating_add(item.effective_bytes());
             if next_bytes > inner.max_cache_bytes {
-                hit_cache_cap = true;
+                dropped_for_cache_cap = true;
                 break;
             }
             cached_bytes = next_bytes;
             items.push(item);
         }
+        // 正好填满时没有空间容纳后继页的模型。真正的末页仍可完整发布。
+        let hit_cache_cap =
+            dropped_for_cache_cap || (!is_final && cached_bytes == inner.max_cache_bytes);
         let hit_page_cap = pages_fetched >= MAX_CATALOG_PAGES_PER_ROUND
             && (page_draft.next_page_token.is_some() || !is_final);
         // If the caller stopped early (`is_final == true`) while upstream still advertised

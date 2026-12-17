@@ -237,6 +237,69 @@ fn continuation_is_optional_when_the_page_budget_ends_the_round() {
     );
 }
 
+/// <summary>前缀和本页正好填满缓存时结束刷新；只有已到末页才标完整。</summary>
+#[test]
+fn exact_cache_ceiling_ends_the_round_without_requiring_a_continuation() {
+    use keynexus_types::{CatalogModelItem, ProviderModelId};
+
+    for (is_final, next_token, completeness) in [
+        (false, None, CatalogCompleteness::PartialTruncated),
+        (false, Some("unused"), CatalogCompleteness::PartialTruncated),
+        (true, None, CatalogCompleteness::CompleteNonEmpty),
+    ] {
+        let (runtime, setting) = fixture();
+        let profile = &setting.profile_id;
+        let setting_id = setting.setting_id;
+        let first = CatalogModelItem::new(
+            ProviderModelId::new("prefix").unwrap(),
+            None,
+            AllowedOperations::single(OperationKind::OpenAiResponses),
+        );
+        let second = CatalogModelItem::new(
+            ProviderModelId::new("last-fit").unwrap(),
+            None,
+            AllowedOperations::single(OperationKind::OpenAiResponses),
+        );
+        let ceiling = first.minimum_bytes() + second.minimum_bytes();
+        runtime.set_catalog_cache_limit_for_test(ceiling).unwrap();
+        let mut ticket = runtime
+            .begin_catalog_refresh(
+                profile,
+                setting_id,
+                CatalogQueryScope::public_reference(None),
+            )
+            .unwrap();
+        let mut initial = page(0, Some("next"));
+        initial.items.push(first.clone());
+        let prefix = runtime
+            .commit_catalog_refresh_page(&mut ticket, initial, false)
+            .unwrap();
+        assert_eq!(prefix.completeness, CatalogCompleteness::Loading);
+
+        let mut tail = page(1, next_token);
+        tail.items.push(second.clone());
+        let result = runtime
+            .commit_catalog_refresh_page(&mut ticket, tail, is_final)
+            .unwrap();
+        assert_eq!(result.completeness, completeness);
+        assert_eq!(result.pages_fetched, 2);
+        assert_eq!(result.items, [first, second]);
+        assert_eq!(result.cached_bytes, ceiling);
+        assert_eq!(
+            runtime.catalog_snapshot(profile, setting_id),
+            Ok(Some(result))
+        );
+        assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+        let unused = UpstreamPageToken::new("unused").unwrap();
+        assert_eq!(
+            runtime
+                .prepare_catalog_page_attempt(&ticket, Some(&unused))
+                .err(),
+            Some(NexusError::Conflict)
+        );
+    }
+}
+
 /// <summary>同页竞争只有一个准备者可以领取尝试，首个无令牌页也受约束。</summary>
 #[test]
 fn concurrent_preparations_share_one_page_reservation() {
