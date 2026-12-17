@@ -1520,6 +1520,36 @@
       "expect": {
         "error": "BAD_REQUEST"
       }
+    },
+    {
+      "name": "kf04s-create-label-precomposed",
+      "prefixHex": "000000f7",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"café\"}}",
+      "expect": {
+        "method": "CreateSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00000000000000050500000000000000030005636166c3a9",
+        "macHex": "6b6559eea48e3b7dbad2220b9bb42cd01f8a5bb6fbe887c7bed5f474f0f94d95"
+      }
+    },
+    {
+      "name": "kf04s-create-label-decomposed",
+      "prefixHex": "000000fc",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"cafe\\u0301\"}}",
+      "expect": {
+        "method": "CreateSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000005050000000000000003000663616665cc81",
+        "macHex": "2a9b1d63b7f2d6d9594325a9b09eee52f99959f1cf9713c5811ecd489ff9bbc3"
+      }
+    },
+    {
+      "name": "kf04s-create-label-zwj",
+      "prefixHex": "000000fa",
+      "body": "{\"id\":\"9\",\"method\":\"CreateSetting\",\"instanceId\":\"AAECAwQFBgcICQoLDA0ODw\",\"epoch\":\"EBESExQVFhcYGRobHB0eHw\",\"profileId\":\"main.A-1\",\"slotId\":\"ICEiIyQlJicoKSorLC0uLw\",\"grantId\":\"MDEyMzQ1Njc4OTo7PD0-Pw\",\"params\":{\"seq\":\"5\",\"ifRev\":\"3\",\"label\":\"a\\u200db\"}}",
+      "expect": {
+        "method": "CreateSetting",
+        "canonicalHex": "6b65796661627269632f302f777269746500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00086d61696e2e412d31202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000005050000000000000003000561e2808d62",
+        "macHex": "717e46a6c7f12bac77173590df2ad96bc95172d30f536b2589d989e4e0dd7b69"
+      }
     }
   ]
 }
