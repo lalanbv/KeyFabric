@@ -10,7 +10,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -35,6 +35,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
+use zeroize::Zeroizing;
+
+const FIXTURE_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RecordedRequest {
@@ -52,6 +55,7 @@ struct FakeHttpsUpstream {
     addr: SocketAddr,
     ca_der: CertificateDer<'static>,
     records: Arc<Mutex<Vec<RecordedRequest>>>,
+    tls_only_closes: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -76,7 +80,7 @@ impl FakeHttpsUpstream {
 
         let server_config = Arc::new(
             ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
+                .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(
@@ -90,22 +94,33 @@ impl FakeHttpsUpstream {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let records = Arc::new(Mutex::new(Vec::new()));
+        let tls_only_closes = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let records_bg = Arc::clone(&records);
+        let tls_only_closes_bg = Arc::clone(&tls_only_closes);
         let stop_bg = Arc::clone(&stop);
         let worker = thread::spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((tcp, _)) => {
                         let _ = tcp.set_nonblocking(false);
-                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = tcp.set_read_timeout(Some(FIXTURE_IO_TIMEOUT));
+                        let _ = tcp.set_write_timeout(Some(FIXTURE_IO_TIMEOUT));
                         let Ok(conn) = ServerConnection::new(Arc::clone(&server_config)) else {
                             continue;
                         };
                         let mut stream = StreamOwned::new(conn, tcp);
-                        if let Some(req) = read_http_request(&mut stream) {
+                        let mut reader = BufReader::new(&mut stream);
+                        let request = match reader.fill_buf() {
+                            Ok([]) => {
+                                tls_only_closes_bg.fetch_add(1, Ordering::Relaxed);
+                                None
+                            }
+                            Ok(_) => read_http_request(&mut reader),
+                            Err(_) => None,
+                        };
+                        if let Some(req) = request {
                             records_bg.lock().unwrap().push(req);
                             let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
                             let _ = stream.write_all(resp);
@@ -124,6 +139,7 @@ impl FakeHttpsUpstream {
             addr,
             ca_der: ca_cert.der().clone(),
             records,
+            tls_only_closes,
             stop,
             worker: Some(worker),
         }
@@ -147,8 +163,8 @@ impl Drop for FakeHttpsUpstream {
     }
 }
 
-fn read_http_request<R: Read>(stream: &mut R) -> Option<RecordedRequest> {
-    let mut reader = BufReader::new(stream);
+/// <summary>解析已确认存在应用字节的单个合成请求，不把 TLS 正常关闭记为 HTTP 请求。</summary>
+fn read_http_request<R: BufRead>(reader: &mut R) -> Option<RecordedRequest> {
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).ok()? == 0 {
         return None;
@@ -189,11 +205,21 @@ fn build_tls_client(ca_der: &CertificateDer<'static>) -> Arc<ClientConfig> {
     roots.add(ca_der.clone()).unwrap();
     Arc::new(
         ClientConfig::builder_with_provider(test_crypto_provider())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
+}
+
+/// <summary>限制回环测试的连接、单次读和单次写等待，不把它当作产品的总截止。</summary>
+fn connect_to_upstream(addr: SocketAddr) -> Result<TcpStream, NexusError> {
+    let tcp = TcpStream::connect_timeout(&addr, FIXTURE_IO_TIMEOUT)
+        .map_err(|_| NexusError::Unavailable)?;
+    tcp.set_read_timeout(Some(FIXTURE_IO_TIMEOUT))
+        .and_then(|()| tcp.set_write_timeout(Some(FIXTURE_IO_TIMEOUT)))
+        .map_err(|_| NexusError::Unavailable)?;
+    Ok(tcp)
 }
 
 fn send_http_post_tls(
@@ -203,7 +229,7 @@ fn send_http_post_tls(
     auth_header: Option<&str>,
     body: &str,
 ) -> Result<(), NexusError> {
-    let tcp = TcpStream::connect(addr).map_err(|_| NexusError::Unavailable)?;
+    let tcp = connect_to_upstream(addr)?;
     let cfg = build_tls_client(ca_der);
     let server_name = ServerName::try_from("127.0.0.1".to_string()).unwrap();
     let conn =
@@ -231,6 +257,7 @@ fn send_http_post_tls(
     Ok(())
 }
 
+/// <summary>在未注入取消的回环中，返回实际送达请求所使用的凭证版本。</summary>
 fn send_nexus_attempt(
     runtime: &LocalNexusRuntime,
     attempt: &mut keynexus_host::PreparedAttempt,
@@ -238,7 +265,27 @@ fn send_nexus_attempt(
     dialed_dest: CanonicalDestination,
     expected_credential_rev: Option<u64>,
 ) -> Result<u64, NexusError> {
-    let tcp = TcpStream::connect(upstream.addr).map_err(|_| NexusError::Unavailable)?;
+    send_nexus_attempt_at_handoff(
+        runtime,
+        attempt,
+        upstream,
+        dialed_dest,
+        expected_credential_rev,
+        |_| {},
+    )
+    .map(|revision| revision.expect("未注入取消的回环请求应完成交接"))
+}
+
+/// <summary>在准入与写入之间注入动作。成功取消只发 TLS 关闭通知，先清理再归还控制登记。</summary>
+fn send_nexus_attempt_at_handoff(
+    runtime: &LocalNexusRuntime,
+    attempt: &mut keynexus_host::PreparedAttempt,
+    upstream: &FakeHttpsUpstream,
+    dialed_dest: CanonicalDestination,
+    expected_credential_rev: Option<u64>,
+    before_handoff: impl FnOnce(&keynexus_host::PreparedAttempt),
+) -> Result<Option<u64>, NexusError> {
+    let tcp = connect_to_upstream(upstream.addr)?;
     let cfg = build_tls_client(&upstream.ca_der);
     let server_name = ServerName::try_from(dialed_dest.tls_server_name().to_string()).unwrap();
     let tls =
@@ -266,34 +313,43 @@ fn send_nexus_attempt(
         expected_credential_rev,
         &mut auth,
     )?;
+    before_handoff(attempt);
+    if attempt.is_cancelled() {
+        auth.clear();
+        stream.conn.send_close_notify();
+        let closed = stream.flush();
+        drop(stream);
+        attempt.release_control_resources();
+        return closed.map(|()| None).map_err(|_| NexusError::Unavailable);
+    }
+
     let body = format!("{{\"model\":\"{}\"}}", admitted.provider_model_id);
     let path = format!("{}/chat/completions", admitted.destination.path_prefix());
-    let mut auth_header = format!("Bearer {}", std::str::from_utf8(auth.as_bytes()).unwrap());
-    auth.clear();
-    attempt.release_control_resources();
-
-    let raw = format!(
-        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: {auth_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let raw = Zeroizing::new(format!(
+        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         admitted.destination.host(),
         admitted.destination.port(),
+        std::str::from_utf8(auth.as_bytes()).unwrap(),
         body.len()
-    );
-    // Wipe temporary header string bytes after sending.
+    ));
+    auth.clear();
     let write_res = stream
         .write_all(raw.as_bytes())
         .and_then(|()| stream.flush());
-    unsafe_free_string_clear(&mut auth_header);
-    write_res.map_err(|_| NexusError::Unavailable)?;
+    // 先擦除夹具控制的请求副本，再归还控制登记；写回失败时先销毁传输。
+    drop(raw);
+    if write_res.is_err() {
+        drop(stream);
+        attempt.release_control_resources();
+        return Err(NexusError::Unavailable);
+    }
+    attempt.release_control_resources();
     let mut resp = String::new();
     let _ = stream.read_to_string(&mut resp);
     if !resp.starts_with("HTTP/1.1 200") {
         return Err(NexusError::Unavailable);
     }
-    Ok(admitted.admission.credential_rev)
-}
-
-fn unsafe_free_string_clear(s: &mut String) {
-    s.clear();
+    Ok(Some(admitted.admission.credential_rev))
 }
 
 #[test]
@@ -573,7 +629,30 @@ fn existing_local_managed_and_no_auth_coexist_with_scoped_drain_and_no_silent_fa
         SourceIntentState::Active(nexus_source.clone())
     );
 
-    // 4. Managed dispatch delivers ONLY `synthetic-managed-key-v1` + `managed-model-1` to `managed_upstream`!
+    // 4. 已准入但未交接时取消。随后同一上游实际只收到新的独立请求。
+    let DispatchedRoute::Nexus(mut cancelled_attempt) = runtime.begin_dispatch(&work).unwrap()
+    else {
+        panic!("expected Nexus route for cancellation");
+    };
+    assert_eq!(
+        send_nexus_attempt_at_handoff(
+            &runtime,
+            &mut cancelled_attempt,
+            &managed_upstream,
+            managed_dest.clone(),
+            Some(rev_v1),
+            |attempt| {
+                assert!(attempt.holds_control_resources());
+                attempt.cancel();
+            },
+        ),
+        Ok(None)
+    );
+    assert!(cancelled_attempt.is_cancelled());
+    assert!(!cancelled_attempt.holds_control_resources());
+    cancelled_attempt.finish();
+
+    // Managed dispatch delivers ONLY `synthetic-managed-key-v1` + `managed-model-1` to `managed_upstream`!
     let DispatchedRoute::Nexus(mut attempt1) = runtime.begin_dispatch(&work).unwrap() else {
         panic!("expected Nexus route");
     };
@@ -586,6 +665,8 @@ fn existing_local_managed_and_no_auth_coexist_with_scoped_drain_and_no_silent_fa
     )
     .unwrap();
     assert_eq!(admitted_rev1, rev_v1);
+    assert!(!attempt1.holds_control_resources());
+    assert_eq!(managed_upstream.tls_only_closes.load(Ordering::Relaxed), 1);
     assert_eq!(managed_upstream.recorded().len(), 1);
     assert_eq!(
         managed_upstream.recorded()[0].authorization.as_deref(),
