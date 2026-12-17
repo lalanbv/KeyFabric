@@ -588,7 +588,11 @@ impl CatalogManager {
             || hit_cache_cap
             || hit_page_cap
             || early_final_with_more;
-        let completeness = if !(is_final || hit_page_cap || hit_cache_cap) {
+        let keep_loading = !(is_final || hit_page_cap || hit_cache_cap);
+        if keep_loading && page_draft.next_page_token.is_none() {
+            return Err(NexusError::InvalidArgument);
+        }
+        let completeness = if keep_loading {
             CatalogCompleteness::Loading
         } else if truncated {
             CatalogCompleteness::PartialTruncated
