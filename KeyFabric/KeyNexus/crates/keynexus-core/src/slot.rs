@@ -730,11 +730,11 @@ impl SlotCore {
                     Ok((inner.rev, [None; MAX_GRANTS_PER_SLOT]))
                 };
             }
+            inner.require_open()?;
+            let rev = inner.advance_rev(&mut retired)?;
             if !invalidate_recovery {
                 inner.shutdown_finalized = true;
             }
-            inner.require_open()?;
-            let rev = inner.advance_rev(&mut retired)?;
             if invalidate_recovery {
                 inner.invalidate_recovery();
             }
@@ -1040,16 +1040,18 @@ impl SlotCore {
         grant_id: GrantId,
         display_name: Option<String>,
     ) -> Result<(), NexusError> {
-        let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        inner.require_open()?;
-        let grant = inner
-            .control
-            .grants
-            .iter_mut()
-            .flatten()
-            .find(|g| g.grant_id == grant_id)
-            .ok_or(NexusError::NotFound)?;
-        grant.host_display_name = display_name;
+        let _old = {
+            let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            inner.require_open()?;
+            let grant = inner
+                .control
+                .grants
+                .iter_mut()
+                .flatten()
+                .find(|g| g.grant_id == grant_id)
+                .ok_or(NexusError::NotFound)?;
+            std::mem::replace(&mut grant.host_display_name, display_name)
+        };
         Ok(())
     }
 
@@ -1127,7 +1129,8 @@ impl SlotCore {
         Ok(())
     }
 
-    /// Returns true if this slot is currently open, `Public`, and has `discover == true`.
+    /// Returns true if this slot is currently open, organization-allowed, `Public`, and has
+    /// `discover == true`.
     #[must_use]
     pub fn is_discoverable_public(&self) -> bool {
         let Ok(inner) = self.inner.lock() else {
@@ -1135,6 +1138,8 @@ impl SlotCore {
         };
         inner.state != SlotStateKind::Closed
             && inner.rev != CLOSED_REV
+            && !inner.shutdown_finalized
+            && inner.organization_allows
             && matches!(inner.access_policy.visibility, SlotVisibility::Public)
             && inner.access_policy.discover
     }
@@ -1254,6 +1259,9 @@ impl SlotCore {
             return Err(NexusError::Busy);
         }
         let deadline_ms = clock.deadline_after(sample, CONFIRMATION_WINDOW_MS)?;
+        if !sample.is_before(deadline_ms) {
+            return Err(NexusError::Forbidden);
+        }
         let rev = inner.rev;
         inner.control.pending_confirmation = Some(PendingSlotConfirmation {
             ticket,
@@ -1505,12 +1513,12 @@ impl SlotCore {
         {
             return Err(NexusError::Forbidden);
         }
-        // 在释放双短许可后再复制材料，避免 CommitPermit 期间堆分配。
+        let material_arc = Arc::clone(&grant.original_material);
+        // 在释放双短许可与槽锁后再深拷贝材料，避免锁内堆分配。
         drop((c_permit, h_permit));
-        let material = (*grant.original_material).clone();
         drop(inner);
         drop(retired);
-        Ok(material)
+        Ok((*material_arc).clone())
     }
 
     /// Authorizes a `BindTarget` first request against exact `(control_runtime, peer, grant_id)`.
@@ -1528,7 +1536,10 @@ impl SlotCore {
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
-        if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
+        if inner.state == SlotStateKind::Closed
+            || inner.rev == CLOSED_REV
+            || !inner.organization_allows
+        {
             return Err(NexusError::Forbidden);
         }
         let sample = clock.sample_verified()?;
@@ -2701,7 +2712,7 @@ impl SlotCore {
             buffer,
             available: true,
             read_pool_lease: Some(read_lease),
-            registrations: Some((host_reg, control_reg)),
+            registrations: Some((control_reg, host_reg)),
         };
         let audit = KeyReadAuditEvent {
             target: TargetAddress {
@@ -2739,7 +2750,7 @@ impl SlotCore {
         }
         prepared.available = false;
 
-        let Some((host_reg, control_reg)) = prepared.registrations.as_ref() else {
+        let Some((control_reg, host_reg)) = prepared.registrations.as_ref() else {
             prepared.buffer.clear();
             return Err(NexusError::ConnectionClosed);
         };
@@ -2859,7 +2870,10 @@ impl SlotCore {
                 }
                 out.write_from_secret(&inner.secret)
             }
-            SlotStateKind::Blocked => Err(NexusError::NoCurrentValue),
+            SlotStateKind::Blocked => {
+                let _permit = registration.try_permit()?;
+                Err(NexusError::NoCurrentValue)
+            }
             SlotStateKind::Closed => Err(NexusError::Closed),
         }
     }
@@ -3258,7 +3272,28 @@ impl SlotCore {
 
     /// Returns a non-secret public snapshot of this slot's current authoritative state.
     pub fn snapshot(&self) -> Result<SlotSnapshot, NexusError> {
-        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        let (
+            state,
+            rev,
+            policy_rev,
+            credential_rev,
+            last_admitted_credential_rev,
+            external_writes_allowed,
+            access_policy,
+            change_seq,
+        ) = {
+            let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+            (
+                inner.state,
+                inner.rev,
+                inner.policy_rev,
+                inner.credential_rev,
+                inner.last_admitted_credential_rev,
+                inner.external_writes_allowed && inner.organization_allows,
+                inner.access_policy,
+                inner.change_seq,
+            )
+        };
         Ok(SlotSnapshot {
             host_run_id: self.host_run_id,
             profile_id: self.spec.profile_id.clone(),
@@ -3268,14 +3303,14 @@ impl SlotCore {
             endpoint_id: self.spec.endpoint_id.clone(),
             slot_label: self.spec.slot_label.clone(),
             auth_mode: self.spec.auth_mode,
-            state: inner.state,
-            rev: inner.rev,
-            policy_rev: inner.policy_rev,
-            credential_rev: inner.credential_rev,
-            last_admitted_credential_rev: inner.last_admitted_credential_rev,
-            external_writes_allowed: inner.external_writes_allowed && inner.organization_allows,
-            access_policy: inner.access_policy,
-            change_seq: inner.change_seq,
+            state,
+            rev,
+            policy_rev,
+            credential_rev,
+            last_admitted_credential_rev,
+            external_writes_allowed,
+            access_policy,
+            change_seq,
         })
     }
 

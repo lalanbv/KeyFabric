@@ -22,6 +22,10 @@ use keynexus_types::{
 struct Store {
     backend: Arc<InMemoryPersistenceBackend>,
     fault: Mutex<Option<(usize, bool)>>,
+    next_lookup: Mutex<Option<SettingId>>,
+    extra_snapshot_entry: Mutex<Option<PersistedMetadataRecord>>,
+    omitted_entry: Mutex<Option<SettingId>>,
+    hide_marker: Mutex<bool>,
     lose_startup_ack: Mutex<bool>,
     lose_exit_ack: Mutex<bool>,
     after_schema_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -33,6 +37,17 @@ impl Store {
     /// <summary>从下一笔开始计数，仅使指定的元数据写入失败一次。</summary>
     fn interrupt_write(&self, nth: usize, after_commit: bool) {
         *self.fault.lock().unwrap() = Some((nth, after_commit));
+    }
+
+    /// <summary>仅污染下一份快照，不改动后端权威记录。</summary>
+    fn snapshot(&self, mut entries: Vec<PersistedMetadataRecord>) -> Vec<PersistedMetadataRecord> {
+        if let Some(omitted) = self.omitted_entry.lock().unwrap().take() {
+            entries.retain(|entry| entry.setting_id != omitted);
+        }
+        if let Some(extra) = self.extra_snapshot_entry.lock().unwrap().take() {
+            entries.push(extra);
+        }
+        entries
     }
 }
 
@@ -66,6 +81,9 @@ impl MetadataStoreBackend for Store {
 
     /// <summary>读取原退场标记。</summary>
     fn read_exit_marker(&self) -> Result<Option<CleanExitMarker>, StorageError> {
+        if *self.hide_marker.lock().unwrap() {
+            return Ok(None);
+        }
         let marker = self.backend.read_exit_marker()?;
         let hook = self.after_marker_read.lock().unwrap().take();
         if let Some(hook) = hook {
@@ -83,14 +101,15 @@ impl MetadataStoreBackend for Store {
         Ok(())
     }
 
-    /// <summary>读取当前条目，不使用测试侧缓存。</summary>
+    /// <summary>读取当前条目，不使用测试侧缓存。只对下一次查询模拟索引错位，随后恢复按原标识读取。</summary>
     fn get_entry(&self, id: SettingId) -> Result<Option<PersistedMetadataRecord>, StorageError> {
-        self.backend.get_entry(id)
+        let lookup = self.next_lookup.lock().unwrap().take().unwrap_or(id);
+        self.backend.get_entry(lookup)
     }
 
     /// <summary>列出同一存储范围的记录。</summary>
     fn list_entries(&self) -> Result<Vec<PersistedMetadataRecord>, StorageError> {
-        let entries = self.backend.list_entries()?;
+        let entries = self.snapshot(self.backend.list_entries()?);
         // 在拍摄快照与取得条目写入权之间执行一次同步交错，不持有测试锁。
         let hook = self.after_list.lock().unwrap().take();
         if let Some(hook) = hook {
@@ -109,7 +128,7 @@ impl MetadataStoreBackend for Store {
         if std::mem::take(&mut *self.lose_startup_ack.lock().unwrap()) {
             return Err(StorageError::WriteOutcomeUnknown);
         }
-        Ok(records)
+        Ok(self.snapshot(records))
     }
 }
 
@@ -266,6 +285,10 @@ fn manager_with_vault<V: SecretVaultBackend>(
         Store {
             backend: Arc::clone(backend),
             fault: Mutex::new(None),
+            next_lookup: Mutex::new(None),
+            extra_snapshot_entry: Mutex::new(None),
+            omitted_entry: Mutex::new(None),
+            hide_marker: Mutex::new(false),
             lose_startup_ack: Mutex::new(false),
             lose_exit_ack: Mutex::new(false),
             after_schema_read: Mutex::new(None),
@@ -290,6 +313,163 @@ fn save(
             SecretInput::from_bytes(b"synthetic-local-version").unwrap(),
         )
         .unwrap()
+}
+
+/// <summary>相同配置和版本不代表同一设置。保留下一次读取故障，证明错位时未读取安全存储。</summary>
+#[test]
+fn lookup_apply_rejects_another_setting_before_loading() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, other]) = runtime();
+    save(&store, &host, &profile, setting);
+    let sibling = save(&store, &host, &profile, other);
+    backend.configure_faults(|faults| faults.next_vault_get_err = Some(StorageError::Unavailable));
+    *store.metadata().next_lookup.lock().unwrap() = Some(other);
+    assert_eq!(
+        store.apply_saved_credential(&host, &profile, setting, 1, 0),
+        Err(NexusError::WrongTarget)
+    );
+    assert_eq!(
+        store.apply_saved_credential(&host, &profile, setting, 1, 0),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(
+        store.apply_saved_credential(&host, &profile, setting, 1, 0),
+        Ok(1)
+    );
+    assert_eq!(backend.get_entry(other).unwrap(), Some(sibling));
+}
+
+/// <summary>错位的已停用记录不得解除同级设置的运行阻断，也不能推进其存储版本。</summary>
+#[test]
+fn lookup_enable_preserves_disabled_sibling() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, other]) = runtime();
+    for id in [setting, other] {
+        save(&store, &host, &profile, id);
+        store.disable_saved_entry(&host, &profile, id).unwrap();
+    }
+    let sibling = backend.get_entry(other).unwrap();
+    *store.metadata().next_lookup.lock().unwrap() = Some(other);
+    assert_eq!(
+        store.enable_saved_entry(&host, &profile, setting),
+        Err(NexusError::WrongTarget)
+    );
+    assert_eq!(store.enable_saved_entry(&host, &profile, setting), Ok(3));
+    assert!(
+        host.setting_snapshot(&profile, other)
+            .unwrap()
+            .local_disabled
+    );
+    assert_eq!(backend.get_entry(other).unwrap(), sibling);
+}
+
+/// <summary>另一设置即使已有有效批准也不能用来回答本条目的批准请求。</summary>
+#[test]
+fn lookup_approval_never_reuses_sibling_approval() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, other]) = runtime();
+    for id in [setting, other] {
+        save(&store, &host, &profile, id);
+        store
+            .apply_saved_credential(&host, &profile, id, 1, 0)
+            .unwrap();
+    }
+    let sibling = store
+        .approve_auto_recovery(&host, &profile, other, 1)
+        .unwrap();
+    *store.metadata().next_lookup.lock().unwrap() = Some(other);
+    assert_eq!(
+        store.approve_auto_recovery(&host, &profile, setting, 1),
+        Err(NexusError::WrongTarget)
+    );
+    let own = store
+        .approve_auto_recovery(&host, &profile, setting, 1)
+        .unwrap();
+    assert_eq!(own.setting_id, setting);
+    assert_ne!(own.approval_id, sibling.approval_id);
+}
+
+/// <summary>撤销只可改变已预留的条目。核对失败保留本条目的退场屏障，允许重新读取后重试。</summary>
+#[test]
+fn lookup_revoke_never_writes_sibling_record() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, other]) = runtime();
+    for id in [setting, other] {
+        save(&store, &host, &profile, id);
+        store
+            .apply_saved_credential(&host, &profile, id, 1, 0)
+            .unwrap();
+        store.approve_auto_recovery(&host, &profile, id, 1).unwrap();
+    }
+    let sibling = backend.get_entry(other).unwrap();
+    *store.metadata().next_lookup.lock().unwrap() = Some(other);
+    assert_eq!(
+        store.revoke_auto_recovery(setting),
+        Err(StorageError::ScopeMismatch)
+    );
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    store.revoke_auto_recovery(setting).unwrap();
+    assert_eq!(backend.get_entry(other).unwrap(), sibling);
+    assert_eq!(backend.get_entry(setting).unwrap().unwrap().storage_rev, 2);
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>运行值先阻断；已登记批准的记录暂时缺失不能按从未保存报告成功。</summary>
+#[test]
+fn lookup_missing_fenced_entry_keeps_invalidation_unconfirmed() {
+    for emergency in [false, true] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, absent]) = runtime();
+        let saved = save(&store, &host, &profile, setting);
+        store
+            .apply_saved_credential(&host, &profile, setting, 1, 0)
+            .unwrap();
+        store
+            .approve_auto_recovery(&host, &profile, setting, 1)
+            .unwrap();
+        *store.metadata().next_lookup.lock().unwrap() = Some(absent);
+        let (_, durable) = if emergency {
+            store.block_and_disarm_and_invalidate_recovery(&host, &profile, setting)
+        } else {
+            store.clear_local_and_invalidate_recovery(&host, &profile, setting, 1)
+        }
+        .unwrap();
+        assert_eq!(durable, Err(StorageError::LockConflict));
+        assert_eq!(
+            host.local_admin(saved.slot_id)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .state,
+            keynexus_types::SlotStateKind::Blocked
+        );
+        assert_eq!(
+            store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
+        store.revoke_auto_recovery(setting).unwrap();
+        assert_eq!(
+            store.revoke_auto_recovery(absent),
+            Err(StorageError::NotFound)
+        );
+        let (_, durable) = store
+            .block_and_disarm_and_invalidate_recovery(&host, &profile, absent)
+            .unwrap();
+        assert_eq!(durable, Ok(()));
+        store
+            .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
 }
 
 /// <summary>停用待办或终态回执丢失时，保持运行阻断，核实后只停用一次。</summary>
@@ -658,6 +838,149 @@ fn replacement_does_not_report_unconfirmed_cleanup() {
     store
         .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
         .unwrap();
+}
+
+/// <summary>模拟完整退场后读到矛盾记录。只阻断本条目，保留原始证据，修复后允许退场。</summary>
+fn assert_replay_rejected(blocked: bool, corrupt: impl FnOnce(&mut PersistedMetadataRecord)) {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, sibling]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+    let mut invalid = saved.clone();
+    corrupt(&mut invalid);
+    backend.put_entry(invalid.clone()).unwrap();
+
+    let restarted = manager(&backend);
+    let (fresh, _, _) = runtime();
+    let report = restarted.recover_on_startup(&fresh).unwrap();
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::BlockedError {
+            setting_id: setting,
+            storage_error: Some(StorageError::CorruptedOrUnknownSchema),
+            runtime_error: None,
+        }]
+    );
+    assert_eq!(
+        fresh
+            .setting_snapshot(&profile, setting)
+            .unwrap()
+            .local_disabled,
+        blocked
+    );
+    assert!(
+        !fresh
+            .setting_snapshot(&profile, sibling)
+            .unwrap()
+            .local_disabled
+    );
+    assert_eq!(
+        restarted.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(invalid));
+    assert!(backend.vault_contains(saved.active_secret_ref.unwrap()));
+    backend.put_entry(saved).unwrap();
+    restarted
+        .mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>构造属于原条目、预期为下一版本的中断操作。</summary>
+fn next_intent(
+    record: &PersistedMetadataRecord,
+    kind: PendingStorageOpKind,
+) -> PendingStorageIntent {
+    PendingStorageIntent {
+        task_id: StorageTaskId::from_bytes([61; 16]),
+        setting_id: record.setting_id,
+        expected_storage_rev: record.storage_rev + 1,
+        kind,
+        outcome_unknown: true,
+    }
+}
+
+/// <summary>下一版停用待办不能把已删除的条目降为可重新启用的停用状态。</summary>
+#[test]
+fn replay_disable_cannot_replace_deletion() {
+    for state in [
+        PersistedEntryState::DeletedPendingCleanup,
+        PersistedEntryState::DeletedCleaned,
+    ] {
+        assert_replay_rejected(true, |record| {
+            record.state = state;
+            record.active_secret_ref = None;
+            record.active_secret_storage_rev = None;
+            record.pending_intent = Some(next_intent(record, PendingStorageOpKind::Disable));
+        });
+    }
+}
+
+/// <summary>待清理的删除缺少对应意图时，即使清单非空也不能当作确认删除。</summary>
+#[test]
+fn replay_pending_deletion_requires_its_intent() {
+    assert_replay_rejected(true, |record| {
+        record.state = PersistedEntryState::DeletedPendingCleanup;
+        record
+            .pending_cleanup_refs
+            .push(record.active_secret_ref.take().unwrap());
+        record.active_secret_storage_rev = None;
+    });
+}
+
+/// <summary>已清理终态不能再持有现用引用、原写入版本或未清理引用。</summary>
+#[test]
+fn replay_cleaned_deletion_rejects_residual_references() {
+    assert_replay_rejected(true, |record| {
+        record.state = PersistedEntryState::DeletedCleaned;
+    });
+    assert_replay_rejected(true, |record| {
+        record.state = PersistedEntryState::DeletedCleaned;
+        record
+            .pending_cleanup_refs
+            .push(record.active_secret_ref.take().unwrap());
+        record.active_secret_storage_rev = None;
+    });
+}
+
+/// <summary>重启和清理都必须核对被替换的旧引用，新引用不能复用旧引用。</summary>
+#[test]
+fn replay_save_requires_distinct_and_exact_references() {
+    for same in [false, true] {
+        assert_replay_rejected(false, |record| {
+            let kind = PendingStorageOpKind::SaveNewVersion {
+                new_secret_ref: if same {
+                    record.active_secret_ref.unwrap()
+                } else {
+                    SecretRefId::from_bytes([59; 16])
+                },
+                replacing_ref: if same { record.active_secret_ref } else { None },
+            };
+            record.pending_intent = Some(next_intent(record, kind));
+        });
+    }
+}
+
+/// <summary>停用或删除的版本不符时不提交终态，但仍阻断被操作的原设置。</summary>
+#[test]
+fn replay_stale_block_intent_keeps_runtime_closed() {
+    for delete in [false, true] {
+        assert_replay_rejected(true, |record| {
+            let kind = if delete {
+                PendingStorageOpKind::Delete {
+                    ref_to_cleanup: record.active_secret_ref,
+                }
+            } else {
+                PendingStorageOpKind::Disable
+            };
+            let mut intent = next_intent(record, kind);
+            intent.expected_storage_rev = record.storage_rev;
+            record.pending_intent = Some(intent);
+        });
+    }
 }
 
 /// <summary>旧版在空删除标记提交后中断，启动和批量重试都应收尾，不能推进版本或捏造清理数。</summary>
@@ -1089,6 +1412,143 @@ fn inline_cleanup_checks_other_entries_before_deleting_any_version() {
         Ok(1)
     );
     host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>同级设置仍声明待删引用时，只确认删除标记。修复冲突后应只回收该引用一次。</summary>
+fn assert_inline_claim_retained(conflict: impl FnOnce(&mut PersistedMetadataRecord, SecretRefId)) {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, other]) = runtime();
+    let reference = save(&store, &host, &profile, setting)
+        .active_secret_ref
+        .unwrap();
+    let sibling = save(&store, &host, &profile, other);
+    let mut invalid = sibling.clone();
+    conflict(&mut invalid, reference);
+    backend.put_entry(invalid).unwrap();
+    assert_eq!(
+        store.delete_saved_entry(&host, &profile, setting, false),
+        Ok(PersistenceStageOutcome::DurablyDeletedPendingCleanup {
+            storage_rev: 2,
+            pending_ref: reference,
+            cleanup_error: StorageError::CorruptedOrUnknownSchema,
+        })
+    );
+    assert_eq!(
+        store.reconcile_pending_cleanups(),
+        Err(StorageError::CorruptedOrUnknownSchema)
+    );
+    assert!(backend.vault_contains(reference));
+    backend.put_entry(sibling.clone()).unwrap();
+    assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+    assert_eq!(store.reconcile_pending_cleanups(), Ok(0));
+    assert!(!backend.vault_contains(reference));
+    assert!(backend.vault_contains(sibling.active_secret_ref.unwrap()));
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>批准引用和现用指针不同，不能只看现用指针就判定可删。</summary>
+#[test]
+fn claim_inline_respects_sibling_approval_reference() {
+    assert_inline_claim_retained(|record, reference| {
+        record.state = PersistedEntryState::SavedAndApplied;
+        record.auto_recovery = Some(keynexus_types::AutoRecoveryApproval {
+            approval_id: keynexus_types::AutoRecoveryApprovalId::from_bytes([62; 16]),
+            setting_id: record.setting_id,
+            slot_id: record.slot_id,
+            binding_id: record.binding_id,
+            secret_ref_id: reference,
+            storage_rev: record.storage_rev,
+        });
+    });
+}
+
+/// <summary>另一个中断保存的旧引用尚未核实，不能由本次删除裁定其归属。</summary>
+#[test]
+fn claim_inline_respects_sibling_replacement_reference() {
+    assert_inline_claim_retained(|record, reference| {
+        record.pending_intent = Some(next_intent(
+            record,
+            PendingStorageOpKind::SaveNewVersion {
+                new_secret_ref: SecretRefId::from_bytes([63; 16]),
+                replacing_ref: Some(reference),
+            },
+        ));
+    });
+}
+
+/// <summary>同级删除待办引用未出现在其清单中时，仍须保留有争议的版本。</summary>
+#[test]
+fn claim_inline_respects_sibling_deletion_reference() {
+    assert_inline_claim_retained(|record, reference| {
+        record.pending_intent = Some(next_intent(
+            record,
+            PendingStorageOpKind::Delete {
+                ref_to_cleanup: Some(reference),
+            },
+        ));
+    });
+}
+
+/// <summary>批量清理不能回收尚被本条目旧批准引用的退役版本。</summary>
+#[test]
+fn claim_batch_preserves_version_in_stale_approval() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    save(&store, &host, &profile, setting);
+    store
+        .apply_saved_credential(&host, &profile, setting, 1, 0)
+        .unwrap();
+    let approval = store
+        .approve_auto_recovery(&host, &profile, setting, 1)
+        .unwrap();
+    backend
+        .configure_faults(|faults| faults.next_vault_delete_err = Some(StorageError::Unavailable));
+    let replacement = save(&store, &host, &profile, setting);
+    let mut stale = replacement.clone();
+    stale.auto_recovery = Some(approval);
+    backend.put_entry(stale).unwrap();
+    assert_eq!(
+        store.reconcile_pending_cleanups(),
+        Err(StorageError::CorruptedOrUnknownSchema)
+    );
+    assert!(backend.vault_contains(approval.secret_ref_id));
+    backend.put_entry(replacement.clone()).unwrap();
+    assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+    assert!(backend.vault_contains(replacement.active_secret_ref.unwrap()));
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>同一设置出现多个版本时，批量清理不能先处理排在前面的合法待办。</summary>
+#[test]
+fn claim_batch_rejects_duplicate_setting_before_first_delete() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, other]) = runtime();
+    let old = save(&store, &host, &profile, setting)
+        .active_secret_ref
+        .unwrap();
+    backend
+        .configure_faults(|faults| faults.next_vault_delete_err = Some(StorageError::Unavailable));
+    save(&store, &host, &profile, setting);
+    let mut duplicate = save(&store, &host, &profile, other);
+    duplicate.storage_rev += 1;
+    *store.metadata().extra_snapshot_entry.lock().unwrap() = Some(duplicate);
+    assert_eq!(
+        store.reconcile_pending_cleanups(),
+        Err(StorageError::CorruptedOrUnknownSchema)
+    );
+    assert!(backend.vault_contains(old));
+    assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+    assert!(!backend.vault_contains(old));
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
 }
 
 /// <summary>拍摄清单快照期间占用唯一清理额度，并与启动、完整退场互斥。重入不等待自身。</summary>
@@ -2270,6 +2730,189 @@ fn stale_cleanup_snapshot_never_deletes_the_published_reference() {
         store.apply_saved_credential(&host, &profile, id, 2, 0),
         Ok(1)
     );
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>启动事务回传重复设置时不能选择第一条批准加载，也不能仅凭可读的运行标记继续写入。</summary>
+#[test]
+fn scope_duplicate_startup_record_holds_recovery_before_loading() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store
+        .apply_saved_credential(&host, &profile, setting, 1, 0)
+        .unwrap();
+    store
+        .approve_auto_recovery(&host, &profile, setting, 1)
+        .unwrap();
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+
+    let restarted = manager(&backend);
+    let (fresh, _, _) = runtime();
+    *restarted.metadata().extra_snapshot_entry.lock().unwrap() = Some(saved.clone());
+    let report = restarted.recover_on_startup(&fresh).unwrap();
+    assert!(!report.clean_previous_exit);
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::WaitingExplicitUserApply {
+            setting_id: setting,
+            storage_rev: 1,
+            reason: RecoveryHoldReason::SchemaOrMetadataCorrupted,
+        }]
+    );
+    assert_eq!(
+        fresh
+            .local_admin(saved.slot_id)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .rev,
+        0
+    );
+    assert_eq!(
+        restarted.apply_saved_credential(&fresh, &profile, setting, 1, 0),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(
+        restarted.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    fresh.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    let (next, _, _) = runtime();
+    let report = manager(&backend).recover_on_startup(&next).unwrap();
+    assert!(report.revoked_stale_approvals);
+    assert!(
+        backend
+            .get_entry(setting)
+            .unwrap()
+            .unwrap()
+            .auto_recovery
+            .is_none()
+    );
+    next.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>退场快照中的重复设置必须在请求宿主停止前拒绝，重新取样后仍可继续工作。</summary>
+#[test]
+fn scope_duplicate_exit_record_rejects_before_stop() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    *store.metadata().extra_snapshot_entry.lock().unwrap() = Some(saved);
+    let marker = backend.read_exit_marker().unwrap();
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(backend.read_exit_marker().unwrap(), marker);
+    assert_eq!(
+        store.apply_saved_credential(&host, &profile, setting, 1, 0),
+        Ok(1)
+    );
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>运行值已被清空时，漏列受保护条目不能绕开最后一次批准有效性核对。</summary>
+#[test]
+fn scope_exit_requires_every_tracked_approval_record() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store
+        .apply_saved_credential(&host, &profile, setting, 1, 0)
+        .unwrap();
+    store
+        .approve_auto_recovery(&host, &profile, setting, 1)
+        .unwrap();
+    host.local_admin(saved.slot_id)
+        .unwrap()
+        .clear_local(1)
+        .unwrap();
+    *store.metadata().omitted_entry.lock().unwrap() = Some(setting);
+    let marker = backend.read_exit_marker().unwrap();
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(backend.read_exit_marker().unwrap(), marker);
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+    let revoked = backend.get_entry(setting).unwrap().unwrap();
+    assert!(revoked.auto_recovery.is_none());
+    assert_eq!(revoked.storage_rev, 2);
+    assert!(backend.vault_contains(saved.active_secret_ref.unwrap()));
+}
+
+/// <summary>已提交的删除可带普通待清理项退场，但与现用引用冲突的清单不能作为完整退场依据。</summary>
+#[test]
+fn scope_exit_distinguishes_ambiguous_and_retired_references() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, other]) = runtime();
+    save(&store, &host, &profile, setting);
+    let sibling = save(&store, &host, &profile, other);
+    backend
+        .configure_faults(|faults| faults.next_vault_delete_err = Some(StorageError::Unavailable));
+    store
+        .delete_saved_entry(&host, &profile, setting, false)
+        .unwrap();
+    let deleted = backend.get_entry(setting).unwrap().unwrap();
+    let mut invalid = deleted.clone();
+    invalid
+        .pending_cleanup_refs
+        .push(sibling.active_secret_ref.unwrap());
+    backend.put_entry(invalid).unwrap();
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    backend.put_entry(deleted).unwrap();
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(backend.vault_entry_count(), 2);
+}
+
+/// <summary>本代已完成启动后，标记消失不能视为空库首次初始化，写入和空库退场均须拒绝。</summary>
+#[test]
+fn scope_missing_running_marker_never_initializes_twice() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    store.recover_on_startup(&host).unwrap();
+    let marker = backend.read_exit_marker().unwrap();
+    *store.metadata().hide_marker.lock().unwrap() = true;
+    assert_eq!(
+        store.recover_on_startup(&host),
+        Err(StorageError::LockConflict)
+    );
+    assert_eq!(
+        store.save_local_credential(
+            &host,
+            &profile,
+            setting,
+            SecretInput::from_bytes(b"synthetic-no-marker").unwrap()
+        ),
+        Err(StorageError::LockConflict)
+    );
+    assert_eq!(
+        store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(backend.read_exit_marker().unwrap(), marker);
+    assert_eq!(backend.vault_entry_count(), 0);
+    *store.metadata().hide_marker.lock().unwrap() = false;
+    assert_eq!(save(&store, &host, &profile, setting).storage_rev, 1);
     store
         .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
         .unwrap();

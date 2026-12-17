@@ -1687,3 +1687,124 @@ fn unconfirmed_startup_does_not_reuse_previous_clean_exit() {
     );
     restarted.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+#[test]
+fn implicit_startup_lost_ack_is_not_replaced_by_a_running_marker() {
+    let deadline = ShutdownDeadline::from_millis(500);
+    for via_exit in [false, true] {
+        let store = Arc::new(Store::default());
+        let mgr = manager(&store);
+        let (rt, work, other, setting) = host();
+        rt.confirm_source_selection(&work, 0, legacy()).unwrap();
+        store.lose_startup_ack.store(true, Ordering::SeqCst);
+        let first = if via_exit {
+            mgr.mark_clean_exit(&rt, deadline)
+        } else {
+            mgr.record_initial_source_intent(&rt, &work).map(|_| ())
+        };
+        assert_eq!(first, Err(NexusError::Unavailable));
+        let marker = store.read_exit_marker().unwrap().unwrap();
+        assert_eq!(marker.state, RunExitMarkerState::Running);
+        assert_eq!(marker.last_host_run_id, rt.host_run_id());
+        assert_eq!(
+            mgr.record_initial_source_intent(&rt, &work),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(
+            mgr.switch_source_durably(&rt, &other, 0, local(), deadline),
+            Err(NexusError::Unavailable)
+        );
+        assert_eq!(
+            mgr.save_local_credential(
+                &rt,
+                &work,
+                setting.setting_id,
+                SecretInput::from_bytes(b"synthetic-first-run").unwrap()
+            ),
+            Err(StorageError::LockConflict)
+        );
+        assert_eq!(
+            mgr.mark_clean_exit(&rt, deadline),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(store.read_exit_marker().unwrap(), Some(marker));
+        assert!(store.get_source_intent(&work).unwrap().is_none());
+        assert!(store.get_source_intent(&other).unwrap().is_none());
+        assert!(store.list_entries().unwrap().is_empty());
+        rt.stop(deadline).unwrap();
+        let (fresh, _, _, _) = host();
+        assert!(!mgr.recover_on_startup(&fresh).unwrap().clean_previous_exit);
+        mgr.record_initial_source_intent(&fresh, &work).unwrap();
+        mgr.mark_clean_exit(&fresh, deadline).unwrap();
+    }
+}
+
+#[test]
+fn failed_explicit_startup_cannot_be_replaced_by_implicit_initialization() {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (rt, work, _, _) = host();
+    let deadline = ShutdownDeadline::from_millis(500);
+    rt.confirm_source_selection(&work, 0, legacy()).unwrap();
+    store
+        .backend
+        .configure_faults(|f| f.next_startup_transition_err = Some(StorageError::Unavailable));
+    assert!(!mgr.recover_on_startup(&rt).unwrap().clean_previous_exit);
+    assert!(store.read_exit_marker().unwrap().is_none());
+    assert_eq!(
+        mgr.record_initial_source_intent(&rt, &work),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, deadline),
+        Err(NexusError::Conflict)
+    );
+    // An explicit successful retry may establish the running marker.
+    assert!(!mgr.recover_on_startup(&rt).unwrap().clean_previous_exit);
+    mgr.record_initial_source_intent(&rt, &work).unwrap();
+    mgr.mark_clean_exit(&rt, deadline).unwrap();
+}
+
+#[test]
+fn implicit_startup_requires_reconfirmation_even_for_a_newer_loaded_choice() {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (rt, work, other, _) = host();
+    store
+        .put_source_intent(SourceIntentRecord {
+            profile_id: work.clone(),
+            selection_rev: 1,
+            state: SourceIntentState::Active(legacy()),
+        })
+        .unwrap();
+    rt.apply_restored_source_intent(&work, SourceIntentState::Active(local()), 4)
+        .unwrap();
+    store
+        .backend
+        .configure_faults(|f| f.next_startup_transition_err = Some(StorageError::Unavailable));
+    assert_eq!(
+        mgr.record_initial_source_intent(&rt, &other),
+        Err(NexusError::Unavailable)
+    );
+    assert!(store.read_exit_marker().unwrap().is_none());
+    // A definite failure before commit can be retried on the same run.
+    mgr.record_initial_source_intent(&rt, &other).unwrap();
+    let reason = BlockedConfirmationReason::RestartRequiresConfirmation;
+    assert_eq!(
+        mgr.restore_mixed_source_intent_on_startup(&rt, &work),
+        Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+            reason,
+            record: SourceIntentRecord {
+                profile_id: work.clone(),
+                selection_rev: 4,
+                state: SourceIntentState::BlockedPendingConfirmation {
+                    reason,
+                    last_intended: Some(local())
+                },
+            }
+        })
+    );
+    assert_eq!(rt.begin_dispatch(&work).err(), Some(NexusError::Forbidden));
+    mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}

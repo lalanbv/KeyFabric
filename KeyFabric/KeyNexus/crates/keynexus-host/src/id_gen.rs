@@ -96,7 +96,80 @@ impl IssuedIdRegistry {
             .unwrap_or(false)
     }
 
+    pub(crate) fn reserve(&self) -> Result<IssuedIdReservation<'_>, NexusError> {
+        let id = self.issue()?;
+        Ok(IssuedIdReservation {
+            registry: self,
+            id,
+            committed: false,
+        })
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.issued.lock().map(|g| g.len()).unwrap_or(0)
+    }
+}
+
+/// RAII reservation of one unique 16-byte identifier from [`IssuedIdRegistry`].
+///
+/// Acquired lock-outside before taking business locks or [`keynexus_core::CommitPermit`]s:
+/// - Calling [`Self::commit`] marks the ID permanently issued with zero locks, zero allocations,
+///   and zero I/O (safe inside a `CommitPermit`).
+/// - Dropping without committing returns the reserved ID to the registry so rejected or
+///   conflicted retries never burn bounded ID quota.
+pub(crate) struct IssuedIdReservation<'a> {
+    registry: &'a IssuedIdRegistry,
+    id: [u8; 16],
+    committed: bool,
+}
+
+impl IssuedIdReservation<'_> {
+    #[inline]
+    pub(crate) const fn id(&self) -> [u8; 16] {
+        self.id
+    }
+
+    #[inline]
+    pub(crate) fn commit(mut self) -> [u8; 16] {
+        self.committed = true;
+        self.id
+    }
+}
+
+impl Drop for IssuedIdReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut issued) = self.registry.issued.lock() {
+                issued.remove(&self.id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unpublished_reservations_return_capacity() {
+        let registry = IssuedIdRegistry::new(1);
+        let reservation = registry.reserve().unwrap();
+        assert_eq!(
+            registry.reserve().err(),
+            Some(NexusError::CapacityExhausted)
+        );
+        drop(reservation);
+        assert_eq!(registry.len(), 0);
+        let reservation = registry.reserve().unwrap();
+        let id = reservation.id();
+        reservation.commit();
+        assert_eq!(
+            registry.reserve_explicit(id),
+            Err(NexusError::AlreadyExists)
+        );
+        assert_eq!(
+            registry.reserve().err(),
+            Some(NexusError::CapacityExhausted)
+        );
     }
 }

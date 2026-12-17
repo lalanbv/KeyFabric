@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_GRANTS_PER_SLOT, MAX_RECEIPTS_PER_GRANT};
 use keynexus_types::{
     AcquireMode, ApprovedGrantMaterial, CertFingerprint, ConfirmationTicketId, ControlRuntimeId,
@@ -78,7 +80,7 @@ pub(crate) struct PendingKeyReadApproval {
 pub struct PreparedGrantApproval {
     pub(crate) grant_id: GrantId,
     pub(crate) owner_id: Option<OwnerId>,
-    pub(crate) material: Box<ApprovedGrantMaterial>,
+    pub(crate) material: Arc<ApprovedGrantMaterial>,
     pub(crate) receipts: Option<Box<[Option<OperationReceipt>; MAX_RECEIPTS_PER_GRANT]>>,
     pub(crate) grant_pool_lease: PoolLease,
 }
@@ -110,7 +112,7 @@ impl PreparedGrantApproval {
         Self {
             grant_id,
             owner_id,
-            material: Box::new(material),
+            material: Arc::new(material),
             receipts,
             grant_pool_lease,
         }
@@ -128,7 +130,7 @@ pub(crate) struct SlotGrantRecord {
     pub(crate) high_water: u64,
     pub(crate) receipts: Option<Box<[Option<OperationReceipt>; MAX_RECEIPTS_PER_GRANT]>>,
     pub(crate) pending_key_read: Option<PendingKeyReadApproval>,
-    pub(crate) original_material: Box<ApprovedGrantMaterial>,
+    pub(crate) original_material: Arc<ApprovedGrantMaterial>,
     pub(crate) host_display_name: Option<String>,
     pub(crate) _grant_pool_lease: PoolLease,
 }
@@ -321,6 +323,7 @@ pub struct PreparedExternalKeyRead {
     pub(crate) buffer: RevealBuffer<MAX_API_KEY_LEN>,
     pub(crate) available: bool,
     pub(crate) read_pool_lease: Option<PoolLease>,
+    // Tuple fields are dropped in declaration order: control before host.
     pub(crate) registrations: Option<(Registration, Registration)>,
 }
 

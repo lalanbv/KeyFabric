@@ -155,3 +155,81 @@ fn emergency_block_and_disarm_succeeds_when_registration_pool_is_full() {
 
     assert_eq!(slot.block_and_disarm(), Ok(1));
 }
+
+#[test]
+fn partitioned_groups_release_independently_and_share_one_stop() {
+    let gate = RuntimeGate::new_partitioned(1, 1);
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        for local in [true, false] {
+            let gate = &gate;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..4096 {
+                    let register = || {
+                        if local {
+                            gate.register()
+                        } else {
+                            gate.register_control_linked()
+                        }
+                    };
+                    let reg = register().unwrap();
+                    let own_count = if local {
+                        gate.active_local_registrations()
+                    } else {
+                        gate.active_control_linked_registrations()
+                    };
+                    assert_eq!(own_count, 1);
+                    assert!(gate.active_registrations() <= gate.max_registrations());
+                    assert_eq!(register().err(), Some(NexusError::CapacityExhausted));
+                    reg.try_permit().unwrap().release();
+                    reg.finish();
+                }
+            });
+        }
+    });
+    let first = gate.register().unwrap();
+    let last = gate.register_control_linked().unwrap();
+    let permit = first.try_permit().unwrap();
+    gate.request_stop();
+    assert_eq!(last.try_permit().err(), Some(NexusError::RuntimeStopping));
+    assert_eq!(
+        gate.register_control_linked().err(),
+        Some(NexusError::RuntimeStopping)
+    );
+    assert!(!gate.is_sealed());
+    drop(permit);
+    drop(first);
+    assert!(gate.is_sealed());
+    assert!(!gate.is_drained());
+    assert_eq!(gate.active_local_registrations(), 0);
+    assert_eq!(gate.active_control_linked_registrations(), 1);
+    drop(last);
+    assert_eq!(gate.active_registrations(), 0);
+    assert_eq!(gate.active_control_linked_registrations(), 0);
+    assert!(gate.is_drained());
+}
+
+#[test]
+fn shared_gate_still_limits_total_and_accepts_full_capacity_range() {
+    let gate = RuntimeGate::new(2);
+    let _local = gate.register().unwrap();
+    let linked = gate.register_control_linked().unwrap();
+    assert_eq!(gate.register().err(), Some(NexusError::CapacityExhausted));
+    drop(linked);
+    let _second = gate.register().unwrap();
+    assert_eq!(gate.active_local_registrations(), 2);
+    assert_eq!(gate.active_control_linked_registrations(), 0);
+    let max = (1usize << 31) - 1;
+    for gate in [
+        RuntimeGate::new(max),
+        RuntimeGate::new_partitioned(max - 1, 1),
+    ] {
+        assert_eq!(gate.max_registrations(), max);
+        let _control = gate.register_control_linked().unwrap();
+        let _local = gate.register().unwrap();
+        assert_eq!(gate.active_local_registrations(), 1);
+        assert_eq!(gate.active_control_linked_registrations(), 1);
+    }
+}
