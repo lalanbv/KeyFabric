@@ -34,7 +34,7 @@
 | KF-01 基线 | B 已在 Windows 11 x64 从干净的 `d0d749398ad622c45107d9fee4811b384bd0360e` 复跑并记录取得写权限。A 确认以本页的集成候选作为本轮复跑目标，待决事项见本页的前置项和门禁记录。团队仍需确认 A 的代班与工时、两平台环境、独立审查者、仓库规则和镜像维护者。 [基线 Issue](https://github.com/lalanbv/KeyFabric/issues/3) · [权限结果](https://github.com/lalanbv/KeyFabric/issues/3#issuecomment-7524370274) |
 | KF-02 Wire | A 已提交取钥、设置与恢复、登记与配对三组候选。B 已在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 核对，候选经 PR #2 合入。本候选已在主线合入后复跑受影响的配对向量和运行时夹具。 [PR #2 审核](https://github.com/lalanbv/KeyFabric/pull/2#pullrequestreview-6245886376) |
 | KF-03 宿主 | A 已纳入发送、重开和逐池预算。本候选 Windows x64 上稳定版和 MSRV 运行时各通过 75 项，包含 RT-01 至 RT-05、发送、重开及配对边界。B 仍需在干净 checkout 对同源 RT-01 至 RT-05、发送和重开进行独立复核，并评审资源上限。 |
-| KF-04 独立互操作 | B 在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 复跑三语言请求、双语言应答及配对，并提交独立推导、边界案例及故意改错的对照。189 个补充案例中，182 个纳入集成候选，7 个随语义分歧保留待审。PR #15 原有 20 项独立登记、配对和绑定边界用例。最终证据记录独立预期来源、候选 SHA、差异处置及离线覆盖范围。 [独立对照](https://github.com/lalanbv/KeyFabric/issues/4) · [第三轮记录](https://github.com/lalanbv/KeyFabric/issues/4#issuecomment-7525214642) · [PR #15](https://github.com/lalanbv/KeyFabric/pull/15) |
+| KF-04 独立互操作 | B 在 `7ffe9f790ac952158d7f459d66a5f3318e2d43aa` 复跑三语言请求、双语言应答及配对，并提交独立推导、边界案例及故意改错的对照。最初纳入 182 个补充案例。其余 7 个现已按本页的候选解释补入，详见[补充向量](#kf-04-补充向量)。PR #15 原有 20 项独立登记、配对和绑定边界用例。最终证据记录独立预期来源、候选 SHA、差异处置及离线覆盖范围。 [独立对照](https://github.com/lalanbv/KeyFabric/issues/4) · [第三轮记录](https://github.com/lalanbv/KeyFabric/issues/4#issuecomment-7525214642) · [PR #15](https://github.com/lalanbv/KeyFabric/pull/15) |
 | KF-05 证据支架 | PR #8 自动检查及故意失败对照有效。KF-05 PR #12 合入分配计数与时延方法。本候选 Windows x64 上 Rust stable/MSRV 运行时各 75 项通过，其中 A 侧 `control_pairing` 10 项、B 侧独立 `pairing_boundaries` 20 项；合成 `StandInSlot` release 样本按 660,000 次计数逐操作零分配，并检出 100/100 个分配对照。PR #14 已由主线 `e8b3b23` 合入，在 Windows 与 Linux 各 5/5 通过 RT-02，并报告假 HTTPS 接收端的请求数、字节数、TLS 版本和认证头观察；断言未变，失败原因不依赖平台异常类型。该证据不构成生产基线。 [KF-05 Issue](https://github.com/lalanbv/KeyFabric/issues/7) · [性能方法](../KeyNexus/Docs/i0-runtime-checks.md#性能基线方法) · [RT-02 PR #14](https://github.com/lalanbv/KeyFabric/pull/14) · [Windows/Linux CI](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360) |
 | KF-06 平台 | Windows 物理机 S3/S4 与 Linux PR #13 托管 Azure runner 的有限证据已整理。PR #13 已合入主线并记录 0 项 FAIL，覆盖 Unix socket、目录权限、`SO_PEERCRED` 和时钟连续读取；本候选 Windows 探针重跑 0 项 FAIL，runner 没有实际挂起。可信误差界、Linux 实机 `s2idle`/`deep`、Modern Standby、虚拟机暂停恢复、另一交互会话及生产传输仍待取证。 [Windows 探针报告](../Tests/platform/README.md#windows-x64-实测记录) · [KF-06 Issue](https://github.com/lalanbv/KeyFabric/issues/5) · [Linux 探针 PR #13](https://github.com/lalanbv/KeyFabric/pull/13) · [Linux runner 记录](https://github.com/lalanbv/KeyFabric/actions/runs/48247111047) |
 
@@ -125,6 +125,19 @@ KF-05 性能方法已合入本地候选，包含逐操作分配计数和独立�
 - Python 3.14.7、.NET SDK 10.0.405：Rust/Python/C# 请求 197/197，Rust/Python 应答 363/363、配对 129/129。回环 HTTPS 5/5，Windows 探针 0 项 `FAIL`；实际挂起场景未执行。
 - Temurin 21.0.13.1+2、TLC 2.19，双工作线程搜索 345,864 个不同状态，最大深度 29，队列归零且无反例。模型范围见 [G1 顺序模型](../Tests/model/README.md)。
 - Windows release 性能支架 22/22。默认量测中 660,000 次合成操作逐次无堆分配，故意分配对照 100/100 检出。256 字节单线程及八线程同槽整次 p99（取各轮最大）分别为 0.10 μs 和 19.7 μs，前者与空计时 p99 相同。未测量生产准入、系统 I/O、全进程分配或硬实时界。
+
+## KF-04 补充向量
+
+在前述集成候选上补入 [KF-04](https://github.com/lalanbv/KeyFabric/issues/4) 的三条请求和四条应答。原始向量及顺序保持不变，三个 schema 和配对向量沿用原摘要。此前的平台结果适用于当时的候选。新集合仍需独立复跑和评审。
+
+| 文件 | 向量数 | LF 原始字节 SHA-256 |
+|---|---:|---|
+| `request-vectors.json` | 200 | `b23b1b9b21866066ab240b765489dd0aeedfda3c267f960f19a210f62c973e41` |
+| `response-vectors.json` | 367 | `ae61b31b19eeafebc8fdfd1e48d030758cc2203590c6203d5d070adfc163ff25` |
+
+- `CreateSetting` 保留原字符序列。预组与分解形式的标签分别产生不同的规范字节和 MAC。标签中的 U+200D 保留。
+- 错误码在 JSON 解码后匹配。快照的 `displayName` 可含 U+200D，`slotLabel` 可含 U+2028。非尾页重复请求游标时拒绝整条应答。
+- 按[公共契约复跑命令](i0-contract-checks.md)核对三套请求和两套应答检查器。再按[跨 SDK 向量对照](../Tests/interop/README.md)核对两侧。预期接受 51 条请求，其中 36 条写入还要核对规范字节与 MAC。
 
 ## 冻结决定与下一阶段
 
