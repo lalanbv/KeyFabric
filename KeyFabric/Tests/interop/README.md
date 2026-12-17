@@ -23,6 +23,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 | `single_document_vectors_decode_like_the_contract` | `keynexus_host::wire` 的五个配对材料解码函数 | `pairing-vectors.json` 的单文档向量：有效的须解码成功，无效的须给出同一错误码；`registryName` 与 `expectedTarget` 一并核对 |
 | `every_scripted_response_frame_passes_the_independent_decoder` | `ControlRuntime::dispatch_wire_frame` 与 `handoff_get_key_wire_frame` | 按脚本发出 43 次请求，每帧应答交 `response::evaluate`，须判为契约规定的种类 |
 | `capacity_deadline_and_clock_errors_follow_the_contract` | 同上 | 另起宿主，发出 138 次请求，覆盖取钥审计额度、游标链截止与时钟故障 |
+| `keyscout_and_keynexus_meet_at_the_real_endpoint` | `keyscout_transport::open`、`keynexus_transport::TlsAcceptor::serve` 对 `ControlRuntime` | 见下方“真实端点” |
 | `every_accepted_request_vector_is_reproduced_by_the_scout_encoder` | `keyscout_core::encode_request` | 见下方“KeyScout 请求编码” |
 | `every_response_vector_is_judged_like_the_contract` | `keyscout_core::ResponseDecoder` | 见下方“KeyScout 应答解码” |
 | `two_target_sessions_against_the_keynexus_control_runtime` | `keyscout_core::TargetSession` 对 `ControlRuntime::dispatch_wire_frame` | 见下方“KeyScout 会话” |
@@ -153,3 +154,16 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 ## 修订号
 
 本对照依据 `credential-requests-4`、`credential-responses-4`、`pairing-materials-1` 与 `write-recovery-2`。向量文件的 `revision`，或独立应答解码器声明的修订号（`response::REVISION`）变化时，测试直接失败，需按新契约重新核对本目录的判定方式。
+
+**真实端点。** 依据 [配对与平台约束](../../Docs/05-security.md#配对与平台约束) 与 [协议](../../Docs/04-protocol.md#2-帧与数据类型) §2。两侧经真实的命名管道或 Unix socket、同用户核验与 TLS 1.3 相连，宿主一侧是真实的 `ControlRuntime`。前 5 个场景在同一进程的不同线程中运行，第 6 个场景的宿主在另一个进程里：
+
+1. 宿主发布登记后，KeyScout 的 `discover` 能找到；撤下后找不到。
+2. 两个控制方各自配对并绑定，读到同一 `rev`。先到的写入被受理，按旧 `rev` 写入的得到冲突；受控取钥交付一次；断线重连后沿用原写序号。
+3. 同一 slot 上 8 个控制方同时绑定，各连续请求 300 次，没有连接因未轮到而中断。
+4. 宿主证书与批准不符时，控制方拒绝；客户端身份与提议不符时，宿主在握手中拒绝；停止监听后返回“无人监听”。
+5. 撤权后，已有连接的下一次请求被拒，新连接止于握手；宿主时钟越过空闲期后连接由宿主关闭，可以重连；停机不被空闲连接拖住。
+6. 宿主进程被强制结束：在途写入转为“结果未知”，不自行重发；留下的登记仍被列为候选，但端点无人监听。另起的宿主是新实例，旧授权与外部值都不恢复，重新配对后可用。正常停机时，宿主只撤下自己的登记，不动别人留下的。
+
+`start_control` 目前要求先给证书、后生成实例 ID，宿主也没有按指纹取回客户端根证书的接口。测试因此在编码批准材料之前换入为该实例生成的证书，并自行记录客户端根证书。接口补齐后改为直接取用。
+
+运行时会在本用户真实的运行目录中短暂发布一份合成登记，结束时撤下，并删除由它新建的空目录；Linux 使用临时的 `XDG_RUNTIME_DIR`。

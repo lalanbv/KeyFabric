@@ -142,6 +142,7 @@ dependencies = [
  "keynexus-core",
  "keynexus-host",
  "keynexus-runtime-check",
+ "keynexus-transport",
  "keynexus-types",
  "keyscout-core",
  "keyscout-transport",
@@ -179,6 +180,20 @@ dependencies = [
 [[package]]
 name = "keynexus-runtime-check"
 version = "0.0.0"
+
+[[package]]
+name = "keynexus-transport"
+version = "0.0.0"
+dependencies = [
+ "keynexus-host",
+ "keynexus-types",
+ "libc",
+ "rcgen",
+ "ring",
+ "rustls",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "keynexus-types"

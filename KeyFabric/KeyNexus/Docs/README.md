@@ -22,6 +22,7 @@ KeyNexus 负责宿主侧本地配置、授权受理和逐请求准入。Rust SDK
 | [I6 宿主插件与 FFI 回调边界复跑](i6-plugin-and-ffi-boundary-checks.md) | 宿主最小权限插件接口、`RequestAdmitter` 与 FFI 回调注销排空守卫（G16）验收说明。 |
 | [I7 过载调度、哨兵审计与生产性能核对](i7-release-and-perf-checks.md) | G18 公平过载调度、G4 秘密哨兵审计、G16/G17 多线程屏障交错与 KF-20 生产级 Release 零分配/分轮时延实测说明。 |
 | [I7 插件独立契约、control 特性、线协议桥接与水位核对](i7-wire-plugin-and-feature-checks.md) | 独立版本化 `keynexus-plugin-api`、默认本地/可选 `control` 构建特性、零依赖 `keyfabric/0` 宿主线协议派发与逐池峰值水位说明。 |
+| [I7 宿主端点、对端身份与控制 TLS](i7-host-transport-checks.md) | 运行目录、登记文件、监听、同用户核验、TLS 1.3 与客户端证书核对，以及未验证范围。 |
 | [I7 宿主审计、出站边界、两阶段投影与条件票据核对](i7-audit-egress-projection-checks.md) | `GetKey` 审计脱敏与持久化门禁、出站 IP/代理/NoAuth 校验、两阶段设置投影与 RT-04 退役池、迁移时限与单次条件回合票据说明。 |
 | [I7 混合来源耐久恢复、路由回执与槽位影响摘要核对](i7-source-intent-and-route-lifecycle-checks.md) | 混合来源两阶段耐久切换与备份/崩溃启动恢复、权威路由安装回执与阻断态、`NoAuth` 回环 HTTP 与槽位影响摘要说明。 |
 | [I7 订阅耗尽观测、策略影响预览与线协议应答核对](i7-subscription-policy-impact-and-wire-response-checks.md) | 订阅游标 `u64::MAX` 耗尽代际终止、首次准入观测唤醒、策略变更前 grant 能力影响预览与冻结应答 schema 核对说明。 |

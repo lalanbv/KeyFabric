@@ -96,7 +96,7 @@ let session = TargetSession::new(paired.target, clock);
 
 ## 传输当前实现
 
-`keyscout-transport` 能扫描登记、核验端点与对端用户、以 TLS 1.3 连接已配对的宿主，并收发帧。支持 Windows 与 Linux，其他系统不提供 `discover`、`ClientIdentity` 和 `open`。**宿主侧的监听尚未实现**，目前只与测试用的 TLS 服务端对照过：
+`keyscout-transport` 能扫描登记、核验端点与对端用户、以 TLS 1.3 连接已配对的宿主，并收发帧。支持 Windows 与 Linux，其他系统不提供 `discover`、`ClientIdentity` 和 `open`。已在测试中经真实端点与另一进程里的 KeyNexus 控制运行期对照，**尚未完成平台验收**：
 
 ```rust
 let found = discover()?;                   // 只作候选；found.partial 表示达到扫描上限
