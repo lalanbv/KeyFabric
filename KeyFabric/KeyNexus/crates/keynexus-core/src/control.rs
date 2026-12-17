@@ -7,7 +7,7 @@ use keynexus_types::{
     SettingId, SlotAccessPolicy,
 };
 
-use crate::clock::ClockSample;
+use crate::clock::{ClockSample, ControlClockGuard};
 use crate::crypto::WriteMethodKind;
 use crate::gate::Registration;
 use crate::pool::PoolLease;
@@ -110,6 +110,42 @@ pub fn pairing_material_digest(der: &[u8], disclosure: Option<PairingDisclosure<
         }
     }
     crate::sha256(&input)
+}
+
+/// <summary>一批已由可信宿主逐行核准的建档请求共用的提交窗口。窗口只借用原控制期时钟，不可复制或续期。</summary>
+pub struct OnboardingWindow<'a> {
+    pub(crate) clock: &'a ControlClockGuard,
+    pub(crate) deadline_ms: Option<u64>,
+}
+
+impl<'a> OnboardingWindow<'a> {
+    /// <summary>从首个采样下界起算六十秒。采样失信或溢出返回 ClockFault，已跨过截止返回 Forbidden。</summary>
+    pub fn start(clock: &'a ControlClockGuard) -> Result<Self, NexusError> {
+        let sample = clock.sample_verified()?;
+        let deadline =
+            clock.deadline_after(sample, keynexus_types::limits::CONFIRMATION_WINDOW_MS)?;
+        if !sample.is_before(deadline) {
+            return Err(NexusError::Forbidden);
+        }
+        Ok(Self {
+            clock,
+            deadline_ms: Some(deadline),
+        })
+    }
+
+    /// <summary>确认与授权起算复用同一最终采样。观察到过期后永久失效，禁止区间收窄时放行余行。</summary>
+    pub(crate) fn sample_for_commit(&mut self) -> Result<ClockSample, NexusError> {
+        let sample = self.clock.sample_verified()?;
+        if self
+            .deadline_ms
+            .is_some_and(|deadline| !sample.is_before(deadline))
+        {
+            // 有效时间下界非负，因此零截止不可能重新通过。
+            self.deadline_ms = Some(0);
+            return Err(NexusError::Forbidden);
+        }
+        Ok(sample)
+    }
 }
 
 /// Lock-outside prepared resources for atomically approving a grant inside a slot lock.

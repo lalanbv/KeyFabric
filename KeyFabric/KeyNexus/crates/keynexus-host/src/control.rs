@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
 use keynexus_core::control::{
-    ExternalSettingGrantContext, KeyReadConnection, PairingDisclosure, pairing_material_digest,
+    ExternalSettingGrantContext, KeyReadConnection, OnboardingWindow, PairingDisclosure,
+    pairing_material_digest,
 };
 use keynexus_core::{
     BoundedPool, ConfirmationMatch, ControlClockGuard, EpochMacKey, ExternalWriteCommand,
@@ -444,6 +446,38 @@ impl CursorTable {
     }
 }
 
+/// <summary>整批持有审核额度，覆盖等待中的行、已生成的材料和锁外回调。异常展开时也归还。</summary>
+struct OnboardingRows<'a> {
+    in_use: &'a AtomicUsize,
+    count: usize,
+}
+
+impl<'a> OnboardingRows<'a> {
+    /// <summary>按整批一次预约，避免并发批次各占部分名额后互相阻塞。</summary>
+    fn reserve(in_use: &'a AtomicUsize, count: usize) -> Result<Self, NexusError> {
+        let mut used = in_use.load(Ordering::Acquire);
+        loop {
+            let total = used
+                .checked_add(count)
+                .filter(|total| *total <= MAX_ONBOARDING_BATCH_ROWS)
+                .ok_or(NexusError::Busy)?;
+            match in_use.compare_exchange_weak(used, total, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(current) => used = current,
+            }
+        }
+        Ok(Self { in_use, count })
+    }
+}
+
+impl Drop for OnboardingRows<'_> {
+    /// <summary>不依赖协调锁、时钟或新登记，停机中也能归还本批额度。</summary>
+    fn drop(&mut self) {
+        let previous = self.in_use.fetch_sub(self.count, Ordering::AcqRel);
+        debug_assert!(previous >= self.count);
+    }
+}
+
 /// Shared internal state for one control epoch (`instanceId`, `epoch`).
 pub(crate) struct ControlRuntimeInner {
     pub(crate) host_run_id: HostRunId,
@@ -458,6 +492,7 @@ pub(crate) struct ControlRuntimeInner {
     pub(crate) clock_guard: Arc<ControlClockGuard>,
     pub(crate) mac_key: EpochMacKey,
     pub(crate) listener_ready: AtomicBool,
+    onboarding_rows: AtomicUsize,
     pub(crate) grant_pool: Arc<BoundedPool>,
     pub(crate) prebind_pool: Arc<BoundedPool>,
     pub(crate) bound_pool: Arc<BoundedPool>,
@@ -526,6 +561,7 @@ impl ControlRuntimeInner {
             clock_guard,
             mac_key,
             listener_ready: AtomicBool::new(false),
+            onboarding_rows: AtomicUsize::new(0),
             grant_pool: BoundedPool::new(MAX_GRANTS_PER_INSTANCE),
             prebind_pool: BoundedPool::new(MAX_PREBIND_CONNECTIONS),
             bound_pool: BoundedPool::new(MAX_BOUND_CONNECTIONS),
@@ -1076,6 +1112,7 @@ impl ControlRuntime {
     /// exact `offerId` and target (with `settingId` inside `BindingConfirmation`). Any failing row
     /// leaves zero half-created settings, slots, grants, or used-identity entries while preserving
     /// committed rows and never mutating user selection.
+    /// <remarks>跨批累计超过八行时整批返回 Busy。各行共用本次调用的六十秒窗口，详见 [Self::approve_config_targets_with_owner]。</remarks>
     pub fn approve_config_targets(
         &self,
         rows: Vec<ConfigTargetRowSpec>,
@@ -1085,6 +1122,9 @@ impl ControlRuntime {
 
     /// Per-row host onboarding (`ApproveConfigTargets`, max 8 rows per batch) associating each
     /// committed setting and grant with an explicit trusted host [`OwnerId`] (`KF-15`).
+    /// <remarks>可信调用方须先核准未过期的逐行意图。空批次返回 InvalidArgument，超过八行返回 LimitExceeded。
+    /// 两级登记或共享容量不足时整批不执行，行额度不足返回 Busy。受理后各行共享入口截止，
+    /// 到期未提交的有效行返回 Forbidden，已提交行不回滚。回调退出并交付结果或异常退场后释放额度。</remarks>
     pub fn approve_config_targets_with_owner(
         &self,
         rows: Vec<ConfigTargetRowSpec>,
@@ -1098,17 +1138,38 @@ impl ControlRuntime {
             return Err(NexusError::LimitExceeded);
         }
 
+        // 整批是同一个受跟踪的审批任务。行间等待和回调不得重开时限或借用下一代登记。
+        let host_reg = self.inner.host_gate.register_control_linked()?;
+        let control_reg = self.inner.control_gate.register()?;
+        let _rows = OnboardingRows::reserve(&self.inner.onboarding_rows, rows.len())?;
+        let mut window = catch_unwind(AssertUnwindSafe(|| {
+            OnboardingWindow::start(&self.inner.clock_guard)
+        }))
+        .unwrap_or_else(|payload| {
+            self.inner.clock_guard.latch_fault();
+            resume_unwind(payload);
+        })?;
         let mut results = Vec::with_capacity(rows.len());
         for row in rows {
-            results.push(self.approve_single_onboarding_row(row, owner_id));
+            results.push(self.approve_single_onboarding_row(
+                row,
+                owner_id,
+                &host_reg,
+                &control_reg,
+                &mut window,
+            ));
         }
         Ok(results)
     }
 
+    /// <summary>在同一任务的登记和窗口内独立提交一行，行内失败不影响已提交的其他目标。</summary>
     fn approve_single_onboarding_row(
         &self,
         row: ConfigTargetRowSpec,
         owner_id: Option<OwnerId>,
+        host_reg: &Registration,
+        control_reg: &Registration,
+        window: &mut OnboardingWindow<'_>,
     ) -> Result<ApprovedConfigTargetRow, NexusError> {
         let started = std::time::Instant::now();
         self.inner.require_ready()?;
@@ -1137,9 +1198,6 @@ impl ControlRuntime {
             .profiles
             .get(&row.profile_id)
             .ok_or(NexusError::NotFound)?;
-
-        let host_reg = self.inner.host_gate.register_control_linked()?;
-        let control_reg = self.inner.control_gate.register()?;
 
         // Reserve grant pool and prepare objects outside locks.
         let grant_pool_lease = self
@@ -1274,21 +1332,8 @@ impl ControlRuntime {
         // Lock order: pairing_coordinator -> profile -> new slot -> dual permits.
         // 第二次检查与记录已用身份之间保持同一把锁。
         let mut coord = check_identity()?;
-        // Commit initial grant on the new slot before publishing into profile/slots maps.
-        // `commit_initial_onboarding_grant` acquires its own short dual permits under `slot.inner`.
-        let slot_rev = slot.commit_initial_onboarding_grant(
-            &host_reg,
-            &control_reg,
-            &self.inner.clock_guard,
-            self.inner.control_runtime_id,
-            row.offer.client_leaf_sha256,
-            row.capabilities,
-            row.grant_ttl_ms,
-            row.binding_disclosure.is_some(),
-            prepared,
-        )?;
-
-        // Acquire short dual permits ONLY after taking profile/slots locks for the O(1) publish.
+        // 先取得全部发布锁，避免在初始授权取时后仍等目录写锁。新槽的提交是唯一决定点。
+        let slot_rev;
         {
             let mut profile_inner = profile.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let mut slots_guard = self
@@ -1301,29 +1346,68 @@ impl ControlRuntime {
                 .slot_bindings
                 .write()
                 .map_err(|_| NexusError::Unavailable)?;
-            let (_publish_host_permit, _publish_control_permit) =
-                acquire_dual_permits(&host_reg, &control_reg)?;
             if slots_guard.len() >= MAX_SLOTS_PER_HOST {
                 return Err(NexusError::LimitExceeded);
             }
-            if profile_inner.settings.contains_key(&setting_id) {
+            if profile_inner.settings.contains_key(&setting_id)
+                || slots_guard.contains_key(&slot_id)
+                || bindings_guard.contains_key(&slot_id)
+            {
                 return Err(NexusError::AlreadyExists);
             }
+
+            // 目录项暂存于写锁内，外界尚不可见。树节点分配不占用短许可。
+            profile_inner.settings.insert(setting_id, setting_entry);
+            slots_guard.insert(slot_id, Arc::clone(&slot));
+            bindings_guard.insert(slot_id, canonical_binding);
+            // 核心在新槽锁内取得宿主、控制短许可，按最终采样核对确认并起算授权。
+            // 展开边界只包含尚不可见的新槽，异常后该槽整体丢弃。共享锁留在外层，
+            // 先锁存时钟失信并按拒绝路径撤回，再在所有共享锁外继续传播原异常。
+            let mut unwind = None;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                slot.commit_initial_onboarding_grant_in_window(
+                    host_reg,
+                    control_reg,
+                    window,
+                    self.inner.control_runtime_id,
+                    row.offer.client_leaf_sha256,
+                    row.capabilities,
+                    row.grant_ttl_ms,
+                    row.binding_disclosure.is_some(),
+                    prepared,
+                )
+            }))
+            .unwrap_or_else(|payload| {
+                self.inner.clock_guard.latch_fault();
+                unwind = Some(payload);
+                Err(NexusError::ClockFault)
+            });
+            slot_rev = match result {
+                Ok(rev) => rev,
+                Err(error) => {
+                    // 失败不推进目录水位。先撤下暂存引用，再到锁外释放模型和未发布编号。
+                    let cancelled = profile_inner.settings.remove(&setting_id);
+                    let binding = bindings_guard.remove(&slot_id);
+                    slots_guard.remove(&slot_id);
+                    drop((bindings_guard, slots_guard, profile_inner, coord));
+                    drop((cancelled, binding));
+                    if let Some(payload) = unwind {
+                        resume_unwind(payload);
+                    }
+                    return Err(error);
+                }
+            };
             slot_reservation.commit();
             setting_reservation.commit();
             grant_reservation.commit();
-            profile_inner.settings.insert(setting_id, setting_entry);
             profile_inner.bump_visible_rev_for_setting(setting_id, slot_id, owner);
-            slots_guard.insert(slot_id, slot);
-            bindings_guard.insert(slot_id, canonical_binding);
+            coord.record_used_identity(
+                row.offer.offer_id,
+                row.offer.client_leaf_sha256,
+                slot_id,
+                grant_id,
+            );
         }
-
-        coord.record_used_identity(
-            row.offer.offer_id,
-            row.offer.client_leaf_sha256,
-            slot_id,
-            grant_id,
-        );
         drop(coord);
         self.inner.subscriptions.notify_change();
         self.inner.audit_log.record_best_effort(HostAuditEvent {

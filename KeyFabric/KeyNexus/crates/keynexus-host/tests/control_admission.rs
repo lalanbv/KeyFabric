@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+#[path = "control_admission/onboarding.rs"]
+mod onboarding;
 #[path = "control_admission/pairing_confirmation.rs"]
 mod pairing_confirmation;
 #[path = "control_admission/transport_identity.rs"]
