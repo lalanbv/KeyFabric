@@ -246,7 +246,7 @@ pub(super) fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 /// A security descriptor in memory that the system allocated.
-pub(super) struct Descriptor(*mut c_void);
+pub(super) struct Descriptor(pub(super) *mut c_void);
 
 // SAFETY: the memory is owned by this value alone and never changed after creation.
 unsafe impl Send for Descriptor {}

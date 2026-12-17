@@ -59,8 +59,8 @@ pub(super) fn registry(base: &Path) -> PathBuf {
 
 /// The access list as text.
 fn access_list(object: &impl AsRawHandle, kind: SE_OBJECT_TYPE) -> String {
-    let (mut descriptor, mut text) = (null_mut(), null_mut());
-    // SAFETY: an open handle and writable output pointers; both results are freed once.
+    let mut descriptor = null_mut();
+    // SAFETY: an open handle and a writable output pointer.
     unsafe {
         let rc = GetSecurityInfo(
             object.as_raw_handle(),
@@ -73,8 +73,21 @@ fn access_list(object: &impl AsRawHandle, kind: SE_OBJECT_TYPE) -> String {
             &mut descriptor,
         );
         assert_eq!(rc, 0);
+    }
+    in_text(&Descriptor(descriptor))
+}
+
+/// The system's own spelling: well-known accounts have short names in it.
+fn spelled(sddl: &str) -> String {
+    in_text(&Descriptor::parse(sddl).ok().unwrap())
+}
+
+fn in_text(descriptor: &Descriptor) -> String {
+    let mut text = null_mut();
+    // SAFETY: a valid descriptor and a writable output pointer; the text is freed once.
+    unsafe {
         let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
+            descriptor.0,
             SDDL_REVISION_1,
             DACL_SECURITY_INFORMATION,
             &mut text,
@@ -84,7 +97,6 @@ fn access_list(object: &impl AsRawHandle, kind: SE_OBJECT_TYPE) -> String {
         let len = (0..).take_while(|&i| *text.add(i) != 0).count();
         let sddl = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
         LocalFree(text.cast());
-        LocalFree(descriptor);
         sddl
     }
 }
@@ -101,24 +113,23 @@ fn open_dir(path: &Path) -> File {
 pub(super) fn assert_levels_private(base: &Path) {
     for level in levels(base) {
         let sddl = access_list(&open_dir(&level), SE_FILE_OBJECT);
-        assert_eq!(sddl, format!("D:P(A;OICI;FA;;;{})", user()), "{level:?}");
+        let expected = spelled(&format!("D:P(A;OICI;FA;;;{})", user()));
+        assert_eq!(sddl, expected, "{level:?}");
     }
 }
 
 pub(super) fn assert_file_private(path: &Path) {
     let sddl = access_list(&File::open(path).unwrap(), SE_FILE_OBJECT);
     // "AI", for automatically inherited, is only there on some systems.
-    assert_eq!(
-        sddl.replacen("D:AI", "D:", 1),
-        format!("D:(A;ID;FA;;;{})", user())
-    );
+    let sddl = sddl.replacen("D:AI", "D:", 1);
+    assert_eq!(sddl, spelled(&format!("D:(A;ID;FA;;;{})", user())));
 }
 
 /// This logon session may read, write and add instances; nobody has any other right.
 pub(super) fn assert_endpoint_private(base: &Path, id: &InstanceId) {
     let sddl = access_list(&connect(base, id).unwrap(), SE_KERNEL_OBJECT);
     let logon = sid_text(&me().logon);
-    assert_eq!(sddl, format!("D:P(A;;0x12019f;;;{logon})"));
+    assert_eq!(sddl, spelled(&format!("D:P(A;;0x12019f;;;{logon})")));
 }
 
 /// Pipes do not live in the run directory.
