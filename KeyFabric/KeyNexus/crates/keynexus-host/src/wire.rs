@@ -36,6 +36,9 @@ use zeroize::Zeroize;
 
 use crate::control::{BoundRequestGuard, ControlRuntime};
 
+mod connection;
+pub use connection::{WireConnection, WirePhase};
+
 /// Maximum wire frame size including the 4-byte big-endian length prefix (`16388` B).
 pub const MAX_WIRE_FRAME_BYTES: usize = MAX_FRAME_BODY_BYTES + 4;
 
@@ -146,8 +149,8 @@ impl FrameReadAccumulator {
         Ok(())
     }
 
-    /// <summary>验证队首帧长度，收齐后返回包含前缀的帧长。</summary>
-    fn front_frame_len(&mut self) -> Result<Option<usize>, WireErrorCode> {
+    /// <summary>前缀收齐后立即核对长度，单帧接线与多帧队列共用这一判定。</summary>
+    fn declared_frame_len(&mut self) -> Result<Option<usize>, WireErrorCode> {
         if self.buf.len() < 4 {
             return Ok(None);
         }
@@ -159,8 +162,14 @@ impl FrameReadAccumulator {
                 return Err(err);
             }
         };
-        let total = 4 + body_len;
-        Ok((self.buf.len() >= total).then_some(total))
+        Ok(Some(4 + body_len))
+    }
+
+    /// <summary>验证队首帧长度，收齐后返回包含前缀的帧长。</summary>
+    fn front_frame_len(&mut self) -> Result<Option<usize>, WireErrorCode> {
+        Ok(self
+            .declared_frame_len()?
+            .filter(|&total| self.buf.len() >= total))
     }
 
     /// <summary>按顺序复制完整帧，先擦除占用的两段数据再归还环形缓冲空间。</summary>
@@ -1564,6 +1573,17 @@ impl ControlRuntime {
         peer: Option<VerifiedPeerIdentity>,
         frame: &[u8],
     ) -> WireDispatchAction {
+        self.dispatch_received_wire_frame(conn_id, peer, frame, None)
+    }
+
+    /// <summary>传输入口沿用完整收帧时的采样，确保等待调度和解析共用同一处理期限。</summary>
+    fn dispatch_received_wire_frame(
+        &self,
+        conn_id: u64,
+        peer: Option<VerifiedPeerIdentity>,
+        frame: &[u8],
+        received: Option<keynexus_core::ClockSample>,
+    ) -> WireDispatchAction {
         if self.is_prebind_connection(conn_id) {
             return self.dispatch_prebind_wire_frame(conn_id, peer, frame);
         }
@@ -1572,7 +1592,7 @@ impl ControlRuntime {
         }
         // Compute conservative 2 s server processing deadline from receipt time with checked overflow.
         // Parsing is part of the processing budget, even for a complete in-memory frame.
-        let received = self.inner.clock_guard.sample_verified();
+        let received = received.map_or_else(|| self.inner.clock_guard.sample_verified(), Ok);
         let req = match decode_wire_request_frame(frame) {
             Ok(req) => req,
             Err(_) => {

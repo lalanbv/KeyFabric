@@ -5,6 +5,7 @@ members = [
     "crates/keynexus-core",
     "crates/keynexus-plugin-api",
     "crates/keynexus-host",
+    "crates/keynexus-transport",
 ]
 exclude = [
     "Tests/runtime",

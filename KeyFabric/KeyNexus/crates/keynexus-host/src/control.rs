@@ -110,7 +110,7 @@ pub struct PendingPairingConfirmation {
 
 struct PrebindEntry {
     prebind_deadline_ms: u64,
-    _lease: PoolLease,
+    _lease: Arc<PoolLease>,
 }
 
 /// <summary>调度守卫只预留一次派发机会，在守卫释放前不能再次派发。</summary>
@@ -126,11 +126,12 @@ struct BoundEntry {
     grant_id: GrantId,
     peer: VerifiedPeerIdentity,
     request_state: RequestState,
+    wire_turn: Option<u64>,
     read_slot: Arc<BoundedPool>,
     bound_max_deadline_ms: u64,
     idle_deadline_ms: u64,
     last_request_id: u64,
-    _lease: PoolLease,
+    lease: Arc<PoolLease>,
 }
 
 impl BoundEntry {
@@ -1264,12 +1265,18 @@ impl ControlRuntime {
     /// Returns [`NexusError::ConnectionClosed`] when the pre-binding pool is full so the caller
     /// closes the connection immediately before handshake/binding.
     pub fn accept_connection(&self) -> Result<u64, NexusError> {
+        self.reserve_prebind(CONTROL_PREBIND_TIMEOUT_MS)
+            .map(|(conn_id, _, _)| conn_id)
+    }
+
+    /// <summary>握手与等待绑定共用四个预绑定名额。传输持有的引用在物理清理后释放。</summary>
+    pub(crate) fn reserve_prebind(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<(u64, u64, Arc<PoolLease>), NexusError> {
         self.inner.require_ready()?;
         let sample = self.inner.clock_guard.sample_verified()?;
-        let prebind_deadline_ms = self
-            .inner
-            .clock_guard
-            .deadline_after(sample, CONTROL_PREBIND_TIMEOUT_MS)?;
+        let prebind_deadline_ms = self.inner.clock_guard.deadline_after(sample, timeout_ms)?;
         let mut coord = self
             .inner
             .coordinator
@@ -1283,14 +1290,104 @@ impl ControlRuntime {
             .try_reserve()
             .map_err(|_| NexusError::ConnectionClosed)?;
         let conn_id = next_sequence(&self.inner.next_conn_id)?;
+        let lease = Arc::new(lease);
         coord.prebind_connections.insert(
             conn_id,
             PrebindEntry {
                 prebind_deadline_ms,
-                _lease: lease,
+                _lease: Arc::clone(&lease),
             },
         );
-        Ok(conn_id)
+        Ok((conn_id, prebind_deadline_ms, lease))
+    }
+
+    /// <summary>握手按原期限完成后，在同一名额内切换到等待绑定。仅由握手阶段调用一次。</summary>
+    pub(crate) fn finish_wire_handshake(&self, conn_id: u64) -> Result<u64, NexusError> {
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        self.inner.require_ready()?;
+        let sample = self.inner.clock_guard.sample_verified()?;
+        coord.reap_expired(sample);
+        let entry = coord
+            .prebind_connections
+            .get_mut(&conn_id)
+            .ok_or(NexusError::ConnectionClosed)?;
+        let deadline = self
+            .inner
+            .clock_guard
+            .deadline_after(sample, CONTROL_PREBIND_TIMEOUT_MS)?;
+        if !sample.is_before(deadline) {
+            return Err(NexusError::ConnectionClosed);
+        }
+        entry.prebind_deadline_ms = deadline;
+        Ok(deadline)
+    }
+
+    /// <summary>已绑定连接转池后，把同一名额交给传输持有至最后一次写入和清理结束。</summary>
+    pub(crate) fn bound_wire_lease(&self, conn_id: u64) -> Result<Arc<PoolLease>, NexusError> {
+        let coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        let entry = coord
+            .bound_connections
+            .get(&conn_id)
+            .ok_or(NexusError::ConnectionClosed)?;
+        Ok(Arc::clone(&entry.lease))
+    }
+
+    /// <summary>完整收帧时排到队尾。每份授权至多一条绑定，轮次随绑定回收，帧仍由传输连接独占。</summary>
+    pub(crate) fn queue_wire_turn(&self, conn_id: u64) -> Result<(), NexusError> {
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        self.inner.require_ready()?;
+        // 只扫描最多十二条绑定，不另建负载队列。空队列从头编号，禁止有等待者时回绕。
+        let last = coord
+            .bound_connections
+            .values()
+            .filter_map(|entry| entry.wire_turn)
+            .max()
+            .unwrap_or(0);
+        let entry = coord
+            .bound_connections
+            .get_mut(&conn_id)
+            .ok_or(NexusError::ConnectionClosed)?;
+        debug_assert!(entry.wire_turn.is_none());
+        entry.wire_turn = Some(last.checked_add(1).ok_or(NexusError::LimitExceeded)?);
+        Ok(())
+    }
+
+    /// <summary>仅队首可开始派发。连接超时自动让位，处理超时仍交原派发器复核编号并生成应答。</summary>
+    pub(crate) fn try_take_wire_turn(&self, conn_id: u64) -> Result<bool, NexusError> {
+        let mut coord = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        self.inner.require_ready()?;
+        coord.reap_expired(self.inner.clock_guard.sample_verified()?);
+        let first = coord
+            .bound_connections
+            .values()
+            .filter_map(|entry| entry.wire_turn)
+            .min();
+        let entry = coord
+            .bound_connections
+            .get_mut(&conn_id)
+            .ok_or(NexusError::ConnectionClosed)?;
+        let turn = entry.wire_turn.ok_or(NexusError::ConnectionClosed)?;
+        if Some(turn) != first {
+            return Ok(false);
+        }
+        entry.wire_turn = None;
+        Ok(true)
     }
 
     /// Rejects a non-`BindTarget` first request on a pre-binding connection, closing it and
@@ -1398,11 +1495,12 @@ impl ControlRuntime {
                 grant_id,
                 peer,
                 request_state: RequestState::Idle,
+                wire_turn: None,
                 read_slot: BoundedPool::new(1),
                 bound_max_deadline_ms,
                 idle_deadline_ms,
                 last_request_id: initial_id,
-                _lease: bound_lease,
+                lease: Arc::new(bound_lease),
             },
         );
         Ok(())

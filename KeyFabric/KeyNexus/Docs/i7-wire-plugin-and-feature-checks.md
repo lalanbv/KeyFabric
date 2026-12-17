@@ -24,9 +24,54 @@
   - `ControlRuntime` 跟踪 2 s 预绑定超时、30 s 滑动空闲超时、60 s 绝对连接上限与单连接严格递增请求 `id`（重放/倒退直接关闭，`u64::MAX` 应答后关闭），提供 `reap_expired_connections()` 回收连接名额而不撤销 grant 或 lease。
   - `BoundedPool` 无锁跟踪 `peak_in_use` 与 `rejections`；`LocalNexusRuntime::resource_watermarks()` 与 `ControlRuntime::resource_watermarks()` 返回无秘密的 `HostResourceWatermarks` 与 `ControlResourceWatermarks`。
 
+## KF-12 宿主传输交接
+
+`keynexus-transport` 已加入独立工作区。默认构建没有宿主依赖。显式开启 `control`（控制功能）后，它重导出宿主的 `ControlRuntime`、`WireConnection`、`WirePhase`、收帧缓冲与应答动作，以及 `VerifiedPeerIdentity` 等对端类型和 `NexusError` 错误类型。A 维护宿主的分帧与时限判定。B 负责监听、平台身份核验、TLS 1.3、ALPN `keyfabric/0` 和实际读写。当前候选只提供无 I/O 入口，尚未接入系统端点或双进程调度。
+
+### 一条连接的调用顺序
+
+1. 接入时调用 `accept_wire_connection()`。失败立即关闭物理句柄。成功后持有一个握手名额，适配器在完成平台与 TLS 核验后只调用一次 `finish_handshake(peer)`。握手和等待绑定各有 2 秒，两个阶段共用同一个预绑定名额。首个请求仍须为 `BindTarget`。
+2. 每次等待或实际读写前调用 `remaining_ms()` 取得保守剩余毫秒数。已绑定连接空闲期为 30 秒，绝对期限为 60 秒。首个非空片段开启 2 秒整帧读期限。每次读取返回后立即调用 `receive(bytes)`。空切片不刷新期限。传输读到流尾时直接清理并关闭。
+3. `receive` 返回本帧消费的字节数。合包余段由适配器在原有界输入缓冲中保留，写完当前应答后先交回完整余段。宿主只记录余段的到达时间及首个完整帧的长度。传输交回已收齐的帧时，截短或改变帧长会关闭连接。宿主使用一块 16,388 字节的收帧区，按与通用累积器相同的规则验证长度。传输须另外计量 TLS 缓冲、已解密余段及输出，使用后及时清零。
+4. `Ready`（就绪）时尝试 `dispatch()`。同一控制期内，每份授权只允许一条绑定连接。已绑定连接在收齐帧时取得轮次，按登记顺序开始派发。轮次在解析前交还，握手、半帧和慢写均不占轮次。断开或连接到期时轮次随绑定释放。排队和解析共用完整收帧时开始的 2 秒。
+5. 写普通应答前检查剩余时间。`PreparedGetKey`（待交接读取）沿用下文的发送复核和清零要求。写整帧共 2 秒，短写不续期。完成写入并清理输出后调用 `finish_write()`。终态应答完成后进入 `Closed`（已关闭）。后继半帧可能在前一应答写入期间到期，关闭连接不改变已完成的交接结果。
+6. 阶段不符返回 `Busy`（忙），不覆盖已有工作。`CloseConnection`、到期、时钟失信、流错误、取消或关停时，适配器停止读写、清理输入输出并关闭句柄，然后释放 `WireConnection`。逻辑回收后物理名额与排空登记仍随对象持有，最后释放控制登记和宿主登记。适配器不得持有连接同步等待宿主排空。已发送写请求的结果仍由原恢复合同判定。
+
+### 多连接就绪时如何派发
+
+适配器须驱动同一控制期内的全部就绪连接。若 `dispatch()` 返回 `Err(NexusError::Busy)` 且连接仍在 `Ready`，保留该帧，先尝试其他就绪连接，再回到此连接。此时不写应答，不重新收帧，也不等待下一次可读通知。仅轮询一条连接会让其他就绪请求一直等待。连接取消时及时清理并释放对象。不要把同一帧再交给低层调度器。
+
+若 `remaining_ms()` 在就绪时返回零，继续驱动派发。轮到该帧时宿主核对请求编号和目标。对能安全应答且处理超时的请求，宿主返回携带 `BUSY` 的应答帧。传输按普通写回处理。该请求编号已消费，未受理的写操作不占用写序号。平台事件循环的唤醒、实际读写和负载下的调度时延仍待联调。
+
+### 合包余段的截止时间
+
+同一次读取带回两帧时，宿主先处理第一帧。若第二帧还缺字节，读期限从余段首次到达时算起。若第二帧已完整，前一帧的处理和写回时间计入第二帧的处理预算。写回完成后，适配器即使看到 `remaining_ms()` 返回零，也要立即交回完整余段并驱动派发。宿主仍会核对编号和目标，符合条件的超时请求收到 `BUSY`。连接的空闲和绝对截止始终有效。
+
+### 三十项连接回归
+
+从 `KeyFabric/KeyNexus` 运行以下命令。默认依赖树应仅有传输模块自身。开启控制后，依赖只在当前 SDK 及其锁定依赖中解析。
+
+```bash
+cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport -e normal
+cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport --features control -e normal
+cargo test --manifest-path Cargo.toml --locked -p keynexus-transport --features control --doc
+cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection:: -- --test-threads=1
+cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection::rotation -- --test-threads=1
+cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection::coalesced_tail -- --test-threads=1
+```
+
+| 组别 | [合成时钟和连接用例](../crates/keynexus-host/tests/wire_protocol_dispatch/connection.rs)的判定 |
+|---|---|
+| 1–5 握手与绑定 | 共享四个名额、握手与绑定独立期限、等于或跨越截止、错误控制代际、首帧方法和结构拒绝。 |
+| 6–10 分帧 | 逐字节拆包、合包顺序、非法长度、最大正文、空轮询不续期。 |
+| 11–15 期限 | 分片不续期、就绪等待计入处理时间、写回恰好到期、合包余段到期、空闲与绝对期限优先。 |
+| 16–20 退场 | 时钟失信锁存、逻辑回收与物理释放分离、重复绑定隔离、编号耗尽后最后一次写回、四阶段停止与重试排空。 |
+| 21–26 轮转 | 连续轮询不插队、重连排在队尾、半帧与已超时请求、写序号保留、空闲超时让位、四份授权连续二十轮交错派发。 |
+| 27–30 合包 | 绑定或查询后以五种余段长度分别验证 1,999 和 2,000 毫秒，共二十种组合。另测连续三帧、交回截短和无效余帧前缀。 |
+
 ## 收帧与派发的生命周期
 
-每条连接创建一个 `FrameReadAccumulator` 和一个独立的 `SecretWireFrameBuffer` 接收缓冲。前者预留 32,776 字节，后者容纳一帧。
+使用原有多帧接口时，每条连接创建一个 `FrameReadAccumulator` 和一个独立的 `SecretWireFrameBuffer` 接收缓冲。前者预留 32,776 字节，后者容纳一帧。使用 `WireConnection` 的单帧入口时无需重复创建这两块接收缓冲。
 
 1. 用 `push_bytes` 追加片段。累计超过两帧的容量上限时清空并拒绝。合包中后续帧的长度在其成为队首时检查。
 2. 用 `try_pop_frame_into` 取帧。收到完整帧时返回包含前缀的长度，数据不足返回 `Ok(None)` 并保留片段。每次调用先清空输出。环形缓冲只复制并清零当前帧，剩余帧保持原位。旧接口 `try_pop_frame` 仍返回单独分配的字节数组，由调用方负责清理。

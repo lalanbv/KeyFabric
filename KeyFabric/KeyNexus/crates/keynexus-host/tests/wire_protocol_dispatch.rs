@@ -13,6 +13,9 @@
 
 use std::sync::Arc;
 
+#[path = "wire_protocol_dispatch/connection.rs"]
+mod connection;
+
 use keynexus_core::{ManualClock, SecretInput};
 use keynexus_host::{
     BindingDisclosureSpec, ControlFairScheduler, ControlRuntime, ControlStartConfig,
