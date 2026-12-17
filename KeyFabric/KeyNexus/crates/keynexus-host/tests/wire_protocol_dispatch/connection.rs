@@ -602,6 +602,39 @@ fn coalesced_tail_distinguishes_read_and_processing_cutoffs() {
     }
 }
 
+/// <summary>合并交回的半帧和新字节以补齐时刻开始处理，同批新余帧也用该时刻。</summary>
+#[test]
+fn coalesced_tail_completed_with_new_bytes_starts_processing_at_completion() {
+    let fixture = Fixture::new();
+    let mut connection = fixture.bound();
+    let first = fixture.frame(2, "GetSlot");
+    let second = fixture.frame(3, "GetSlot");
+    let third = fixture.frame(4, "GetSlot");
+    let initial = [first.as_slice(), &second[..3]].concat();
+    assert_eq!(connection.receive(&initial), Ok(first.len()));
+    assert!(reply(&mut connection).contains("result"));
+    fixture.clock.advance(1_999);
+    connection.finish_write().unwrap();
+    assert_eq!(connection.remaining_ms(), Ok(1));
+
+    let combined = [second.as_slice(), third.as_slice()].concat();
+    assert_eq!(connection.receive(&combined), Ok(second.len()));
+    assert_eq!(connection.remaining_ms(), Ok(2_000));
+    fixture.clock.advance(1_999);
+    assert!(reply(&mut connection).starts_with(r#"{"id":"3","result""#));
+    connection.finish_write().unwrap();
+    assert_eq!(connection.receive(&third), Ok(third.len()));
+    assert_eq!(connection.remaining_ms(), Ok(1));
+    fixture.clock.advance(1);
+    assert_eq!(
+        reply(&mut connection),
+        r#"{"id":"4","error":{"code":"BUSY"}}"#
+    );
+    connection.finish_write().unwrap();
+    drop(connection);
+    fixture.assert_drained();
+}
+
 /// <summary>同次到达的多条完整帧共用原时间，前一条应答写回成功后才可依次处理。</summary>
 #[test]
 fn coalesced_tail_keeps_original_time_across_multiple_writes() {

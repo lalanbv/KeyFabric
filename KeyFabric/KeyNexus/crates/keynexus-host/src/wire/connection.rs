@@ -192,14 +192,14 @@ impl WireConnection {
                 return Ok(0);
             }
             let tail = connection.tail.take();
-            let arrived = tail.map_or(arrival, |pending| pending.arrived);
+            let read_started_at = tail.map_or(arrival, |pending| pending.arrived);
             let complete_len = tail.and_then(|pending| pending.complete_len);
             if connection.input.buffered_len() == 0 && complete_len.is_none() {
                 let limit = connection
                     .control
                     .inner
                     .clock_guard
-                    .deadline_after(arrived, CONTROL_FRAME_READ_TIMEOUT_MS)?;
+                    .deadline_after(read_started_at, CONTROL_FRAME_READ_TIMEOUT_MS)?;
                 let deadline = connection.deadline.unwrap_or(limit).min(limit);
                 if !sample.is_before(deadline) {
                     return Err(NexusError::ConnectionClosed);
@@ -212,14 +212,20 @@ impl WireConnection {
                 return Err(NexusError::ConnectionClosed);
             }
             if complete {
+                // 只有上一批已完整到达的帧沿用旧处理起点。半帧补齐时以本次到达时间起算。
+                let received_at = if complete_len.is_some() {
+                    read_started_at
+                } else {
+                    arrival
+                };
                 connection.phase = WirePhase::Ready;
-                connection.received = Some(arrived);
+                connection.received = Some(received_at);
                 if connection.bound {
                     connection.control.queue_wire_turn(connection.conn_id)?;
                     connection.deadline = None;
                 }
                 if used < bytes.len() {
-                    connection.tail = Some(CoalescedTail::inspect(&bytes[used..], arrived));
+                    connection.tail = Some(CoalescedTail::inspect(&bytes[used..], received_at));
                 }
             }
             Ok(used)
