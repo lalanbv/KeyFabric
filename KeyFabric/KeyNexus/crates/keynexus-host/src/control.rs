@@ -171,6 +171,13 @@ impl BoundEntry {
     }
 }
 
+/// <summary>同一次绑定从首帧预检到转池共用登记，退出时先释放控制登记。</summary>
+pub(crate) struct BindingRegistration {
+    conn_id: u64,
+    control: Registration,
+    host: Registration,
+}
+
 struct PairingCoordinator {
     used_offers: HashSet<OfferId>,
     // 已用记录只定位原槽及授权，撤权后仍防重用。证书字节只随活跃授权保存。
@@ -1631,38 +1638,43 @@ impl ControlRuntime {
         target: TargetAddress,
         grant_id: GrantId,
     ) -> Result<(), NexusError> {
-        self.bind_target_with_initial_id(conn_id, peer, target, grant_id, 0)
+        let registration = self.register_binding(conn_id)?;
+        self.bind_target_with_initial_id(&registration, peer, target, grant_id, 0)
             .map(drop)
     }
 
-    /// <summary>同时发布绑定和初始请求编号，直接调用绑定接口时用零表示未接收过线帧。</summary>
-    /// <remarks>在同一临界区取得传输可持有的名额，避免逻辑回收先于物理连接转池。</remarks>
-    pub(crate) fn bind_target_with_initial_id(
-        &self,
-        conn_id: u64,
-        peer: Option<VerifiedPeerIdentity>,
-        target: TargetAddress,
-        grant_id: GrantId,
-        initial_id: u64,
-    ) -> Result<Arc<PoolLease>, NexusError> {
+    /// <summary>首帧和直接入口共用登记失败清退路径，不能留下无人处理的预绑定。</summary>
+    fn register_binding(&self, conn_id: u64) -> Result<BindingRegistration, NexusError> {
         // 首次取时前登记，防止关停越过排空等待后在协调锁上无期限阻塞。
-        let registrations = self
-            .inner
+        self.inner
             .host_gate
             .register_control_linked()
             .and_then(|host| {
                 self.inner
                     .control_gate
                     .register()
-                    .map(|control| (host, control))
-            });
-        let (host_reg, control_reg) = match registrations {
-            Ok(pair) => pair,
-            Err(error) => {
+                    .map(|control| BindingRegistration {
+                        conn_id,
+                        host,
+                        control,
+                    })
+            })
+            .inspect_err(|_| {
                 self.reject_non_bind_first_request(conn_id);
-                return Err(error);
-            }
-        };
+            })
+    }
+
+    /// <summary>同时发布绑定和初始请求编号，直接调用绑定接口时用零表示未接收过线帧。</summary>
+    /// <remarks>在同一临界区取得传输可持有的名额，避免逻辑回收先于物理连接转池。</remarks>
+    pub(crate) fn bind_target_with_initial_id(
+        &self,
+        registration: &BindingRegistration,
+        peer: Option<VerifiedPeerIdentity>,
+        target: TargetAddress,
+        grant_id: GrantId,
+        initial_id: u64,
+    ) -> Result<Arc<PoolLease>, NexusError> {
+        let conn_id = registration.conn_id;
         let mut coord = self
             .inner
             .coordinator
@@ -1694,8 +1706,8 @@ impl ControlRuntime {
                 .map_err(|_| NexusError::Forbidden)?;
             // Authorize exact (control_runtime, peer, target, grant) before taking bound pool slot.
             let check = slot.begin_bind_target_commit(
-                &host_reg,
-                &control_reg,
+                &registration.host,
+                &registration.control,
                 &self.inner.clock_guard,
                 peer,
                 grant_id,
@@ -1740,8 +1752,8 @@ impl ControlRuntime {
             );
             // 槽内预检许可已经释放。转池须在同一份槽授权、预绑定期限和双许可下提交。
             let commit = slot.begin_bind_target_commit(
-                &host_reg,
-                &control_reg,
+                &registration.host,
+                &registration.control,
                 &self.inner.clock_guard,
                 peer,
                 grant_id,
@@ -3352,22 +3364,26 @@ impl ControlRuntime {
         Ok(())
     }
 
-    pub(crate) fn check_prebind_not_expired(&self, conn_id: u64) -> Result<(), NexusError> {
-        let mut coord = self
+    /// <summary>在解析首帧前跟踪任务，取时异常或超时按预绑定提交规则清退。</summary>
+    pub(crate) fn check_prebind_not_expired(
+        &self,
+        conn_id: u64,
+    ) -> Result<BindingRegistration, NexusError> {
+        let registration = self.register_binding(conn_id)?;
+        let coord = self
             .inner
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
         // A failed clock cannot drive a later timeout sweep. Release this prebind now.
-        let sample = self.inner.clock_guard.sample_verified().inspect_err(|_| {
-            coord.prebind_connections.remove(&conn_id);
-        })?;
-        coord.reap_expired(sample);
-        if coord.prebind_connections.contains_key(&conn_id) {
-            Ok(())
-        } else {
-            Err(NexusError::ConnectionClosed)
-        }
+        self.commit_prebind(
+            coord,
+            conn_id,
+            &registration.host,
+            &registration.control,
+            false,
+        )?;
+        Ok(registration)
     }
 
     fn verify_bound_connection(

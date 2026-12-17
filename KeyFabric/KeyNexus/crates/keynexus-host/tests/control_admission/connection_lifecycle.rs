@@ -557,3 +557,64 @@ fn prebind_clock_unwind_releases_the_reservation() {
         host.stop(ShutdownDeadline::from_millis(500)).unwrap();
     }
 }
+
+/// <summary>首帧解析前的超时检查也属于在途绑定。读数返回前停止，禁止继续解析或回复。</summary>
+#[test]
+fn first_frame_check_participates_in_drain() {
+    let clock = Arc::new(PausedClock {
+        pause: Mutex::new(None),
+    });
+    let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+    let id = ctrl.accept_connection().unwrap();
+    let (waiting, release) = clock.pause_after(0);
+    std::thread::scope(|scope| {
+        let attempt = scope.spawn(|| {
+            matches!(
+                ctrl.dispatch_wire_frame(id, None, &[]),
+                keynexus_host::WireDispatchAction::CloseConnection
+            )
+        });
+        waiting.recv_timeout(WAIT).unwrap();
+        let active = (host.active_registrations(), ctrl.active_registrations());
+        ctrl.request_stop();
+        release.send(()).unwrap();
+        assert!(attempt.join().unwrap());
+        assert_eq!(active, (1, 1));
+    });
+    assert_eq!(ctrl.prebind_connection_count(), 0);
+    assert_eq!(
+        ctrl.resource_watermarks()
+            .unwrap()
+            .prebind_connections
+            .in_use,
+        0
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>首帧检查在解析前展开，清退原占位后仍可检查水位并完成停机。</summary>
+#[test]
+fn first_frame_clock_unwind_cleans_up_before_propagation() {
+    let clock = Arc::new(ScriptClock::default());
+    let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+    let id = ctrl.accept_connection().unwrap();
+    clock.set(&[None]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = ctrl.dispatch_wire_frame(id, None, &[]);
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"合成连接取时异常")
+    );
+    let marks = ctrl.resource_watermarks().unwrap();
+    assert_eq!(
+        (
+            marks.prebind_connections.in_use,
+            marks.control_registrations,
+            host.active_registrations()
+        ),
+        (0, 0, 0)
+    );
+    assert!(ctrl.is_clock_faulted());
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}

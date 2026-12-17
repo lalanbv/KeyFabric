@@ -1702,9 +1702,10 @@ impl ControlRuntime {
         frame: &[u8],
         receipt: Option<&mut WireReceipt>,
     ) -> WireDispatchAction {
-        if self.check_prebind_not_expired(conn_id).is_err() {
+        // 预检、解析、转池及应答构造共用一次登记，避免停机越过首帧的首次采样。
+        let Ok(registration) = self.check_prebind_not_expired(conn_id) else {
             return WireDispatchAction::CloseConnection;
-        }
+        };
         let req = match decode_wire_request_frame(frame) {
             Ok(req) => req,
             Err(_) => {
@@ -1718,8 +1719,13 @@ impl ControlRuntime {
         }
         let request_id = req.id;
         let transport_owns_write = receipt.is_some();
-        match self.bind_target_with_initial_id(conn_id, peer, req.target, req.grant_id, request_id)
-        {
+        match self.bind_target_with_initial_id(
+            &registration,
+            peer,
+            req.target,
+            req.grant_id,
+            request_id,
+        ) {
             Ok(lease) => {
                 if let Some(receipt) = receipt {
                     receipt.bound_lease = Some(lease);
