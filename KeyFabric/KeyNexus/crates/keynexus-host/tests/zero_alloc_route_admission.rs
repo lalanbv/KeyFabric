@@ -355,5 +355,30 @@ fn route_attempt_hot_path_admission_performs_zero_heap_allocations_on_64_member_
 
     attempt_ok.finish();
     attempt_fail.finish();
+    check_host_audit_batches(&runtime, &admin);
     runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>预留缓冲后单独计量有待取事件、输出无余量和环已空三条宿主审计排出路径。</summary>
+fn check_host_audit_batches(
+    runtime: &keynexus_host::LocalNexusRuntime,
+    admin: &keynexus_host::LocalSlotAdmin,
+) {
+    runtime.drain_host_audit_events().unwrap();
+    let mut batch = Vec::with_capacity(4);
+    let capacity = batch.capacity();
+    for _ in 0..=capacity {
+        admin.block_and_disarm().unwrap();
+    }
+    let allocations = measure_allocs(|| {
+        assert_eq!(
+            runtime.drain_host_audit_events_into(&mut batch),
+            Ok(capacity)
+        );
+        assert_eq!(runtime.drain_host_audit_events_into(&mut batch), Ok(0));
+        batch.clear();
+        assert_eq!(runtime.drain_host_audit_events_into(&mut batch), Ok(1));
+        assert_eq!(runtime.drain_host_audit_events_into(&mut batch), Ok(0));
+    });
+    assert_eq!(allocations, 0, "复用宿主审计批次时发生分配");
 }

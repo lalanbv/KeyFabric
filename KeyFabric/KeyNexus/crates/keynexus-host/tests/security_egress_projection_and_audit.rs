@@ -633,6 +633,48 @@ fn bounded_host_audit_ring_handles_failing_sink_overflow_and_zero_sentinel_leaka
     rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>覆盖后先按容量排出队首，再由旧接口接回余下批次；排出不改变丢弃计数。</summary>
+#[test]
+fn host_audit_batches_append_and_preserve_the_undrained_events() {
+    let (runtime, _, first_setting, _) =
+        setup_two_settings(b"synthetic-audit-a", b"synthetic-audit-b");
+    let admin = runtime.local_admin(first_setting.slot_id).unwrap();
+    runtime.drain_host_audit_events().unwrap();
+    runtime
+        .set_host_audit_sink(Some(ToggleAuditSink::new(false, true)))
+        .unwrap();
+
+    let prefix_rev = admin.block_and_disarm().unwrap();
+    let mut batch = Vec::with_capacity(4);
+    assert_eq!(runtime.drain_host_audit_events_into(&mut batch), Ok(1));
+    let prefix = batch[0];
+    assert_eq!(prefix.rev, Some(prefix_rev));
+
+    let mut last_rev = prefix_rev;
+    for _ in 0..=MAX_HOST_AUDIT_EVENTS {
+        last_rev = admin.block_and_disarm().unwrap();
+    }
+    let before = runtime.resource_watermarks().unwrap();
+    let mut no_room = Vec::new();
+    assert_eq!(runtime.drain_host_audit_events_into(&mut no_room), Ok(0));
+    let free = batch.capacity() - batch.len();
+    assert_eq!(runtime.drain_host_audit_events_into(&mut batch), Ok(free));
+    assert_eq!(batch[0], prefix);
+    assert_eq!(runtime.drain_host_audit_events_into(&mut batch), Ok(0));
+
+    let tail = runtime.drain_host_audit_events().unwrap();
+    assert_eq!(tail.len(), MAX_HOST_AUDIT_EVENTS - free);
+    let retained = batch[1..].iter().chain(&tail).map(|event| event.rev);
+    assert!(retained.eq((prefix_rev + 2..=last_rev).map(Some)));
+    batch.clear();
+    assert_eq!(runtime.drain_host_audit_events_into(&mut batch), Ok(0));
+    assert!(batch.is_empty());
+    let after = runtime.resource_watermarks().unwrap();
+    assert_eq!(after.audit_dropped_events, before.audit_dropped_events);
+    assert_eq!(after.audit_sink_failures, before.audit_sink_failures);
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 #[test]
 fn non_applied_projection_blocks_catalog_probe_and_routes_and_cancelled_turn_prunes_tickets() {
     let (rt, profile, reg_a, _reg_b) = setup_two_settings(b"sk-proj-guard-a", b"sk-proj-guard-b");

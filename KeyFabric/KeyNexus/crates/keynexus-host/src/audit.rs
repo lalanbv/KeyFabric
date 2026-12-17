@@ -189,6 +189,18 @@ impl BoundedHostAuditLog {
         Ok(ring.drain(..).collect())
     }
 
+    /// <summary>锁内仅按输出的剩余容量搬运队首事件，不分配或调用外部后端。</summary>
+    pub(crate) fn drain_into(&self, output: &mut Vec<HostAuditEvent>) -> Result<usize, NexusError> {
+        let available = output.capacity() - output.len();
+        if available == 0 {
+            return Ok(0);
+        }
+        let mut ring = self.events.lock().map_err(|_| NexusError::Unavailable)?;
+        let count = available.min(ring.len());
+        output.extend(ring.drain(..count));
+        Ok(count)
+    }
+
     pub(crate) fn dropped_count(&self) -> u64 {
         self.dropped_events.load(Ordering::Acquire)
     }
