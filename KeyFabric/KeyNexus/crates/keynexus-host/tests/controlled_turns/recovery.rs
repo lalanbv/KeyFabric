@@ -8,7 +8,7 @@ use keynexus_types::{
 };
 
 use super::https::{
-    Exchange, FakeHttpsUpstream, HttpsGate, TurnReply, exchange_turn_step,
+    ClientPause, Exchange, FakeHttpsUpstream, HttpsGate, TurnReply, exchange_turn_step,
     send_turn_step_over_https,
 };
 use super::{assert_single_a_request, setup_model_pair, setup_two_model_runtime_with_destinations};
@@ -41,6 +41,105 @@ fn complete_http_without_final_event_does_not_complete_the_turn() {
 #[test]
 fn rate_limited_turn_stops_without_member_fallback() {
     check_delivery(Exchange::RateLimit, TurnReply::RateLimited);
+}
+
+/// <summary>对端确认原尝试未交接后，可在原轮另备一步。偏好重排也不能把它改派到 B。</summary>
+#[test]
+fn confirmed_unsent_step_can_retry_only_on_the_original_member() {
+    for reorder in [false, true] {
+        let (server, confirmed) = HttpsGate::pair();
+        let a = FakeHttpsUpstream::start_controlled(
+            "unsent-a",
+            vec![
+                Exchange::TlsOnly(server),
+                Exchange::Stream("unsent-a", None),
+            ],
+        );
+        let b = FakeHttpsUpstream::start("unsent-b");
+        let (runtime, profile, _, _, leaf_a, leaf_b) =
+            setup_two_model_runtime_with_destinations(&a.base_url(), &b.base_url());
+        let group = runtime
+            .register_route_group(&profile, vec![leaf_a, leaf_b])
+            .unwrap();
+        let mode = ConversationTargetMode::FollowRouteGroup {
+            group_id: group.group_id,
+        };
+        let id = runtime.create_conversation(&profile, mode).unwrap();
+        let binding = runtime.open_conversation_turn(id).unwrap();
+        let turn_id = binding.turn_id;
+        assert_eq!(binding.setting_id, leaf_a.setting_id);
+        assert_eq!(
+            binding.route_member_use_id,
+            Some(group.members[0].member_use_id)
+        );
+        let original = runtime.prepare_turn_step(id, turn_id).unwrap();
+        let original_id = original.attempt_id();
+        let body = r#"{"model":"model-a","input":"confirmed-unsent"}"#;
+        let (client, host) = HttpsGate::pair();
+        let outcome = thread::scope(|scope| {
+            let exchange = scope.spawn(|| {
+                exchange_turn_step(
+                    &runtime,
+                    &original,
+                    &a,
+                    body,
+                    Some(ClientPause::Admitted(client)),
+                )
+            });
+            host.while_paused(|| {
+                if reorder {
+                    let updated = runtime
+                        .reorder_route_group_preferences(
+                            &profile,
+                            group.group_id,
+                            &[
+                                group.members[1].member_use_id,
+                                group.members[0].member_use_id,
+                            ],
+                        )
+                        .unwrap();
+                    assert_eq!(updated.route_rev, group.route_rev + 1);
+                }
+                original.cancel();
+            });
+            exchange.join().unwrap()
+        });
+        assert_eq!(
+            outcome,
+            Ok((binding.credential_rev, TurnReply::CancelledBeforeWrite))
+        );
+        confirmed.wait();
+        assert!(a.recorded().is_empty());
+        assert!(b.recorded().is_empty());
+        assert_eq!(
+            runtime
+                .reprepare_retry(&original, binding.credential_rev)
+                .err(),
+            Some(NexusError::Forbidden)
+        );
+        original.finish();
+        let state = runtime.conversation_state(id).unwrap();
+        assert_eq!(state.turn_state, TurnState::Active { turn_id });
+        assert_eq!(state.active_turn.as_ref(), Some(&binding));
+        assert_eq!(state.settled_history_rev, 0);
+
+        let retry = runtime.prepare_turn_step(id, turn_id).unwrap();
+        assert_ne!(retry.attempt_id(), original_id);
+        assert_eq!(retry.setting_id(), binding.setting_id);
+        assert_eq!(retry.model_entry_id(), binding.model_entry_id);
+        assert_eq!(retry.destination(), &binding.destination);
+        assert_eq!(retry.dispatch_rev(), binding.dispatch_rev);
+        assert_eq!(retry.selection_rev(), binding.conversation_selection_rev);
+        assert_eq!(retry.credential_rev(), Some(binding.credential_rev));
+        let (revision, _) = send_turn_step_over_https(&runtime, &retry, &a, body, None).unwrap();
+        assert_eq!(revision, binding.credential_rev);
+        retry.finish();
+        assert_single_a_request(&a, body);
+        assert!(b.recorded().is_empty());
+        assert_eq!(runtime.complete_conversation_turn(id, turn_id), Ok(1));
+        runtime.close_conversation(id).unwrap();
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
 }
 
 /// <summary>保留同轮的第二个准备，直到首个尝试报告结果。复核旧准备和新入口都已封闭。</summary>
