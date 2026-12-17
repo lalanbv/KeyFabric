@@ -1,8 +1,10 @@
 //! <summary>用合成提议和手动时钟核对宿主本地确认的清退、保留与提交。</summary>
 
 use super::*;
+use keynexus_core::ClockSample;
 use keynexus_host::PendingPairingConfirmation;
 use keynexus_types::limits::MAX_GRANTS_PER_SLOT;
+use std::sync::Mutex;
 
 struct Fixture {
     host: LocalNexusRuntime,
@@ -169,6 +171,7 @@ fn quota_retry_uses_the_original_deadline() {
         control.set_max_used_identities_for_test(0).unwrap();
         let pending = fixture.inspect(1, 11).unwrap();
         assert_eq!(pending.deadline_ms, 1_000 + CONFIRMATION_WINDOW_MS);
+        let before = control.resource_watermarks().unwrap();
         for offset in [0, CONFIRMATION_WINDOW_MS / 2] {
             fixture.clock.set_exact(1_000 + offset);
             assert_eq!(
@@ -176,6 +179,12 @@ fn quota_retry_uses_the_original_deadline() {
                 Err(NexusError::LimitExceeded)
             );
             assert_eq!(fixture.inspect(2, 12), Err(NexusError::Busy));
+            // 预检已能判定满额，不能先占池或消耗控制期的已发编号。
+            let after = control.resource_watermarks().unwrap();
+            assert_eq!(after.grants, before.grants);
+            assert_eq!(after.issued_grant_ids, before.issued_grant_ids);
+            assert_eq!(after.used_offers, before.used_offers);
+            assert_eq!(after.used_client_leaves, before.used_client_leaves);
             assert_eq!(admin.snapshot().unwrap().rev, 0);
             assert!(admin.list_grants().unwrap().is_empty());
         }
@@ -289,4 +298,116 @@ fn simultaneous_grant_expiry_advances_revision_once_before_rejection() {
     fixture.assert_retired(&pending, 3, 0);
     let fresh = fixture.inspect(3, 13).unwrap();
     assert_eq!(control.approve_grant(&fresh).unwrap().0, 4);
+}
+
+/// <summary>只在导入后安排一次跳时，预检返回旧样本，提交及以后的读取使用新样本。</summary>
+struct ApprovalClock {
+    current: Arc<ManualClock>,
+    after_precheck: Mutex<Option<ClockSample>>,
+}
+
+impl MonotonicClock for ApprovalClock {
+    /// <summary>在同一测试线程按取样顺序切换，不依赖休眠或启动期取样次数。</summary>
+    fn sample(&self) -> Result<ClockSample, NexusError> {
+        let sample = self.current.sample()?;
+        if let Some(next) = self.after_precheck.lock().unwrap().take() {
+            self.current
+                .set_interval(next.earliest_ms(), next.latest_ms())?;
+        }
+        Ok(sample)
+    }
+}
+
+/// <summary>预检通过后才跨越截止，核对已发编号、授权池、已用身份和实际授权时长。</summary>
+#[test]
+fn final_sample_decides_publication_and_releases_uncommitted_reservations() {
+    let inspect = GrantCapabilities {
+        inspect: true,
+        ..GrantCapabilities::empty()
+    };
+    let write = GrantCapabilities {
+        write: true,
+        ..inspect
+    };
+    let read = GrantCapabilities {
+        get_key: true,
+        ..GrantCapabilities::empty()
+    };
+    let deadline = 1_000 + CONFIRMATION_WINDOW_MS;
+    let before = ClockSample::interval(deadline - 2, deadline - 1).unwrap();
+    let crossing = ClockSample::interval(deadline - 1, deadline).unwrap();
+    for (capabilities, binding) in [
+        (GrantCapabilities::empty(), false),
+        (inspect, false),
+        (write, true),
+        (read, true),
+    ] {
+        for (sample, accepted) in [
+            (ClockSample::exact(deadline - 1), true),
+            (before, true),
+            (crossing, false),
+            (ClockSample::exact(deadline), false),
+            (ClockSample::exact(deadline + 1), false),
+        ] {
+            check_commit_sample(capabilities, binding, sample, accepted);
+        }
+    }
+}
+
+/// <summary>在独立控制期内核对单次提交；过期只允许重新导入，不重用原确认。</summary>
+fn check_commit_sample(
+    capabilities: GrantCapabilities,
+    binding: bool,
+    sample: ClockSample,
+    accepted: bool,
+) {
+    let clock = Arc::new(ApprovalClock {
+        current: ManualClock::new(1_000),
+        after_precheck: Mutex::new(None),
+    });
+    let (host, control, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let fixture = Fixture {
+        host,
+        control,
+        clock: clock.current.clone(),
+        profile,
+        slot: managed.slot_id,
+    };
+    let admin = fixture.host.local_admin(fixture.slot).unwrap();
+    let control = &fixture.control;
+    let import = || {
+        let disclosure = binding.then(|| make_disclosure("api.example.test"));
+        fixture.import(1, 11, capabilities, disclosure).unwrap()
+    };
+    let pending = import();
+    *clock.after_precheck.lock().unwrap() = Some(sample);
+    let result = control.approve_grant(&pending);
+    assert_eq!(result.is_ok(), accepted, "{capabilities:?}, {sample:?}");
+    let counts = control.resource_watermarks().unwrap();
+    // 已发编号不回收；只有提交成功才保留授权池占位并记入两份已用索引。
+    assert_eq!(counts.issued_grant_ids, 1);
+    assert_eq!(counts.grants.peak_in_use, 1);
+    assert_eq!(counts.grants.in_use, usize::from(accepted));
+    assert_eq!(counts.used_offers, usize::from(accepted));
+    assert_eq!(counts.used_client_leaves, usize::from(accepted));
+    assert_eq!(counts.control_registrations, 0);
+    assert_eq!(control.cancel_pairing_confirmation(&pending), Ok(false));
+    assert!(!control.is_clock_faulted());
+
+    let (rev, material) = if accepted {
+        result.unwrap()
+    } else {
+        assert_eq!(result, Err(NexusError::Forbidden));
+        assert_eq!(admin.snapshot().unwrap().rev, 0);
+        assert!(admin.list_grants().unwrap().is_empty());
+        control.approve_grant(&import()).unwrap()
+    };
+    assert_eq!(rev, 1);
+    assert_eq!(material.binding_confirmation.is_some(), binding);
+    let grants = admin.list_grants().unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grant_id, material.approval.grant_id);
+    let uncertainty = sample.latest_ms() - sample.earliest_ms();
+    assert_eq!(grants[0].remaining_ms, pending.grant_ttl_ms - uncertainty);
 }
