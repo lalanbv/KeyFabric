@@ -35,7 +35,8 @@ Linux 路径型 Unix socket 必须在绑定前按文件系统路径的原始字�
 
 - IPC 是**有序字节流**上的 TLS 1.3，ALPN 为 `keyfabric/0`。未协商到同版本则关闭。每条连接同一时刻至多一个未完成请求，响应沿用请求 `id`。写入发送后超时或断线，调用方按结果未知处理。
 - 帧是 `u32` 大端字节长度，紧接该长度的 UTF-8 JSON 对象，长度 `1..16384` 字节；无压缩、BOM 或对象以外的尾随字节。必须处理拆包/合包；在分配和处理前限长。拒绝重复和未知字段、未知方法、错误型别、非合法 UTF-8、超过六层的 JSON 容器嵌套（根对象为一层，数组计一层）。所有方法用定型字段，不接受任意 key/value 扩展映射。新增字段须另行版本化，不默默忽略。
-- `id`、`seq`、`rev`、`ifRev`、`policyRev`、`credentialRev`、`lastAdmittedCredentialRev`、`expectedCredentialRev`、`settingRev`、`ifSettingRev` 均使用十进制 ASCII `u64` 字符串，无符号、无前导零（`"0"` 除外）。`seq` 从 `"1"` 开始。单连接 `id` 从 `"1"` 逐一递增，用尽后重连；重连只重置 `id`，不重置 `seq`。`instanceId, epoch, slotId, grantId, leaseId, offerId, readId, settingId, bindingId, modelEntryId` 由 16 个 CSPRNG 字节编码为规范无填充 base64url（22 字符）。相同类型和作用域内不重用已发 ID；检查分配冲突，不跨代际解释旧 ID。`profileId` 是受限标签，不属于随机 ID。
+- `id`、`seq`、`rev`、`ifRev`、`policyRev`、`credentialRev`、`lastAdmittedCredentialRev`、`expectedCredentialRev`、`settingRev`、`ifSettingRev` 均使用十进制 ASCII `u64` 字符串，无符号、无前导零（`"0"` 除外）。`seq` 从 `"1"` 开始。发送方在每条连接上从 `"1"` 开始逐一递增 `id`，用尽后重连。重连只重置 `id`，不重置 `seq`。`instanceId, epoch, slotId, grantId, leaseId, offerId, readId, settingId, bindingId, modelEntryId` 由 16 个 CSPRNG 字节编码为规范无填充 base64url（22 字符）。相同类型和作用域内不重用已发 ID；检查分配冲突，不跨代际解释旧 ID。`profileId` 是受限标签，不属于随机 ID。
+- 接收端在同一连接上拒绝重放和倒退的 `id` 并关闭连接。现有 [KeyNexus 接收实现](../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 对首帧检查正数，对后续帧检查严格递增，因而能处理跳号。发送方不能依赖该容错，首帧仍须以 `"1"` 发送 `BindTarget`，后续每次加一。请求编号只关联本次应答，写入序号的连续性、重发和 `SEQ_GAP` 判定另按 §5 执行。
 - 请求顶层为 `id`、`method`、`instanceId`、`epoch`、`profileId`、`slotId`、`grantId`、`params`。`profileId` 是必填目标键的一部分，不能由 `slotId` 省略或推断；同一 profile 内的 `slotId` 才要求唯一。响应顶层是 `id`，以及互斥的 `result` 或 `error: {code}`。协议错误在无法安全回复时直接关闭；其余错误用固定枚举，不回显报文或异常链。
 - `apiKey` 解码后是非空 ASCII 可见字节（`0x21..0x7e`），最多 4096 字节，适配器可按认证语法收紧。发送端仅转义 JSON 必须转义的引号、反斜杠，序列化副本用可清理的秘密缓冲区承载。`ttlMs` 与 `grantTtlMs` 为 JSON 整数，分别允许 `1000..900000` 与 `1000..3600000`，不接受客户端指定绝对过期时间。
 

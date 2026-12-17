@@ -1070,3 +1070,144 @@ fn lifecycle_stop_waits_for_transport_cleanup_at_each_stage() {
         fixture.assert_drained();
     }
 }
+
+/// <summary>手工构造不连续帧核对接收端容错。已越过的编号不得补发，新连接重新从一绑定。</summary>
+#[test]
+fn lifecycle_skipped_request_ids_cannot_be_backfilled_or_replayed() {
+    for invalid in [2, 7] {
+        let fixture = Fixture::new();
+        let mut connection = fixture.bound();
+        connection.receive(&fixture.frame(7, "GetSlot")).unwrap();
+        let response = reply(&mut connection);
+        assert!(response.contains(r#""id":"7""#));
+        assert!(response.contains("result"));
+        connection.finish_write().unwrap();
+        connection
+            .receive(&fixture.frame(invalid, "GetSlot"))
+            .unwrap();
+        assert!(matches!(
+            connection.dispatch(),
+            Ok(WireDispatchAction::CloseConnection)
+        ));
+        assert_eq!(connection.phase(), WirePhase::Closed);
+        drop(connection);
+        fixture.assert_drained();
+
+        let mut fresh = fixture.bound();
+        fresh.receive(&fixture.frame(2, "GetSlot")).unwrap();
+        assert!(reply(&mut fresh).contains(r#""id":"2""#));
+        fresh.finish_write().unwrap();
+        drop(fresh);
+        fixture.assert_drained();
+    }
+}
+
+/// <summary>模拟已断开的请求仍在清理，两个运行期的登记都要计费到最后一个持有者退出。</summary>
+fn saturate_registrations(fixture: &Fixture) -> Vec<keynexus_host::BoundRequestGuard> {
+    use keynexus_types::limits::MAX_CONTROL_REGISTRATIONS;
+
+    let control = &fixture.control;
+    let (grant, peer, _) = approve_full_grant(
+        control,
+        &fixture.target.profile_id,
+        fixture.target.slot_id,
+        41,
+        42,
+        43,
+        false,
+    );
+    let mut held = Vec::new();
+    for _ in control.active_registrations()..MAX_CONTROL_REGISTRATIONS {
+        let id = control.accept_connection().unwrap();
+        control
+            .bind_target(id, Some(peer), fixture.target.clone(), grant)
+            .unwrap();
+        held.push(
+            control
+                .begin_bound_request(id, fixture.target.clone(), grant, None)
+                .unwrap(),
+        );
+        control.disconnect(id);
+    }
+    assert_eq!(control.active_registrations(), MAX_CONTROL_REGISTRATIONS);
+    held
+}
+
+/// <summary>登记满额时也必须消耗已答复的编号。重放无论发生在满载期还是恢复后都应关连。</summary>
+#[test]
+fn lifecycle_registration_busy_consumes_id_without_extending_idle() {
+    for (release, next) in [(true, 2), (false, 2), (true, 3)] {
+        let fixture = Fixture::new();
+        let mut connection = fixture.bound();
+        let mut held = saturate_registrations(&fixture);
+        fixture.clock.advance(1_000);
+        connection.receive(&fixture.frame(2, "GetSlot")).unwrap();
+        assert_eq!(
+            reply(&mut connection),
+            r#"{"id":"2","error":{"code":"BUSY"}}"#
+        );
+        connection.finish_write().unwrap();
+        assert_eq!(
+            connection.remaining_ms(),
+            Ok(CONTROL_BOUND_IDLE_TIMEOUT_MS - 1_000)
+        );
+        if release {
+            held.clear();
+        }
+        connection.receive(&fixture.frame(next, "GetSlot")).unwrap();
+        if next == 2 {
+            assert!(matches!(
+                connection.dispatch(),
+                Ok(WireDispatchAction::CloseConnection)
+            ));
+            assert_eq!(connection.phase(), WirePhase::Closed);
+        } else {
+            assert!(reply(&mut connection).contains("result"));
+            connection.finish_write().unwrap();
+        }
+        drop(held);
+        drop(connection);
+        fixture.assert_drained();
+    }
+}
+
+/// <summary>直接派发在满载时仍先核对对端，末次忙碌应答随即释放逻辑绑定。</summary>
+#[test]
+fn lifecycle_direct_registration_busy_checks_peer_and_terminal_id() {
+    let fixture = Fixture::new();
+    let control = &fixture.control;
+    let id = control.accept_connection().unwrap();
+    control
+        .bind_target(
+            id,
+            Some(fixture.peer),
+            fixture.target.clone(),
+            fixture.grant,
+        )
+        .unwrap();
+    let held = saturate_registrations(&fixture);
+    let other = VerifiedPeerIdentity {
+        client_leaf_sha256: CertFingerprint::from_bytes([77; 32]),
+        ..fixture.peer
+    };
+    let WireDispatchAction::SendFrame(denied) =
+        control.dispatch_wire_frame(id, Some(other), &fixture.frame(1, "GetSlot"))
+    else {
+        panic!("应优先拒绝错配的对端");
+    };
+    assert_eq!(
+        unwrap_frame_body(&denied),
+        r#"{"id":"1","error":{"code":"FORBIDDEN"}}"#
+    );
+    let WireDispatchAction::SendFrameAndClose(last) =
+        control.dispatch_wire_frame(id, Some(fixture.peer), &fixture.frame(u64::MAX, "GetSlot"))
+    else {
+        panic!("末次忙碌应答后应关闭连接");
+    };
+    assert_eq!(
+        unwrap_frame_body(&last),
+        r#"{"id":"18446744073709551615","error":{"code":"BUSY"}}"#
+    );
+    drop(held);
+    fixture.assert_drained();
+}
