@@ -47,7 +47,13 @@
 
 同一次读取带回两帧时，宿主先处理第一帧。若第二帧还缺字节，读期限从余段首次到达时算起。若第二帧已完整，前一帧的处理和写回时间计入第二帧的处理预算。写回完成后，适配器即使看到 `remaining_ms()` 返回零，也要立即交回完整余段并驱动派发。宿主仍会核对编号和目标，符合条件的超时请求收到 `BUSY`。连接的空闲和绝对截止始终有效。
 
-### 三十项连接回归
+### 末次应答与连接退场
+
+绑定成功时，宿主同时发布绑定并把已绑定名额交给传输持有。即使首帧用尽请求编号，末次成功应答仍占用已绑定名额，写完后才逻辑关闭。同一授权在写回期间仍只有这一条逻辑绑定。逻辑关闭或到期后，旧物理连接继续占用名额，直至缓冲和句柄清理完成。
+
+已绑定连接的末次普通应答、`BUSY` 和取钥应答均受当前空闲截止、原绝对截止和写帧截止约束。正常受理刷新空闲截止，处理期满而拒绝的请求沿用原空闲截止。取钥仍须在实际发送前通过复核。
+
+### 三十四项连接回归
 
 从 `KeyFabric/KeyNexus` 运行以下命令。默认依赖树应仅有传输模块自身。开启控制后，依赖只在当前 SDK 及其锁定依赖中解析。
 
@@ -58,6 +64,7 @@ cargo test --manifest-path Cargo.toml --locked -p keynexus-transport --features 
 cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection:: -- --test-threads=1
 cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection::rotation -- --test-threads=1
 cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection::coalesced_tail -- --test-threads=1
+cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection::lifecycle_terminal -- --test-threads=1
 ```
 
 | 组别 | [合成时钟和连接用例](../crates/keynexus-host/tests/wire_protocol_dispatch/connection.rs)的判定 |
@@ -68,6 +75,7 @@ cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protoc
 | 16–20 退场 | 时钟失信锁存、逻辑回收与物理释放分离、重复绑定隔离、编号耗尽后最后一次写回、四阶段停止与重试排空。 |
 | 21–26 轮转 | 连续轮询不插队、重连排在队尾、半帧与已超时请求、写序号保留、空闲超时让位、四份授权连续二十轮交错派发。 |
 | 27–30 合包 | 绑定或查询后以五种余段长度分别验证 1,999 和 2,000 毫秒，共二十种组合。另测连续三帧、交回截短和无效余帧前缀。 |
+| 31–34 末次应答 | 首帧绑定转池与物理退场、正常受理刷新空闲并受绝对期限限制、超时拒绝不刷新空闲、取钥发送复核与清理。 |
 
 ## 收帧与派发的生命周期
 

@@ -769,6 +769,160 @@ fn lifecycle_terminal_response_has_bounded_write_before_close() {
     fixture.assert_drained();
 }
 
+/// <summary>首帧耗尽编号也须转入已绑定池；逻辑关闭后仍由传输持有名额。</summary>
+#[test]
+fn lifecycle_terminal_bind_transfers_lease_until_transport_drop() {
+    let fixture = Fixture::new();
+    let mut connection = fixture.handshake();
+    connection
+        .receive(&fixture.frame(u64::MAX, "BindTarget"))
+        .unwrap();
+    let WireDispatchAction::SendFrameAndClose(frame) = connection.dispatch().unwrap() else {
+        panic!("应先交接绑定成功应答");
+    };
+    assert_eq!(
+        unwrap_frame_body(&frame),
+        r#"{"id":"18446744073709551615","result":{}}"#
+    );
+    let marks = fixture.control.resource_watermarks().unwrap();
+    assert_eq!(marks.prebind_connections.in_use, 0);
+    assert_eq!(marks.bound_connections.in_use, 1);
+    assert_eq!(fixture.control.bound_connection_count(), 1);
+
+    let mut duplicate = fixture.handshake();
+    duplicate.receive(&fixture.frame(1, "BindTarget")).unwrap();
+    let WireDispatchAction::SendFrameAndClose(body) = duplicate.dispatch().unwrap() else {
+        panic!("末次应答写回期间原绑定仍独占授权");
+    };
+    assert_eq!(
+        unwrap_frame_body(&body),
+        r#"{"id":"1","error":{"code":"BUSY"}}"#
+    );
+    duplicate.finish_write().unwrap();
+    drop(duplicate);
+
+    connection.finish_write().unwrap();
+    assert_eq!(connection.phase(), WirePhase::Closed);
+    assert_eq!(fixture.control.bound_connection_count(), 0);
+    let marks = fixture.control.resource_watermarks().unwrap();
+    assert_eq!(marks.bound_connections.in_use, 1);
+    assert_eq!(marks.control_registrations, 1);
+    drop(connection);
+    fixture.assert_drained();
+    drop(fixture.bound());
+    fixture.assert_drained();
+}
+
+/// <summary>末次请求正常受理时刷新空闲截止，写回仍受原绝对截止约束。</summary>
+#[test]
+fn lifecycle_terminal_reply_honors_refreshed_idle_and_absolute_deadlines() {
+    for absolute_limited in [false, true] {
+        let fixture = Fixture::new();
+        let mut connection = fixture.bound();
+        if absolute_limited {
+            for id in [2, 3] {
+                fixture.clock.advance(29_900);
+                connection.receive(&fixture.frame(id, "GetSlot")).unwrap();
+                assert!(reply(&mut connection).contains("result"));
+                connection.finish_write().unwrap();
+            }
+            fixture.clock.advance(199);
+        } else {
+            fixture.clock.advance(CONTROL_BOUND_IDLE_TIMEOUT_MS - 1);
+        }
+        connection
+            .receive(&fixture.frame(u64::MAX, "GetSlot"))
+            .unwrap();
+        assert!(matches!(
+            connection.dispatch(),
+            Ok(WireDispatchAction::SendFrameAndClose(_))
+        ));
+        if absolute_limited {
+            assert_eq!(connection.remaining_ms(), Ok(1));
+            fixture.clock.advance(1);
+            assert_eq!(connection.finish_write(), Err(NexusError::ConnectionClosed));
+        } else {
+            assert_eq!(connection.remaining_ms(), Ok(2_000));
+            fixture.clock.advance(1_999);
+            connection.finish_write().unwrap();
+        }
+        assert_eq!(connection.phase(), WirePhase::Closed);
+        drop(connection);
+        fixture.assert_drained();
+    }
+}
+
+/// <summary>处理超时的末次请求可写回忙碌，但不刷新空闲截止。</summary>
+#[test]
+fn lifecycle_terminal_busy_does_not_refresh_idle_deadline() {
+    let fixture = Fixture::new();
+    let mut connection = fixture.bound();
+    fixture.clock.advance(CONTROL_BOUND_IDLE_TIMEOUT_MS - 2_001);
+    connection
+        .receive(&fixture.frame(u64::MAX, "GetSlot"))
+        .unwrap();
+    fixture.clock.advance(2_000);
+    let WireDispatchAction::SendFrameAndClose(frame) = connection.dispatch().unwrap() else {
+        panic!("应先交接末次忙碌应答");
+    };
+    assert_eq!(
+        unwrap_frame_body(&frame),
+        r#"{"id":"18446744073709551615","error":{"code":"BUSY"}}"#
+    );
+    assert_eq!(connection.remaining_ms(), Ok(1));
+    fixture.clock.advance(1);
+    assert_eq!(connection.finish_write(), Err(NexusError::ConnectionClosed));
+    drop(connection);
+    fixture.assert_drained();
+}
+
+/// <summary>末次取钥仍在发送时核权，专用缓冲清理完成后才关闭绑定。</summary>
+#[test]
+fn lifecycle_terminal_key_reply_holds_binding_through_handoff_and_cleanup() {
+    let session = ReadSession::new();
+    session.control.disconnect(session.conn);
+    let mut connection = session.control.accept_wire_connection().unwrap();
+    connection.finish_handshake(session.peer).unwrap();
+    let bind = build_request_frame(1, "BindTarget", &session.target, session.grant, "{}");
+    connection.receive(&bind).unwrap();
+    assert_eq!(reply(&mut connection), r#"{"id":"1","result":{}}"#);
+    connection.finish_write().unwrap();
+
+    session.clock.advance(CONTROL_BOUND_IDLE_TIMEOUT_MS - 1);
+    connection.receive(&session.read_frame(u64::MAX)).unwrap();
+    let WireDispatchAction::PreparedGetKey {
+        request_id,
+        target,
+        mut prepared,
+        close_after_send: true,
+    } = connection.dispatch().unwrap()
+    else {
+        panic!("末次取钥仍需通过发送复核");
+    };
+    assert_eq!(connection.remaining_ms(), Ok(2_000));
+    session.clock.advance(1);
+    let mut out = SecretWireFrameBuffer::new();
+    session
+        .control
+        .handoff_get_key_wire_frame(request_id, &target, &mut prepared, &mut out)
+        .unwrap();
+    let body = unwrap_frame_body(out.as_bytes());
+    assert!(body.starts_with(r#"{"id":"18446744073709551615","result":{"credentialRev":"1","#));
+    assert!(extract_json_string_field(body, "apiKey").as_bytes() == b"synthetic-wire-read");
+    assert_eq!(session.control.bound_connection_count(), 1);
+    out.clear();
+    drop(prepared);
+    connection.finish_write().unwrap();
+    assert_eq!(connection.phase(), WirePhase::Closed);
+    assert_eq!(session.control.bound_connection_count(), 0);
+    let marks = session.control.resource_watermarks().unwrap();
+    assert_eq!(marks.bound_connections.in_use, 1);
+    drop(connection);
+    let marks = session.control.resource_watermarks().unwrap();
+    assert_eq!(marks.bound_connections.in_use, 0);
+    assert_eq!(marks.control_registrations, 0);
+}
+
 /// <summary>停止等待握手、半帧、待派发及写入的持有者，释放后允许重试排空。</summary>
 #[test]
 fn lifecycle_stop_waits_for_transport_cleanup_at_each_stage() {

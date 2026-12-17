@@ -15,8 +15,11 @@
 //!   send-admission fence (`Contracts/0/get-key.md` §4).
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
-use keynexus_core::{PreparedExternalKeyRead, RevealBuffer, SecretBuffer, SecretInput};
+use keynexus_core::{
+    ClockSample, PoolLease, PreparedExternalKeyRead, RevealBuffer, SecretBuffer, SecretInput,
+};
 use keynexus_types::limits::{
     CONTROL_PROCESSING_TIMEOUT_MS, MAX_API_KEY_LEN, MAX_CA_DER_BYTES, MAX_CURSOR_BYTES,
     MAX_FRAME_BODY_BYTES, MAX_GRANT_TTL_MS, MAX_JSON_DEPTH, MAX_LEASE_TTL_MS,
@@ -38,6 +41,12 @@ use crate::control::{BoundRequestGuard, ControlRuntime};
 
 mod connection;
 pub use connection::{WireConnection, WirePhase};
+
+/// <summary>带物理连接所有权的收帧上下文。绑定提交时将可持有的名额交回传输。</summary>
+struct WireReceipt {
+    received_at: ClockSample,
+    bound_lease: Option<Arc<PoolLease>>,
+}
 
 /// Maximum wire frame size including the 4-byte big-endian length prefix (`16388` B).
 pub const MAX_WIRE_FRAME_BYTES: usize = MAX_FRAME_BODY_BYTES + 4;
@@ -1582,17 +1591,21 @@ impl ControlRuntime {
         conn_id: u64,
         peer: Option<VerifiedPeerIdentity>,
         frame: &[u8],
-        received: Option<keynexus_core::ClockSample>,
+        receipt: Option<&mut WireReceipt>,
     ) -> WireDispatchAction {
         if self.is_prebind_connection(conn_id) {
-            return self.dispatch_prebind_wire_frame(conn_id, peer, frame);
+            return self.dispatch_prebind_wire_frame(conn_id, peer, frame, receipt);
         }
         if !self.is_bound_connection(conn_id) {
             return WireDispatchAction::CloseConnection;
         }
         // Compute conservative 2 s server processing deadline from receipt time with checked overflow.
         // Parsing is part of the processing budget, even for a complete in-memory frame.
-        let received = received.map_or_else(|| self.inner.clock_guard.sample_verified(), Ok);
+        let transport_owns_write = receipt.is_some();
+        let received = receipt.map_or_else(
+            || self.inner.clock_guard.sample_verified(),
+            |receipt| Ok(receipt.received_at),
+        );
         let req = match decode_wire_request_frame(frame) {
             Ok(req) => req,
             Err(_) => {
@@ -1617,11 +1630,16 @@ impl ControlRuntime {
             )
         }) {
             Ok(guard) => guard,
-            Err(err) => return self.wire_admission_error(conn_id, &req, err),
+            Err(err) => return self.wire_admission_error(conn_id, &req, err, transport_owns_write),
         };
         // Keep the reservation until the terminal transition is complete.
         let action = self.dispatch_accepted_wire_request(&guard, req);
-        self.finish_wire_action(conn_id, request_id == u64::MAX, action)
+        self.finish_wire_action(
+            conn_id,
+            request_id == u64::MAX,
+            action,
+            transport_owns_write,
+        )
     }
 
     /// <summary>直接派发和排队请求共用错误映射与编号耗尽处理。</summary>
@@ -1630,6 +1648,7 @@ impl ControlRuntime {
         conn_id: u64,
         req: &WireRequest,
         err: NexusError,
+        transport_owns_write: bool,
     ) -> WireDispatchAction {
         if err == NexusError::ConnectionClosed {
             return WireDispatchAction::CloseConnection;
@@ -1639,22 +1658,30 @@ impl ControlRuntime {
             conn_id,
             req.id == u64::MAX || err == NexusError::ClockFault,
             action,
+            transport_owns_write,
         )
     }
 
-    /// <summary>立即回收已关闭连接，等待发送复核的读取由传输层发完再关闭。</summary>
+    /// <summary>无应答时立即回收。由连接状态机持有的末次应答沿用绑定至写回结束。</summary>
+    /// <remarks>低层直接派发仍在返回末次普通应答前断开。待发送复核的读取由传输发完再关闭。</remarks>
     fn finish_wire_action(
         &self,
         conn_id: u64,
         close: bool,
         mut action: WireDispatchAction,
+        transport_owns_write: bool,
     ) -> WireDispatchAction {
         match action {
             WireDispatchAction::SendFrame(frame) if close => {
-                self.disconnect(conn_id);
+                if !transport_owns_write {
+                    self.disconnect(conn_id);
+                }
                 return WireDispatchAction::SendFrameAndClose(frame);
             }
-            WireDispatchAction::CloseConnection | WireDispatchAction::SendFrameAndClose(_) => {
+            WireDispatchAction::CloseConnection => {
+                self.disconnect(conn_id);
+            }
+            WireDispatchAction::SendFrameAndClose(_) if !transport_owns_write => {
                 self.disconnect(conn_id);
             }
             WireDispatchAction::PreparedGetKey {
@@ -1663,7 +1690,7 @@ impl ControlRuntime {
             } => {
                 *close_after_send = close;
             }
-            WireDispatchAction::SendFrame(_) => {}
+            WireDispatchAction::SendFrame(_) | WireDispatchAction::SendFrameAndClose(_) => {}
         }
         action
     }
@@ -1673,6 +1700,7 @@ impl ControlRuntime {
         conn_id: u64,
         peer: Option<VerifiedPeerIdentity>,
         frame: &[u8],
+        receipt: Option<&mut WireReceipt>,
     ) -> WireDispatchAction {
         if self.check_prebind_not_expired(conn_id).is_err() {
             return WireDispatchAction::CloseConnection;
@@ -1689,17 +1717,29 @@ impl ControlRuntime {
             return WireDispatchAction::CloseConnection;
         }
         let request_id = req.id;
+        let transport_owns_write = receipt.is_some();
         match self.bind_target_with_initial_id(conn_id, peer, req.target, req.grant_id, request_id)
         {
-            Ok(()) => self.finish_wire_action(
-                conn_id,
-                request_id == u64::MAX,
-                encode_or_close(encode_bind_target_response_frame(request_id)),
-            ),
+            Ok(lease) => {
+                if let Some(receipt) = receipt {
+                    receipt.bound_lease = Some(lease);
+                }
+                self.finish_wire_action(
+                    conn_id,
+                    request_id == u64::MAX,
+                    encode_or_close(encode_bind_target_response_frame(request_id)),
+                    transport_owns_write,
+                )
+            }
             Err(NexusError::ConnectionClosed) => WireDispatchAction::CloseConnection,
             Err(err) => {
                 let code = map_error_for_method(err, &WireMethodRequest::BindTarget);
-                self.finish_wire_action(conn_id, true, encode_error_or_close(request_id, code))
+                self.finish_wire_action(
+                    conn_id,
+                    true,
+                    encode_error_or_close(request_id, code),
+                    transport_owns_write,
+                )
             }
         }
     }
@@ -1718,10 +1758,10 @@ impl ControlRuntime {
         if let Err(err) =
             self.claim_guarded_wire_request(guard, request_id, &req.target, req.grant_id)
         {
-            return self.wire_admission_error(conn_id, &req, err);
+            return self.wire_admission_error(conn_id, &req, err, false);
         }
         let action = self.dispatch_accepted_wire_request(guard, req);
-        self.finish_wire_action(conn_id, request_id == u64::MAX, action)
+        self.finish_wire_action(conn_id, request_id == u64::MAX, action, false)
     }
 
     /// <summary>仅在取得连接名额且已消费一次请求编号后执行方法。</summary>
