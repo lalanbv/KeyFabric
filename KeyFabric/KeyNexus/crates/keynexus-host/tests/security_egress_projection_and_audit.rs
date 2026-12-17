@@ -603,13 +603,21 @@ fn bounded_host_audit_ring_handles_failing_sink_overflow_and_zero_sentinel_leaka
             .unwrap();
     }
 
+    let before_disarm = rt.resource_watermarks().unwrap();
+    assert_eq!(
+        before_disarm.audit_sink_failures,
+        MAX_HOST_AUDIT_EVENTS as u64 + 12
+    );
     // Emergency BlockAndDisarm MUST succeed immediately even when sink fails!
     let disarm_rev = admin.block_and_disarm().unwrap();
     assert!(disarm_rev > rev);
 
     let wm = rt.resource_watermarks().unwrap();
-    assert!(wm.audit_dropped_events >= 12);
-    assert!(wm.audit_sink_failures >= (MAX_HOST_AUDIT_EVENTS as u64 + 13));
+    assert_eq!(
+        wm.audit_dropped_events,
+        before_disarm.audit_dropped_events + 1
+    );
+    assert_eq!(wm.audit_sink_failures, before_disarm.audit_sink_failures);
 
     let events = rt.drain_host_audit_events().unwrap();
     assert_eq!(events.len(), MAX_HOST_AUDIT_EVENTS);

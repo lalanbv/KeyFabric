@@ -139,19 +139,33 @@ impl BoundedHostAuditLog {
         Ok(())
     }
 
-    /// <summary>两种审计策略复用同一预分配环形队列和覆盖计数。</summary>
+    /// <summary>普通事件可以等待环锁，再写入预分配队列。</summary>
     fn push_event(&self, event: HostAuditEvent) {
         if let Ok(mut ring) = self.events.lock() {
-            if ring.len() >= MAX_HOST_AUDIT_EVENTS {
-                let _ = ring.pop_front();
-                self.dropped_events.fetch_add(1, Ordering::Relaxed);
-            }
-            ring.push_back(event);
+            self.push_into_ring(&mut ring, event);
+        }
+    }
+
+    /// <summary>复用预分配容量，满环时覆盖最旧事件并计为一次丢弃。</summary>
+    fn push_into_ring(&self, ring: &mut VecDeque<HostAuditEvent>, event: HostAuditEvent) {
+        if ring.len() >= MAX_HOST_AUDIT_EVENTS {
+            let _ = ring.pop_front();
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
+        ring.push_back(event);
+    }
+
+    /// <summary>急停提交后只尝试一次入环。环锁竞争或中毒时丢弃当前事件，不访问外部后端。</summary>
+    pub(crate) fn record_emergency(&self, event: HostAuditEvent) {
+        if let Ok(mut ring) = self.events.try_lock() {
+            self.push_into_ring(&mut ring, event);
+        } else {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Records a non-secret audit event in the bounded ring and forwards best-effort to the
-    /// configured sink (if any). Never fails or blocks local revocation.
+    /// configured sink (if any) before returning.
     pub(crate) fn record_best_effort(&self, event: HostAuditEvent) {
         self.push_event(event);
         let sink = self.sink.lock().ok().and_then(|g| g.clone());
@@ -181,6 +195,47 @@ impl BoundedHostAuditLog {
 
     pub(crate) fn sink_failure_count(&self) -> u64 {
         self.sink_failures.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod emergency_tests {
+    use super::*;
+    use keynexus_types::{HostAuditAction, HostAuditActor, HostAuditOutcome, HostRunId};
+
+    /// <summary>锁被占用时保留环内容并累计丢弃，恢复后满环只覆盖最旧事件。</summary>
+    #[test]
+    fn emergency_audit_skips_contended_ring_and_preserves_fifo_after_overflow() {
+        let log = BoundedHostAuditLog::new(RuntimeGate::new(1));
+        let event = |rev| HostAuditEvent {
+            host_run_id: HostRunId::from_bytes([1; 16]),
+            instance_id: None,
+            slot_id: None,
+            actor: HostAuditActor::Local,
+            action: HostAuditAction::BlockAndDisarm,
+            rev: Some(rev),
+            credential_rev: None,
+            outcome: HostAuditOutcome::Ok,
+            elapsed_us: 0,
+        };
+        let filled = MAX_HOST_AUDIT_EVENTS as u64;
+        for rev in 1..=filled {
+            log.record_emergency(event(rev));
+        }
+        assert_eq!(log.dropped_count(), 0);
+
+        let ring = log.events.lock().unwrap();
+        let capacity = ring.capacity();
+        log.record_emergency(event(filled + 1));
+        assert_eq!(log.dropped_count(), 1);
+        assert!(ring.iter().copied().eq((1..=filled).map(event)));
+        drop(ring);
+
+        log.record_emergency(event(filled + 2));
+        assert_eq!(log.dropped_count(), 2);
+        let expected = (2..=filled).chain(core::iter::once(filled + 2));
+        assert!(log.drain().unwrap().into_iter().eq(expected.map(event)));
+        assert_eq!(log.events.lock().unwrap().capacity(), capacity);
     }
 }
 
