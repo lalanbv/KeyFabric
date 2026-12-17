@@ -1625,8 +1625,23 @@ impl ControlRuntime {
         wire: Option<(u64, Option<VerifiedPeerIdentity>)>,
     ) -> Result<BoundRequestGuard, NexusError> {
         self.inner.require_ready()?;
-        let host_reg = self.inner.host_gate.register_control_linked()?;
-        let control_reg = self.inner.control_gate.register()?;
+        // 先尝试双登记。仅已收线帧的容量拒绝延后返回，避免 BUSY 应答留下可重用的编号。
+        // 未拿齐登记时只检查连接和消费编号，不延长空闲期、不发布请求或进入业务处理。
+        let registrations = self
+            .inner
+            .host_gate
+            .register_control_linked()
+            .and_then(|host| {
+                self.inner
+                    .control_gate
+                    .register()
+                    .map(|control| (host, control))
+            });
+        if let Err(err) = &registrations {
+            if wire.is_none() || *err != NexusError::CapacityExhausted {
+                return Err(*err);
+            }
+        }
         let mut coord = self
             .inner
             .coordinator
@@ -1651,6 +1666,7 @@ impl ControlRuntime {
                 .ok_or(NexusError::Forbidden)?
         };
         let peer = entry.verified_peer(&target, grant_id)?;
+        let (host_reg, control_reg) = registrations?;
         // Check processing deadline AFTER verifying bound connection & target/grant (Priority 2/4 -> 5).
         if processing_deadline_ms.is_some_and(|deadline| !sample.is_before(deadline))
             || entry.has_in_flight_request()
