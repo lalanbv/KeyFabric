@@ -73,12 +73,59 @@ fn organization_denial_retires_confirmation_without_a_revision_change() {
     let fixture = Fixture::new(public_full_policy());
     let admin = fixture.host.local_admin(fixture.slot).unwrap();
     let pending = fixture.inspect(1, 11).unwrap();
+    let before = admin.snapshot().unwrap();
+    assert!(!before.external_writes_allowed);
     admin.set_organization_allows(false).unwrap();
+    let denied = admin.snapshot().unwrap();
+    assert_eq!(denied.rev, 0);
+    assert_eq!(denied.policy_rev, before.policy_rev);
     assert_eq!(fixture.inspect(2, 12), Err(NexusError::Forbidden));
     admin.set_organization_allows(true).unwrap();
+    let restored = admin.snapshot().unwrap();
+    assert_eq!(restored.policy_rev, before.policy_rev);
+    assert!(!restored.external_writes_allowed);
+    assert_eq!(
+        fixture.control.cancel_pairing_confirmation(&pending),
+        Ok(false)
+    );
     fixture.assert_retired(&pending, 0, 0);
     let fresh = fixture.inspect(1, 11).unwrap();
     assert_eq!(fixture.control.approve_grant(&fresh).unwrap().0, 1);
+}
+
+/// <summary>只有临时外写从开变关才推进一次版本。重新允许后，原提议须重新导入，外写须显式开启。</summary>
+#[test]
+fn organization_denial_advances_only_when_closing_external_writes() {
+    let fixture = Fixture::new(public_full_policy());
+    let admin = fixture.host.local_admin(fixture.slot).unwrap();
+    assert_eq!(admin.allow_external(0), Ok(1));
+    let pending = fixture.inspect(1, 11).unwrap();
+    assert_eq!(pending.observed_rev, 1);
+    let before = admin.snapshot().unwrap();
+    assert!(before.external_writes_allowed);
+
+    // 首次禁止、重复禁止和重新放开分别观察，避免最后的读数掩盖中间状态。
+    for allowed in [false, false, true] {
+        admin.set_organization_allows(allowed).unwrap();
+        let current = admin.snapshot().unwrap();
+        assert_eq!(current.rev, 2);
+        assert_eq!(current.policy_rev, before.policy_rev);
+        assert!(!current.external_writes_allowed);
+        if !allowed {
+            assert_eq!(
+                fixture.control.cancel_pairing_confirmation(&pending),
+                Ok(false)
+            );
+            assert_eq!(fixture.inspect(2, 12), Err(NexusError::Forbidden));
+        }
+    }
+    fixture.assert_retired(&pending, 2, 0);
+    let fresh = fixture.inspect(1, 11).unwrap();
+    assert_eq!(fresh.observed_rev, 2);
+    assert_eq!(fixture.control.approve_grant(&fresh).unwrap().0, 3);
+    assert!(!admin.snapshot().unwrap().external_writes_allowed);
+    assert_eq!(admin.allow_external(3), Ok(4));
+    assert!(admin.snapshot().unwrap().external_writes_allowed);
 }
 
 /// <summary>导入前就关闭对应开关，避免把策略变更引起的失效误当成批准拒绝。</summary>
