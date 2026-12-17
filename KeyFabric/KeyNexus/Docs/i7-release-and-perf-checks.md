@@ -49,6 +49,23 @@ cargo run --locked --release --all-features --example perf_nexus_latency
   - G18 过载下本地急停 `BlockAndDisarm`：**0.12 μs**（最大 0.25 μs）
   - Route 准入（64 路由 × 1 成员 / 64 路由 × 64 成员）：**0.17 μs / 0.12 μs**，相对等价直连额外 p99 **0.00 μs**（候选门槛 ≤ 5.00 μs）
 
+## 本地急停审计入环分配复核
+
+分别计量 `LocalSlotAdmin::block_and_disarm` 在审计环有空位与满环覆盖时的调用。计量窗口只包围急停入口，宿主构建、槽初始化与事件排出均在窗口外。quick 模式每种场景计 2,000 次，全量模式每种场景计 50,000 次合成急停，并检查 `alloc`、`alloc_zeroed` 与 `realloc`。
+
+本地复核使用 Rust 1.100.1（`stable`）与 Rust 1.85.0，运行于 macOS/aarch64，基准代码提交为 `0db2e28`。两个工具链的全量模式分别计 **740,384 次**生产操作，逐场景 `alloc`、`alloc_zeroed` 与 `realloc` 均为 0；另有 **100/100** 次故意分配被检出，不计入生产操作数。除两种本地急停路径外，全量模式还覆盖帧累积、槽准入、请求准入、`GetKey` 审计、路由组准入与急停拒绝、宿主选择成功和租约到期拒绝。此处只复核分配，未重新测量上节时延。
+
+| 急停场景 | quick 操作次数 | 全量操作次数 | alloc | alloc_zeroed | realloc |
+|---|---:|---:|---:|---:|---:|
+| 审计环有空位，写入事件 | 2,000 | 50,000 | 0 | 0 | 0 |
+| 审计环已满，覆盖最旧事件 | 2,000 | 50,000 | 0 | 0 | 0 |
+
+复核最低支持工具链时，将 `+stable` 替换为 `+1.85.0`。快速模式追加 `-- --quick`，全量模式省略该参数。
+
+```sh
+cargo +stable run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml -p keynexus-host --all-features --example perf_nexus_alloc
+```
+
 ## 边界说明
 
 - 本页核对 A 线持有的宿主权威状态、权限边界、过载保护与生产准入性能；不宣称已完成 Windows/Linux 实机挂起时钟、真实双进程 IPC/mTLS、KeyScout 实现、第三方真实上游试点或正式发行签名/SBOM/镜像推送（归 B 线 KF-11/KF-12/KF-14/KF-17/KF-18/KF-20 与发行维护者）。
