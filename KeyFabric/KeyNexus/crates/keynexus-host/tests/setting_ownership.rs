@@ -1869,6 +1869,157 @@ fn copy_permission_changes_leave_read_pages_and_other_grants_intact() {
     ));
 }
 
+/// <summary>同槽同名重建只生成新对象。显式重授不能恢复旧对象的游标和复制回执，独立副本保留。</summary>
+#[test]
+fn recreating_a_shared_setting_does_not_restore_old_permissions_or_receipts() {
+    let (runtime, control, _, profile, _, slot, _) = start_runtime_with_control(1_000);
+    let (owner_conn, owner_target, owner_grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x71,
+        Some(OwnerId::from_bytes([0x71; 16])),
+        full_settings_caps(),
+        100_000,
+    );
+    let (reader, reader_target, reader_grant) = pair_and_bind(
+        &control,
+        &profile,
+        slot,
+        0x72,
+        Some(OwnerId::from_bytes([0x72; 16])),
+        full_settings_caps(),
+        100_000,
+    );
+    let admin = runtime.local_admin(slot).unwrap();
+    let slot_rev = admin.snapshot().unwrap().rev;
+    let create_source = |seq| {
+        let result = control
+            .create_setting(
+                owner_conn,
+                &owner_target,
+                owner_grant,
+                seq,
+                slot_rev,
+                DisplayLabel::new("Shared source").unwrap(),
+                None,
+            )
+            .unwrap();
+        let OperationQueryResult::Complete {
+            seq: reported_seq,
+            outcome:
+                OperationOutcome::CreateSetting {
+                    setting_id,
+                    setting_rev: 0,
+                },
+        } = result
+        else {
+            panic!("unexpected create result: {result:?}");
+        };
+        assert_eq!(reported_seq, seq);
+        add_page_model(&runtime, &profile, setting_id, 0);
+        add_page_model(&runtime, &profile, setting_id, 1);
+        setting_id
+    };
+    let share = |setting_id| {
+        runtime
+            .set_setting_object_acl(
+                &profile,
+                control.control_runtime_id(),
+                reader_grant,
+                setting_id,
+                SettingObjectAcl {
+                    can_view: true,
+                    can_copy: true,
+                },
+            )
+            .unwrap();
+    };
+    let copy = |seq, source| {
+        control.copy_setting(
+            reader,
+            &reader_target,
+            reader_grant,
+            seq,
+            slot_rev,
+            source,
+            2,
+            DisplayLabel::new("Independent copy").unwrap(),
+            None,
+        )
+    };
+    let preview = |id| control.preview_config(reader, &reader_target, reader_grant, id);
+    let models = |id, cursor: Option<&str>, limit| {
+        control.list_setting_models(reader, &reader_target, reader_grant, id, cursor, limit)
+    };
+
+    let source = create_source(1);
+    share(source);
+    let receipt = copy(1, source).unwrap();
+    let OperationQueryResult::Complete {
+        seq: 1,
+        outcome:
+            OperationOutcome::CopySetting {
+                setting_id: copied,
+                setting_rev: 0,
+            },
+    } = receipt
+    else {
+        panic!("unexpected copy result: {receipt:?}");
+    };
+    assert_eq!(
+        control.get_operation(reader, &reader_target, reader_grant, 1),
+        Ok(receipt)
+    );
+    let original = preview(source).unwrap();
+    let copy_projection = preview(copied).unwrap();
+    assert_eq!(copy_projection.owner_relation, OwnerRelation::SelfOwned);
+    assert_eq!(
+        copy_projection.credential_relation,
+        CredentialRelation::None
+    );
+    let original_token = models(source, None, 1).unwrap().next_cursor.unwrap();
+    let copied_token = models(copied, None, 1).unwrap().next_cursor.unwrap();
+    let copied_models = models(copied, None, 16).unwrap().items;
+    assert_eq!(copied_models.len(), 2);
+
+    runtime.delete_setting(&profile, source).unwrap();
+    let replacement = create_source(2);
+    assert_ne!(replacement, source);
+    assert_eq!(preview(replacement), Err(NexusError::Forbidden));
+    assert_eq!(copy(2, replacement), Err(NexusError::Forbidden));
+
+    share(replacement);
+    let replacement_projection = preview(replacement).unwrap();
+    assert_eq!(replacement_projection.label, original.label);
+    assert_eq!(replacement_projection.owner_relation, OwnerRelation::Shared);
+    assert_eq!(
+        models(source, Some(&original_token), 1),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        models(replacement, Some(&original_token), 1),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(copy(1, source), Err(NexusError::Forbidden));
+    assert_eq!(
+        control.get_operation(reader, &reader_target, reader_grant, 1),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(preview(copied).unwrap(), copy_projection);
+    let copied_tail = models(copied, Some(&copied_token), 1).unwrap();
+    assert_eq!(copied_tail.items, copied_models[1..]);
+    assert!(copied_tail.next_cursor.is_none());
+    assert!(matches!(
+        copy(2, replacement).unwrap(),
+        OperationQueryResult::Complete {
+            seq: 2,
+            outcome: OperationOutcome::CopySetting { .. }
+        }
+    ));
+    assert_eq!(admin.snapshot().unwrap().rev, slot_rev);
+}
+
 /// <summary>共享查看重新授权后，即使未再使用旧游标，也要回收名额，不能逐出另一条有效链。</summary>
 #[test]
 fn reopened_shared_view_reclaims_only_old_chains_on_new_page() {
