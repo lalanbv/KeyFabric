@@ -531,6 +531,84 @@ fn cancelled_attempt_rejects_late_success_even_when_the_ticket_is_held() {
     );
 }
 
+/// <summary>同一设置重开后，迟到的旧尝试清理只释放自己的宿主登记。</summary>
+#[test]
+fn reopening_catalog_and_probe_preserves_new_reservations_during_old_cleanup() {
+    for cancel in [false, true] {
+        let (runtime, setting) = fixture();
+        let profile = &setting.profile_id;
+        let id = setting.setting_id;
+        let refresh = || {
+            runtime.begin_catalog_refresh(profile, id, CatalogQueryScope::public_reference(None))
+        };
+        let probe = || runtime.begin_probe(profile, id, ProbeKind::TestProtocol, None, None, false);
+        let mut old_refresh = refresh().unwrap();
+        let prefix = runtime
+            .commit_catalog_refresh_page(&mut old_refresh, page(0, Some("more")), false)
+            .unwrap();
+        let continuation = UpstreamPageToken::new("more").unwrap();
+        let old_page = runtime
+            .prepare_catalog_page_attempt(&old_refresh, Some(&continuation))
+            .unwrap();
+        let old_probe = probe().unwrap();
+        let old_probe_attempt = runtime.prepare_probe_attempt(&old_probe).unwrap();
+        let old_probe_id = old_probe.probe_task_id();
+        assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((2, 2)));
+        if cancel {
+            old_refresh.cancel();
+            old_probe.cancel();
+        } else {
+            drop(old_refresh);
+            drop(old_probe);
+        }
+        assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+        assert!(old_page.is_cancelled());
+        assert!(old_probe_attempt.is_cancelled());
+
+        let mut new_refresh = refresh().unwrap();
+        let new_probe = probe().unwrap();
+        let new_probe_id = new_probe.probe_task_id();
+        assert_ne!(new_refresh.task_id(), prefix.task_id);
+        assert_ne!(new_probe_id, old_probe_id);
+        assert_eq!(
+            new_refresh.isolation_key().refresh_generation,
+            prefix.isolation_key.refresh_generation + 1
+        );
+        assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((2, 2)));
+        old_page.cancel();
+        old_page.finish();
+        old_probe_attempt.cancel();
+        assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((2, 2)));
+
+        let fresh_page = runtime
+            .prepare_catalog_page_attempt(&new_refresh, None)
+            .unwrap();
+        let fresh_probe = runtime.prepare_probe_attempt(&new_probe).unwrap();
+        let published = runtime
+            .commit_catalog_refresh_page(&mut new_refresh, page(0, None), true)
+            .unwrap();
+        assert_eq!(published.task_id, new_refresh.task_id());
+        assert_eq!(published.completeness, CatalogCompleteness::CompleteEmpty);
+        assert_eq!(published.pages_fetched, 1);
+        assert_eq!(runtime.catalog_snapshot(profile, id), Ok(Some(published)));
+        let evidence = runtime
+            .commit_probe_evidence(new_probe, ProbeResultCode::TransportFailed, 1)
+            .unwrap();
+        assert_eq!(evidence.probe_task_id, new_probe_id);
+        assert_eq!(runtime.probe_evidences(profile, id).unwrap(), [evidence]);
+        assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
+        fresh_page.finish();
+        fresh_probe.finish();
+        drop(new_refresh);
+        assert_eq!(
+            runtime.stop(ShutdownDeadline::from_millis(1)),
+            Err(NexusError::ShutdownTimeout)
+        );
+        old_probe_attempt.finish();
+        runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+    }
+}
+
 /// <summary>公开目录和无钥探测允许空槽，但组织明确拒绝时不能再申请或准备。</summary>
 #[test]
 fn keyless_tasks_observe_policy_before_registration_and_page_preparation() {
