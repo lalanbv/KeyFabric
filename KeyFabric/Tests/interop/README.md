@@ -75,7 +75,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 - 多文档有效向量，整组有效意味着每份文档单独有效，逐份须解码成功。按组统计通过数，按文档报告失败原因。
 - 其余向量（`FORBIDDEN`，或多文档无效）取决于文档之间、或文档与可信目标之间的关系，属于捆绑检查，不在单文档解码范围内，只计数。
 
-**KeyScout 请求编码。** `request-vectors.json` 中 48 条预期接受的向量覆盖全部 14 个方法，其中 33 条是写入。每条向量的字段先经 KeyScout 的公开类型重建成请求，任何字段被 KeyScout 拒绝都算失败。编码后的帧逐条核对：
+**KeyScout 请求编码。** `request-vectors.json` 中 51 条预期接受的向量覆盖全部 14 个方法，其中 36 条是写入。每条向量的字段先经 KeyScout 的公开类型重建成请求，任何字段被 KeyScout 拒绝都算失败。编码后的帧逐条核对：
 
 - 正文解析后的值与向量正文相同，不比较成员顺序、空白和转义写法。`operations` 按集合比较，因为契约允许任意顺序，而 KeyScout 固定按 tag 顺序写出。
 - B 侧独立请求解码器 `keyfabric_contract_check::evaluate` 接受该帧，方法相同；写入的规范字节等于向量的 `canonicalHex`。
@@ -85,7 +85,7 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 **KeyScout 应答解码。** 两种对照：
 
-- **公共向量。** `response-vectors.json` 共 363 条。每条的 `context` 先换成 KeyScout 的待答请求（`Pending`）：`GetOperation` 经 `Pending::for_query` 带上原写方法，设置写带上原设置 ID 和变更种类。KeyScout 对每条的判定都须与 `expect` 一致，包括种类、错误码、`rev` 与 `leaseId`；预期 `BAD_REQUEST` 的须判为 `Invalid`，预期 `LIMIT_EXCEEDED` 的须判为 `TooLarge`。另核对：取钥以外的判定之后，`RevealBuffer` 必须为空。
+- **公共向量。** `response-vectors.json` 共 367 条。每条的 `context` 先换成 KeyScout 的待答请求（`Pending`）：`GetOperation` 经 `Pending::for_query` 带上原写方法，设置写带上原设置 ID 和变更种类。KeyScout 对每条的判定都须与 `expect` 一致，包括种类、错误码、`rev` 与 `leaseId`；预期 `BAD_REQUEST` 的须判为 `Invalid`，预期 `LIMIT_EXCEEDED` 的须判为 `TooLarge`。另核对：取钥以外的判定之后，`RevealBuffer` 必须为空。
 - **真实宿主应答。** 上面两个应答脚本共 181 帧（43 + 138）。每帧除交独立解码器外，还按同一请求上下文交 KeyScout 判定，两者的种类、`rev` 与 `leaseId` 须一致。
 
 **KeyScout 会话。** 同一 slot 上批准两个 grant，各由一个 `TargetSession` 驱动。请求帧全部由会话编码，经 `dispatch_wire_frame` 处理后把应答交回会话，共 8 步：
