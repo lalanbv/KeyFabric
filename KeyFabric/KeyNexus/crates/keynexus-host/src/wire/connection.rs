@@ -1,5 +1,6 @@
 //! <summary>单条控制连接的无 I/O 收发状态。传输负责实际监听、身份核验、读写与物理关闭。</summary>
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use keynexus_core::{ClockSample, PoolLease, Registration};
@@ -110,7 +111,7 @@ impl WireConnection {
         }
     }
 
-    /// <summary>阶段不符的调用不消耗已有工作。时限、时钟或协议错误永久关闭本连接。</summary>
+    /// <summary>阶段不符的调用不消耗已有工作。阶段操作失败或展开会永久关闭逻辑连接。</summary>
     fn step<ResultType>(
         &mut self,
         expected: WirePhase,
@@ -122,7 +123,14 @@ impl WireConnection {
         if self.phase != expected {
             return Err(NexusError::Busy);
         }
-        let result = operation(self);
+        let result = match catch_unwind(AssertUnwindSafe(|| operation(self))) {
+            Ok(result) => result,
+            Err(payload) => {
+                // 阶段操作可能已经消费输入或提交决定，不能恢复原状态；物理登记仍由传输持有。
+                self.close();
+                resume_unwind(payload);
+            }
+        };
         if result.is_err() {
             self.close();
         }
