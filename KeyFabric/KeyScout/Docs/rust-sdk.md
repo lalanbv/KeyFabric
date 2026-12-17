@@ -92,32 +92,41 @@ let session = TargetSession::new(paired.target, clock);
 - **导入。** 两份材料先各自解码，超限为 `LIMIT_EXCEEDED`，不合规为 `BAD_REQUEST`。之后才核对关联：批准须与可信目标的实例、epoch、profile、slot 以及当前提议的 `offerId` 一致；绑定说明须与批准的上述各项及 `grantId` 一致。批准含 `write` 或 `get_key` 时必须有绑定说明。不一致或缺少时为 `FORBIDDEN`。绑定说明须经可信渠道取得，`import` 只核对它与批准是否对应。
 - **结果。** 导入得到 `PairedGrant`：会话目标 `Target`、能力、期限、服务端证书固定值（根证书与 leaf 的 SHA-256，供握手使用），以及绑定说明。导入成功后由调用方丢弃提议；失败时提议保留，可改用正确的材料再导入。错误不带材料内容，证书的 `Debug` 只显示长度。
 
-尚未实现：证书生成与 TLS（KF-12）；提议的持久保存与过期清理。
+尚未实现：提议的持久保存与过期清理。
 
 ## 传输当前实现
 
-`keyscout-transport` 目前能扫描登记、打开端点、核验对端是否同一用户，以及收发帧。中间的 TLS 尚未实现，所以这几步还不能连成一条可用连接。支持 Windows 与 Linux，其他系统不提供 `discover` 和 `connect`：
+`keyscout-transport` 能扫描登记、核验端点与对端用户、以 TLS 1.3 连接已配对的宿主，并收发帧。支持 Windows 与 Linux，其他系统不提供 `discover`、`ClientIdentity` 和 `open`。**宿主侧的监听尚未实现**，目前只与测试用的 TLS 服务端对照过：
 
 ```rust
-let found = discover()?;                          // 只作候选；found.partial 表示达到扫描上限
-let local = connect(&paired_instance_id, timeout)?; // 实例 ID 来自可信配对材料
-// 待实现：在 local 上完成 TLS 1.3 握手与证书固定，得到 verified_tls_stream
-let mut link = FrameConnection::new(verified_tls_stream);
+let found = discover()?;                   // 只作候选；found.partial 表示达到扫描上限
+
+let identity = ClientIdentity::generate()?; // 每份提议一个
+let pending = PendingOffer::new(target, offer_id, identity.pin().clone());
+// 宿主批准后：
+let grant = pending.import(&approval, binding.as_deref())?;
+
+let mut link = open(&grant, &identity, timeout)?; // 端点、同用户、TLS 与证书都核对过
 match link.exchange(out.as_bytes(), timeout) {
     Ok(frame) => handle(session.receive(conn, &frame)?), // GetKey 应答改交 receive_key
     Err(_) => session.connection_lost(conn),             // 在途写转为“结果未知”
 }
 ```
 
+- **临时身份。** 每次 `generate` 新建一张根证书、一张客户端证书和各自的私钥（ECDSA P-256），有效期为创建前后各 24 小时。根证书的私钥签完即弃；客户端私钥只在本进程内，没有导出接口。应与对应的 `PendingOffer` 一起保存，只用于批准该提议的 grant。
+- **`open`。** 唯一的连接入口，依次完成打开端点、核验同用户、TLS 握手，`timeout` 覆盖全程。返回错误时没有发送过任何请求。`HostNotVerified` 表示端点后面不是已配对的宿主，须重新配对，不能换一份固定值重试。
+- **宿主证书。** 只信任批准中的专用根证书，不使用系统根。叶证书的 SHA-256 须等于批准中的值，且签名链、有效期、服务端用途和名称 `kf-<32 位小写十六进制实例 ID>.invalid` 都合格；宿主还须证明持有对应私钥。根证书本身须是 CA 证书，否则返回 `UnusableRoot`，不发送任何数据。根证书自身的有效期不单独核对。
+- **协议。** 只用 TLS 1.3，ALPN 须协商为 `keyfabric/0`，否则返回 `WrongProtocol`。不使用会话恢复和 0-RTT，每条连接都完整握手。
+- **客户端被拒。** TLS 1.3 中，宿主在客户端完成握手之后才核对客户端证书，所以 `open` 成功不代表宿主接受了本身份；被拒时首次收发返回 `Lost`。首个请求固定为不含秘密的 `BindTarget`。
 - **登记扫描。** 目录为 Windows 的 `%LOCALAPPDATA%\KeyFabric\run\<登录 SID>\registry`（位置向系统查询，不取环境变量）或 Linux 的 `$XDG_RUNTIME_DIR/keyfabric/registry`。目录不存在返回空结果；目录不合格返回 `NotPrivate`，不读取其中内容。每轮最多看 256 个目录项，超出时 `partial` 为真。名称、权限、大小或内容不合格的文件直接忽略，不删除。
 - **目录核验。** 逐级打开目录本身，不跟随符号链接、junction 或其他重解析点，再按句柄核对。Linux 各级须归当前用户，且组和其他用户没有任何权限；未设置 `$XDG_RUNTIME_DIR` 时返回 `Unsupported`，不改用临时目录。Windows 各级的属主须是当前用户、SYSTEM 或 Administrators；除这三者和本登录会话外，其他主体对 `KeyFabric`、`run` 最多可读，对 `<登录 SID>`、`registry` 和登记文件不得有任何权限。没有访问控制列表，或出现无法判断的条目，都按不合格处理。
-- **打开端点。** `connect` 只用可信的 `instanceId`，`timeout` 覆盖等待空闲连接的时间；没有宿主在监听时立即返回 `NotFound`。Windows 以读和写数据的权限打开管道，不请求通用写权限，并把模拟级别限制为“仅识别”：宿主能看到是谁连接，但不能以其身份行事。Linux 先核对 `sock` 目录和 socket 文件（`0600`、归当前用户），再连接。
-- **对端核验。** 返回之前完成，期间不发送任何数据。Windows 核对管道对象的属主与访问控制列表，再核对服务进程令牌的用户和登录会话；Linux 核对 `SO_PEERCRED` 的用户。不符或查不到时返回 `WrongPeer` 或 `NotPrivate`。**通过只说明对端是同一用户的程序，不说明它就是已配对的宿主**，后者由 TLS 证书判断。因此 `LocalStream` 不提供读写接口，不能直接拿来发帧。
+- **打开端点。** 只用可信的 `instanceId`，`timeout` 覆盖等待空闲连接的时间；没有宿主在监听时立即返回 `NotFound`。Windows 以读和写数据的权限打开管道，不请求通用写权限，并把模拟级别限制为“仅识别”：宿主能看到是谁连接，但不能以其身份行事。Linux 先核对 `sock` 目录和 socket 文件（`0600`、归当前用户），再连接。
+- **对端核验。** 返回之前完成，期间不发送任何数据。Windows 核对管道对象的属主与访问控制列表，再核对服务进程令牌的用户和登录会话；Linux 核对 `SO_PEERCRED` 的用户。不符或查不到时返回 `WrongPeer` 或 `NotPrivate`。**通过只说明对端是同一用户的程序，不说明它就是已配对的宿主**，后者由 TLS 证书判断。因此单独的端点不对外提供，只能经 `open` 取得连接。
 - **端点名称。** 只由可信的 `instanceId` 推导：Windows 为 `\\.\pipe\keyfabric-<32 位小写十六进制>`，Linux 为运行目录下的 `sock/<同上>.sock`。Linux 路径按原始字节数加结尾 NUL 核对 `sun_path` 容量，超长即拒绝，不截断、不改名。能连上端点不代表对端可信。
 - **一次收发。** `exchange` 发送一个完整的请求帧，再读取一个应答帧。先收满 4 字节长度前缀并核对 `1..16384`，合格才读正文；拆包可以跨多次读取，也不会多读下一帧的字节。请求本身不是完整的一帧时返回 `InvalidRequest`，什么都不发送，连接不变。
 - **时限。** `timeout` 覆盖整次收发，对端逐字节拖延也不会延长。它只约束本次等待，不是恢复时钟，也不说明宿主是否已受理。
 - **失败。** 流出错、提前结束、超时、长度越界，或流的实现中断（panic）时，都丢弃流并保持关闭，之后的调用返回 `Closed`。调用方须报告 `connection_lost`，未知写按上文恢复；传输层不重连，也不重发。
-- **清理。** 应答放在固定缓冲里，`ReplyFrame` 释放、收发失败或中断时清零。调用方若遗忘了 `ReplyFrame`（如 `mem::forget`），残留内容在下一次收发、`close` 或连接释放时清零。错误值不带流的原始错误文本。流的实现须自行清理 TLS 与系统调用用过的副本。
+- **清理。** 应答放在固定缓冲里，`ReplyFrame` 释放、收发失败或中断时清零。调用方若遗忘了 `ReplyFrame`（如 `mem::forget`），残留内容在下一次收发、`close` 或连接释放时清零。错误值不带流的原始错误文本。TLS 的收发缓冲与未读明文由本库掌管，用过即清零。**有一处例外：** rustls 0.23 会把每条解密后的记录另存一份到自己的堆缓冲，释放时不清零，也没有接口可以清理；`GetKey` 应答因此可能在已释放的内存中留下残留，直到该内存被重用。自行实现 `TimedStream` 时，须清理自己用过的副本。
 
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 

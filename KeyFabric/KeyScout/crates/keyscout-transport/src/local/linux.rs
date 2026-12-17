@@ -275,7 +275,7 @@ pub(super) fn check_peer(stream: &UnixStream, uid: u32) -> Result<(), LocalError
     }
 }
 
-pub(super) struct Stream(UnixStream);
+pub(crate) struct Stream(UnixStream);
 
 impl TimedStream for Stream {
     fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {

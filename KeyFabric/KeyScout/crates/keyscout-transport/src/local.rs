@@ -22,6 +22,9 @@ mod sys;
 #[cfg(test)]
 mod tests;
 
+/// An open endpoint whose peer runs as the same OS user. Only the TLS layer may write to it.
+pub(crate) use sys::Stream;
+
 /// Directory entries looked at in one scan (`runtime-budgets.md`).
 pub const MAX_SCANNED_ENTRIES: usize = 256;
 
@@ -68,20 +71,6 @@ pub struct Discovery {
     pub partial: bool,
 }
 
-/// An open endpoint whose peer runs as the same OS user.
-///
-/// It deliberately offers no I/O: the TLS layer, which comes next in this crate, is its only
-/// intended reader and writer.
-pub struct LocalStream(
-    #[expect(dead_code, reason = "read and written by the TLS layer only")] sys::Stream,
-);
-
-impl core::fmt::Debug for LocalStream {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("LocalStream(..)")
-    }
-}
-
 /// Lists the instances that registered themselves for discovery.
 ///
 /// Candidates may be stale or forged by another program of this user. They neither list slots
@@ -101,8 +90,8 @@ pub fn discover() -> Result<Discovery, LocalError> {
 ///
 /// # Errors
 /// See [`LocalError`]. Nothing has been sent in any of these cases.
-pub fn connect(instance_id: &Id16, timeout: Duration) -> Result<LocalStream, LocalError> {
-    sys::connect(instance_id, timeout).map(LocalStream)
+pub(crate) fn connect(instance_id: &Id16, timeout: Duration) -> Result<Stream, LocalError> {
+    sys::connect(instance_id, timeout)
 }
 
 /// Collects candidates from the directory entry names `names`. `open` opens an entry without
