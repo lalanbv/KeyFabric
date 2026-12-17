@@ -8,8 +8,26 @@ publish.workspace = true
 
 [features]
 default = []
-control = ["dep:keynexus-host", "keynexus-host/control", "dep:keynexus-types"]
+control = [
+    "dep:keynexus-host",
+    "keynexus-host/control",
+    "dep:keynexus-types",
+    "dep:rcgen",
+    "dep:ring",
+    "dep:rustls",
+    "dep:libc",
+    "dep:windows-sys",
+]
 
 [dependencies]
 keynexus-host = { path = "../keynexus-host", optional = true, default-features = false }
 keynexus-types = { workspace = true, optional = true }
+rcgen = { version = "0.13.2", optional = true, default-features = false, features = ["crypto", "ring", "zeroize"] }
+ring = { version = "0.17.14", optional = true, default-features = false }
+rustls = { version = "0.23.48", optional = true, default-features = false, features = ["ring", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2.191", optional = true, default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, default-features = false }
