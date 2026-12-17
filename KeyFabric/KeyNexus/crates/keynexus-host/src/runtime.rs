@@ -407,6 +407,7 @@ impl LocalNexusRuntime {
     }
 
     /// Installs or clears an external non-secret [`HostAuditSink`] (`05-security.md` §4).
+    /// Emergency disarm events are available through [`Self::drain_host_audit_events`].
     pub fn set_host_audit_sink(
         &self,
         sink: Option<Arc<dyn HostAuditSink>>,
@@ -423,6 +424,7 @@ impl LocalNexusRuntime {
     }
 
     /// Drains buffered non-secret [`HostAuditEvent`] records in FIFO order.
+    /// The host can use its own audit worker to archive these records.
     pub fn drain_host_audit_events(&self) -> Result<Vec<HostAuditEvent>, NexusError> {
         self.audit_log.drain()
     }
@@ -5857,7 +5859,8 @@ impl LocalSlotAdmin {
         Ok(rev)
     }
 
-    /// Emergency stop (`BlockAndDisarm`), bypassing ordinary registration, control queues, audit, and clocks.
+    /// Emergency stop (`BlockAndDisarm`), bypassing ordinary registration, control queues and clocks.
+    /// After committing, it attempts a non-blocking enqueue into the local audit ring.
     pub fn block_and_disarm(&self) -> Result<u64, NexusError> {
         let started = std::time::Instant::now();
         let (rev, revoked_grants) = self.slot.block_and_disarm_returning_grants()?;
@@ -5866,8 +5869,8 @@ impl LocalSlotAdmin {
         #[cfg(not(feature = "control"))]
         let _ = revoked_grants;
         self.subscriptions.notify_change();
-        // Best-effort audit strictly after commit; sink/ring failure NEVER blocks emergency disarm.
-        self.audit_log.record_best_effort(HostAuditEvent {
+        // 槽锁已释放，急停只尝试写入本地审计环，不等待外部后端。
+        self.audit_log.record_emergency(HostAuditEvent {
             host_run_id: self.host_run_id,
             instance_id: None,
             slot_id: Some(self.slot.slot_id()),

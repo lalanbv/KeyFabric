@@ -20,10 +20,10 @@ use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
     CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, HostAuditAction,
-    HostAuditActor, HostAuditEvent, NexusError, OfferId, OperationKind, OwnerId, PairingOffer,
-    ProfileId, ProviderBinding, ProviderId, ProviderModelId, ShutdownDeadline, SlotAccessPolicy,
-    SlotId, SlotLabel, SlotVisibility, TargetAddress, TlsBoundary, VerifiedPeerIdentity,
-    VersionLabel,
+    HostAuditActor, HostAuditEvent, HostAuditOutcome, NexusError, OfferId, OperationKind, OwnerId,
+    PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId, ShutdownDeadline,
+    SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress, TlsBoundary,
+    VerifiedPeerIdentity, VersionLabel,
 };
 
 struct ConfigurableAuditSink {
@@ -231,6 +231,63 @@ fn audit_callbacks_cannot_drain_their_own_control_epoch() {
         .commit_get_key(conn, &target, grant, token.read_id, rev)
         .unwrap();
     drop(prepared);
+    runtime.set_host_audit_sink(None).unwrap();
+    control.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>任何外接后端调用都立即使急停测试失败，无需依赖线程调度和超时。</summary>
+struct UnexpectedEmergencySink;
+
+impl HostAuditSink for UnexpectedEmergencySink {
+    /// <summary>急停不得询问后端的持久性。</summary>
+    fn is_durable(&self) -> bool {
+        panic!("急停调用了后端的持久性检查")
+    }
+
+    /// <summary>急停不得调用外接后端写入。</summary>
+    fn record(&self, _: &HostAuditEvent) -> Result<(), NexusError> {
+        panic!("急停调用了后端的写入")
+    }
+}
+
+/// <summary>强制持久审计时，急停仍撤销授权并只向本地审计环写入提交事件。</summary>
+#[test]
+fn emergency_disarm_buffers_commit_without_calling_the_sink() {
+    let (runtime, control, _, slot, _, _, _, _, _) =
+        setup_get_key_env(b"synthetic-emergency-audit");
+    let admin = runtime.local_admin(slot).unwrap();
+    assert_eq!(
+        runtime
+            .slot_dependency_summary(slot)
+            .unwrap()
+            .active_grant_count,
+        1
+    );
+    runtime.drain_host_audit_events().unwrap();
+    runtime.set_require_durable_audit_for_get_key(true);
+    runtime
+        .set_host_audit_sink(Some(Arc::new(UnexpectedEmergencySink)))
+        .unwrap();
+
+    let rev = admin.block_and_disarm().unwrap();
+    assert_eq!(admin.snapshot().unwrap().rev, rev);
+    assert_eq!(
+        runtime
+            .slot_dependency_summary(slot)
+            .unwrap()
+            .active_grant_count,
+        0
+    );
+    let events = runtime.drain_host_audit_events().unwrap();
+    assert_eq!(events.len(), 1);
+    let event = events[0];
+    assert_eq!(event.slot_id, Some(slot));
+    assert_eq!(event.actor, HostAuditActor::Local);
+    assert_eq!(event.action, HostAuditAction::BlockAndDisarm);
+    assert_eq!(event.rev, Some(rev));
+    assert_eq!(event.outcome, HostAuditOutcome::Ok);
+
     runtime.set_host_audit_sink(None).unwrap();
     control.stop(ShutdownDeadline::from_millis(500)).unwrap();
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
