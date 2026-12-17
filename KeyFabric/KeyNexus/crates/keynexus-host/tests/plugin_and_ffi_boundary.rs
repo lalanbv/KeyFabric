@@ -96,6 +96,34 @@ impl HostPluginAdapter for ReentrantStopPlugin {
     }
 }
 
+/// <summary>在确认已经收到合成认证后触发展开，用于验证回调与尝试各自的清理边界。</summary>
+struct UnwindingSendPlugin;
+
+impl HostPluginAdapter for UnwindingSendPlugin {
+    /// <summary>夹具代表实际请求边界已核验的宿主插件。</summary>
+    fn integration_level(&self) -> IntegrationLevel {
+        IntegrationLevel::NexusHost
+    }
+
+    /// <summary>让宿主走正常的准备与准入路径。</summary>
+    fn proves_verified_request_boundary(&self) -> bool {
+        true
+    }
+
+    /// <summary>收到准入结果后触发可识别的展开，区分准备、准入与回调内部的失败。</summary>
+    fn send_with_admitted_auth(
+        &self,
+        request: &PluginAdmissionRequest,
+        auth_bytes: &[u8],
+        cancel: &PluginCancellationToken<'_>,
+    ) -> Result<PluginAdmissionOutcome, NexusError> {
+        assert_eq!(request.credential_rev, 1);
+        assert_eq!(auth_bytes, b"kf_synth_plugin_key");
+        assert!(!cancel.is_cancelled());
+        panic!("synthetic plugin unwind");
+    }
+}
+
 #[test]
 fn request_admitter_enforces_binding_rev_and_runtime_stop() {
     let mut builder = NexusBuilder::new(ApplicationId::new("admitter-app").unwrap());
@@ -375,6 +403,87 @@ fn host_plugin_enforces_boundary_downgrade_transient_buffer_and_reentrancy() {
     reentrant_attempt.finish();
 
     runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+}
+
+/// <summary>发送回调展开不会复用已准入的尝试，也不会替尝试所有者完成排空。</summary>
+#[test]
+fn plugin_unwind_consumes_admission_and_restores_the_callback_scope() {
+    let mut builder = NexusBuilder::new(ApplicationId::new("plugin-unwind").unwrap());
+    let profile = ProfileId::new("default").unwrap();
+    builder
+        .register_profile(profile.clone(), DisplayLabel::new("Default").unwrap())
+        .unwrap();
+    let binding = test_binding(3, "https://plugin.example.com/v1");
+    let setting = builder
+        .register_local_setting(
+            &profile,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Plugin Setting").unwrap(),
+                slot_label: None,
+                binding: binding.clone(),
+                access_policy: SlotAccessPolicy::private(),
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("gpt-plugin").unwrap(),
+                    label: DisplayLabel::new("Plugin model").unwrap(),
+                    operations: binding.allowed_operations,
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+    let runtime = builder.start_local().unwrap().runtime;
+    runtime
+        .local_admin(setting.slot_id)
+        .unwrap()
+        .set_local(0, SecretInput::from_bytes(b"kf_synth_plugin_key").unwrap())
+        .unwrap();
+    runtime
+        .confirm_selection(
+            0,
+            SelectionSpec {
+                profile_id: profile.clone(),
+                setting_id: setting.setting_id,
+                model_entry_id: Some(setting.model_entry_ids[0]),
+                operation: OperationKind::OpenAiResponses,
+            },
+        )
+        .unwrap();
+    let attempt = runtime.prepare_selected_dispatch(&profile).unwrap();
+    let connection =
+        VerifiedConnection::verify(&attempt, binding.destination, "plugin.example.com", true)
+            .unwrap();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.execute_plugin_dispatch::<MAX_API_KEY_LEN>(
+            &UnwindingSendPlugin,
+            &attempt,
+            &connection,
+        )
+    }));
+    assert_eq!(
+        unwind.unwrap_err().downcast_ref::<&str>(),
+        Some(&"synthetic plugin unwind")
+    );
+
+    let other = MockPlugin {
+        level: IntegrationLevel::NexusHost,
+        proves_boundary: true,
+        calls: AtomicUsize::new(0),
+        expected_key: b"kf_synth_plugin_key".to_vec(),
+    };
+    assert_eq!(
+        runtime.execute_plugin_dispatch::<MAX_API_KEY_LEN>(&other, &attempt, &connection),
+        Err(NexusError::AlreadyExists)
+    );
+    assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.active_registrations(), 1);
+    assert_eq!(
+        runtime.stop(ShutdownDeadline::from_millis(0)),
+        Err(NexusError::ShutdownTimeout)
+    );
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Draining);
+    attempt.finish();
+    runtime.stop(ShutdownDeadline::from_millis(1_000)).unwrap();
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
 }
 
 #[test]
