@@ -118,8 +118,11 @@ impl<S: TimedStream> FrameConnection<S> {
         self.stream.is_some()
     }
 
-    /// Drops the stream. Later exchanges return [`ExchangeError::Closed`].
+    /// Drops the stream and wipes what a forgotten [`ReplyFrame`] left behind. Later
+    /// exchanges return [`ExchangeError::Closed`].
     pub fn close(&mut self) {
+        // Wiped first: dropping the stream may panic.
+        self.wipe();
         self.stream = None;
     }
 
@@ -140,11 +143,7 @@ impl<S: TimedStream> FrameConnection<S> {
             return Err(ExchangeError::InvalidRequest);
         }
         let mut stream = self.stream.take().ok_or(ExchangeError::Closed)?;
-        // 仅清理被遗忘的旧应答长度；正常释放的 ReplyFrame 已经清零自身切片。
-        if self.dirty > 0 {
-            self.reply[..self.dirty].zeroize();
-            self.dirty = 0;
-        }
+        self.wipe();
         let deadline = Deadline::after(timeout);
         // Wipes the buffer on failure, and when the stream panics.
         let guard = WipeGuard(&mut self.reply);
@@ -159,12 +158,19 @@ impl<S: TimedStream> FrameConnection<S> {
     }
 }
 
-impl<S> Drop for FrameConnection<S> {
-    fn drop(&mut self) {
+impl<S> FrameConnection<S> {
+    /// 仅清理被遗忘的旧应答长度；正常释放的 ReplyFrame 已经清零自身切片。
+    fn wipe(&mut self) {
         if self.dirty > 0 {
             self.reply[..self.dirty].zeroize();
             self.dirty = 0;
         }
+    }
+}
+
+impl<S> Drop for FrameConnection<S> {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -176,20 +182,20 @@ fn body_len(prefix: [u8; PREFIX_BYTES]) -> Option<usize> {
 
 /// Bounds this wait only. It is not the session's recovery clock and says nothing about
 /// what the host has decided.
-struct Deadline {
+pub(crate) struct Deadline {
     start: Instant,
     timeout: Duration,
 }
 
 impl Deadline {
-    fn after(timeout: Duration) -> Self {
+    pub(crate) fn after(timeout: Duration) -> Self {
         Self {
             start: Instant::now(),
             timeout,
         }
     }
 
-    fn remaining(&self) -> Result<Duration, ExchangeError> {
+    pub(crate) fn remaining(&self) -> Result<Duration, ExchangeError> {
         self.timeout
             .checked_sub(self.start.elapsed())
             .filter(|left| !left.is_zero())
@@ -317,6 +323,19 @@ mod tests {
         assert!(conn.reply.iter().any(|&b| b != 0));
         std::mem::forget(conn.exchange(REQUEST, LONG).unwrap());
         assert!(conn.reply[5..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn closing_wipes_a_leaked_reply_at_once() {
+        let mut conn = canned(REPLY, false);
+        std::mem::forget(conn.exchange(REQUEST, LONG).unwrap());
+        assert!(conn.reply.iter().any(|&b| b != 0));
+        conn.close();
+        assert!(conn.reply.iter().all(|&b| b == 0));
+        assert_eq!(
+            conn.exchange(REQUEST, LONG).err(),
+            Some(ExchangeError::Closed)
+        );
     }
 
     #[test]

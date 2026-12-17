@@ -1,6 +1,6 @@
 [package]
 name = "keyscout-transport"
-description = "KeyScout endpoint names and the one-request-at-a-time keyfabric/0 frame exchange."
+description = "KeyScout local endpoints, same-user checks and the one-request-at-a-time keyfabric/0 frame exchange."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,3 +10,19 @@ publish.workspace = true
 keyscout-core.workspace = true
 keyscout-types.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
