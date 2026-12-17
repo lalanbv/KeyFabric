@@ -1,6 +1,6 @@
 # I2 · KF-10 Nexus 控制受理复跑说明
 
-本页说明 A 线 `KF-10`（`keynexus-types`、`keynexus-core`、`keynexus-host` 的控制受理状态机、多 grant、CAS、租约到期、有界回执池、撤权与专用 `GetKey` 双栅栏）在独立 `KeyNexus` 工作区内的复跑方式。本切片不含 OS IPC、平台时钟实现或真实控制 TLS 传输（由 B 线 `KF-12` 接入）。
+本页说明如何在独立 `KeyNexus` 工作区复跑 A 线 `KF-10` 的宿主控制受理。覆盖多 grant（授权）、版本比较提交、租约到期、有界回执池、撤权与 `GetKey` 的两次宿主复核。
 
 ## 覆盖范围
 
@@ -12,17 +12,19 @@
 
 ## 复跑命令
 
-在完整 `KeyFabric` 仓库根目录或独立 `KeyNexus` 镜像根目录均可直接执行（下以仓库根目录为例）：
+从完整主库根目录先执行 `cd KeyFabric/KeyNexus`。独立镜像从镜像根目录直接执行下列命令。用 Rust 1.85.0 和项目当前稳定版分别复跑测试，并记录源提交、平台与实际用例数。格式与静态检查使用稳定版。
 
 ```bash
-cargo fmt --manifest-path KeyFabric/KeyNexus/Cargo.toml --check
-cargo clippy --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-targets --all-features -- -D warnings
-cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --all-features
-cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release -p keynexus-core --test zero_alloc_admission
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked -p keynexus-host --features control --test control_admission
+cargo test --locked --workspace --all-features
+cargo test --locked --release -p keynexus-core --test zero_alloc_admission
 ```
 
-## 当前边界与待补项
+## 宿主复跑与联调证据
 
-- 本切片使用确定性 `ManualClock` 与合成身份验证宿主权威决定点，不声明已验证 Windows/Linux 实机挂起时钟、OS ACL、命名管道/Unix socket 或 mTLS/ALPN 传输（归 `KF-06` 与 `KF-12`）。
-- 6 个设置控制方法（`ListSettings`、`PreviewConfig`、`ListSettingModels`、`CreateSetting`、`CopySetting`、`UpdateOwnSetting`）的设置所有权、对象 ACL 与跨 grant 共享将在后续 `KF-15` 落地。
-- 相关契约见 [本机协议](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md)、[多控制方接管](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/10-multi-control.md) 与 [运行时生命周期合同](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md)。
+- 宿主受理用确定性 `ManualClock` 与合成身份验证。优化模式的分配计数针对已初始化的核心准入和资源登记。 [本机协议](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md) · [多控制方接管](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/10-multi-control.md)
+- 取钥在宿主消费批准并复制，交给传输前再次复核。Scout 安全交付给调用者是第三个决定点，单独记录证据。 [运行时生命周期合同](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md)
+- `ListSettings`、`PreviewConfig`、`ListSettingModels`、`CreateSetting`、`CopySetting` 与 `UpdateOwnSetting` 的对象所有权、访问控制、共享与分页按 KF-15 的宿主用例复跑。 [设置所有权复跑](i3-setting-ownership-checks.md)
+- KF-12 的宿主传输入口提供分帧、连接时限、轮次与排空判定。Windows 和 Linux 的实际挂起时钟、平台身份与访问控制、系统端点及双进程 TLS 1.3 / ALPN 由 KF-06 和 KF-12 分别取得同源平台证据。 [宿主传输交接](i7-wire-plugin-and-feature-checks.md#kf-12-宿主传输交接)
