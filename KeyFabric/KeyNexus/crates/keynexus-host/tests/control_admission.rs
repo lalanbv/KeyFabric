@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+#[path = "control_admission/pairing_confirmation.rs"]
+mod pairing_confirmation;
+
 use keynexus_core::{AuthBuffer, ManualClock, RevealBuffer, SecretInput};
 use keynexus_host::{
     BindingDisclosureSpec, ConfigTargetRowSpec, ControlRuntime, ControlStartConfig,

@@ -1,0 +1,292 @@
+//! <summary>用合成提议和手动时钟核对宿主本地确认的清退、保留与提交。</summary>
+
+use super::*;
+use keynexus_host::PendingPairingConfirmation;
+use keynexus_types::limits::MAX_GRANTS_PER_SLOT;
+
+struct Fixture {
+    host: LocalNexusRuntime,
+    control: ControlRuntime,
+    clock: Arc<ManualClock>,
+    profile: ProfileId,
+    slot: SlotId,
+}
+
+impl Fixture {
+    /// <summary>每例从无授权、版本为零的独立槽位开始。</summary>
+    fn new(policy: SlotAccessPolicy) -> Self {
+        let (host, control, clock, profile, managed, _) = start_host_and_control(1_000, policy);
+        Self {
+            host,
+            control,
+            clock,
+            profile,
+            slot: managed.slot_id,
+        }
+    }
+
+    /// <summary>分别指定提议与叶证书，以便独立核对两种已用记录。</summary>
+    fn import(
+        &self,
+        offer: u8,
+        leaf: u8,
+        capabilities: GrantCapabilities,
+        disclosure: Option<BindingDisclosureSpec>,
+    ) -> Result<PendingPairingConfirmation, NexusError> {
+        self.control.import_pairing_offer(
+            &self.profile,
+            self.slot,
+            make_offer(self.control.control_runtime_id(), offer, leaf),
+            capabilities,
+            120_000,
+            disclosure,
+        )
+    }
+
+    /// <summary>只申请查看状态，不需要绑定确认。</summary>
+    fn inspect(&self, offer: u8, leaf: u8) -> Result<PendingPairingConfirmation, NexusError> {
+        let capabilities = GrantCapabilities {
+            inspect: true,
+            ..GrantCapabilities::empty()
+        };
+        self.import(offer, leaf, capabilities, None)
+    }
+
+    /// <summary>核对拒绝没有产生额外版本或授权，并用精确取消区分已清退和仍占位。</summary>
+    fn assert_retired(&self, pending: &PendingPairingConfirmation, rev: u64, grants: usize) {
+        assert_eq!(
+            self.control.approve_grant(pending),
+            Err(NexusError::Forbidden)
+        );
+        assert_eq!(self.control.cancel_pairing_confirmation(pending), Ok(false));
+        let admin = self.host.local_admin(self.slot).unwrap();
+        assert_eq!(admin.snapshot().unwrap().rev, rev);
+        assert_eq!(admin.list_grants().unwrap().len(), grants);
+    }
+}
+
+/// <summary>即便临时写门控原本已关闭、版本不变，组织收紧再放开也不恢复原确认。</summary>
+#[test]
+fn organization_denial_retires_confirmation_without_a_revision_change() {
+    let fixture = Fixture::new(public_full_policy());
+    let admin = fixture.host.local_admin(fixture.slot).unwrap();
+    let pending = fixture.inspect(1, 11).unwrap();
+    admin.set_organization_allows(false).unwrap();
+    assert_eq!(fixture.inspect(2, 12), Err(NexusError::Forbidden));
+    admin.set_organization_allows(true).unwrap();
+    fixture.assert_retired(&pending, 0, 0);
+    let fresh = fixture.inspect(1, 11).unwrap();
+    assert_eq!(fixture.control.approve_grant(&fresh).unwrap().0, 1);
+}
+
+/// <summary>导入前就关闭对应开关，避免把策略变更引起的失效误当成批准拒绝。</summary>
+#[test]
+fn pairing_or_capability_denial_retires_only_the_current_confirmation() {
+    let write = GrantCapabilities {
+        inspect: true,
+        write: true,
+        ..GrantCapabilities::empty()
+    };
+    for policy in [
+        SlotAccessPolicy {
+            pair: false,
+            ..public_full_policy()
+        },
+        SlotAccessPolicy {
+            write_credential: false,
+            ..public_full_policy()
+        },
+    ] {
+        let fixture = Fixture::new(policy);
+        let request = || fixture.import(1, 11, write, Some(make_disclosure("api.example.test")));
+        let pending = request().unwrap();
+        fixture.assert_retired(&pending, 0, 0);
+        let admin = fixture.host.local_admin(fixture.slot).unwrap();
+        assert_eq!(admin.set_access_policy(0, public_full_policy()), Ok(1));
+        let fresh = request().unwrap();
+        assert_eq!(fixture.control.approve_grant(&fresh).unwrap().0, 2);
+    }
+}
+
+/// <summary>写入和取钥各自要求绑定确认。拒绝不登记已用身份，补齐后须重新导入。</summary>
+#[test]
+fn missing_binding_retires_confirmation_but_does_not_spend_identity() {
+    for capabilities in [
+        GrantCapabilities {
+            inspect: true,
+            write: true,
+            ..GrantCapabilities::empty()
+        },
+        GrantCapabilities {
+            get_key: true,
+            ..GrantCapabilities::empty()
+        },
+    ] {
+        let fixture = Fixture::new(public_full_policy());
+        let pending = fixture.import(1, 11, capabilities, None).unwrap();
+        fixture.assert_retired(&pending, 0, 0);
+        let binding = make_disclosure("api.example.test");
+        let fresh = fixture.import(1, 11, capabilities, Some(binding)).unwrap();
+        let (rev, material) = fixture.control.approve_grant(&fresh).unwrap();
+        assert_eq!(rev, 1);
+        assert!(material.binding_confirmation.is_some());
+    }
+}
+
+/// <summary>已用提议或叶证书优先于容量拒绝。保留原材料，也不占用另一半未用身份。</summary>
+#[test]
+fn used_identity_retires_confirmation_even_when_the_ledger_is_full() {
+    let fixture = Fixture::new(public_full_policy());
+    let control = &fixture.control;
+    control.set_max_used_identities_for_test(1).unwrap();
+    let first = fixture.inspect(1, 11).unwrap();
+    let (_, original) = control.approve_grant(&first).unwrap();
+    for (offer, leaf) in [(1, 12), (2, 11)] {
+        let pending = fixture.inspect(offer, leaf).unwrap();
+        fixture.assert_retired(&pending, 1, 1);
+    }
+    let grant = original.approval.grant_id;
+    assert_eq!(
+        control.redeliver_grant_material(&fixture.profile, fixture.slot, grant),
+        Ok(original)
+    );
+    control.set_max_used_identities_for_test(2).unwrap();
+    let fresh = fixture.inspect(2, 12).unwrap();
+    assert_eq!(control.approve_grant(&fresh).unwrap().0, 2);
+}
+
+/// <summary>模拟配额短缺。重复拒绝不能续期；恢复配额后分别在原截止前、恰到和超过时复核。</summary>
+#[test]
+fn quota_retry_uses_the_original_deadline() {
+    for elapsed in [
+        CONFIRMATION_WINDOW_MS - 1,
+        CONFIRMATION_WINDOW_MS,
+        CONFIRMATION_WINDOW_MS + 1,
+    ] {
+        let fixture = Fixture::new(public_full_policy());
+        let control = &fixture.control;
+        let admin = fixture.host.local_admin(fixture.slot).unwrap();
+        control.set_max_used_identities_for_test(0).unwrap();
+        let pending = fixture.inspect(1, 11).unwrap();
+        assert_eq!(pending.deadline_ms, 1_000 + CONFIRMATION_WINDOW_MS);
+        for offset in [0, CONFIRMATION_WINDOW_MS / 2] {
+            fixture.clock.set_exact(1_000 + offset);
+            assert_eq!(
+                control.approve_grant(&pending),
+                Err(NexusError::LimitExceeded)
+            );
+            assert_eq!(fixture.inspect(2, 12), Err(NexusError::Busy));
+            assert_eq!(admin.snapshot().unwrap().rev, 0);
+            assert!(admin.list_grants().unwrap().is_empty());
+        }
+
+        control.set_max_used_identities_for_test(1).unwrap();
+        fixture.clock.set_exact(1_000 + elapsed);
+        let current = if elapsed < CONFIRMATION_WINDOW_MS {
+            pending
+        } else {
+            fixture.assert_retired(&pending, 0, 0);
+            fixture.inspect(1, 11).unwrap()
+        };
+        assert_eq!(control.approve_grant(&current).unwrap().0, 1);
+        assert_eq!(control.cancel_pairing_confirmation(&current), Ok(false));
+        assert_eq!(admin.list_grants().unwrap().len(), 1);
+    }
+}
+
+/// <summary>槽内授权满时保留确认。撤销未匹配不影响它；实际腾出名额会改变版本，须重新确认。</summary>
+#[test]
+fn slot_capacity_and_revocation_have_different_effects_on_pending_approval() {
+    let fixture = Fixture::new(public_full_policy());
+    let control = &fixture.control;
+    let admin = fixture.host.local_admin(fixture.slot).unwrap();
+    for index in 1..=MAX_GRANTS_PER_SLOT {
+        let seed = u8::try_from(index).unwrap();
+        let pending = fixture.inspect(seed, seed).unwrap();
+        assert_eq!(control.approve_grant(&pending).unwrap().0, index as u64);
+    }
+    let full_rev = MAX_GRANTS_PER_SLOT as u64;
+    let pending = fixture.inspect(99, 99).unwrap();
+    assert_eq!(
+        control.approve_grant(&pending),
+        Err(NexusError::LimitExceeded)
+    );
+    assert_eq!(fixture.inspect(100, 100), Err(NexusError::Busy));
+    let grant = admin.list_grants().unwrap()[0].grant_id;
+    assert_eq!(admin.remove_grant(grant), Ok((full_rev + 1, true)));
+    fixture.assert_retired(&pending, full_rev + 1, MAX_GRANTS_PER_SLOT - 1);
+    let fresh = fixture.inspect(99, 99).unwrap();
+    assert_eq!(admin.remove_grant(grant), Ok((full_rev + 1, false)));
+    assert_eq!(control.approve_grant(&fresh).unwrap().0, full_rev + 2);
+}
+
+/// <summary>同一提议在同一版本再次导入。迟到的批准和取消都不能移除新占位。</summary>
+#[test]
+fn delayed_actions_cannot_retire_a_reimported_offer() {
+    for expired in [false, true] {
+        let fixture = Fixture::new(public_full_policy());
+        let control = &fixture.control;
+        let old = fixture.inspect(1, 11).unwrap();
+        if expired {
+            fixture.clock.set_exact(old.deadline_ms);
+        } else {
+            assert_eq!(control.cancel_pairing_confirmation(&old), Ok(true));
+        }
+        let fresh = fixture.inspect(1, 11).unwrap();
+        assert_ne!(fresh.ticket, old.ticket);
+        assert_eq!(fresh.observed_rev, old.observed_rev);
+        fixture.assert_retired(&old, 0, 0);
+        assert_eq!(fixture.inspect(2, 12), Err(NexusError::Busy));
+        assert_eq!(control.approve_grant(&fresh).unwrap().0, 1);
+    }
+}
+
+/// <summary>容量恢复不绕过先前的策略变更，即使开关已恢复原值，旧版本仍失效。</summary>
+#[test]
+fn quota_retry_cannot_outlive_a_policy_revision() {
+    let fixture = Fixture::new(public_full_policy());
+    let control = &fixture.control;
+    let admin = fixture.host.local_admin(fixture.slot).unwrap();
+    control.set_max_used_identities_for_test(0).unwrap();
+    let pending = fixture.inspect(1, 11).unwrap();
+    assert_eq!(
+        control.approve_grant(&pending),
+        Err(NexusError::LimitExceeded)
+    );
+    let closed = SlotAccessPolicy {
+        pair: false,
+        ..public_full_policy()
+    };
+    assert_eq!(admin.set_access_policy(0, closed), Ok(1));
+    assert_eq!(admin.set_access_policy(1, public_full_policy()), Ok(2));
+    control.set_max_used_identities_for_test(1).unwrap();
+    fixture.assert_retired(&pending, 2, 0);
+    let fresh = fixture.inspect(1, 11).unwrap();
+    assert_eq!(control.approve_grant(&fresh).unwrap().0, 3);
+}
+
+/// <summary>批准复核先结算同一采样到期的两份授权，拒绝旧确认本身不再推进版本。</summary>
+#[test]
+fn simultaneous_grant_expiry_advances_revision_once_before_rejection() {
+    let fixture = Fixture::new(public_full_policy());
+    let control = &fixture.control;
+    for seed in [1, 2] {
+        let short = control
+            .import_pairing_offer(
+                &fixture.profile,
+                fixture.slot,
+                make_offer(control.control_runtime_id(), seed, seed),
+                GrantCapabilities::empty(),
+                1_000,
+                None,
+            )
+            .unwrap();
+        control.approve_grant(&short).unwrap();
+    }
+    let pending = fixture.inspect(3, 13).unwrap();
+    assert_eq!(pending.observed_rev, 2);
+    fixture.clock.advance(1_000);
+    fixture.assert_retired(&pending, 3, 0);
+    let fresh = fixture.inspect(3, 13).unwrap();
+    assert_eq!(control.approve_grant(&fresh).unwrap().0, 4);
+}
