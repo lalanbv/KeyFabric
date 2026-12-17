@@ -1446,17 +1446,6 @@ impl ControlRuntime {
             .map(|(conn_id, _, _)| conn_id)
     }
 
-    /// <summary>持协调锁裁决暂存连接是否发布。失败必须先撤回暂存，再解锁。</summary>
-    fn commit_connection(
-        &self,
-        host: &Registration,
-        control: &Registration,
-    ) -> Result<(), NexusError> {
-        // 连接表节点和名额已准备好。短许可只覆盖最终判定，不跨分配、等待或失败清理。
-        let (_host, _control) = acquire_dual_permits(host, control)?;
-        self.inner.require_ready()
-    }
-
     /// <summary>握手与等待绑定共用四个预绑定名额。传输持有的引用在物理清理后释放。</summary>
     pub(crate) fn reserve_prebind(
         &self,
@@ -1465,7 +1454,7 @@ impl ControlRuntime {
         control: &Registration,
     ) -> Result<(u64, u64, Arc<PoolLease>), NexusError> {
         self.inner.require_ready()?;
-        let sample = self.inner.clock_guard.sample_verified()?;
+        let sample = self.connection_sample()?;
         let prebind_deadline_ms = self.inner.clock_guard.deadline_after(sample, timeout_ms)?;
         let mut coord = self
             .inner
@@ -1493,11 +1482,21 @@ impl ControlRuntime {
                 _lease: Arc::clone(&lease),
             },
         );
-        if let Err(error) = self.commit_connection(host, control) {
-            coord.prebind_connections.remove(&conn_id);
-            return Err(error);
-        }
+        self.commit_prebind(coord, conn_id, host, control, false)?;
         Ok((conn_id, prebind_deadline_ms, lease))
+    }
+
+    /// <summary>连接在协调锁外取时发生展开也封闭旧控制期，交由调用方完成原有清理。</summary>
+    pub(crate) fn connection_sample(&self) -> Result<keynexus_core::ClockSample, NexusError> {
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.inner.clock_guard.sample_verified()
+        })) {
+            Ok(sample) => sample,
+            Err(payload) => {
+                self.inner.clock_guard.latch_fault();
+                resume_unwind(payload);
+            }
+        }
     }
 
     /// <summary>握手按原期限完成后，在同一名额内切换到等待绑定。仅由握手阶段调用一次。</summary>
@@ -1507,30 +1506,61 @@ impl ControlRuntime {
         host: &Registration,
         control: &Registration,
     ) -> Result<u64, NexusError> {
-        let mut coord = self
+        let coord = self
             .inner
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
         self.inner.require_ready()?;
-        let sample = self.inner.clock_guard.sample_verified()?;
-        coord.reap_expired(sample);
-        let entry = coord
-            .prebind_connections
-            .get_mut(&conn_id)
-            .ok_or(NexusError::ConnectionClosed)?;
-        let deadline = self
-            .inner
-            .clock_guard
-            .deadline_after(sample, CONTROL_PREBIND_TIMEOUT_MS)?;
-        if !sample.is_before(deadline) {
-            return Err(NexusError::ConnectionClosed);
+        self.commit_prebind(coord, conn_id, host, control, true)
+    }
+
+    /// <summary>在协调锁内按原截止复核。仅成功握手可以切换到新的等待绑定窗口。</summary>
+    fn commit_prebind(
+        &self,
+        mut coord: std::sync::MutexGuard<'_, PairingCoordinator>,
+        conn_id: u64,
+        host: &Registration,
+        control: &Registration,
+        handshake_finished: bool,
+    ) -> Result<u64, NexusError> {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // 取时覆盖等锁和节点分配。双许可只保护最终判定，不能跨越准备或失败清理。
+            let sample = self.inner.clock_guard.sample_verified()?;
+            coord.reap_expired(sample);
+            let entry = coord
+                .prebind_connections
+                .get_mut(&conn_id)
+                .ok_or(NexusError::ConnectionClosed)?;
+            let deadline = if handshake_finished {
+                self.inner
+                    .clock_guard
+                    .deadline_after(sample, CONTROL_PREBIND_TIMEOUT_MS)?
+            } else {
+                entry.prebind_deadline_ms
+            };
+            if !sample.is_before(deadline) {
+                return Err(NexusError::ConnectionClosed);
+            }
+            // 复用物理连接已有的两级登记，不能靠握手前的就绪状态开启下一阶段。
+            let (_host, _control) = acquire_dual_permits(host, control)?;
+            self.inner.require_ready()?;
+            entry.prebind_deadline_ms = deadline;
+            Ok(deadline)
+        }));
+        match result {
+            Ok(Ok(deadline)) => Ok(deadline),
+            Ok(Err(error)) => {
+                coord.prebind_connections.remove(&conn_id);
+                Err(error)
+            }
+            Err(payload) => {
+                self.inner.clock_guard.latch_fault();
+                coord.prebind_connections.remove(&conn_id);
+                drop(coord);
+                resume_unwind(payload);
+            }
         }
-        // 复用物理连接已有的两级登记，不能靠握手前的就绪状态开启下一阶段。
-        let (_host, _control) = acquire_dual_permits(host, control)?;
-        self.inner.require_ready()?;
-        entry.prebind_deadline_ms = deadline;
-        Ok(deadline)
     }
 
     /// <summary>完整收帧时排到队尾。每份授权至多一条绑定，轮次随绑定回收，帧仍由传输连接独占。</summary>
@@ -1615,97 +1645,142 @@ impl ControlRuntime {
         grant_id: GrantId,
         initial_id: u64,
     ) -> Result<Arc<PoolLease>, NexusError> {
+        // 首次取时前登记，防止关停越过排空等待后在协调锁上无期限阻塞。
+        let registrations = self
+            .inner
+            .host_gate
+            .register_control_linked()
+            .and_then(|host| {
+                self.inner
+                    .control_gate
+                    .register()
+                    .map(|control| (host, control))
+            });
+        let (host_reg, control_reg) = match registrations {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.reject_non_bind_first_request(conn_id);
+                return Err(error);
+            }
+        };
         let mut coord = self
             .inner
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
-        if let Ok(sample) = self.inner.clock_guard.sample_verified() {
-            coord.reap_expired(sample);
-        }
         // Hold `prebind` until we finish or exit so any failure releases it immediately.
         let prebind = coord
             .prebind_connections
             .remove(&conn_id)
             .ok_or(NexusError::ConnectionClosed)?;
-
-        self.inner.require_ready()?;
-        let peer = peer.ok_or(NexusError::ConnectionClosed)?;
-        if peer.control_runtime() != self.inner.control_runtime_id
-            || target.control_runtime() != self.inner.control_runtime_id
-        {
-            return Err(NexusError::Forbidden);
-        }
-
-        let slot = self
-            .slot_in_profile(&target.profile_id, target.slot_id)
-            .map_err(|_| NexusError::Forbidden)?;
-        let host_reg = self.inner.host_gate.register_control_linked()?;
-        let control_reg = self.inner.control_gate.register()?;
-
-        // Authorize exact (control_runtime, peer, target, grant) before taking bound pool slot.
-        slot.authorize_bind_target(
-            &host_reg,
-            &control_reg,
-            &self.inner.clock_guard,
-            peer,
-            grant_id,
-        )?;
-
-        let sample = self.inner.clock_guard.sample_verified()?;
-        coord.reap_expired(sample);
-
-        // This entry was removed before authorization and is no longer visible to reap_expired.
-        if !sample.is_before(prebind.prebind_deadline_ms) {
-            coord.prebind_timeouts_reaped = coord.prebind_timeouts_reaped.saturating_add(1);
-            return Err(NexusError::ConnectionClosed);
-        }
-
-        // Enforce at most 1 bound connection per grant without evicting the existing one.
-        if coord
-            .bound_connections
-            .values()
-            .any(|entry| entry.grant_id == grant_id)
-        {
-            return Err(NexusError::Busy);
-        }
-        let bound_max_deadline_ms = self
-            .inner
-            .clock_guard
-            .deadline_after(sample, CONTROL_BOUND_MAX_LIFETIME_MS)?;
-        let idle_deadline_ms = self
-            .inner
-            .clock_guard
-            .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
-            .min(bound_max_deadline_ms);
-        // 槽内授权许可已经释放。转池必须独立取得许可，失败由 prebind 的析构归还占位。
-        self.inner.require_ready()?;
-        let bound_lease = Arc::new(
-            self.inner
-                .bound_pool
-                .try_reserve()
-                .map_err(|_| NexusError::Busy)?,
-        );
-        coord.bound_connections.insert(
-            conn_id,
-            BoundEntry {
-                target,
-                grant_id,
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.inner.require_ready()?;
+            let initial = self.inner.clock_guard.sample_verified()?;
+            coord.reap_expired(initial);
+            // This entry was removed before authorization and is no longer visible to reap_expired.
+            if !initial.is_before(prebind.prebind_deadline_ms) {
+                coord.prebind_timeouts_reaped = coord.prebind_timeouts_reaped.saturating_add(1);
+                return Err(NexusError::ConnectionClosed);
+            }
+            self.inner.require_ready()?;
+            let peer = peer.ok_or(NexusError::ConnectionClosed)?;
+            if peer.control_runtime() != self.inner.control_runtime_id
+                || target.control_runtime() != self.inner.control_runtime_id
+            {
+                return Err(NexusError::Forbidden);
+            }
+            let slot = self
+                .slot_in_profile(&target.profile_id, target.slot_id)
+                .map_err(|_| NexusError::Forbidden)?;
+            // Authorize exact (control_runtime, peer, target, grant) before taking bound pool slot.
+            let check = slot.begin_bind_target_commit(
+                &host_reg,
+                &control_reg,
+                &self.inner.clock_guard,
                 peer,
-                request_state: RequestState::Idle,
-                wire_turn: None,
-                read_slot: BoundedPool::new(1),
-                bound_max_deadline_ms,
-                idle_deadline_ms,
-                last_request_id: initial_id,
-                _lease: Arc::clone(&bound_lease),
-            },
-        );
-        if let Err(error) = self.commit_connection(&host_reg, &control_reg) {
-            coord.bound_connections.remove(&conn_id);
-            return Err(error);
+                grant_id,
+            )?;
+            let sample = check.sample();
+            drop(check);
+            coord.reap_expired(sample);
+            self.inner.require_ready()?;
+            if !sample.is_before(prebind.prebind_deadline_ms) {
+                coord.prebind_timeouts_reaped = coord.prebind_timeouts_reaped.saturating_add(1);
+                return Err(NexusError::ConnectionClosed);
+            }
+            // Enforce at most 1 bound connection per grant without evicting the existing one.
+            if coord
+                .bound_connections
+                .values()
+                .any(|entry| entry.grant_id == grant_id)
+            {
+                return Err(NexusError::Busy);
+            }
+            let bound_lease = Arc::new(
+                self.inner
+                    .bound_pool
+                    .try_reserve()
+                    .map_err(|_| NexusError::Busy)?,
+            );
+            // 暂存期间截止均为零，节点在协调锁内不可见。失败由外层撤回并归还名额。
+            coord.bound_connections.insert(
+                conn_id,
+                BoundEntry {
+                    target,
+                    grant_id,
+                    peer,
+                    request_state: RequestState::Idle,
+                    wire_turn: None,
+                    read_slot: BoundedPool::new(1),
+                    bound_max_deadline_ms: 0,
+                    idle_deadline_ms: 0,
+                    last_request_id: initial_id,
+                    _lease: Arc::clone(&bound_lease),
+                },
+            );
+            // 槽内预检许可已经释放。转池须在同一份槽授权、预绑定期限和双许可下提交。
+            let commit = slot.begin_bind_target_commit(
+                &host_reg,
+                &control_reg,
+                &self.inner.clock_guard,
+                peer,
+                grant_id,
+            )?;
+            let sample = commit.sample();
+            self.inner.require_ready()?;
+            if !sample.is_before(prebind.prebind_deadline_ms) {
+                coord.prebind_timeouts_reaped = coord.prebind_timeouts_reaped.saturating_add(1);
+                return Err(NexusError::ConnectionClosed);
+            }
+            let entry = coord
+                .bound_connections
+                .get_mut(&conn_id)
+                .ok_or(NexusError::ConnectionClosed)?;
+            entry.bound_max_deadline_ms = self
+                .inner
+                .clock_guard
+                .deadline_after(sample, CONTROL_BOUND_MAX_LIFETIME_MS)?;
+            entry.idle_deadline_ms = self
+                .inner
+                .clock_guard
+                .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
+                .min(entry.bound_max_deadline_ms);
+            drop(commit);
+            Ok(bound_lease)
+        }));
+        match result {
+            Ok(Ok(lease)) => Ok(lease),
+            Ok(Err(error)) => {
+                coord.bound_connections.remove(&conn_id);
+                Err(error)
+            }
+            Err(payload) => {
+                self.inner.clock_guard.latch_fault();
+                coord.bound_connections.remove(&conn_id);
+                drop(coord);
+                resume_unwind(payload);
+            }
         }
-        Ok(bound_lease)
     }
 
     /// Disconnects a pre-binding or bound connection, releasing its connection pool slot without

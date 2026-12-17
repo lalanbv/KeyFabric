@@ -65,6 +65,8 @@ control.mark_listener_ready(id)?;
 
 传输调用 `accept_wire_connection` 时，接入和握手复用同一对登记。预绑定、握手转等待绑定、绑定转池分别在提交时核对两级许可。暂存的表项只在协调锁内可见，停止先封闭许可时撤回。向传输交付剩余时间前还须确认控制期仍可用。未交付的连接随失败清理，已经交付的连接在逻辑关闭后仍持有物理名额和登记，传输清理完缓冲与句柄后才释放。
 
+接入等锁及准备表项的耗时计入原截止。直接绑定在等待协调锁和首次取时之前登记，登记失败只清退该预绑定。先检查授权再准备绑定名额，转池前通过 `SlotCore::begin_bind_target_commit` 在原槽锁内重新核对身份、授权和时限。宿主持有守卫时使用同一次采样核对原预绑定截止和起算绑定期限，不得分配、等待或回调。原 `authorize_bind_target` 仍可用于即时核对。接入、握手和转池取时发生异常展开时锁存失信，在解锁和撤回暂存之后继续传播原异常。
+
 在 KeyNexus 根目录运行 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --test control_admission connection_lifecycle:: -- --test-threads=1`。用[接入与停机回归](../crates/keynexus-host/tests/control_admission/connection_lifecycle.rs)在指定取时点暂停接入，由另一线程请求停止，核对登记、排空超时、连接退场、重新开启及截止等号。该组测试不接入真实平台端点。
 
 ## KF-10 逐行建档的并发与截止

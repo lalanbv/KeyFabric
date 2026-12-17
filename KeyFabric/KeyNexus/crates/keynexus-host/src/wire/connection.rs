@@ -149,7 +149,7 @@ impl WireConnection {
                 .ok_or(NexusError::ConnectionClosed)?;
             deadline = deadline.min(absolute).min(idle);
         }
-        let sample = self.control.inner.clock_guard.sample_verified()?;
+        let sample = self.control.connection_sample()?;
         // 取时可能与停机交错。交给传输的剩余预算不能沿用取时之前的就绪判断。
         self.control.inner.require_ready()?;
         if !sample.is_before(deadline) {
@@ -197,7 +197,7 @@ impl WireConnection {
     /// 传输须在读取返回时立即提交片段，下一次读取前先提交上次的完整余段。</remarks>
     pub fn receive(&mut self, bytes: &[u8]) -> Result<usize, NexusError> {
         self.step(WirePhase::Reading, |connection| {
-            let arrival = connection.control.inner.clock_guard.sample_verified()?;
+            let arrival = connection.control.connection_sample()?;
             let (sample, _) = connection.window()?;
             if bytes.is_empty() {
                 return Ok(0);

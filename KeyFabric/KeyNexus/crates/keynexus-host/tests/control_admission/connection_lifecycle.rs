@@ -107,8 +107,8 @@ fn stop_before_wire_delivery_releases_the_unpublished_connection() {
         pause: Mutex::new(None),
     });
     let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
-    // 首次采样确定握手截止，第二次采样核对交给传输时的剩余预算。
-    let (waiting, release) = clock.pause_after(1);
+    // 首次采样确定握手截止，第二次复核占位，第三次核对交给传输时的剩余预算。
+    let (waiting, release) = clock.pause_after(2);
     std::thread::scope(|scope| {
         let attempt = scope.spawn(|| ctrl.accept_wire_connection());
         waiting.recv_timeout(WAIT).unwrap();
@@ -281,4 +281,279 @@ fn prebind_requires_a_provably_open_window() {
     assert_eq!(id, 1);
     ctrl.disconnect(id);
     assert!(!ctrl.is_clock_faulted());
+}
+
+/// <summary>按正常顺序读到短授权截止、原预绑定截止或合成异常。只对下一组读数生效。</summary>
+#[derive(Default)]
+struct ScriptClock(Mutex<std::collections::VecDeque<Option<u64>>>);
+
+impl ScriptClock {
+    /// <summary>在目标操作开始前安装读数，避免依赖初始化时调用时钟的次数。</summary>
+    fn set(&self, samples: &[Option<u64>]) {
+        *self.0.lock().unwrap() = samples.iter().copied().collect();
+    }
+}
+
+impl MonotonicClock for ScriptClock {
+    /// <summary>未安装脚本时从 1 秒开始。脚本的空值代表时钟实现意外展开。</summary>
+    fn sample(&self) -> Result<ClockSample, NexusError> {
+        let sample = self.0.lock().unwrap().pop_front().unwrap_or(Some(1_000));
+        Ok(ClockSample::exact(
+            sample.unwrap_or_else(|| panic!("合成连接取时异常")),
+        ))
+    }
+}
+
+/// <summary>初次取时不能抵扣锁等待。提交时达到原截止不得占位，提前一毫秒仍能接入。</summary>
+#[test]
+fn direct_accept_rechecks_the_original_deadline() {
+    for end in [2_999, 3_000, 3_001] {
+        let clock = Arc::new(ScriptClock::default());
+        let (_host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+        clock.set(&[Some(1_000), Some(end)]);
+        let result = ctrl.accept_connection();
+        if end < 3_000 {
+            let id = result.unwrap();
+            clock.set(&[Some(3_000)]);
+            assert_eq!(ctrl.reap_expired_connections().unwrap(), (1, 0));
+            ctrl.disconnect(id);
+        } else {
+            assert_eq!(result, Err(NexusError::ConnectionClosed));
+        }
+        assert_eq!(
+            ctrl.resource_watermarks()
+                .unwrap()
+                .prebind_connections
+                .in_use,
+            0
+        );
+    }
+}
+
+/// <summary>生成一份比等待绑定窗口更短的合成授权。</summary>
+fn short_grant(
+    ctrl: &ControlRuntime,
+    profile: &ProfileId,
+    slot: SlotId,
+) -> (VerifiedPeerIdentity, GrantId) {
+    let offer = make_offer(ctrl.control_runtime_id(), 81, 82);
+    let peer = peer_from_offer(&offer);
+    let pending = ctrl
+        .import_pairing_offer(
+            profile,
+            slot,
+            offer,
+            GrantCapabilities::empty(),
+            1_000,
+            None,
+        )
+        .unwrap();
+    (
+        peer,
+        ctrl.approve_grant(&pending).unwrap().1.approval.grant_id,
+    )
+}
+
+/// <summary>首次核验有效。仅在转池的最终读数推进时钟，验证截止等号、授权清退和计时起点。</summary>
+#[test]
+fn binding_uses_the_grant_at_publication() {
+    for end in [1_999, 2_000, 2_001] {
+        let clock = Arc::new(ScriptClock::default());
+        let (host, ctrl, profile, managed, _) =
+            start_host_with_clock(public_full_policy(), clock.clone());
+        let (peer, grant) = short_grant(&ctrl, &profile, managed.slot_id);
+        let target = target_for(&ctrl, &profile, managed.slot_id);
+        let id = ctrl.accept_connection().unwrap();
+        clock.set(&[Some(1_000), Some(1_000), Some(end)]);
+        let result = ctrl.bind_target(id, Some(peer), target, grant);
+        if end < 2_000 {
+            result.unwrap();
+            assert_eq!(
+                ctrl.bound_connection_deadlines(id),
+                Some((end + 60_000, end + 30_000))
+            );
+            ctrl.disconnect(id);
+        } else {
+            assert_eq!(result, Err(NexusError::Forbidden));
+            assert_eq!(ctrl.bound_connection_deadlines(id), None);
+            assert_eq!(ctrl.resource_watermarks().unwrap().grants.in_use, 0);
+        }
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>停机须在首次绑定采样之前就能观察到登记，不能绕过排空等待直接阻塞在协调锁。</summary>
+#[test]
+fn direct_binding_registers_before_the_first_sample() {
+    let clock = Arc::new(PausedClock {
+        pause: Mutex::new(None),
+    });
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (peer, grant) = short_grant(&ctrl, &profile, managed.slot_id);
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let id = ctrl.accept_connection().unwrap();
+    let (waiting, release) = clock.pause_after(0);
+    std::thread::scope(|scope| {
+        let attempt = scope.spawn(|| ctrl.bind_target(id, Some(peer), target, grant));
+        waiting.recv_timeout(WAIT).unwrap();
+        let active = (host.active_registrations(), ctrl.active_registrations());
+        let (tx, rx) = sync_channel(1);
+        let control = &ctrl;
+        scope.spawn(move || {
+            tx.send(control.stop(ShutdownDeadline::from_millis(1)))
+                .unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        let bound = attempt.join().unwrap();
+        assert_eq!(active, (1, 1));
+        assert_eq!(result.unwrap(), Err(NexusError::ShutdownTimeout));
+        assert!(bound.is_err());
+    });
+    assert_eq!(
+        ctrl.resource_watermarks()
+            .unwrap()
+            .prebind_connections
+            .in_use,
+        0
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>握手或绑定取时异常后，撤回暂存，保留无关本地急停能力并允许完整排空。</summary>
+#[test]
+fn connection_clock_unwind_does_not_poison_shared_state() {
+    for stage in 0..=3 {
+        let clock = Arc::new(ScriptClock::default());
+        let (host, ctrl, profile, managed, _) =
+            start_host_with_clock(public_full_policy(), clock.clone());
+        let (peer, grant) = short_grant(&ctrl, &profile, managed.slot_id);
+        let target = target_for(&ctrl, &profile, managed.slot_id);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if stage == 0 {
+                let mut wire = ctrl.accept_wire_connection().unwrap();
+                clock.set(&[None]);
+                let _ = wire.finish_handshake(peer);
+            } else {
+                let id = ctrl.accept_connection().unwrap();
+                clock.set(&[Some(1_000), Some(1_000), None][3 - stage..]);
+                let _ = ctrl.bind_target(id, Some(peer), target, grant);
+            }
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"合成连接取时异常")
+        );
+        let marks = ctrl.resource_watermarks().unwrap();
+        assert!(ctrl.is_clock_faulted());
+        assert_eq!(
+            (
+                marks.prebind_connections.in_use,
+                marks.bound_connections.in_use,
+                marks.control_registrations
+            ),
+            (0, 0, 0)
+        );
+        host.local_admin(managed.slot_id)
+            .unwrap()
+            .block_and_disarm()
+            .unwrap();
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>旧预绑定已经占位，绑定登记被停止拒绝时只退还该项，不触碰原有绑定。</summary>
+#[test]
+fn rejected_registration_releases_only_the_prebind() {
+    let (host, ctrl, _, profile, managed, _) = start_host_and_control(1_000, public_full_policy());
+    let (peer, grant) = short_grant(&ctrl, &profile, managed.slot_id);
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let first = ctrl.accept_connection().unwrap();
+    ctrl.bind_target(first, Some(peer), target.clone(), grant)
+        .unwrap();
+    let second = ctrl.accept_connection().unwrap();
+    ctrl.request_stop();
+    assert_eq!(
+        ctrl.bind_target(second, Some(peer), target, grant),
+        Err(NexusError::RuntimeStopping)
+    );
+    let marks = ctrl.resource_watermarks().unwrap();
+    assert_eq!(
+        (
+            marks.prebind_connections.in_use,
+            marks.bound_connections.in_use
+        ),
+        (0, 1)
+    );
+    assert!(ctrl.bound_connection_deadlines(first).is_some());
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(
+        ctrl.resource_watermarks().unwrap().bound_connections.in_use,
+        0
+    );
+}
+
+/// <summary>重复绑定在授权复核中遇停机，停止优先于暂时忙碌，旧连接保留到正常清理。</summary>
+#[test]
+fn duplicate_binding_cannot_mask_a_stop_as_busy() {
+    let clock = Arc::new(PausedClock {
+        pause: Mutex::new(None),
+    });
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (peer, grant) = short_grant(&ctrl, &profile, managed.slot_id);
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let first = ctrl.accept_connection().unwrap();
+    ctrl.bind_target(first, Some(peer), target.clone(), grant)
+        .unwrap();
+    let second = ctrl.accept_connection().unwrap();
+    let (waiting, release) = clock.pause_after(1);
+    std::thread::scope(|scope| {
+        let attempt = scope.spawn(|| ctrl.bind_target(second, Some(peer), target, grant));
+        waiting.recv_timeout(WAIT).unwrap();
+        ctrl.request_stop();
+        release.send(()).unwrap();
+        assert!(matches!(
+            attempt.join().unwrap(),
+            Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+        ));
+    });
+    assert!(ctrl.bound_connection_deadlines(first).is_some());
+    assert_eq!(
+        ctrl.resource_watermarks()
+            .unwrap()
+            .prebind_connections
+            .in_use,
+        0
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>预绑定入口、暂存复核和传输交付取时均可异常退出。任何阶段都不得遗留名额或登记。</summary>
+#[test]
+fn prebind_clock_unwind_releases_the_reservation() {
+    for skip in 0..=2 {
+        let clock = Arc::new(ScriptClock::default());
+        let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+        clock.set(&[Some(1_000), Some(1_000), None][2 - skip..]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctrl.accept_wire_connection();
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"合成连接取时异常")
+        );
+        let marks = ctrl.resource_watermarks().unwrap();
+        assert!(ctrl.is_clock_faulted());
+        assert_eq!(
+            (
+                marks.prebind_connections.in_use,
+                marks.control_registrations,
+                host.active_registrations()
+            ),
+            (0, 0, 0)
+        );
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
 }
