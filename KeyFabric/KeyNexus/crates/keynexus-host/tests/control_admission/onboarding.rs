@@ -273,3 +273,103 @@ fn clock_failure_rolls_back_staged_rows_and_prevents_retry() {
     ));
     ctrl.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+/// <summary>在已选的建档采样点异常退出，模拟时钟适配器未按约定返回错误。</summary>
+struct PanickingClock(std::sync::atomic::AtomicBool);
+
+impl MonotonicClock for PanickingClock {
+    /// <summary>只在被明确触发时展开，其他读数正常，便于检查控制期是否永久失信。</summary>
+    fn sample(&self) -> Result<keynexus_core::ClockSample, NexusError> {
+        if self.0.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            panic!("合成建档采样异常");
+        }
+        Ok(keynexus_core::ClockSample::exact(1_000))
+    }
+}
+
+/// <summary>时钟在首行发布后展开，下一行须撤回暂存，不能污染共享目录或影响无关槽的急停和排空。</summary>
+#[test]
+fn panicking_clock_retires_staged_row_before_unwinding() {
+    for at_entry in [false, true] {
+        let clock = Arc::new(PanickingClock(std::sync::atomic::AtomicBool::new(false)));
+        let (host, ctrl, profile, local, _) =
+            start_host_with_clock(public_full_policy(), clock.clone());
+        let original = host.list_settings(&profile).unwrap().len();
+        let slots = host.resource_watermarks().unwrap().issued_slot_ids;
+        let fire = move || clock.0.store(true, std::sync::atomic::Ordering::Release);
+        if at_entry {
+            fire();
+        } else {
+            after_first_row(&host, fire);
+        }
+        let rows = (71..74).map(|seed| row(&ctrl, &profile, seed)).collect();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctrl.approve_config_targets(rows)
+        }));
+        host.set_host_audit_sink(None).unwrap();
+        assert_eq!(
+            caught.unwrap_err().downcast_ref::<&str>(),
+            Some(&"合成建档采样异常")
+        );
+        let published = usize::from(!at_entry);
+        assert_eq!(
+            host.list_settings(&profile).unwrap().len(),
+            original + published
+        );
+        assert_eq!(
+            host.resource_watermarks().unwrap().issued_slot_ids,
+            slots + published
+        );
+        let marks = ctrl.resource_watermarks().unwrap();
+        assert_eq!(marks.used_offers, published);
+        assert_eq!(marks.issued_grant_ids, published);
+        assert_eq!(marks.grants.in_use, published);
+        assert_eq!(marks.control_registrations, 0);
+        assert!(ctrl.is_clock_faulted());
+        host.local_admin(local.slot_id)
+            .unwrap()
+            .block_and_disarm()
+            .unwrap();
+        ctrl.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
+
+/// <summary>首批首行已提交但审计尚未退出。另一线程申请的第九行必须立即拒绝，不能排队后自动批准。</summary>
+#[test]
+fn separate_threads_cannot_exceed_the_host_review_budget() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    let (host, ctrl, _, profile, _, _) = start_host_and_control(1_000, public_full_policy());
+    let (entered, observed) = sync_channel(1);
+    let (release, held) = sync_channel(1);
+    after_first_row(&host, move || {
+        entered.send(()).unwrap();
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    let first = (10..18).map(|i| row(&ctrl, &profile, i)).collect();
+    let ninth = row(&ctrl, &profile, 19);
+    std::thread::scope(|scope| {
+        let first_result = scope.spawn(|| ctrl.approve_config_targets(first));
+        observed.recv_timeout(Duration::from_secs(10)).unwrap();
+        let overlap = ctrl.approve_config_targets(vec![ninth.clone()]);
+        release.send(()).unwrap();
+        assert!(matches!(overlap, Err(NexusError::Busy)));
+        assert!(
+            first_result
+                .join()
+                .unwrap()
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+    });
+    host.set_host_audit_sink(None).unwrap();
+    assert_eq!(
+        ctrl.resource_watermarks().unwrap().used_offers,
+        MAX_ONBOARDING_BATCH_ROWS
+    );
+    assert!(ctrl.approve_config_targets(vec![ninth]).unwrap()[0].is_ok());
+    assert_eq!(ctrl.active_registrations(), 0);
+}

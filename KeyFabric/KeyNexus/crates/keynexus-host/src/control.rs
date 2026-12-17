@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
@@ -1141,7 +1142,13 @@ impl ControlRuntime {
         let host_reg = self.inner.host_gate.register_control_linked()?;
         let control_reg = self.inner.control_gate.register()?;
         let _rows = OnboardingRows::reserve(&self.inner.onboarding_rows, rows.len())?;
-        let mut window = OnboardingWindow::start(&self.inner.clock_guard)?;
+        let mut window = catch_unwind(AssertUnwindSafe(|| {
+            OnboardingWindow::start(&self.inner.clock_guard)
+        }))
+        .unwrap_or_else(|payload| {
+            self.inner.clock_guard.latch_fault();
+            resume_unwind(payload);
+        })?;
         let mut results = Vec::with_capacity(rows.len());
         for row in rows {
             results.push(self.approve_single_onboarding_row(
@@ -1354,17 +1361,28 @@ impl ControlRuntime {
             slots_guard.insert(slot_id, Arc::clone(&slot));
             bindings_guard.insert(slot_id, canonical_binding);
             // 核心在新槽锁内取得宿主、控制短许可，按最终采样核对确认并起算授权。
-            slot_rev = match slot.commit_initial_onboarding_grant_in_window(
-                host_reg,
-                control_reg,
-                window,
-                self.inner.control_runtime_id,
-                row.offer.client_leaf_sha256,
-                row.capabilities,
-                row.grant_ttl_ms,
-                row.binding_disclosure.is_some(),
-                prepared,
-            ) {
+            // 展开边界只包含尚不可见的新槽，异常后该槽整体丢弃。共享锁留在外层，
+            // 先锁存时钟失信并按拒绝路径撤回，再在所有共享锁外继续传播原异常。
+            let mut unwind = None;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                slot.commit_initial_onboarding_grant_in_window(
+                    host_reg,
+                    control_reg,
+                    window,
+                    self.inner.control_runtime_id,
+                    row.offer.client_leaf_sha256,
+                    row.capabilities,
+                    row.grant_ttl_ms,
+                    row.binding_disclosure.is_some(),
+                    prepared,
+                )
+            }))
+            .unwrap_or_else(|payload| {
+                self.inner.clock_guard.latch_fault();
+                unwind = Some(payload);
+                Err(NexusError::ClockFault)
+            });
+            slot_rev = match result {
                 Ok(rev) => rev,
                 Err(error) => {
                     // 失败不推进目录水位。先撤下暂存引用，再到锁外释放模型和未发布编号。
@@ -1373,6 +1391,9 @@ impl ControlRuntime {
                     slots_guard.remove(&slot_id);
                     drop((bindings_guard, slots_guard, profile_inner, coord));
                     drop((cancelled, binding));
+                    if let Some(payload) = unwind {
+                        resume_unwind(payload);
+                    }
                     return Err(error);
                 }
             };

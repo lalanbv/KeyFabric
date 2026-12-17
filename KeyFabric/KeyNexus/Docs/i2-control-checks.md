@@ -65,6 +65,6 @@ control.mark_listener_ready(id)?;
 
 - `approve_config_targets` 和 `approve_config_targets_with_owner` 在同一控制期合计最多审核八行。空批次返回 `InvalidArgument`，单批超过八行返回 `LimitExceeded`。合法批次若放不进剩余额度，整批返回 `Busy`，不执行其中任何一行。两级登记不足同样在开始逐行处理前返回。受理后保留整批额度及两级登记，覆盖未处理行、结果和锁外通知，直至交付或异常退出。
 - 受理时以首个可信采样下界加 60 秒确定本次调用的最晚提交时间。等待其他行、等待锁及前一行的回调均不续期。每行独立提交，新槽在同一次采样中核对窗口并起算该行授权。采样上界达到截止即拒绝，未提交的有效行返回 `Forbidden`，即使后续区间收窄也不再批准。时钟失信返回 `ClockFault` 并封闭本控制期的新审批。
-- 未提交行撤下暂存的设置、槽与绑定，归还编号和授权名额。已提交行不会因其他行失败、停机或回调异常而回滚。停止控制期仍按原规则清理授权。核心单行接口保持兼容，批量入口通过 `OnboardingWindow` 复用同一截止。公共协议、固定向量及 C 接口没有变化。
+- 未提交行撤下暂存的设置、槽与绑定，归还编号和授权名额。已提交行不会因其他行失败、停机或回调异常而回滚。自定义时钟在批次入口或提交取时发生异常展开时，先锁存失信，撤下本行暂存并释放共享锁，再传播原异常。无关本地槽仍可急停。停止控制期仍按原规则清理授权。核心单行接口保持兼容，批量入口通过 `OnboardingWindow` 复用同一截止。公共协议、固定向量及 C 接口没有变化。
 
-在 KeyNexus 根目录运行 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --test control_admission onboarding:: -- --test-threads=1`。用[建档回归](../crates/keynexus-host/tests/control_admission/onboarding.rs)在第一行提交后重入另一入口或改变合成时钟，核对总数恰好八行与越界、截止前一毫秒与跨界、失信、行间停止及回调展开。
+在 KeyNexus 根目录运行 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --test control_admission onboarding:: -- --test-threads=1`。用[建档回归](../crates/keynexus-host/tests/control_admission/onboarding.rs)在第一行提交后重入另一入口、从另一线程争用名额或改变合成时钟，核对总数恰好八行与越界、截止前一毫秒与跨界、失信、行间停止及回调展开。
