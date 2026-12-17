@@ -117,7 +117,7 @@ match link.exchange(out.as_bytes(), timeout) {
 - **一次收发。** `exchange` 发送一个完整的请求帧，再读取一个应答帧。先收满 4 字节长度前缀并核对 `1..16384`，合格才读正文；拆包可以跨多次读取，也不会多读下一帧的字节。请求本身不是完整的一帧时返回 `InvalidRequest`，什么都不发送，连接不变。
 - **时限。** `timeout` 覆盖整次收发，对端逐字节拖延也不会延长。它只约束本次等待，不是恢复时钟，也不说明宿主是否已受理。
 - **失败。** 流出错、提前结束、超时、长度越界，或流的实现中断（panic）时，都丢弃流并保持关闭，之后的调用返回 `Closed`。调用方须报告 `connection_lost`，未知写按上文恢复；传输层不重连，也不重发。
-- **清理。** 应答放在固定缓冲里，`ReplyFrame` 释放、收发失败或中断时清零。错误值不带流的原始错误文本。流的实现须自行清理 TLS 与系统调用用过的副本。
+- **清理。** 应答放在固定缓冲里，`ReplyFrame` 释放、收发失败或中断时清零。调用方若遗忘了 `ReplyFrame`（如 `mem::forget`），残留内容在下一次收发、`close` 或连接释放时清零。错误值不带流的原始错误文本。流的实现须自行清理 TLS 与系统调用用过的副本。
 
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 
