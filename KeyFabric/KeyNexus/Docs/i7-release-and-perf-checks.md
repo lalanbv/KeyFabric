@@ -51,16 +51,20 @@ cargo run --locked --release --all-features --example perf_nexus_latency
 
 ## 本地急停审计入环分配复核
 
-`perf_nexus_alloc -- --quick` 分别计量 `LocalSlotAdmin::block_and_disarm` 在审计环有空位与满环覆盖时的调用。计量窗口只包围急停入口，宿主构建、槽初始化与事件排出均在窗口外。每种场景以 2,000 次合成急停检查 `alloc`、`alloc_zeroed` 与 `realloc`；此项记录须随候选 SHA 和工具链复跑，不沿用 2026-12-12 的历史分配总量。
+分别计量 `LocalSlotAdmin::block_and_disarm` 在审计环有空位与满环覆盖时的调用。计量窗口只包围急停入口，宿主构建、槽初始化与事件排出均在窗口外。quick 模式每种场景计 2,000 次，全量模式每种场景计 50,000 次合成急停，并检查 `alloc`、`alloc_zeroed` 与 `realloc`。
 
-本地复核使用 Rust 1.100.1（`stable`）与 Rust 1.85.0，运行于 macOS/aarch64，候选基于 `040ab81`。两种急停路径在两个工具链上均各执行 2,000 次，`alloc`、`alloc_zeroed` 与 `realloc` 均为 0。
+本地复核使用 Rust 1.100.1（`stable`）与 Rust 1.85.0，运行于 macOS/aarch64，基准代码提交为 `0db2e28`。两个工具链的全量模式分别计 **740,384 次**生产操作，逐场景 `alloc`、`alloc_zeroed` 与 `realloc` 均为 0；另有 **100/100** 次故意分配被检出，不计入生产操作数。除两种本地急停路径外，全量模式还覆盖帧累积、槽准入、请求准入、`GetKey` 审计、路由组准入与急停拒绝、宿主选择成功和租约到期拒绝。此处只复核分配，未重新测量上节时延。
 
-| 急停场景 | 操作次数 | alloc | alloc_zeroed | realloc |
-|---|---:|---:|---:|---:|
-| 审计环有空位，写入事件 | 2,000 | 0 | 0 | 0 |
-| 审计环已满，覆盖最旧事件 | 2,000 | 0 | 0 | 0 |
+| 急停场景 | quick 操作次数 | 全量操作次数 | alloc | alloc_zeroed | realloc |
+|---|---:|---:|---:|---:|---:|
+| 审计环有空位，写入事件 | 2,000 | 50,000 | 0 | 0 | 0 |
+| 审计环已满，覆盖最旧事件 | 2,000 | 50,000 | 0 | 0 | 0 |
 
-复现命令：`cargo +stable run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml -p keynexus-host --features control --example perf_nexus_alloc -- --quick`，将 `+stable` 替换为 `+1.85.0` 可复核另一工具链。候选提交 SHA 与基准代码一并记录在关联 PR 中。
+复核最低支持工具链时，将 `+stable` 替换为 `+1.85.0`。快速模式追加 `-- --quick`，全量模式省略该参数。
+
+```sh
+cargo +stable run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml -p keynexus-host --all-features --example perf_nexus_alloc
+```
 
 ## 边界说明
 
