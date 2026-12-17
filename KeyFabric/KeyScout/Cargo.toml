@@ -16,5 +16,8 @@ publish = false
 keyscout-core = { path = "crates/keyscout-core" }
 keyscout-types = { path = "crates/keyscout-types" }
 libc = { version = "0.2.191", default-features = false }
+rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "ring", "zeroize"] }
+ring = { version = "0.17.14", default-features = false }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 windows-sys = "0.61.2"
 zeroize = { version = "1.8.1", default-features = false }

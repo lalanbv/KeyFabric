@@ -4,10 +4,14 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use keyscout_types::Id16;
+use keyscout_core::{GrantCapabilities, PairedGrant};
+use keyscout_types::{Id16, ProfileId, Target};
 
 use super::*;
-use crate::exchange::FrameConnection;
+use crate::exchange::{Deadline, FrameConnection};
+use crate::identity::ClientIdentity;
+use crate::open::{OpenError, secure};
+use crate::tls::tests::HostIdentity;
 
 #[cfg(target_os = "linux")]
 #[path = "tests/linux.rs"]
@@ -88,6 +92,21 @@ fn exchange(stream: sys::Stream) {
     assert_eq!(&*conn.exchange(REQUEST, LONG).unwrap(), REPLY);
 }
 
+/// Connects once the host has got as far as listening.
+fn reach(base: &Path, id: &Id16) -> sys::Stream {
+    let start = Instant::now();
+    loop {
+        match host::connect_in(base, id, LONG) {
+            Ok(stream) => return stream,
+            // Not listening yet, or not private yet.
+            Err(LocalError::NotFound | LocalError::NotPrivate) if start.elapsed() < LONG => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+}
+
 #[test]
 fn candidates_are_listed_and_everything_else_is_ignored() {
     let (base, registry) = host::registry();
@@ -149,6 +168,51 @@ fn a_missing_directory_is_an_empty_result() {
     );
 }
 
+/// What importing an approval of `host` would give.
+fn grant(id: Id16, host: &HostIdentity) -> PairedGrant {
+    PairedGrant {
+        target: Target {
+            instance_id: id,
+            epoch: fresh_id(),
+            profile_id: ProfileId::new("prod.main").unwrap(),
+            slot_id: fresh_id(),
+            grant_id: fresh_id(),
+        },
+        capabilities: GrantCapabilities::default(),
+        grant_ttl_ms: 60_000,
+        server: host.pin(),
+        binding: None,
+    }
+}
+
+#[test]
+fn a_paired_host_is_reached_over_the_real_endpoint() {
+    let client = ClientIdentity::generate().unwrap();
+    for paired in [true, false] {
+        let (base, _) = host::registry();
+        let id = fresh_id();
+        let identity = HostIdentity::for_instance(&id);
+        let grant = match paired {
+            true => grant(id, &identity),
+            // Another program of this user, at the same endpoint.
+            false => grant(id, &HostIdentity::for_instance(&id)),
+        };
+        let (pin, dir) = (client.pin().clone(), base.to_path_buf());
+        let served = std::thread::spawn(move || {
+            let stream = host::accept_one(&dir, &id);
+            crate::tls::tests::answer(stream, &identity, &pin, REQUEST, REPLY)
+        });
+        let opened = secure(reach(&base, &id), &grant, &client, &Deadline::after(LONG));
+        if paired {
+            let mut conn = opened.unwrap();
+            assert_eq!(&*conn.exchange(REQUEST, LONG).unwrap(), REPLY);
+        } else {
+            assert_eq!(opened.err(), Some(OpenError::HostNotVerified));
+        }
+        assert_eq!(served.join().unwrap(), paired);
+    }
+}
+
 const CHILD_INSTANCE: &str = "KEYSCOUT_TEST_CHILD_INSTANCE";
 const CHILD_BASE: &str = "KEYSCOUT_TEST_CHILD_BASE";
 
@@ -186,17 +250,6 @@ fn a_host_in_another_process_is_reached() {
             .spawn()
             .unwrap(),
     );
-    let start = Instant::now();
-    let stream = loop {
-        match host::connect_in(&base, &id, LONG) {
-            Ok(stream) => break stream,
-            // Not listening yet, or not private yet.
-            Err(LocalError::NotFound | LocalError::NotPrivate) if start.elapsed() < LONG => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("{error:?}"),
-        }
-    };
-    exchange(stream);
+    exchange(reach(&base, &id));
     assert!(child.0.wait().unwrap().success());
 }

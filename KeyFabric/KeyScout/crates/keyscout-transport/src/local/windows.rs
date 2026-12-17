@@ -394,7 +394,7 @@ fn check_access(
     Ok(())
 }
 
-pub(super) struct Stream {
+pub(crate) struct Stream {
     pipe: OwnedHandle,
     /// Manual reset; signalled when the transfer in progress completes.
     done: OwnedHandle,
