@@ -95,7 +95,14 @@ cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example 
 
 两个示例在命令末尾加 `-- --quick` 可做冒烟运行。轮数、样本数、预热次数和线程数可用 `--rounds`、`--samples`、`--ops`、`--warmup`、`--threads`、`--per-thread` 调整。线程限定 1–64，时延单轮各线程合计最多 100 万个样本。所有线程完成预热后才计量；启动或准备失败时不进入量测，轮次失败不输出成功结论。输出为 Markdown 表格，不输出 Key 或缓冲内容。
 
-SDK 尚未实现，目前的量测对象是标定用的 `StandInSlot`。它取 slot 锁、读真实单调时钟、检查撤权、空值和到期，把 Key 拷入调用方缓冲，更新一次观测计数。它不是 KeyNexus，数字只反映支架和本机的开销，不能当作 `admit_auth_into` 的结果。KeyNexus 准入实现后替换量测对象，方法和报告格式不变。
+上述 I0 命令量测的是标定用的 `StandInSlot`。它取 slot 锁、读真实单调时钟、检查撤权、空值和到期，把 Key 拷入调用方缓冲，更新一次观测计数。它不是 KeyNexus，数字只反映支架和本机的开销，不能当作 `admit_auth_into` 的结果。
+
+量测实际 KeyNexus 时，从同一目录运行下面两个全功能 Release（优化构建）示例。命令末尾加 `-- --quick` 仅用于快速复跑，不能代替全量结果。[生产性能复跑说明](i7-release-and-perf-checks.md#复跑命令)另列实测环境与覆盖范围。
+
+```text
+cargo run --locked --release -p keynexus-host --all-features --example perf_nexus_alloc
+cargo run --locked --release -p keynexus-host --all-features --example perf_nexus_latency
+```
 
 | 环节 | 做法 |
 |---|---|
@@ -108,4 +115,4 @@ SDK 尚未实现，目前的量测对象是标定用的 `StandInSlot`。它取 s
 
 `perf_method` 检查支架本身：三种分配逐一计数、一万次中仅一次的分配也会被报出、预热不计入、空量测不算通过、其他线程的分配不计入当前窗口，以及最近秩边界、记录时不分配、缓冲不足时拒绝运行。它也检查标定对象在各场景和竞争下逐次零分配。
 
-CI 在 Windows 和 Linux 上配置 release 支架测试及两个 `--quick` 冒烟；不以托管 runner 的时延作发布门槛。尚未覆盖生产路径的 RSS 峰值与回落、吞吐、控制面往返（`GetSlot` p99 ≤5 ms）、撤权到提交的时延、满池和慢连接对比、1 小时长跑，以及 Linux 实机数据。 [性能预算](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md#性能预算待实测) · [零分配与延迟门禁](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#4-资源与性能的实施预算)
+CI 在 Windows 和 Linux 上配置 release 支架测试及两个 `--quick` 冒烟；不以托管 runner 的时延作发布门槛。I0 支架及上述生产示例均不能替代 RSS 峰值与回落、吞吐、控制面往返（`GetSlot` p99 ≤5 ms）、撤权到提交的时延、满池和慢连接对比、1 小时长跑或 Linux 实机数据。 [性能预算](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md#性能预算待实测) · [零分配与延迟门禁](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#4-资源与性能的实施预算)
