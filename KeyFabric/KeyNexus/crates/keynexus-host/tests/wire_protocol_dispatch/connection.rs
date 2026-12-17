@@ -956,6 +956,82 @@ fn lifecycle_terminal_key_reply_holds_binding_through_handoff_and_cleanup() {
     assert_eq!(marks.control_registrations, 0);
 }
 
+/// <summary>仅在已记录读取决定之后的持久审计回调中展开。</summary>
+struct UnwindingReadAuditSink;
+
+impl keynexus_host::HostAuditSink for UnwindingReadAuditSink {
+    /// <summary>允许走到实际的持久审计回调。</summary>
+    fn is_durable(&self) -> bool {
+        true
+    }
+
+    /// <summary>模拟已准许返回的审计回调异常退出。</summary>
+    fn record(&self, event: &keynexus_types::HostAuditEvent) -> Result<(), NexusError> {
+        assert_eq!(
+            event.action,
+            keynexus_types::HostAuditAction::GetKeyPermittedReturn
+        );
+        panic!("合成读取审计回调展开");
+    }
+}
+
+/// <summary>捕获展开不复活连接或批准；旧物理名额继续留给原传输持有者。</summary>
+#[test]
+fn lifecycle_dispatch_unwind_closes_only_the_logical_connection() {
+    let session = ReadSession::new();
+    session.control.disconnect(session.conn);
+    let bind_wire = || {
+        let mut connection = session.control.accept_wire_connection().unwrap();
+        connection.finish_handshake(session.peer).unwrap();
+        let bind = build_request_frame(1, "BindTarget", &session.target, session.grant, "{}");
+        connection.receive(&bind).unwrap();
+        assert_eq!(reply(&mut connection), r#"{"id":"1","result":{}}"#);
+        connection.finish_write().unwrap();
+        connection
+    };
+    let mut old = bind_wire();
+    let read = session.read_frame(2);
+    session.runtime.set_require_durable_audit_for_get_key(true);
+    session
+        .runtime
+        .set_host_audit_sink(Some(Arc::new(UnwindingReadAuditSink)))
+        .unwrap();
+    old.receive(&read).unwrap();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(old.dispatch())))
+        .expect_err("应观察到原审计回调展开");
+    assert_eq!(unwind.downcast_ref::<&str>(), Some(&"合成读取审计回调展开"));
+    assert_eq!(old.phase(), WirePhase::Closed);
+    assert_eq!(session.control.bound_connection_count(), 0);
+    let held = session.control.resource_watermarks().unwrap();
+    assert_eq!(held.bound_connections.in_use, 1);
+    assert_eq!(held.in_flight_bound_requests, 0);
+    assert_eq!(held.external_key_reads.in_use, 0);
+    assert_eq!(held.control_registrations, 1);
+    assert_eq!(session.runtime.active_registrations(), 1);
+
+    session.runtime.set_require_durable_audit_for_get_key(false);
+    session.runtime.set_host_audit_sink(None).unwrap();
+    let mut replacement = bind_wire();
+    assert_eq!(old.receive(&read), Err(NexusError::ConnectionClosed));
+    drop(old);
+    assert_eq!(session.control.bound_connection_count(), 1);
+    assert_eq!(session.control.active_registrations(), 1);
+    assert_eq!(session.runtime.active_registrations(), 1);
+    replacement.receive(&read).unwrap();
+    assert!(reply(&mut replacement).contains(r#""code":"FORBIDDEN""#));
+    replacement.finish_write().unwrap();
+    replacement.receive(&session.read_frame(3)).unwrap();
+    assert!(matches!(
+        replacement.dispatch(),
+        Ok(WireDispatchAction::PreparedGetKey { .. })
+    ));
+    drop(replacement);
+    session
+        .runtime
+        .stop(ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
 /// <summary>停止等待握手、半帧、待派发及写入的持有者，释放后允许重试排空。</summary>
 #[test]
 fn lifecycle_stop_waits_for_transport_cleanup_at_each_stage() {
