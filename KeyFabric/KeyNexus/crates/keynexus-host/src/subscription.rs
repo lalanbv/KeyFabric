@@ -1,32 +1,24 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use keynexus_types::NexusError;
 use keynexus_types::limits::MAX_LOCAL_SUBSCRIPTIONS;
 
-struct SubscriberEntry {
-    generation: u64,
-    latest_seq: u64,
-    exhausted: bool,
-    closed: bool,
-}
-
+/// <summary>所有有效订阅共用当前水位。计数仅包含当前代际，句柄各自保存已读水位。</summary>
 struct SubscriptionState {
-    next_id: u64,
-    generation: u64,
+    generation: Option<u64>,
     global_seq: u64,
     closed: bool,
-    subscribers: HashMap<u64, SubscriberEntry>,
+    active: usize,
 }
 
 /// Bounded non-secret local notification hub (`15-visibility-getkey-sharing-hotreload.md`,
 /// `18-implementation-review.md` §版本与提交点).
 ///
 /// Coalesces watermarks per subscriber (`change_seq`) and never carries secrets.
-/// When the monotonic `change_seq` reaches `u64::MAX`, active subscribers of that generation are
-/// terminated with [`NexusError::CursorStale`] (prompting a full snapshot re-fetch and fresh
-/// subscription) without ever blocking `BlockAndDisarm` or state mutations.
+/// After the last valid `change_seq` (`u64::MAX`), the next notification terminates that generation
+/// with [`NexusError::CursorStale`] (prompting a full snapshot re-fetch and fresh subscription).
+/// Exhaustion never prevents `BlockAndDisarm` or other state mutations from taking effect.
 pub(crate) struct SubscriptionHub {
     max_subscriptions: usize,
     state: Mutex<SubscriptionState>,
@@ -38,104 +30,80 @@ impl SubscriptionHub {
         Arc::new(Self {
             max_subscriptions: MAX_LOCAL_SUBSCRIPTIONS,
             state: Mutex::new(SubscriptionState {
-                next_id: 1,
-                generation: 1,
+                generation: Some(1),
                 global_seq: 0,
                 closed: false,
-                subscribers: HashMap::new(),
+                active: 0,
             }),
             changed: Condvar::new(),
         })
     }
 
+    /// <summary>在同一把锁下领取当前代际的名额和初始水位。</summary>
     pub(crate) fn subscribe(self: &Arc<Self>) -> Result<Subscription, NexusError> {
         let mut state = self.state.lock().map_err(|_| NexusError::Unavailable)?;
         if state.closed {
             return Err(NexusError::RuntimeStopping);
         }
-        if state.subscribers.len() >= self.max_subscriptions {
+        let generation = state.generation.ok_or(NexusError::Unavailable)?;
+        if state.active >= self.max_subscriptions {
             return Err(NexusError::CapacityExhausted);
         }
-        let id = state.next_id;
-        state.next_id = state
-            .next_id
-            .checked_add(1)
-            .ok_or(NexusError::Unavailable)?;
-        let generation = state.generation;
-        let initial_seq = state.global_seq;
-        state.subscribers.insert(
-            id,
-            SubscriberEntry {
-                generation,
-                latest_seq: initial_seq,
-                exhausted: false,
-                closed: false,
-            },
-        );
+        state.active += 1;
         Ok(Subscription {
             hub: Arc::clone(self),
-            id,
             generation,
-            last_seen_seq: initial_seq,
+            last_seen_seq: state.global_seq,
         })
     }
 
+    /// <summary>发布共享水位。代际耗尽时在同一次提交中失效旧句柄并归还全部名额。</summary>
     pub(crate) fn notify_change(&self) -> u64 {
         let Ok(mut state) = self.state.lock() else {
             return 0;
         };
+        let Some(generation) = state.generation else {
+            return 0;
+        };
         if let Some(next_seq) = state.global_seq.checked_add(1) {
             state.global_seq = next_seq;
-            let current_gen = state.generation;
-            for entry in state.subscribers.values_mut() {
-                if entry.generation == current_gen {
-                    entry.latest_seq = next_seq;
-                }
-            }
-            self.changed.notify_all();
-            next_seq
         } else {
             // `18-implementation-review.md` §版本与提交点:
             // Cursor exhausted at u64::MAX -> terminate this subscription generation so listeners
             // re-fetch snapshots and re-subscribe; never wrap or block revocation!
-            let exhausted_gen = state.generation;
-            for entry in state.subscribers.values_mut() {
-                if entry.generation == exhausted_gen {
-                    entry.exhausted = true;
-                }
-            }
-            state.generation = state.generation.saturating_add(1);
+            state.generation = generation.checked_add(1);
             state.global_seq = 0;
-            self.changed.notify_all();
-            0
+            state.active = 0;
         }
+        self.changed.notify_all();
+        state.global_seq
     }
 
     pub(crate) fn close_all(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
-            for entry in state.subscribers.values_mut() {
-                entry.closed = true;
-            }
             self.changed.notify_all();
         }
     }
 
-    fn unsubscribe(&self, id: u64) {
-        if let Ok(mut state) = self.state.lock() {
-            state.subscribers.remove(&id);
+    /// <summary>旧代际的名额已全部归还，迟到析构只可释放其自身代际的登记。</summary>
+    fn unsubscribe(&self, generation: u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.generation == Some(generation) {
+            state.active -= 1;
         }
     }
 
     pub(crate) fn active_count(&self) -> usize {
-        self.state.lock().map(|s| s.subscribers.len()).unwrap_or(0)
+        self.state.lock().map(|state| state.active).unwrap_or(0)
     }
 }
 
 /// Local non-secret change-watermark subscription handle.
 pub struct Subscription {
     hub: Arc<SubscriptionHub>,
-    id: u64,
     generation: u64,
     last_seen_seq: u64,
 }
@@ -159,59 +127,38 @@ impl Subscription {
     /// - `Err(NexusError::CursorStale)` if this subscription generation exhausted `u64::MAX`
     ///   (caller MUST re-fetch authoritative snapshots and re-subscribe),
     /// - `Err(NexusError::RuntimeStopping)` when the host shuts down.
+    /// <summary>每次醒来先复核代际，再领取最新水位。超时与停机同时发生时仍先复核状态。</summary>
     pub fn wait_change(&mut self, timeout: Duration) -> Result<Option<u64>, NexusError> {
-        let until = Instant::now().checked_add(timeout);
+        let started = Instant::now();
         let mut state = self.hub.state.lock().map_err(|_| NexusError::Unavailable)?;
         loop {
-            let Some(entry) = state.subscribers.get(&self.id) else {
-                return Err(NexusError::RuntimeStopped);
-            };
-            if entry.exhausted {
+            if state.generation != Some(self.generation) {
                 return Err(NexusError::CursorStale);
             }
-            if entry.latest_seq > self.last_seen_seq {
-                self.last_seen_seq = entry.latest_seq;
+            if state.global_seq > self.last_seen_seq {
+                self.last_seen_seq = state.global_seq;
                 return Ok(Some(self.last_seen_seq));
             }
-            if entry.closed || state.closed {
+            if state.closed {
                 return Err(NexusError::RuntimeStopping);
             }
-            let remaining = match until {
-                Some(end) => end.saturating_duration_since(Instant::now()),
-                None => timeout,
-            };
+            let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let (next_state, wait_res) = self
+            let (next_state, _) = self
                 .hub
                 .changed
                 .wait_timeout(state, remaining)
                 .map_err(|_| NexusError::Unavailable)?;
             state = next_state;
-            if wait_res.timed_out() {
-                let Some(entry) = state.subscribers.get(&self.id) else {
-                    return Err(NexusError::RuntimeStopped);
-                };
-                if entry.exhausted {
-                    return Err(NexusError::CursorStale);
-                }
-                if entry.latest_seq > self.last_seen_seq {
-                    self.last_seen_seq = entry.latest_seq;
-                    return Ok(Some(self.last_seen_seq));
-                }
-                if entry.closed || state.closed {
-                    return Err(NexusError::RuntimeStopping);
-                }
-                return Ok(None);
-            }
         }
     }
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.hub.unsubscribe(self.id);
+        self.hub.unsubscribe(self.generation);
     }
 }
 
@@ -255,5 +202,75 @@ mod tests {
             old_sub.wait_change(Duration::from_millis(10)),
             Err(NexusError::CursorStale)
         );
+    }
+
+    /// <summary>淘汰满额旧代际时立即回收名额，迟到析构不能减少新代际的占用。</summary>
+    #[test]
+    fn exhausted_generation_releases_every_slot_for_replacement_subscriptions() {
+        let hub = SubscriptionHub::new();
+        let mut old_subscriptions = (0..MAX_LOCAL_SUBSCRIPTIONS)
+            .map(|_| hub.subscribe().unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            hub.subscribe(),
+            Err(NexusError::CapacityExhausted)
+        ));
+        hub.state.lock().unwrap().global_seq = u64::MAX;
+        assert_eq!(hub.notify_change(), 0);
+        assert_eq!(hub.active_count(), 0);
+
+        let mut replacements = (0..MAX_LOCAL_SUBSCRIPTIONS)
+            .map(|_| hub.subscribe().unwrap())
+            .collect::<Vec<_>>();
+        for old_sub in &mut old_subscriptions {
+            assert_eq!(
+                old_sub.wait_change(Duration::ZERO),
+                Err(NexusError::CursorStale)
+            );
+        }
+        drop(old_subscriptions);
+        assert_eq!(hub.active_count(), MAX_LOCAL_SUBSCRIPTIONS);
+        assert!(matches!(
+            hub.subscribe(),
+            Err(NexusError::CapacityExhausted)
+        ));
+        assert_eq!(hub.notify_change(), 1);
+        assert_eq!(hub.notify_change(), 2);
+        for replacement in &mut replacements {
+            assert_eq!(replacement.wait_change(Duration::ZERO), Ok(Some(2)));
+            assert_eq!(replacement.wait_change(Duration::ZERO), Ok(None));
+        }
+        drop(replacements);
+        assert_eq!(hub.active_count(), 0);
+    }
+
+    /// <summary>最后一个代际的最终水位仍可读取，耗尽后不得复用该代际。</summary>
+    #[test]
+    fn exhausted_last_generation_cannot_be_reused() {
+        let hub = SubscriptionHub::new();
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.generation = Some(u64::MAX);
+            state.global_seq = u64::MAX - 1;
+        }
+        let mut sub = hub.subscribe().unwrap();
+        assert_eq!(sub.generation(), u64::MAX);
+        assert_eq!(hub.notify_change(), u64::MAX);
+        assert_eq!(sub.wait_change(Duration::ZERO), Ok(Some(u64::MAX)));
+        assert_eq!(hub.notify_change(), 0);
+        assert_eq!(hub.active_count(), 0);
+        assert_eq!(
+            sub.wait_change(Duration::ZERO),
+            Err(NexusError::CursorStale)
+        );
+        assert_eq!(hub.notify_change(), 0);
+        assert!(matches!(hub.subscribe(), Err(NexusError::Unavailable)));
+
+        hub.close_all();
+        assert_eq!(
+            sub.wait_change(Duration::ZERO),
+            Err(NexusError::CursorStale)
+        );
+        assert!(matches!(hub.subscribe(), Err(NexusError::RuntimeStopping)));
     }
 }
