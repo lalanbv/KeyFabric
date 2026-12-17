@@ -1808,3 +1808,75 @@ fn implicit_startup_requires_reconfirmation_even_for_a_newer_loaded_choice() {
     mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
         .unwrap();
 }
+
+/// <summary>未加载的配置也须核对选择版本。损坏版本阻断完整退场，最后一个有效版本仍可正常退出。</summary>
+#[test]
+fn clean_exit_checks_unloaded_source_revision_before_publishing_marker() {
+    for state in [
+        SourceIntentState::Unselected,
+        SourceIntentState::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::RestartRequiresConfirmation,
+            last_intended: Some(local()),
+        },
+    ] {
+        for revision in [u64::MAX, u64::MAX - 1] {
+            let store = Arc::new(Store::default());
+            let (previous, work, other, _) = host();
+            manager(&store).recover_on_startup(&previous).unwrap();
+            let durable = SourceIntentRecord {
+                profile_id: work.clone(),
+                selection_rev: revision,
+                state: state.clone(),
+            };
+            store.put_source_intent(durable.clone()).unwrap();
+            previous.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+            let mut builder = NexusBuilder::new(ApplicationId::new("com.example.sources").unwrap());
+            builder
+                .register_profile(other, DisplayLabel::new("Other").unwrap())
+                .unwrap();
+            let fresh = builder.start_local().unwrap().runtime;
+            let mgr = manager(&store);
+            assert!(!mgr.recover_on_startup(&fresh).unwrap().clean_previous_exit);
+            let result = mgr.mark_clean_exit(&fresh, ShutdownDeadline::from_millis(500));
+            let expected = if revision == u64::MAX {
+                assert_eq!(result, Err(NexusError::Conflict));
+                RunExitMarkerState::Running
+            } else {
+                assert_eq!(result, Ok(()));
+                RunExitMarkerState::CleanExit
+            };
+            assert_eq!(
+                store.read_exit_marker().unwrap(),
+                Some(CleanExitMarker {
+                    last_host_run_id: fresh.host_run_id(),
+                    state: expected,
+                    restored_from_backup: false,
+                })
+            );
+            assert_eq!(store.get_source_intent(&work).unwrap(), Some(durable));
+            if revision == u64::MAX {
+                let (loaded, _, _, _) = host();
+                let checker = manager(&store);
+                assert!(
+                    !checker
+                        .recover_on_startup(&loaded)
+                        .unwrap()
+                        .clean_previous_exit
+                );
+                assert!(matches!(
+                    checker.restore_mixed_source_intent_on_startup(&loaded, &work),
+                    Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation {
+                        reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+                        ..
+                    })
+                ));
+                assert_eq!(
+                    loaded.begin_dispatch(&work).err(),
+                    Some(NexusError::Forbidden)
+                );
+                loaded.stop(ShutdownDeadline::from_millis(500)).unwrap();
+            }
+        }
+    }
+}
