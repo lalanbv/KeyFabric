@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 #[path = "control_admission/pairing_confirmation.rs"]
 mod pairing_confirmation;
+#[path = "control_admission/transport_identity.rs"]
+mod transport_identity;
 
 use keynexus_core::{AuthBuffer, ManualClock, MonotonicClock, RevealBuffer, SecretInput};
 use keynexus_host::{
@@ -1074,6 +1076,7 @@ fn per_row_onboarding_partial_failure_leaves_uncommitted_rows_clean() {
         binding_disclosure: Some(make_disclosure("onboard2.example.test")),
     };
 
+    let rejected_leaf = row1_bad.offer.client_leaf_sha256;
     let results = ctrl
         .approve_config_targets(vec![row0.clone(), row1_bad, row2.clone()])
         .unwrap();
@@ -1081,6 +1084,15 @@ fn per_row_onboarding_partial_failure_leaves_uncommitted_rows_clean() {
     let ok0 = results[0].as_ref().unwrap();
     assert_eq!(results[1], Err(NexusError::Forbidden));
     let ok2 = results[2].as_ref().unwrap();
+
+    // 仅已提交行可用于握手，失败行不能留下可查询的根证书。
+    for row in [&row0, &row2] {
+        assert_eq!(
+            ctrl.client_ca_der(&row.offer.client_leaf_sha256).as_deref(),
+            Some(row.offer.client_ca_der.as_slice())
+        );
+    }
+    assert_eq!(ctrl.client_ca_der(&rejected_leaf), None);
 
     // Only 2 new settings were published; failed row 1 left zero residue.
     assert_eq!(

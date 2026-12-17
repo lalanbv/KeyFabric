@@ -1232,6 +1232,37 @@ impl SlotCore {
         grant_ttl_ms: u64,
         binding_confirmed: bool,
     ) -> Result<PendingConfirmationInfo, NexusError> {
+        self.open_pairing_confirmation_with_root(
+            host_reg,
+            control_reg,
+            clock,
+            control_runtime,
+            ticket,
+            offer_id,
+            client_leaf_sha256,
+            capabilities,
+            grant_ttl_ms,
+            binding_confirmed,
+            None,
+        )
+    }
+
+    /// <summary>建立确认时同时固定可信提议的根证书及绑定说明摘要。旧入口仅匹配未携带根证书的批准。</summary>
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_pairing_confirmation_with_root(
+        &self,
+        host_reg: &Registration,
+        control_reg: &Registration,
+        clock: &ControlClockGuard,
+        control_runtime: ControlRuntimeId,
+        ticket: ConfirmationTicketId,
+        offer_id: OfferId,
+        client_leaf_sha256: CertFingerprint,
+        capabilities: GrantCapabilities,
+        grant_ttl_ms: u64,
+        binding_confirmed: bool,
+        pairing_sha256: Option<[u8; 32]>,
+    ) -> Result<PendingConfirmationInfo, NexusError> {
         capabilities.validate()?;
         if !(MIN_GRANT_TTL_MS..=MAX_GRANT_TTL_MS).contains(&grant_ttl_ms) {
             return Err(NexusError::InvalidArgument);
@@ -1268,6 +1299,7 @@ impl SlotCore {
             control_runtime,
             offer_id,
             client_leaf_sha256,
+            pairing_sha256,
             rev,
             deadline_ms,
             grant_ttl_ms,
@@ -1305,6 +1337,17 @@ impl SlotCore {
         expected: ConfirmationMatch,
         identity_unused: bool,
     ) -> Result<(), NexusError> {
+        self.precheck_pending_confirmation_with_root(clock, expected, identity_unused, None)
+    }
+
+    /// <summary>在预留授权编号前核对根证书及绑定说明摘要。冒用原票据的材料不能清退原确认。</summary>
+    pub fn precheck_pending_confirmation_with_root(
+        &self,
+        clock: &ControlClockGuard,
+        expected: ConfirmationMatch,
+        identity_unused: bool,
+        pairing_sha256: Option<[u8; 32]>,
+    ) -> Result<(), NexusError> {
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         inner.require_open()?;
@@ -1313,7 +1356,7 @@ impl SlotCore {
         let Some(pending) = inner.control.pending_confirmation else {
             return Err(NexusError::Forbidden);
         };
-        if !expected.matches(&pending) {
+        if !expected.matches(&pending) || pending.pairing_sha256 != pairing_sha256 {
             return Err(NexusError::Forbidden);
         }
         if !inner.organization_allows
@@ -1356,6 +1399,8 @@ impl SlotCore {
         if !host_reg.belongs_to(&self.host_gate) {
             return Err(NexusError::WrongTarget);
         }
+        // 最终提交只信任准备对象绑定的摘要，不能依赖调用方传给预检的值。
+        let pairing_sha256 = prepared.pairing_sha256;
         let mut retired = RetiredGrants::new();
         let mut prepared_slot = Some(prepared);
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
@@ -1367,7 +1412,7 @@ impl SlotCore {
         let Some(pending) = inner.control.pending_confirmation else {
             return Err(NexusError::Forbidden);
         };
-        if !expected.matches(&pending) {
+        if !expected.matches(&pending) || pending.pairing_sha256 != pairing_sha256 {
             return Err(NexusError::Forbidden);
         }
 
@@ -1409,6 +1454,7 @@ impl SlotCore {
             high_water: 0,
             receipts: prepared.receipts,
             pending_key_read: None,
+            client_ca_der: prepared.client_ca_der,
             original_material: prepared.material,
             host_display_name: None,
             _grant_pool_lease: prepared.grant_pool_lease,
@@ -1474,6 +1520,7 @@ impl SlotCore {
             high_water: 0,
             receipts: prepared.receipts,
             pending_key_read: None,
+            client_ca_der: prepared.client_ca_der,
             original_material: prepared.material,
             host_display_name: None,
             _grant_pool_lease: prepared.grant_pool_lease,
@@ -1519,6 +1566,38 @@ impl SlotCore {
         drop(inner);
         drop(retired);
         Ok((*material_arc).clone())
+    }
+
+    /// <summary>仅为当前有效授权提供握手信任根。按同一采样结算已到期的授权和租约。</summary>
+    /// <remarks>配对开关仅限制新授权。握手后仍须单独核对绑定目标与各方法权限。</remarks>
+    pub fn client_ca_for_handshake(
+        &self,
+        host_reg: &Registration,
+        control_reg: &Registration,
+        clock: &ControlClockGuard,
+        control_runtime: ControlRuntimeId,
+        grant_id: GrantId,
+        leaf: CertFingerprint,
+    ) -> Option<Arc<[u8]>> {
+        if !host_reg.belongs_to(&self.host_gate) {
+            return None;
+        }
+        let mut retired = RetiredGrants::new();
+        let mut inner = self.inner.lock().ok()?;
+        let (_host, _control) = acquire_dual_permits(host_reg, control_reg).ok()?;
+        inner.require_open().ok()?;
+        if !inner.organization_allows {
+            return None;
+        }
+        // 用保守上界结算后再定位原授权，避免下一次采样误差收窄时恢复已失效的身份。
+        let sample = clock.sample_verified().ok()?;
+        inner.settle_expired(sample, &mut retired).ok()?;
+        let index = inner.control.find_grant_index(control_runtime, grant_id)?;
+        let grant = inner.control.grants[index].as_ref()?;
+        if grant.client_leaf_sha256 != leaf {
+            return None;
+        }
+        grant.client_ca_der.clone()
     }
 
     /// Authorizes a `BindTarget` first request against exact `(control_runtime, peer, grant_id)`.

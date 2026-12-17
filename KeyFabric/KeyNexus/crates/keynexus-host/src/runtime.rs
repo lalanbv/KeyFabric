@@ -554,11 +554,26 @@ impl LocalNexusRuntime {
     /// Does not modify any existing `Baseline` value, selection, or slot `rev`.
     #[cfg(feature = "control")]
     pub fn start_control(&self, config: ControlStartConfig) -> Result<ControlRuntime, NexusError> {
+        self.start_control_with_identity(|_| Ok((config, ())))
+            .map(|(control, ())| control)
+    }
+
+    /// <summary>在宿主预留实例与代际后，由可信适配器为该实例准备证书及传输私有状态。</summary>
+    /// <remarks>回调至多执行一次。仅在成功发布后交还私有状态，宿主只保留配置中的公开材料。
+    /// 回调不得发布端点，失败或展开时自动归还两项预留。并发启动返回 Busy。
+    /// 监听验证通过后仍须用本次标识调用 ControlRuntime::mark_listener_ready。</remarks>
+    #[cfg(feature = "control")]
+    pub fn start_control_with_identity<T>(
+        &self,
+        prepare: impl FnOnce(ControlRuntimeId) -> Result<(ControlStartConfig, T), NexusError>,
+    ) -> Result<(ControlRuntime, T), NexusError> {
         let registration = self.host_gate.register()?;
-        let _start = self.control_start.try_lock().map_err(|err| match err {
-            TryLockError::WouldBlock => NexusError::Busy,
-            TryLockError::Poisoned(_) => NexusError::Unavailable,
-        })?;
+        // 此互斥量只串行化启动，不保存业务状态。回调展开后预留已自动退还，可再次启动。
+        let _start = match self.control_start.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(NexusError::Busy),
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
         if self
             .active_control
             .lock()
@@ -580,33 +595,38 @@ impl LocalNexusRuntime {
             .map_err(|_| NexusError::LimitExceeded)?;
         let epoch = EpochId::from_bytes(epoch_reservation.id());
 
-        let inner = ControlRuntimeInner::new(
-            self.host_run_id,
-            instance_id,
-            epoch,
-            self.host_meta.clone(),
-            config,
-            Arc::clone(&self.host_gate),
-            Arc::clone(&self.issued_slot_ids),
-            Arc::clone(&self.issued_setting_ids),
-            Arc::clone(&self.slots),
-            Arc::clone(&self.slot_bindings),
-            Arc::clone(&self.profiles),
-            Arc::clone(&self.subscriptions),
-            Arc::clone(&self.audit_log),
-        )?;
-        let previous = {
-            let mut active = self
-                .active_control
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?;
-            let _permit = registration.try_permit()?;
-            instance_reservation.commit();
-            epoch_reservation.commit();
-            active.replace(Arc::clone(&inner))
-        };
-        drop(previous);
-        Ok(ControlRuntime { inner })
+        // 签发不持有活动控制期锁或提交许可。停机能立即封闭后续发布。
+        // 回调返回的身份及配置也可能在析构时重入停机，失败清理须处于同一保护范围。
+        self.enter_callback_scope(|| {
+            let (config, identity) = prepare(ControlRuntimeId { instance_id, epoch })?;
+            let inner = ControlRuntimeInner::new(
+                self.host_run_id,
+                instance_id,
+                epoch,
+                self.host_meta.clone(),
+                config,
+                Arc::clone(&self.host_gate),
+                Arc::clone(&self.issued_slot_ids),
+                Arc::clone(&self.issued_setting_ids),
+                Arc::clone(&self.slots),
+                Arc::clone(&self.slot_bindings),
+                Arc::clone(&self.profiles),
+                Arc::clone(&self.subscriptions),
+                Arc::clone(&self.audit_log),
+            )?;
+            let previous = {
+                let mut active = self
+                    .active_control
+                    .lock()
+                    .map_err(|_| NexusError::Unavailable)?;
+                let _permit = registration.try_permit()?;
+                instance_reservation.commit();
+                epoch_reservation.commit();
+                active.replace(Arc::clone(&inner))
+            };
+            drop(previous);
+            Ok((ControlRuntime { inner }, identity))
+        })
     }
 
     /// Returns the currently active control runtime handle, if any.

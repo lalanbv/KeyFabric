@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
-use keynexus_core::control::{ExternalSettingGrantContext, KeyReadConnection};
+use keynexus_core::control::{
+    ExternalSettingGrantContext, KeyReadConnection, PairingDisclosure, pairing_material_digest,
+};
 use keynexus_core::{
     BoundedPool, ConfirmationMatch, ControlClockGuard, EpochMacKey, ExternalWriteCommand,
     HostSlotMetadata, MonotonicClock, OperationReceipt, PendingConfirmationInfo, PoolLease,
@@ -65,6 +67,20 @@ pub struct BindingDisclosureSpec {
     pub auth_scheme: AuthScheme,
     pub scope: Option<String>,
     pub tls_boundary: TlsBoundary,
+}
+
+impl<'a> From<&'a BindingDisclosureSpec> for PairingDisclosure<'a> {
+    /// <summary>确认时固定宿主展示的完整内容，不只记录是否提供说明。</summary>
+    fn from(spec: &'a BindingDisclosureSpec) -> Self {
+        Self {
+            audience: &spec.audience,
+            dialect: &spec.dialect,
+            api_version: spec.api_version.as_ref(),
+            auth_scheme: spec.auth_scheme,
+            scope: spec.scope.as_deref(),
+            tls_boundary: spec.tls_boundary,
+        }
+    }
 }
 
 /// One independent row reviewed by the trusted host in `ApproveConfigTargets` (`04-protocol.md` §1).
@@ -155,7 +171,8 @@ impl BoundEntry {
 
 struct PairingCoordinator {
     used_offers: HashSet<OfferId>,
-    used_client_leaves: HashSet<CertFingerprint>,
+    // 已用记录只定位原槽及授权，撤权后仍防重用。证书字节只随活跃授权保存。
+    used_client_leaves: HashMap<CertFingerprint, (SlotId, GrantId)>,
     max_used_identities: usize,
     prebind_connections: BTreeMap<u64, PrebindEntry>,
     bound_connections: BTreeMap<u64, BoundEntry>,
@@ -168,7 +185,7 @@ impl PairingCoordinator {
     fn new() -> Self {
         Self {
             used_offers: HashSet::new(),
-            used_client_leaves: HashSet::new(),
+            used_client_leaves: HashMap::new(),
             max_used_identities: MAX_USED_IDENTITIES_PER_EPOCH,
             prebind_connections: BTreeMap::new(),
             bound_connections: BTreeMap::new(),
@@ -201,7 +218,7 @@ impl PairingCoordinator {
     }
 
     fn identity_is_unused(&self, offer_id: OfferId, leaf: CertFingerprint) -> bool {
-        !self.used_offers.contains(&offer_id) && !self.used_client_leaves.contains(&leaf)
+        !self.used_offers.contains(&offer_id) && !self.used_client_leaves.contains_key(&leaf)
     }
 
     fn has_used_identity_capacity(&self) -> bool {
@@ -209,9 +226,15 @@ impl PairingCoordinator {
             && self.used_client_leaves.len() < self.max_used_identities
     }
 
-    fn record_used_identity(&mut self, offer_id: OfferId, leaf: CertFingerprint) {
+    fn record_used_identity(
+        &mut self,
+        offer_id: OfferId,
+        leaf: CertFingerprint,
+        slot_id: SlotId,
+        grant_id: GrantId,
+    ) {
         self.used_offers.insert(offer_id);
-        self.used_client_leaves.insert(leaf);
+        self.used_client_leaves.insert(leaf, (slot_id, grant_id));
     }
 
     fn record_audit_event(&mut self, event: KeyReadAuditEvent, lease: PoolLease) {
@@ -686,6 +709,34 @@ impl ControlRuntime {
         })
     }
 
+    /// <summary>按客户端叶证书指纹取得本控制期有效授权的专用公开根证书，供传输层逐次握手验证。</summary>
+    /// <remarks>未就绪、未知身份、授权失效、时钟失信或无法完成复核均返回 None。
+    /// 按当前采样结算原槽的到期项。结果是本次握手的快照，不能缓存为授权。绑定与后续操作仍须复核。</remarks>
+    #[must_use]
+    pub fn client_ca_der(&self, leaf: &CertFingerprint) -> Option<Vec<u8>> {
+        self.inner.require_ready().ok()?;
+        let host_reg = self.inner.host_gate.register_control_linked().ok()?;
+        let control_reg = self.inner.control_gate.register().ok()?;
+        // 先释放索引和槽表锁，随后在原槽的撤权决定点复核。锁外才复制证书字节。
+        let (slot_id, grant_id) = *self
+            .inner
+            .coordinator
+            .lock()
+            .ok()?
+            .used_client_leaves
+            .get(leaf)?;
+        let slot = self.inner.slots.read().ok()?.get(&slot_id)?.clone();
+        let root = slot.client_ca_for_handshake(
+            &host_reg,
+            &control_reg,
+            &self.inner.clock_guard,
+            self.control_runtime_id(),
+            grant_id,
+            *leaf,
+        )?;
+        Some(root.to_vec())
+    }
+
     /// Reaps expired pre-binding (2 s) and bound (30 s idle / 60 s max) connections using a
     /// verified monotonic clock sample (`04-protocol.md` §7).
     ///
@@ -807,7 +858,7 @@ impl ControlRuntime {
         let ticket = ConfirmationTicketId::from_bytes(random_id()?);
         let binding_confirmed = binding_disclosure.is_some();
 
-        let info: PendingConfirmationInfo = slot.open_pairing_confirmation(
+        let info: PendingConfirmationInfo = slot.open_pairing_confirmation_with_root(
             &host_reg,
             &control_reg,
             &self.inner.clock_guard,
@@ -818,6 +869,10 @@ impl ControlRuntime {
             capabilities,
             grant_ttl_ms,
             binding_confirmed,
+            Some(pairing_material_digest(
+                &offer.client_ca_der,
+                binding_disclosure.as_ref().map(Into::into),
+            )),
         )?;
 
         Ok(PendingPairingConfirmation {
@@ -861,7 +916,13 @@ impl ControlRuntime {
         let started = std::time::Instant::now();
         self.inner.require_ready()?;
         confirmation.offer.validate()?;
+        if confirmation.offer.control_runtime() != self.control_runtime_id() {
+            return Err(NexusError::Forbidden);
+        }
         confirmation.capabilities.validate()?;
+        if let Some(disclosure) = &confirmation.binding_disclosure {
+            validate_binding_disclosure(disclosure)?;
+        }
 
         let slot = self.slot_in_profile(&confirmation.profile_id, confirmation.slot_id)?;
         let binding_info =
@@ -896,7 +957,15 @@ impl ControlRuntime {
                 coord.has_used_identity_capacity(),
             )
         };
-        slot.precheck_pending_confirmation(&self.inner.clock_guard, expected, pre_identity_unused)?;
+        slot.precheck_pending_confirmation_with_root(
+            &self.inner.clock_guard,
+            expected,
+            pre_identity_unused,
+            Some(pairing_material_digest(
+                &confirmation.offer.client_ca_der,
+                confirmation.binding_disclosure.as_ref().map(Into::into),
+            )),
+        )?;
         if !pre_used_capacity {
             return Err(NexusError::LimitExceeded);
         }
@@ -933,7 +1002,8 @@ impl ControlRuntime {
             owner_id,
             material.clone(),
             grant_pool_lease,
-        );
+        )
+        .with_client_ca_der(&confirmation.offer.client_ca_der)?;
 
         // Lock order: pairing_coordinator -> single slot -> dual permits (Host -> Control).
         let mut coord = self
@@ -959,6 +1029,8 @@ impl ControlRuntime {
         coord.record_used_identity(
             confirmation.offer.offer_id,
             confirmation.offer.client_leaf_sha256,
+            confirmation.slot_id,
+            grant_id,
         );
         drop(coord);
 
@@ -1088,37 +1160,42 @@ impl ControlRuntime {
             }
         }
 
-        // Lock order: pairing_coordinator -> profile -> new slot -> dual permits.
-        let mut coord = self
-            .inner
-            .coordinator
-            .lock()
-            .map_err(|_| NexusError::Unavailable)?;
-        if !coord.identity_is_unused(row.offer.offer_id, row.offer.client_leaf_sha256) {
-            return Err(NexusError::Forbidden);
-        }
-        if !coord.has_used_identity_capacity() {
-            return Err(NexusError::LimitExceeded);
-        }
+        // 先拒绝已用身份。材料和证书准备期间释放协调锁，避免阻塞其他连接的握手。
+        let check_identity = || {
+            let coord = self
+                .inner
+                .coordinator
+                .lock()
+                .map_err(|_| NexusError::Unavailable)?;
+            if !coord.identity_is_unused(row.offer.offer_id, row.offer.client_leaf_sha256) {
+                return Err(NexusError::Forbidden);
+            }
+            if !coord.has_used_identity_capacity() {
+                return Err(NexusError::LimitExceeded);
+            }
+            Ok(coord)
+        };
+        drop(check_identity()?);
 
-        let slot_id = SlotId::from_bytes(
-            self.inner
-                .issued_slot_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
-        let setting_id = SettingId::from_bytes(
-            self.inner
-                .issued_setting_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
-        let grant_id = GrantId::from_bytes(
-            self.inner
-                .issued_grant_ids
-                .issue()
-                .map_err(|_| NexusError::LimitExceeded)?,
-        );
+        // 并发建档可能在锁外准备期间获胜，未发布的标识随失败行自动归还。
+        let slot_reservation = self
+            .inner
+            .issued_slot_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let setting_reservation = self
+            .inner
+            .issued_setting_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let grant_reservation = self
+            .inner
+            .issued_grant_ids
+            .reserve()
+            .map_err(|_| NexusError::LimitExceeded)?;
+        let slot_id = SlotId::from_bytes(slot_reservation.id());
+        let setting_id = SettingId::from_bytes(setting_reservation.id());
+        let grant_id = GrantId::from_bytes(grant_reservation.id());
 
         let material = build_approved_material(
             self.inner.control_runtime_id,
@@ -1139,7 +1216,8 @@ impl ControlRuntime {
             owner_id,
             material.clone(),
             grant_pool_lease,
-        );
+        )
+        .with_client_ca_der(&row.offer.client_ca_der)?;
 
         let slot_spec = SlotSpec {
             profile_id: row.profile_id.clone(),
@@ -1193,6 +1271,9 @@ impl ControlRuntime {
             issued_models,
         )?;
 
+        // Lock order: pairing_coordinator -> profile -> new slot -> dual permits.
+        // 第二次检查与记录已用身份之间保持同一把锁。
+        let mut coord = check_identity()?;
         // Commit initial grant on the new slot before publishing into profile/slots maps.
         // `commit_initial_onboarding_grant` acquires its own short dual permits under `slot.inner`.
         let slot_rev = slot.commit_initial_onboarding_grant(
@@ -1228,13 +1309,21 @@ impl ControlRuntime {
             if profile_inner.settings.contains_key(&setting_id) {
                 return Err(NexusError::AlreadyExists);
             }
+            slot_reservation.commit();
+            setting_reservation.commit();
+            grant_reservation.commit();
             profile_inner.settings.insert(setting_id, setting_entry);
             profile_inner.bump_visible_rev_for_setting(setting_id, slot_id, owner);
             slots_guard.insert(slot_id, slot);
             bindings_guard.insert(slot_id, canonical_binding);
         }
 
-        coord.record_used_identity(row.offer.offer_id, row.offer.client_leaf_sha256);
+        coord.record_used_identity(
+            row.offer.offer_id,
+            row.offer.client_leaf_sha256,
+            slot_id,
+            grant_id,
+        );
         drop(coord);
         self.inner.subscriptions.notify_change();
         self.inner.audit_log.record_best_effort(HostAuditEvent {
