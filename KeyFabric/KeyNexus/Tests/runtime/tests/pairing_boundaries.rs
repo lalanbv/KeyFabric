@@ -38,6 +38,15 @@ struct Offer {
     epoch: u32,
 }
 
+/// What the user confirms at import: the capabilities beyond `inspect`, and
+/// whether the binding was confirmed (pairing.md 4: `write` / `get_key` need it).
+#[derive(Clone, Copy, Debug, Default)]
+struct Ask {
+    write: bool,
+    get_key: bool,
+    binding_confirmed: bool,
+}
+
 /// One local confirmation. `id` is the exact confirmation identity the trusted
 /// host hands out at import (27 §1: 按精确确认身份取消; 迟到的批准或取消只作用于原确认).
 /// Re-importing the same offer later yields a new identity.
@@ -45,6 +54,7 @@ struct Offer {
 struct Pending {
     id: u32,
     offer: Offer,
+    ask: Ask,
     seen_rev: u64,
     deadline: u64,
 }
@@ -73,11 +83,15 @@ enum Refusal {
     /// Import while a live confirmation holds the slot: local `BUSY`.
     ConfirmationPending,
     ConfirmationExpired,
+    OrganizationForbids,
     PairDisabled,
+    CapabilityNotAllowed,
+    BindingUnconfirmed,
     RevisionChanged,
     AlreadyUsed,
     UsedRecordsFull,
     GrantCapacityFull,
+    MaterialUnavailable,
     /// Offer does not match the current instance and epoch.
     WrongEpoch,
     NotRetrievable,
@@ -127,6 +141,11 @@ struct Host {
     control_open: bool,
     discoverable_public: [bool; SLOTS],
     pair_enabled: [bool; SLOTS],
+    write_allowed: [bool; SLOTS],
+    get_key_allowed: [bool; SLOTS],
+    organization_allows: [bool; SLOTS],
+    /// Whether the approval material can be prepared right now.
+    material_ready: bool,
     slot_rev: [u64; SLOTS],
     registration: Option<RegistrationFile>,
     pending: [Option<Pending>; SLOTS],
@@ -157,6 +176,10 @@ impl Host {
             control_open: true,
             discoverable_public: [true, false],
             pair_enabled: [true; SLOTS],
+            write_allowed: [true; SLOTS],
+            get_key_allowed: [true; SLOTS],
+            organization_allows: [true; SLOTS],
+            material_ready: true,
             slot_rev: [3; SLOTS],
             registration: None,
             pending: [None; SLOTS],
@@ -223,8 +246,13 @@ impl Host {
 
     // --- confirmation and approval (27 §1 确认和批准; pairing.md 2–3) ---
 
-    /// Imports an offer and returns the new confirmation's exact identity.
+    /// Imports an `inspect`-only offer; see [`Host::import_asking`].
     fn import_offer(&mut self, slot: u8, offer: Offer) -> Result<u32, Refusal> {
+        self.import_asking(slot, offer, Ask::default())
+    }
+
+    /// Imports an offer and returns the new confirmation's exact identity.
+    fn import_asking(&mut self, slot: u8, offer: Offer, ask: Ask) -> Result<u32, Refusal> {
         if !self.ready() {
             return Err(Refusal::ControlUnavailable);
         }
@@ -242,6 +270,7 @@ impl Host {
         self.pending[s] = Some(Pending {
             id,
             offer,
+            ask,
             seen_rev: self.slot_rev[s],
             deadline: self.now + CONFIRM_WINDOW_MS,
         });
@@ -262,7 +291,17 @@ impl Host {
         }
     }
 
+    /// Both halves of an approval: the precheck, then the final commit.
     fn approve(&mut self, slot: u8, confirmation: u32, ttl_ms: u64) -> Result<u32, Refusal> {
+        self.review(slot, confirmation)?;
+        self.commit(slot, confirmation, ttl_ms)
+    }
+
+    /// 27 §1 批准被拒 / 04 §3 `ApproveGrant`. Runs at the precheck and again
+    /// inside the commit. A confirmation that is not the current one touches
+    /// nothing. For the current one, a lasting refusal retires it; a refusal
+    /// only for capacity or material keeps it with its original deadline.
+    fn review(&mut self, slot: u8, confirmation: u32) -> Result<Pending, Refusal> {
         if !self.ready() {
             return Err(Refusal::ControlUnavailable);
         }
@@ -271,20 +310,9 @@ impl Host {
             Some(p) if p.id == confirmation => p,
             _ => return Err(Refusal::NoMatchingConfirmation),
         };
-        // Exact synthetic clock: now >= deadline rejects (27 §2).
-        if self.now >= p.deadline {
+        if let Some(refusal) = self.lasting_refusal(s, &p) {
             self.pending[s] = None;
-            return Err(Refusal::ConfirmationExpired);
-        }
-        if p.seen_rev != self.slot_rev[s] {
-            self.pending[s] = None;
-            return Err(Refusal::RevisionChanged);
-        }
-        if !self.pair_enabled[s] {
-            return Err(Refusal::PairDisabled);
-        }
-        if self.used_offers.contains(&p.offer.id) || self.used_leaves.contains(&p.offer.leaf) {
-            return Err(Refusal::AlreadyUsed);
+            return Err(refusal);
         }
         if self.used_offers.len() >= USED_CAP || self.used_leaves.len() >= USED_CAP {
             return Err(Refusal::UsedRecordsFull);
@@ -293,6 +321,42 @@ impl Host {
         if self.valid_grants_on(slot) >= GRANTS_PER_SLOT || instance_valid >= GRANTS_PER_INSTANCE {
             return Err(Refusal::GrantCapacityFull);
         }
+        if !self.material_ready {
+            return Err(Refusal::MaterialUnavailable);
+        }
+        Ok(p)
+    }
+
+    /// Refusals that retrying the same confirmation cannot cure.
+    fn lasting_refusal(&self, s: usize, p: &Pending) -> Option<Refusal> {
+        // Exact synthetic clock: now >= deadline rejects (27 §2).
+        if self.now >= p.deadline {
+            return Some(Refusal::ConfirmationExpired);
+        }
+        if p.seen_rev != self.slot_rev[s] {
+            return Some(Refusal::RevisionChanged);
+        }
+        if !self.organization_allows[s] {
+            return Some(Refusal::OrganizationForbids);
+        }
+        if !self.pair_enabled[s] {
+            return Some(Refusal::PairDisabled);
+        }
+        if (p.ask.write && !self.write_allowed[s]) || (p.ask.get_key && !self.get_key_allowed[s]) {
+            return Some(Refusal::CapabilityNotAllowed);
+        }
+        if (p.ask.write || p.ask.get_key) && !p.ask.binding_confirmed {
+            return Some(Refusal::BindingUnconfirmed);
+        }
+        if self.used_offers.contains(&p.offer.id) || self.used_leaves.contains(&p.offer.leaf) {
+            return Some(Refusal::AlreadyUsed);
+        }
+        None
+    }
+
+    fn commit(&mut self, slot: u8, confirmation: u32, ttl_ms: u64) -> Result<u32, Refusal> {
+        let p = self.review(slot, confirmation)?;
+        let s = usize::from(slot);
         // One commit: grant, original material and used records together.
         let id = self.next_grant;
         self.next_grant += 1;
@@ -337,6 +401,28 @@ impl Host {
             return Err(Refusal::NotRetrievable);
         }
         Ok(*m)
+    }
+
+    /// The organization policy for this slot. Tightening it retires the
+    /// confirmation at once (04 §3: 组织禁止……时清退). The text gives it no `rev`.
+    fn set_organization_allows(&mut self, slot: u8, allows: bool) {
+        let s = usize::from(slot);
+        self.organization_allows[s] = allows;
+        if !allows {
+            self.pending[s] = None;
+        }
+    }
+
+    /// Everything a refused approval must leave alone (04 §3: 拒绝本身不发布
+    /// grant、批准材料或已用记录，不推进 `rev`).
+    fn published(&self) -> (usize, usize, usize, usize, [u64; SLOTS]) {
+        (
+            self.grants.len(),
+            self.materials.len(),
+            self.used_offers.len(),
+            self.used_leaves.len(),
+            self.slot_rev,
+        )
     }
 
     /// `RemoveGrant(expectedGrantId)` on `slot` (04 §3; 27 §1 撤权). Only a
@@ -672,12 +758,10 @@ fn only_a_successful_approval_advances_the_slot_rev_once() {
     let c = h.import_offer(0, h.offer(2)).unwrap();
     assert_eq!(h.approve(0, c, HOUR), Err(Refusal::PairDisabled));
     assert_eq!(h.slot_rev, before, "pair off");
-    h.cancel(0, c).unwrap();
     h.pair_enabled[0] = true;
     let c = h.import_offer(0, h.offer(1)).unwrap();
     assert_eq!(h.approve(0, c, HOUR), Err(Refusal::AlreadyUsed));
     assert_eq!(h.slot_rev, before, "already used");
-    h.cancel(0, c).unwrap();
     let c = h.import_offer(0, h.offer(3)).unwrap();
     assert_eq!(
         h.approve(0, c + 1, HOUR),
@@ -825,6 +909,325 @@ fn a_full_slot_refuses_without_leaving_partial_records() {
         GRANTS_PER_SLOT,
         "existing grants kept"
     );
+}
+
+// 04 §3 / 27 §1 批准被拒: 精确匹配当前确认后，组织禁止、`pair` 关闭、能力不允许、缺少必需的
+// 绑定确认、`offerId` 或叶证书已用，拒绝并清退。再次申请须重新导入并确认。
+#[test]
+fn a_lasting_refusal_retires_the_confirmation_and_publishes_nothing() {
+    type Change = fn(&mut Host);
+    let plain = Ask::default();
+    let write = Ask {
+        write: true,
+        binding_confirmed: true,
+        ..plain
+    };
+    let get_key = Ask {
+        get_key: true,
+        binding_confirmed: true,
+        ..plain
+    };
+    let unconfirmed = |ask| Ask {
+        binding_confirmed: false,
+        ..ask
+    };
+    // The refusing condition already holds at import, so that a policy change
+    // (which advances `rev`) is not what retires the confirmation.
+    let cases: [(&str, Ask, u32, u32, Change, Refusal); 8] = [
+        (
+            "organization",
+            plain,
+            2,
+            2,
+            |h| h.organization_allows[0] = false,
+            Refusal::OrganizationForbids,
+        ),
+        (
+            "pair off",
+            plain,
+            2,
+            2,
+            |h| h.pair_enabled[0] = false,
+            Refusal::PairDisabled,
+        ),
+        (
+            "write not allowed",
+            write,
+            2,
+            2,
+            |h| h.write_allowed[0] = false,
+            Refusal::CapabilityNotAllowed,
+        ),
+        (
+            "get_key not allowed",
+            get_key,
+            2,
+            2,
+            |h| h.get_key_allowed[0] = false,
+            Refusal::CapabilityNotAllowed,
+        ),
+        (
+            "write without binding",
+            unconfirmed(write),
+            2,
+            2,
+            |_| {},
+            Refusal::BindingUnconfirmed,
+        ),
+        (
+            "get_key without binding",
+            unconfirmed(get_key),
+            2,
+            2,
+            |_| {},
+            Refusal::BindingUnconfirmed,
+        ),
+        ("used offer", plain, 1, 2, |_| {}, Refusal::AlreadyUsed),
+        ("used leaf", plain, 2, 1, |_| {}, Refusal::AlreadyUsed),
+    ];
+    for (name, ask, id, leaf_of, change, refusal) in cases {
+        let mut h = Host::new();
+        pair(&mut h, 0, 1, HOUR);
+        let other = h.import_offer(1, h.offer(50)).unwrap();
+        change(&mut h);
+        let offer = Offer {
+            leaf: h.offer(leaf_of).leaf,
+            ..h.offer(id)
+        };
+        let c = h.import_asking(0, offer, ask).unwrap();
+        let before = h.published();
+        assert_eq!(h.approve(0, c, HOUR), Err(refusal), "{name}");
+        assert!(h.pending[0].is_none(), "{name}: retired");
+        assert_eq!(h.published(), before, "{name}: nothing published");
+        assert_eq!(
+            h.pending[1].map(|p| p.id),
+            Some(other),
+            "{name}: other slot's confirmation kept"
+        );
+
+        // Curing the condition does not bring the old confirmation back.
+        h.organization_allows[0] = true;
+        h.pair_enabled[0] = true;
+        h.write_allowed[0] = true;
+        h.get_key_allowed[0] = true;
+        assert_eq!(
+            h.approve(0, c, HOUR),
+            Err(Refusal::NoMatchingConfirmation),
+            "{name}: not revived"
+        );
+        assert_eq!(h.published(), before, "{name}");
+        let cured = Ask {
+            binding_confirmed: true,
+            ..ask
+        };
+        let fresh = h.import_asking(0, h.offer(3), cured).unwrap();
+        h.approve(0, fresh, HOUR)
+            .unwrap_or_else(|e| panic!("{name}: a fresh confirmation, got {e:?}"));
+    }
+}
+
+// 04 §3: 拒绝本身不发布……已用记录。A refused offer and leaf are not spent.
+#[test]
+fn a_retired_offer_can_be_imported_and_approved_again() {
+    let mut h = Host::new();
+    let offer = h.offer(1);
+    let ask = Ask {
+        write: true,
+        ..Ask::default()
+    };
+    let c = h.import_asking(0, offer, ask).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::BindingUnconfirmed));
+    let confirmed = Ask {
+        binding_confirmed: true,
+        ..ask
+    };
+    let again = h.import_asking(0, offer, confirmed).unwrap();
+    assert_ne!(c, again);
+    h.approve(0, again, HOUR).expect("offer and leaf unspent");
+}
+
+// 04 §3 / 27 §1: 仅因材料暂不可用而失败，保留确认和原截止，重试须重新复核。
+#[test]
+fn unavailable_material_keeps_the_confirmation_and_its_deadline() {
+    for (elapsed, approved) in [
+        (CONFIRM_WINDOW_MS - 1, true),
+        (CONFIRM_WINDOW_MS, false),
+        (CONFIRM_WINDOW_MS + 1, false),
+    ] {
+        let mut h = Host::new();
+        let c = h.import_offer(0, h.offer(1)).unwrap();
+        let deadline = h.pending[0].unwrap().deadline;
+        let before = h.published();
+        h.material_ready = false;
+        let mut waited = 0;
+        for step in [0, 10_000, 20_000] {
+            h.advance(step);
+            waited += step;
+            assert_eq!(h.approve(0, c, HOUR), Err(Refusal::MaterialUnavailable));
+            let kept = h.pending[0].expect("kept");
+            assert_eq!((kept.id, kept.deadline), (c, deadline), "not extended");
+            assert_eq!(h.published(), before);
+            let next = h.offer(2);
+            assert_eq!(
+                h.import_offer(0, next),
+                Err(Refusal::ConfirmationPending),
+                "still holds the slot"
+            );
+        }
+        h.material_ready = true;
+        h.advance(elapsed - waited);
+        let result = h.approve(0, c, HOUR);
+        assert!(h.pending[0].is_none(), "consumed or expired");
+        if approved {
+            result.expect("one millisecond before the original deadline");
+        } else {
+            assert_eq!(result, Err(Refusal::ConfirmationExpired));
+            assert_eq!(h.published(), before);
+        }
+    }
+}
+
+// Same rule for capacity. An expiring grant frees a place without touching
+// `rev`, so the original confirmation can still be approved.
+#[test]
+fn a_full_slot_keeps_the_confirmation_until_a_grant_expires() {
+    let mut h = Host::new();
+    for id in 1..GRANTS_PER_SLOT as u32 {
+        pair(&mut h, 0, id, HOUR);
+    }
+    pair(&mut h, 0, 50, 30_000);
+    let c = h.import_offer(0, h.offer(100)).unwrap();
+    let before = h.published();
+    h.advance(29_999);
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::GrantCapacityFull));
+    assert_eq!(h.pending[0].map(|p| p.id), Some(c));
+    assert_eq!(h.published(), before);
+    h.advance(1);
+    h.approve(0, c, HOUR).expect("a place is free");
+}
+
+// 04 §3 / 27 §1: 重试须重新核对全部条件。A retained confirmation gets no
+// credit for an earlier pass, and 仅因 means a lasting refusal wins.
+#[test]
+fn a_retry_rechecks_everything_and_a_lasting_refusal_wins_over_a_shortage() {
+    let mut h = Host::new();
+    let c = h.import_offer(0, h.offer(1)).unwrap();
+    h.material_ready = false;
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::MaterialUnavailable));
+    // The same leaf is spent on the other slot meanwhile.
+    h.material_ready = true;
+    let same_leaf = Offer {
+        leaf: h.offer(1).leaf,
+        ..h.offer(2)
+    };
+    let other = h.import_offer(1, same_leaf).unwrap();
+    h.approve(1, other, HOUR).unwrap();
+    // Both reasons hold now: spent identity and no material.
+    h.material_ready = false;
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::AlreadyUsed));
+    assert!(h.pending[0].is_none());
+
+    // Spent identity also wins over a full used-record table.
+    let mut h = Host::new();
+    for id in 1..=USED_CAP as u32 {
+        let g = pair(&mut h, 0, id, HOUR);
+        h.revoke(g);
+    }
+    let c = h.import_offer(0, h.offer(1)).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::AlreadyUsed));
+    assert!(h.pending[0].is_none());
+    let c = h.import_offer(0, h.offer(9_999)).unwrap();
+    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::UsedRecordsFull));
+    assert_eq!(h.pending[0].map(|p| p.id), Some(c), "shortage alone keeps");
+}
+
+// 27 §1: 预检或最终复核发现……均清退; 仅容量不足……则保留. The state changes
+// after the precheck passed and before the commit.
+#[test]
+fn the_final_check_follows_the_same_rule_as_the_precheck() {
+    // Lasting: the other slot spends the same leaf first.
+    let mut h = Host::new();
+    let c = h.import_offer(0, h.offer(1)).unwrap();
+    let same_leaf = Offer {
+        leaf: h.offer(1).leaf,
+        ..h.offer(2)
+    };
+    let other = h.import_offer(1, same_leaf).unwrap();
+    h.review(0, c).expect("precheck");
+    h.approve(1, other, HOUR).unwrap();
+    let before = h.published();
+    assert_eq!(h.commit(0, c, HOUR), Err(Refusal::AlreadyUsed));
+    assert!(h.pending[0].is_none());
+    assert_eq!(h.published(), before);
+
+    // Lasting: the window ends in between.
+    let mut h = Host::new();
+    let c = h.import_offer(0, h.offer(1)).unwrap();
+    h.advance(CONFIRM_WINDOW_MS - 1);
+    h.review(0, c).expect("precheck");
+    h.advance(1);
+    assert_eq!(h.commit(0, c, HOUR), Err(Refusal::ConfirmationExpired));
+    assert!(h.pending[0].is_none() && h.grants.is_empty());
+
+    // Shortage: the other slot takes the last used record.
+    let mut h = Host::new();
+    for id in 1..USED_CAP as u32 {
+        let g = pair(&mut h, 0, id, HOUR);
+        h.revoke(g);
+    }
+    let c = h.import_offer(0, h.offer(9_001)).unwrap();
+    let other = h.import_offer(1, h.offer(9_002)).unwrap();
+    h.review(0, c).expect("precheck");
+    h.approve(1, other, HOUR).unwrap();
+    let before = h.published();
+    assert_eq!(h.commit(0, c, HOUR), Err(Refusal::UsedRecordsFull));
+    assert_eq!(h.pending[0].map(|p| p.id), Some(c), "kept");
+    assert_eq!(h.published(), before);
+}
+
+// 04 §3: 迟到的批准或取消不影响新确认，即使重新导入的是同一提议. Holds in every
+// state that would retire or refuse the confirmation it names.
+#[test]
+fn a_late_approval_never_retires_a_newer_confirmation() {
+    for refusing in [false, true] {
+        let mut h = Host::new();
+        let offer = h.offer(1);
+        let old = h.import_offer(0, offer).unwrap();
+        h.review(0, old).expect("precheck");
+        h.cancel(0, old).unwrap();
+        h.pair_enabled[0] = !refusing;
+        let new = h.import_offer(0, offer).unwrap();
+        assert_eq!(
+            h.commit(0, old, HOUR),
+            Err(Refusal::NoMatchingConfirmation),
+            "late commit"
+        );
+        assert_eq!(
+            h.approve(0, old, HOUR),
+            Err(Refusal::NoMatchingConfirmation),
+            "late approval"
+        );
+        assert_eq!(h.cancel(0, old), Err(Refusal::NoMatchingConfirmation));
+        assert_eq!(h.pending[0].map(|p| p.id), Some(new), "newer one kept");
+        assert!(h.grants.is_empty() && h.used_offers.is_empty());
+    }
+}
+
+// 04 §3: 组织禁止……时清退. Allowing again does not revive the confirmation,
+// though neither step is given a `rev` change in the text.
+#[test]
+fn an_organization_ban_retires_the_confirmation_at_once() {
+    let mut h = Host::new();
+    let c = h.import_offer(0, h.offer(1)).unwrap();
+    let other = h.import_offer(1, h.offer(2)).unwrap();
+    h.review(0, c).expect("precheck");
+    h.set_organization_allows(0, false);
+    assert!(h.pending[0].is_none());
+    h.set_organization_allows(0, true);
+    assert_eq!(h.commit(0, c, HOUR), Err(Refusal::NoMatchingConfirmation));
+    assert!(h.grants.is_empty() && h.used_offers.is_empty());
+    h.approve(1, other, HOUR).expect("other slot untouched");
+    pair(&mut h, 0, 1, HOUR);
 }
 
 // 04 §1: 对成功提交的 offerId 和 leaf 保留本 epoch 内的已用记录，撤销或过期后不得再兑现。
