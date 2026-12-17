@@ -62,8 +62,8 @@ pub struct WireConnection {
     tail: Option<CoalescedTail>,
     input: FrameReadAccumulator,
     lease: Arc<PoolLease>,
-    _control_registration: Registration,
-    _host_registration: Registration,
+    control_registration: Registration,
+    host_registration: Registration,
 }
 
 impl ControlRuntime {
@@ -72,7 +72,8 @@ impl ControlRuntime {
         self.inner.require_ready()?;
         let host = self.inner.host_gate.register_control_linked()?;
         let control = self.inner.control_gate.register()?;
-        let (conn_id, deadline, lease) = self.reserve_prebind(CONTROL_HANDSHAKE_TIMEOUT_MS)?;
+        let (conn_id, deadline, lease) =
+            self.reserve_prebind(CONTROL_HANDSHAKE_TIMEOUT_MS, &host, &control)?;
         let mut connection = WireConnection {
             control: self.clone(),
             conn_id,
@@ -87,8 +88,8 @@ impl ControlRuntime {
                 buf: std::collections::VecDeque::with_capacity(MAX_WIRE_FRAME_BYTES),
             },
             lease,
-            _control_registration: control,
-            _host_registration: host,
+            control_registration: control,
+            host_registration: host,
         };
         connection.remaining_ms()?;
         Ok(connection)
@@ -149,6 +150,8 @@ impl WireConnection {
             deadline = deadline.min(absolute).min(idle);
         }
         let sample = self.control.inner.clock_guard.sample_verified()?;
+        // 取时可能与停机交错。交给传输的剩余预算不能沿用取时之前的就绪判断。
+        self.control.inner.require_ready()?;
         if !sample.is_before(deadline) {
             return Err(NexusError::ConnectionClosed);
         }
@@ -178,11 +181,11 @@ impl WireConnection {
             if peer.control_runtime() != connection.control.control_runtime_id() {
                 return Err(NexusError::Forbidden);
             }
-            connection.deadline = Some(
-                connection
-                    .control
-                    .finish_wire_handshake(connection.conn_id)?,
-            );
+            connection.deadline = Some(connection.control.finish_wire_handshake(
+                connection.conn_id,
+                &connection.host_registration,
+                &connection.control_registration,
+            )?);
             connection.peer = Some(peer);
             connection.phase = WirePhase::Reading;
             Ok(())

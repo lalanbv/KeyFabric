@@ -1438,14 +1438,31 @@ impl ControlRuntime {
     /// Returns [`NexusError::ConnectionClosed`] when the pre-binding pool is full so the caller
     /// closes the connection immediately before handshake/binding.
     pub fn accept_connection(&self) -> Result<u64, NexusError> {
-        self.reserve_prebind(CONTROL_PREBIND_TIMEOUT_MS)
+        self.inner.require_ready()?;
+        // 直接入口没有传输对象代持登记。停机必须等本次受理退出后才能清空旧代际。
+        let host = self.inner.host_gate.register_control_linked()?;
+        let control = self.inner.control_gate.register()?;
+        self.reserve_prebind(CONTROL_PREBIND_TIMEOUT_MS, &host, &control)
             .map(|(conn_id, _, _)| conn_id)
+    }
+
+    /// <summary>持协调锁裁决暂存连接是否发布。失败必须先撤回暂存，再解锁。</summary>
+    fn commit_connection(
+        &self,
+        host: &Registration,
+        control: &Registration,
+    ) -> Result<(), NexusError> {
+        // 连接表节点和名额已准备好。短许可只覆盖最终判定，不跨分配、等待或失败清理。
+        let (_host, _control) = acquire_dual_permits(host, control)?;
+        self.inner.require_ready()
     }
 
     /// <summary>握手与等待绑定共用四个预绑定名额。传输持有的引用在物理清理后释放。</summary>
     pub(crate) fn reserve_prebind(
         &self,
         timeout_ms: u64,
+        host: &Registration,
+        control: &Registration,
     ) -> Result<(u64, u64, Arc<PoolLease>), NexusError> {
         self.inner.require_ready()?;
         let sample = self.inner.clock_guard.sample_verified()?;
@@ -1457,6 +1474,11 @@ impl ControlRuntime {
             .map_err(|_| NexusError::Unavailable)?;
         // Lazily reap expired prebind/bound entries before enforcing the 4-slot pool (`04-protocol.md` §5 #2).
         coord.reap_expired(sample);
+        // 首个采样区间已覆盖截止时不能发号。取时或等锁期间的停止先于本次提交。
+        if !sample.is_before(prebind_deadline_ms) {
+            return Err(NexusError::ConnectionClosed);
+        }
+        self.inner.require_ready()?;
         let lease = self
             .inner
             .prebind_pool
@@ -1471,11 +1493,20 @@ impl ControlRuntime {
                 _lease: Arc::clone(&lease),
             },
         );
+        if let Err(error) = self.commit_connection(host, control) {
+            coord.prebind_connections.remove(&conn_id);
+            return Err(error);
+        }
         Ok((conn_id, prebind_deadline_ms, lease))
     }
 
     /// <summary>握手按原期限完成后，在同一名额内切换到等待绑定。仅由握手阶段调用一次。</summary>
-    pub(crate) fn finish_wire_handshake(&self, conn_id: u64) -> Result<u64, NexusError> {
+    pub(crate) fn finish_wire_handshake(
+        &self,
+        conn_id: u64,
+        host: &Registration,
+        control: &Registration,
+    ) -> Result<u64, NexusError> {
         let mut coord = self
             .inner
             .coordinator
@@ -1495,6 +1526,9 @@ impl ControlRuntime {
         if !sample.is_before(deadline) {
             return Err(NexusError::ConnectionClosed);
         }
+        // 复用物理连接已有的两级登记，不能靠握手前的就绪状态开启下一阶段。
+        let (_host, _control) = acquire_dual_permits(host, control)?;
+        self.inner.require_ready()?;
         entry.prebind_deadline_ms = deadline;
         Ok(deadline)
     }
@@ -1644,6 +1678,8 @@ impl ControlRuntime {
             .clock_guard
             .deadline_after(sample, CONTROL_BOUND_IDLE_TIMEOUT_MS)?
             .min(bound_max_deadline_ms);
+        // 槽内授权许可已经释放。转池必须独立取得许可，失败由 prebind 的析构归还占位。
+        self.inner.require_ready()?;
         let bound_lease = Arc::new(
             self.inner
                 .bound_pool
@@ -1665,6 +1701,10 @@ impl ControlRuntime {
                 _lease: Arc::clone(&bound_lease),
             },
         );
+        if let Err(error) = self.commit_connection(&host_reg, &control_reg) {
+            coord.bound_connections.remove(&conn_id);
+            return Err(error);
+        }
         Ok(bound_lease)
     }
 
