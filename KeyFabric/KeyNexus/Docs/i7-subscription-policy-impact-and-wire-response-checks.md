@@ -6,6 +6,7 @@
 
 - **本地订阅游标耗尽代际终止与首次准入观测通知（`keynexus-core::slot`、`keynexus-host::subscription/runtime`）**
   - 修复 `SubscriptionHub` 在 `global_seq == u64::MAX` 时的饱和卡死风险：耗尽后立即终止该代际所有在册订阅（`wait_change` 返回 `Err(NexusError::CursorStale)` 提示宿主重取权威快照并重新订阅），新订阅者无缝进入下一代际，且永不阻塞 `BlockAndDisarm` 或状态提交。
+  - 代际失效时一次性归还该代际全部订阅名额，无需等待旧句柄注销。旧句柄迟到释放不会减掉新代际的占用。当前订阅共用一份发布水位，各自记录已读水位。若最终代际耗尽，原订阅继续返回 `CursorStale`（游标已失效），新订阅返回 `Unavailable`（不可用），宿主状态提交继续进行。
   - 在 `SlotCore` 新增 `admit_attempt_auth_with_observation_into` 返回 `observation_changed: bool`，宿主准入热路径（`admit_prepared_auth_record_with_rev_into` 与 `admit_route_attempt_record_into`）在释放所有业务锁后仅于 `last_admitted_credential_rev` 实际跃迁时触发一次合并通知；同凭证版本的稳态重复请求零唤醒且全路径保持 Release 零堆分配。
 - **策略变更前影响预览与无分配活跃 grant 计数（`keynexus-types::control`、`keynexus-core::slot`、`keynexus-host::runtime`）**
   - 在 `GrantCapabilities` 新增 `effective_under(policy)`、`difference(other)` 与 `is_empty()`，新增无秘密结构体 `GrantPolicyImpact` 与 `PolicyChangeImpact`。
