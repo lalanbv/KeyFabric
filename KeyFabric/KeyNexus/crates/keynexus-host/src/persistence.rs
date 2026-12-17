@@ -82,7 +82,7 @@ pub trait MetadataStoreBackend: Send + Sync {
     fn read_exit_marker(&self) -> Result<Option<keynexus_types::CleanExitMarker>, StorageError>;
 
     /// Writes the durable run-exit marker.
-    /// <remarks>支持混合来源的后端必须在提交完整退场的同一事务中核对整个存储范围。存在切换待办、结果未知或不完整的来源意图时返回 LockConflict，并保留原标记；不能只检查本次加载的配置。</remarks>
+    /// <remarks>支持混合来源的后端必须在提交完整退场的同一事务中核对整个存储范围。存在切换待办、结果未知或不完整的来源意图（含配置错配或选择版本为 u64::MAX）时返回 LockConflict，并保留原标记；不能只检查本次加载的配置。</remarks>
     fn write_exit_marker(
         &self,
         marker: keynexus_types::CleanExitMarker,
@@ -366,10 +366,10 @@ impl MetadataStoreBackend for InMemoryPersistenceBackend {
             return Err(err);
         }
         if marker.state == RunExitMarkerState::CleanExit
-            && inner
-                .source_intents
-                .values()
-                .any(|record| unresolved_source_reason(&record.state).is_some())
+            && inner.source_intents.iter().any(|(profile, record)| {
+                !valid_source_identity_and_revision(profile, record)
+                    || unresolved_source_reason(&record.state).is_some()
+            })
         {
             return Err(StorageError::LockConflict);
         }
@@ -2693,7 +2693,7 @@ where
         let Ok(Some(saved)) = self.metadata.get_source_intent(profile_id) else {
             return invalid();
         };
-        if saved.profile_id != *profile_id || saved.selection_rev == u64::MAX {
+        if !valid_source_identity_and_revision(profile_id, &saved) {
             return invalid();
         }
         let unresolved_reason = unresolved_source_reason(&saved.state);
@@ -2735,6 +2735,11 @@ where
         };
         Ok(outcome)
     }
+}
+
+/// <summary>启动恢复与完整退场共同核对存储键和选择版本。即使尚未选择来源，也不能认可耗尽的版本。</summary>
+fn valid_source_identity_and_revision(profile: &ProfileId, record: &SourceIntentRecord) -> bool {
+    record.profile_id == *profile && record.selection_rev != u64::MAX
 }
 
 /// <summary>备份或损坏标记要求逐配置重新确认，不影响未决切换的原始证据。</summary>
