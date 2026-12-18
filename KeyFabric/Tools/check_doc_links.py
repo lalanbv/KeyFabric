@@ -1,6 +1,6 @@
 """检查仓库内 Markdown 链接的目标文件与标题锚点。
 
-覆盖：
+覆盖已跟踪的 `.md` 文件（扩展名不区分大小写）：
 - 相对链接（含 `#锚点`）与同文件锚点；
 - 指向本仓库 `main` 的 GitHub 绝对链接（SDK 文档在镜像中须使用此形式）。
 
@@ -28,6 +28,8 @@ REPO_URL = re.compile(r"^https://github\.com/lalanbv/KeyFabric/(?:blob|tree)/mai
 LINK = re.compile(r"(?<!!)\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+INDENTED = re.compile(r"^(?: {4}| {0,3}\t)")
+MARKDOWN_SUFFIXES = (b".md", b".mD", b".Md", b".MD")
 
 
 def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
@@ -40,7 +42,7 @@ def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
         check=True,
         capture_output=True,
     ).stdout
-    return [root / os.fsdecode(name) for name in out.split(b"\0") if name.endswith(b".md")]
+    return [root / os.fsdecode(name) for name in out.split(b"\0") if name.endswith(MARKDOWN_SUFFIXES)]
 
 
 def configure_standard_streams() -> None:
@@ -74,17 +76,29 @@ def slug(text: str) -> str:
 def lines_outside_fences(path: Path) -> Iterator[tuple[int, str]]:
     """<summary>逐行读取正文，保留原始行号，不缓存整篇文档。</summary>
 
-    <remarks>结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。</remarks>
+    <remarks>顶层围栏最多缩进三个空格；结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。
+    缩进示例只在缩进范围内跳过，恢复正文时重新判断当前行。不推断嵌套容器层级。</remarks>
     """
     fence = ""
+    indented_example = False
     with path.open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
+            if indented_example and not INDENTED.match(line) and line.strip():
+                fence = ""
+                indented_example = False
             match = FENCE.match(line)
             if fence:
-                if match and match.group(1).startswith(fence) and not line[match.end():].strip():
+                if (
+                    match
+                    and (indented_example or not INDENTED.match(line))
+                    and match.group(1).startswith(fence)
+                    and not line[match.end():].strip()
+                ):
                     fence = ""
+                    indented_example = False
             elif match and (match.group(1)[0] == "~" or "`" not in line[match.end():]):
                 fence = match.group(1)
+                indented_example = bool(INDENTED.match(line))
             else:
                 yield line_number, line.rstrip("\n")
 
