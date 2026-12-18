@@ -234,6 +234,164 @@ fn shared_gate_still_limits_total_and_accepts_full_capacity_range() {
     }
 }
 
+mod shutdown_phases {
+    use std::time::{Duration, Instant};
+
+    use keynexus_core::{Registration, RuntimeGate};
+    use keynexus_types::{NexusError, RuntimeLifecycleState};
+
+    const PER_GROUP: usize = 64;
+
+    /// <summary>按本地组在前、关联控制组在后的顺序占满登记，在取得短许可前准备好固定数组。</summary>
+    fn fill_groups(gate: &std::sync::Arc<RuntimeGate>) -> [Registration; 2 * PER_GROUP] {
+        std::array::from_fn(|index| {
+            if index < PER_GROUP {
+                gate.register().unwrap()
+            } else {
+                gate.register_control_linked().unwrap()
+            }
+        })
+    }
+
+    /// <summary>各留最后一份旧许可和登记，分别核对封闭与排空，不把停止请求当作完成。</summary>
+    #[test]
+    fn full_groups_seal_and_drain_only_after_their_last_release() {
+        let gate = RuntimeGate::new_partitioned(PER_GROUP, PER_GROUP);
+        let registrations = fill_groups(&gate);
+        assert_eq!(gate.active_local_registrations(), PER_GROUP);
+        assert_eq!(gate.active_control_linked_registrations(), PER_GROUP);
+        let mut permits = registrations
+            .each_ref()
+            .map(|task| task.try_permit().unwrap())
+            .into_iter();
+        assert_eq!(gate.active_permits(), 2 * PER_GROUP);
+        gate.request_stop();
+        assert!(gate.is_stop_requested());
+        assert!(!gate.is_sealed());
+        assert_eq!(
+            registrations[0].try_permit().err(),
+            Some(NexusError::RuntimeStopping)
+        );
+
+        let last_permit = permits.next_back().unwrap();
+        drop(permits);
+        assert_eq!(gate.active_permits(), 1);
+        assert!(!gate.is_sealed());
+        last_permit.release();
+        assert_eq!(gate.active_permits(), 0);
+        assert!(gate.is_sealed());
+        assert!(!gate.is_drained());
+
+        let mut tasks = registrations.into_iter();
+        let last_task = tasks.next_back().unwrap();
+        drop(tasks);
+        assert_eq!(gate.active_local_registrations(), 0);
+        assert_eq!(gate.active_control_linked_registrations(), 1);
+        assert_eq!(gate.active_registrations(), 1);
+        assert_eq!(gate.register().err(), Some(NexusError::RuntimeStopping));
+        assert_eq!(
+            gate.register_control_linked().err(),
+            Some(NexusError::RuntimeStopping)
+        );
+        assert!(!gate.is_drained());
+        assert_eq!(gate.lifecycle_state(), RuntimeLifecycleState::Draining);
+        last_task.finish();
+        assert_eq!(gate.active_registrations(), 0);
+        assert_eq!(gate.active_control_linked_registrations(), 0);
+        assert!(gate.is_drained());
+        assert_eq!(gate.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Load {
+        Idle,
+        Registered,
+        Permitted,
+    }
+
+    /// <summary>以同一停止起点记录公开调用返回时刻；若已在请求返回时完成则沿用首个时间戳。</summary>
+    fn measure(load: Load) -> [Duration; 3] {
+        let gate = RuntimeGate::new_partitioned(PER_GROUP, PER_GROUP);
+        let tasks = (load != Load::Idle).then(|| fill_groups(&gate));
+        let permits = (load == Load::Permitted).then(|| {
+            tasks
+                .as_ref()
+                .unwrap()
+                .each_ref()
+                .map(|task| task.try_permit().unwrap())
+        });
+        let start = Instant::now();
+        gate.request_stop();
+        let requested = start.elapsed();
+        let sealed_on_request = gate.is_sealed();
+        let drained_on_request = gate.is_drained();
+        drop(permits);
+        let sealed = if sealed_on_request {
+            requested
+        } else {
+            start.elapsed()
+        };
+        let sealed_after_release = gate.is_sealed();
+        let drained_after_release = gate.is_drained();
+        drop(tasks);
+        let drained = if drained_on_request {
+            requested
+        } else {
+            start.elapsed()
+        };
+
+        assert_eq!(sealed_on_request, load != Load::Permitted);
+        assert_eq!(drained_on_request, load == Load::Idle);
+        assert!(sealed_after_release);
+        assert_eq!(drained_after_release, load == Load::Idle);
+        assert!(gate.is_drained());
+        assert_eq!(gate.active_permits(), 0);
+        assert_eq!(gate.active_registrations(), 0);
+        [requested, sealed, drained]
+    }
+
+    /// <summary>在普通回归中核对三种负载的完成点；时钟分辨率不足时允许相邻时间戳相同。</summary>
+    #[test]
+    fn coincident_phases_share_the_request_timestamp() {
+        let [request, seal, drain] = measure(Load::Idle);
+        assert_eq!([seal, drain], [request; 2]);
+        let [request, seal, drain] = measure(Load::Registered);
+        assert_eq!(request, seal);
+        assert!(seal <= drain);
+        let [request, seal, drain] = measure(Load::Permitted);
+        assert!(request <= seal && seal <= drain);
+    }
+
+    /// <summary>单线程分轮报告各阶段累计耗时，排序和输出均放在本轮计时区间之外。</summary>
+    #[test]
+    #[ignore = "手动量测门控内部停止、封闭与排空成本，不按时延判定通过"]
+    fn measure_gate_shutdown() {
+        const SAMPLES: usize = 2_000;
+        println!("轮,负载,阶段,样本,p50_ns,p95_ns,p99_ns,最大_ns");
+        for round in 1..=5 {
+            for load in [Load::Idle, Load::Registered, Load::Permitted] {
+                for _ in 0..100 {
+                    measure(load);
+                }
+                let mut samples: Vec<_> = (0..SAMPLES).map(|_| measure(load)).collect();
+                for (index, phase) in ["请求", "封闭", "排空"].into_iter().enumerate() {
+                    samples.sort_unstable_by_key(|sample| sample[index]);
+                    let rank = |percent: usize| {
+                        samples[(SAMPLES * percent).div_ceil(100) - 1][index].as_nanos()
+                    };
+                    println!(
+                        "{round},{load:?},{phase},{SAMPLES},{},{},{},{}",
+                        rank(50),
+                        rank(95),
+                        rank(99),
+                        rank(100)
+                    );
+                }
+            }
+        }
+    }
+}
+
 mod ordered_shutdown {
     use keynexus_core::{RuntimeGate, acquire_dual_permits};
     use keynexus_types::{NexusError, RuntimeLifecycleState};
