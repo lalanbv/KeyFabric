@@ -1,6 +1,6 @@
 """检查仓库内 Markdown 链接的目标文件与标题锚点。
 
-覆盖：
+覆盖已跟踪的 `.md` 文件（扩展名不区分大小写）：
 - 相对链接（含 `#锚点`）与同文件锚点；
 - 指向本仓库 `main` 的 GitHub 绝对链接（SDK 文档在镜像中须使用此形式）。
 
@@ -27,7 +27,10 @@ from urllib.parse import unquote
 REPO_URL = re.compile(r"^https://github\.com/lalanbv/KeyFabric/(?:blob|tree)/main/([^#?]*)(?:#(.*))?$")
 LINK = re.compile(r"(?<!!)\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+FENCE = re.compile(r"(`{3,}|~{3,})")
+LIST_ITEM = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
+THEMATIC_BREAK = re.compile(r"(?:-(?: *-){2,}|\*(?: *\*){2,}) *$")
+MARKDOWN_SUFFIXES = (b".md", b".mD", b".Md", b".MD")
 
 
 def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
@@ -40,7 +43,7 @@ def tracked_markdown(root: Path, scope: str = ".") -> list[Path]:
         check=True,
         capture_output=True,
     ).stdout
-    return [root / os.fsdecode(name) for name in out.split(b"\0") if name.endswith(b".md")]
+    return [root / os.fsdecode(name) for name in out.split(b"\0") if name.endswith(MARKDOWN_SUFFIXES)]
 
 
 def configure_standard_streams() -> None:
@@ -71,19 +74,59 @@ def slug(text: str) -> str:
     return "".join(kept).replace(" ", "-")
 
 
+def item_content(line: str, column: int, margins: list[int]) -> int:
+    """<summary>分隔线优先于列表。按列表正文列维护相对缩进；标记后超过四个空格时只取一个作为分隔。</summary>"""
+    while column < margins[-1]:
+        margins.pop()
+    # 只在同种标记组成的行尾尝试匹配分隔线，避免逐层重复扫描长列表前缀。
+    rule_start = min(len(line.rstrip(" -\n")), len(line.rstrip(" *\n")))
+    while column < margins[-1] + 4:
+        if column >= rule_start and THEMATIC_BREAK.match(line, column):
+            break
+        item = LIST_ITEM.match(line, column)
+        if not item:
+            break
+        padding = len(item.group(1))
+        margins.append(item.start(1) + (padding if 1 <= padding <= 4 else 1))
+        column = item.end()
+    return column
+
+
 def lines_outside_fences(path: Path) -> Iterator[tuple[int, str]]:
     """<summary>逐行读取正文，保留原始行号，不缓存整篇文档。</summary>
 
-    <remarks>结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。</remarks>
+    <remarks>开闭围栏各自最多相对所在列表缩进三列。示例内不更新列表层级；
+    离开容器的首行重新判定。结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。
+    超出三列的缩进示例中，围栏只是示例文本，不能代替退格结束缩进区间。</remarks>
     """
+    margins = [0]
     fence = ""
+    indentation = 0
     with path.open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
-            match = FENCE.match(line)
-            if fence:
-                if match and match.group(1).startswith(fence) and not line[match.end():].strip():
+            if not line.strip():
+                continue
+            expanded = line.expandtabs(4)
+            column = len(expanded) - len(expanded.lstrip(" "))
+            if indentation and column >= indentation:
+                continue
+            indentation = 0
+            if fence and column >= margins[-1]:
+                match = FENCE.match(expanded, column)
+                if (
+                    match
+                    and column < margins[-1] + 4
+                    and match.group(1).startswith(fence)
+                    and not expanded[match.end():].strip()
+                ):
                     fence = ""
-            elif match and (match.group(1)[0] == "~" or "`" not in line[match.end():]):
+                continue
+            fence = ""
+            column = item_content(expanded, column, margins)
+            match = FENCE.match(expanded, column)
+            if match and column >= margins[-1] + 4:
+                indentation = margins[-1] + 4
+            elif match and (match.group(1)[0] == "~" or "`" not in expanded[match.end():]):
                 fence = match.group(1)
             else:
                 yield line_number, line.rstrip("\n")

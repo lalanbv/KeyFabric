@@ -65,6 +65,116 @@ class DocLinkTests(unittest.TestCase):
         self.assertNotIn("other-missing.md", result.stdout)
         self.assertIn("1/2 links resolved", result.stdout)
 
+    def test_markdown_extension_case_in_repository_and_mirror(self):
+        """<summary>扩展名大小写不影响来源枚举，路径与诊断保留原始大小写。</summary>"""
+        files = {
+            "sdk/README.MD": "[有效](docs/说明.mD#目标)\n[越界](../shared.md)\n",
+            "sdk/docs/说明.mD": "# 目标\n[失效](missing.md)\n",
+            "sdk/notes.Md": "[错误锚点](docs/说明.mD#缺失)\n",
+            "sdk/notes.md.txt": "[无关](other.md)\n",
+            "shared.md": "# 主库\n",
+        }
+        for args, expected in [((), "2/4"), (("--mirror", "sdk"), "1/4")]:
+            with self.subTest(args=args):
+                result = self.check_docs(files, *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("sdk/docs/说明.mD:2 → missing.md", result.stdout)
+                self.assertIn("sdk/notes.Md:1 → docs/说明.mD#缺失（锚点不存在）", result.stdout)
+                self.assertEqual("sdk/README.MD:2 → ../shared.md" in result.stdout, bool(args))
+                self.assertNotIn("other.md", result.stdout)
+                self.assertIn(f"{expected} links resolved", result.stdout)
+
+    def test_top_level_fence_indentation(self):
+        """<summary>过度缩进的标记既不能吞掉正文，也不能让围栏中的示例参与检查。</summary>"""
+        for marker in ("```", "~~~"):
+            for indent in ("    ", "\t", "  \t"):
+                with self.subTest(marker=marker, indent=indent):
+                    result = self.check_docs({
+                        "guide.md": (
+                            f"{indent}{marker}text\n{indent}[缩进示例](indented.md)\n\n[正文](missing.md)\n\n"
+                            f"   {marker}\n{indent}{marker}\n[示例](sample.md)\n{marker}\n"
+                            "# 标题\n[有效](#标题)\n"
+                        ),
+                    })
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("guide.md:4 → missing.md", result.stdout)
+                    self.assertNotIn("sample.md", result.stdout)
+                    self.assertNotIn("indented.md", result.stdout)
+                    self.assertIn("1/2 links resolved", result.stdout)
+
+    def test_indented_example_does_not_consume_next_fence(self):
+        """<summary>缩进示例结束后的首个正文行可能是另一段完整围栏。</summary>"""
+        result = self.check_docs({
+            "index.md": (
+                "    ```md\n    [缩进](indented.md)\n\n"
+                "  ~~~text\n[示例](sample.md)\n ~~~\n"
+                "[正文](missing.md)\n"
+            ),
+        })
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("index.md:7 → missing.md", result.stdout)
+        self.assertIn("0/1 links resolved", result.stdout)
+
+    def test_list_fence_indentation_is_relative_to_the_item(self):
+        """<summary>列表内的开闭围栏各自相对正文起点缩进，空行与示例中的列表不改变起点。</summary>"""
+        result = self.check_docs({
+            "guide.md": (
+                "- item\n\n  ```md\n  [示例](first.md)\n    ```\n\n"
+                "# 恢复\n[正文](#恢复)\n[缺失](one.md)\n\n"
+                "- item\n    ~~~\n  [示例](second.md)\n  ~~~\n\n"
+                "10. item\n    - nested\n      ```\n      - inner\n      [示例](third.md)\n"
+                "         ```\n    [正文](two.md)\n\n"
+                "- ```md\n  [示例](fourth.md)\n  ```\n\n[正文](three.md)\n"
+            ),
+        })
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("guide.md:9 → one.md", result.stdout)
+        self.assertIn("guide.md:22 → two.md", result.stdout)
+        self.assertIn("guide.md:28 → three.md", result.stdout)
+        self.assertIn("1/4 links resolved", result.stdout)
+
+    def test_thematic_break_is_not_a_list(self):
+        """<summary>水平分隔线优先于列表标记，不能把后续顶层围栏变成列表内围栏。</summary>"""
+        for separator in ("- - -", "* * *", "  ** *  *  ", "*\t*\t*", "-  --"):
+            with self.subTest(separator=separator):
+                result = self.check_docs({
+                    "index.md": (
+                        f"{separator}\n\n  ```md\n[示例](sample.md)\n  ```\n\n"
+                        "# Real\n[正文](#real) [缺失](missing.md)\n"
+                    ),
+                })
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("index.md:8 → missing.md", result.stdout)
+                self.assertNotIn("sample.md", result.stdout)
+                self.assertIn("1/2 links resolved", result.stdout)
+
+    def test_thematic_break_inside_a_list_item(self):
+        """<summary>列表起始行内的分隔线不应产生额外列表层级。</summary>"""
+        for marker in ("- * * *", "+ - --", "* - - -"):
+            with self.subTest(marker=marker):
+                result = self.check_docs({
+                    "index.md": (
+                        f"{marker}\n\n    ```md\n  [示例](sample.md)\n"
+                        "    ```\n\n  [正文](missing.md)\n"
+                    ),
+                })
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("index.md:7 → missing.md", result.stdout)
+                self.assertNotIn("sample.md", result.stdout)
+                self.assertIn("0/1 links resolved", result.stdout)
+
+    def test_indented_example_contains_literal_closing_markers(self):
+        """<summary>缩进代码中的字面围栏不结束代码；只在退回正文列时恢复检查。</summary>"""
+        result = self.check_docs({
+            "index.md": (
+                "    ```md\n    ```\n    [示例](first.md)\n\n"
+                "    [仍为示例](second.md)\n\n[正文](missing.md)\n"
+            ),
+        })
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("index.md:7 → missing.md", result.stdout)
+        self.assertIn("0/1 links resolved", result.stdout)
+
     def test_matching_fence_and_real_links(self):
         """<summary>短围栏、异种围栏和带正文的行都不能提前结束代码示例。</summary>"""
         result = self.check_docs({
