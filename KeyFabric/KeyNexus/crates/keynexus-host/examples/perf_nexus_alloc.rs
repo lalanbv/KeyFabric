@@ -32,11 +32,12 @@ use keynexus_types::limits::{
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
     CanonicalDestination, CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities,
-    IntegrationLevel, NexusError, OfferId, OperationKind, PairingOffer, ProfileId, ProviderBinding,
-    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
-    RouteGroupDef, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
-    RoutePolicyKind, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec,
-    SlotVisibility, TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+    HostAuditAction, HostAuditActor, HostAuditEvent, HostAuditOutcome, IntegrationLevel,
+    NexusError, OfferId, OperationKind, PairingOffer, ProfileId, ProviderBinding, ProviderId,
+    ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft, RouteGroupDef,
+    RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode, RoutePolicyKind,
+    ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec, SlotVisibility, TargetAddress,
+    TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
 
 struct CountingAlloc;
@@ -153,6 +154,15 @@ fn record_row(name: &str, ops: u64, counts: AllocCounts, expect_zero: bool, fail
         "| {name} | {ops} | {} | {} | {} | {status} |",
         counts.alloc, counts.alloc_zeroed, counts.realloc
     );
+}
+
+/// <summary>只在计数窗口外核对实际急停事件，避免空操作或其他槽的事件被计为成功。</summary>
+fn check_emergency_event(event: &HostAuditEvent, slot: SlotId, rev: u64) {
+    assert_eq!(event.slot_id, Some(slot));
+    assert_eq!(event.actor, HostAuditActor::Local);
+    assert_eq!(event.action, HostAuditAction::BlockAndDisarm);
+    assert_eq!(event.outcome, HostAuditOutcome::Ok);
+    assert_eq!(event.rev, Some(rev));
 }
 
 fn main() -> ExitCode {
@@ -832,37 +842,66 @@ fn main() -> ExitCode {
         &mut failures,
     );
 
-    let emergency_admin = runtime.local_admin(registered[63].slot_id).unwrap();
-    black_box(emergency_admin.block_and_disarm().unwrap());
-    let _ = runtime.drain_host_audit_events().unwrap();
+    let emergency_slot = registered[63].slot_id;
+    let emergency_admin = runtime.local_admin(emergency_slot).unwrap();
+    let warm_rev = black_box(emergency_admin.block_and_disarm().unwrap());
+    runtime.drain_host_audit_events().unwrap();
+    let dropped_before = runtime.resource_watermarks().unwrap().audit_dropped_events;
+    let mut events = Vec::with_capacity(MAX_HOST_AUDIT_EVENTS);
 
     let mut emergency_enqueue_counts = AllocCounts::default();
-    for _ in 0..single_ops {
-        let _ = runtime.drain_host_audit_events().unwrap();
-        let (_, counts) = count_window(|| black_box(emergency_admin.block_and_disarm().unwrap()));
+    for offset in 1..=single_ops {
+        let (rev, counts) = count_window(|| black_box(emergency_admin.block_and_disarm().unwrap()));
+        assert_eq!(rev, warm_rev + offset);
+        assert_eq!(runtime.drain_host_audit_events_into(&mut events), Ok(1));
+        check_emergency_event(&events[0], emergency_slot, rev);
+        events.clear();
         emergency_enqueue_counts.alloc += counts.alloc;
         emergency_enqueue_counts.alloc_zeroed += counts.alloc_zeroed;
         emergency_enqueue_counts.realloc += counts.realloc;
     }
+    assert_eq!(
+        runtime.resource_watermarks().unwrap().audit_dropped_events,
+        dropped_before
+    );
     record_row(
-        "LocalNexusRuntime::block_and_disarm（事件入环）",
+        "LocalSlotAdmin::block_and_disarm（事件入环）",
         single_ops,
         emergency_enqueue_counts,
         true,
         &mut failures,
     );
 
-    let _ = runtime.drain_host_audit_events().unwrap();
     for _ in 0..MAX_HOST_AUDIT_EVENTS {
         black_box(emergency_admin.block_and_disarm().unwrap());
     }
+    let filled_rev = warm_rev + single_ops + MAX_HOST_AUDIT_EVENTS as u64;
+    assert_eq!(emergency_admin.snapshot().unwrap().rev, filled_rev);
+    assert_eq!(
+        runtime.resource_watermarks().unwrap().audit_dropped_events,
+        dropped_before
+    );
     let (_, emergency_overflow_counts) = count_window(|| {
         for _ in 0..single_ops {
             black_box(emergency_admin.block_and_disarm().unwrap());
         }
     });
+    let last_rev = filled_rev + single_ops;
+    assert_eq!(emergency_admin.snapshot().unwrap().rev, last_rev);
+    assert_eq!(
+        runtime.resource_watermarks().unwrap().audit_dropped_events,
+        dropped_before + single_ops
+    );
+    assert_eq!(
+        runtime.drain_host_audit_events_into(&mut events),
+        Ok(MAX_HOST_AUDIT_EVENTS)
+    );
+    for (offset, event) in events.iter().rev().enumerate() {
+        check_emergency_event(event, emergency_slot, last_rev - offset as u64);
+    }
+    drop(events);
     record_row(
-        "LocalNexusRuntime::block_and_disarm（满环覆盖）",
+        "LocalSlotAdmin::block_and_disarm（满环覆盖）",
         single_ops,
         emergency_overflow_counts,
         true,
