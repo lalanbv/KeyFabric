@@ -8,6 +8,9 @@
 //! - Local emergency `BlockAndDisarm` MUST NEVER fail or block even when durable audit is
 //!   required and the sink is missing or failing.
 
+#[path = "support/audit_sentinel.rs"]
+mod audit_sentinel;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -376,7 +379,8 @@ fn audit_batch_preserves_order_and_only_releases_copied_events() {
 
 #[test]
 fn durable_audit_policy_fails_closed_on_get_key_never_leaks_read_id_and_never_blocks_disarm() {
-    let secret = b"sk-DURABLE-AUDIT-SENTINEL-42";
+    let marker = "synthetic-audit-durable-317";
+    let secret = marker.as_bytes();
     let (runtime, control, profile_id, slot_id, target, grant_id, conn_id, policy_rev, cred_rev) =
         setup_get_key_env(secret);
 
@@ -442,7 +446,7 @@ fn durable_audit_policy_fails_closed_on_get_key_never_leaks_read_id_and_never_bl
     let len = control
         .handoff_get_key(&target, &mut prepared, &mut reveal)
         .unwrap();
-    assert_eq!(&reveal.as_bytes()[..len], secret);
+    assert!(&reveal.as_bytes()[..len] == secret);
     reveal.clear();
     drop(prepared);
 
@@ -453,7 +457,7 @@ fn durable_audit_policy_fails_closed_on_get_key_never_leaks_read_id_and_never_bl
     assert!(!key_read_dbg.contains("read_id"));
     assert!(!key_read_dbg.contains(&read_id_2_b64));
     assert!(!key_read_dbg.contains(&read_id_2_dbg));
-    assert!(!key_read_dbg.contains("DURABLE-AUDIT-SENTINEL"));
+    assert!(!audit_sentinel::contains_marker(&key_read_dbg, marker));
 
     let durable_events = durable.events();
     assert!(durable_events.iter().any(|e| {
@@ -465,7 +469,7 @@ fn durable_audit_policy_fails_closed_on_get_key_never_leaks_read_id_and_never_bl
     let host_audit_dbg = format!("{durable_events:?}");
     assert!(!host_audit_dbg.contains(&read_id_2_b64));
     assert!(!host_audit_dbg.contains(&read_id_2_dbg));
-    assert!(!host_audit_dbg.contains("DURABLE-AUDIT-SENTINEL"));
+    assert!(!audit_sentinel::contains_marker(&host_audit_dbg, marker));
 
     // 6. Break the durable sink again: local emergency BlockAndDisarm MUST STILL SUCCEED!
     durable.fail.store(true, Ordering::SeqCst);
