@@ -46,6 +46,37 @@ cargo test --locked --release --all-features -p keynexus-host --test control_ove
 - 每个样本始于入队前，止于同一授权完成 `GetSlot` 并归还在途守卫。报告同轮最近秩 p50/p95/p99 和最大值。吞吐用量测窗口墙钟耗时计算，含结果核对、采样和重新入队，不含宿主建立、预热、排序、表格输出和清理。
 - 每轮核对轮转次序、授权与槽、每授权完成数（2,000）及连续两次服务之间最多完成的其他请求数（11）。固定合成时钟和单线程调度只说明该就绪队列有进展；不模拟慢连接、真实时限、IPC/TLS、OS 线程或端到端性能。超限、恢复及服务端写受理仍用同文件的普通 G18 回归分别核对；本量测不替代这些用例，也不是完整 G18 验收。
 
+## 满配额内存与宿主退场对照
+
+从本 SDK 根目录先构建测试二进制，再在两个独立进程中量测。不要对 `cargo test` 进程取峰值，否则会混入 Cargo 或编译器的开销。以下命令使用 Bash 与 Python 3，复核最低工具链时将 `+stable` 改为 `+1.85.0`。
+
+```bash
+set -o pipefail
+binary=$(cargo +stable test --locked --release -p keynexus-host --features control \
+  --test control_overload_g18 --no-run --message-format=json | python3 -c '
+import json, sys
+rows = [json.loads(line) for line in sys.stdin]
+paths = [row["executable"] for row in rows if row.get("reason") == "compiler-artifact"
+         and row["target"]["name"] == "control_overload_g18" and row.get("executable")]
+if len(paths) != 1:
+    sys.exit("expected exactly one control_overload_g18 executable")
+print(paths[0])') || exit 1
+
+for mode in baseline full_control; do
+  test_name="g18_measure_resource_${mode}"
+  case $(uname -s) in
+    Darwin) /usr/bin/time -l "$binary" "$test_name" --exact --ignored --nocapture ;;
+    Linux) /usr/bin/time -v "$binary" "$test_name" --exact --ignored --nocapture ;;
+    *) printf 'Use an OS-specific peak RSS profiler for the test executable.\n' >&2; exit 1 ;;
+  esac || exit 1
+done
+```
+
+- 两组均启动 64 个无活动值的本地槽，做 256 轮相同的本地快照读取。满载组再持有 128 份合成只读授权、12 个已绑定和 4 个预绑定名额，每轮完成 12 次已绑定读取。只读授权没有填充写回执池；控制用固定合成时钟，不分配真实端点。
+- 满载组计量无在途请求时的 `stop_control` 调用，确认两个池和所有授权已清空，私有槽仍可读且版本与状态不变；两组另计 `stop` 调用。报告时延不含外部 I/O 或已准入业务，不是分阶段的停止请求／最终封闭／完全排空量测。
+- 记录源 SHA、工具链、OS、CPU、至少五对运行及两组各自的最高 RSS，统一换算为 MiB：macOS `time -l` 报字节，Linux GNU `time -v` 报 KiB。只比较同一二进制及相同环境，不吞并两组数据，不从一次差值推导分配器开销或逐池峰值。[工作单 #128](https://github.com/lalanbv/KeyFabric/issues/128)记录实测。
+- OS 峰值是进程从启动到退出的水位，含测试框架和分配器，不能量出停止后的 RSS 回落。没有实际 IPC/TLS、帧缓冲、满写回执、慢连接或一小时长跑证据；不作为 16 MiB 或 2 s 的完整发布验收。
+
 ## 本机参考实测记录（2026-12-12）
 
 环境：`macos/aarch64`，18 逻辑核心，`rustc 1.100.1`，默认 Release 构建（未锁定 CPU 频率或隔离系统后台负载，仅作本机参考观测，不构成硬实时或全进程 0GC 承诺）。
