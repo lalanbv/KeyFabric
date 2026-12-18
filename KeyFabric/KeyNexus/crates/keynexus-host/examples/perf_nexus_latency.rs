@@ -6,9 +6,10 @@
 //!
 //! Usage:
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
-//!     --features control --example perf_nexus_latency -- [--quick]
+//!     --features control --example perf_nexus_latency -- [--quick | --contention-order 0..3]
 
 use std::env;
+use std::ffi::OsString;
 use std::hint::black_box;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -889,8 +890,79 @@ fn max_paired_p99_delta(direct: &[LatencySummary], routed: &[LatencySummary]) ->
         .expect("至少需要一轮路由对照")
 }
 
+/// <summary>按 #134 的原始编号固定每线程的预热次数和采样次数。</summary>
+const CONTENTION_CASES: [(usize, usize); 4] =
+    [(200, 500), (200, 10_000), (5_000, 500), (5_000, 10_000)];
+
+/// <summary>四次独立启动中每场各占一次首位，每种不同场景的有向相邻组合恰好出现一次。</summary>
+const CONTENTION_ORDERS: [[usize; 4]; 4] = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
+
+#[derive(Debug, PartialEq)]
+enum BenchmarkMode {
+    Full,
+    Quick,
+    Contention(usize),
+}
+
+/// <summary>一次进程只运行一种模式；拒绝模糊输入，避免误把全量或快速结果记为交叉实验。</summary>
+fn parse_mode(args: &[OsString]) -> Option<BenchmarkMode> {
+    match args {
+        [] => Some(BenchmarkMode::Full),
+        [flag] if flag == "--quick" => Some(BenchmarkMode::Quick),
+        [flag, order] if flag == "--contention-order" && order.len() == 1 => {
+            let index = order.to_str()?.parse::<usize>().ok()?;
+            (index < CONTENTION_ORDERS.len()).then_some(BenchmarkMode::Contention(index))
+        }
+        _ => None,
+    }
+}
+
+/// <summary>先独立量测空计时，再按选定次序逐场重建槽和线程；保留原始分位数，不扣减或合池。</summary>
+fn report_contention_order(order: usize) {
+    const THREADS: usize = 8;
+    let key = synthetic_key(256);
+    let mut clock_samples = Vec::with_capacity(80_000);
+    for _ in 0..80_000 {
+        let started = Instant::now();
+        clock_samples.push(elapsed_ns(started));
+    }
+    let clock = summarize(&mut clock_samples);
+    println!("# 256 B 八线程同槽竞争 · 次序 {order}（时延单位 ns，不判定发行）");
+    println!("| 场次 | 每线程预热 | 每线程采样 | 总样本 | p50 | p95 | p99 | 最大 |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    println!(
+        "| 单线程空计时 | — | — | {} | {} | {} | {} | {} |",
+        clock.samples, clock.p50_ns, clock.p95_ns, clock.p99_ns, clock.max_ns
+    );
+    for (position, index) in CONTENTION_ORDERS[order].into_iter().enumerate() {
+        let (warmup, samples) = CONTENTION_CASES[index];
+        let timing = bench_slot_8_thread_contention(&key, THREADS, warmup, samples);
+        assert_eq!(timing.samples, THREADS * samples);
+        println!(
+            "| {} | {warmup} | {samples} | {} | {} | {} | {} | {} |",
+            position + 1,
+            timing.samples,
+            timing.p50_ns,
+            timing.p95_ns,
+            timing.p99_ns,
+            timing.max_ns,
+        );
+    }
+}
+
 fn main() -> ExitCode {
-    let quick = env::args().any(|a| a == "--quick");
+    let quick = match parse_mode(&env::args_os().skip(1).collect::<Vec<_>>()) {
+        Some(BenchmarkMode::Full) => false,
+        Some(BenchmarkMode::Quick) => true,
+        Some(BenchmarkMode::Contention(order)) => {
+            report_contention_order(order);
+            return ExitCode::SUCCESS;
+        }
+        None => {
+            eprintln!("用法：perf_nexus_latency [--quick | --contention-order 0..3]");
+            return ExitCode::FAILURE;
+        }
+    };
     let rounds = if quick { 2 } else { 5 };
     let samples = if quick { 2_000 } else { 50_000 };
     let warmup = if quick { 200 } else { 5_000 };
@@ -983,7 +1055,59 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{max_paired_p99_delta, summarize};
+    use super::{
+        BenchmarkMode, CONTENTION_CASES, CONTENTION_ORDERS, OsString, max_paired_p99_delta,
+        parse_mode, summarize,
+    };
+
+    /// <summary>保留全量和快速入口，交叉实验必须明确选定唯一有效次序。</summary>
+    #[test]
+    fn benchmark_modes_are_exclusive() {
+        let parse =
+            |args: &[&str]| parse_mode(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(parse(&[]), Some(BenchmarkMode::Full));
+        assert_eq!(parse(&["--quick"]), Some(BenchmarkMode::Quick));
+        for order in 0..4 {
+            assert_eq!(
+                parse(&["--contention-order", &order.to_string()]),
+                Some(BenchmarkMode::Contention(order))
+            );
+        }
+        for invalid in ["", "-1", "4", "00", "x", "--quick"] {
+            assert_eq!(parse(&["--contention-order", invalid]), None);
+        }
+        assert_eq!(parse(&["--contention-order"]), None);
+        assert_eq!(parse(&["--quick", "--contention-order", "0"]), None);
+        assert_eq!(parse(&["--contention-order", "0", "1"]), None);
+        assert_eq!(parse(&["--unknown"]), None);
+    }
+
+    /// <summary>核对四组正交输入、每场位置和有向相邻次数，防止首场或前一场偏向某个窗口。</summary>
+    #[test]
+    fn contention_orders_balance_positions_and_predecessors() {
+        let mut positions = [[0; 4]; 4];
+        let mut adjacent = [[0; 4]; 4];
+        for order in CONTENTION_ORDERS {
+            let mut cases = order.map(|index| CONTENTION_CASES[index]);
+            cases.sort_unstable();
+            assert_eq!(
+                cases,
+                [(200, 500), (200, 10_000), (5_000, 500), (5_000, 10_000)]
+            );
+            for (position, index) in order.into_iter().enumerate() {
+                positions[position][index] += 1;
+            }
+            for pair in order.windows(2) {
+                adjacent[pair[0]][pair[1]] += 1;
+            }
+        }
+        assert_eq!(positions, [[1; 4]; 4]);
+        for (previous, row) in adjacent.iter().enumerate() {
+            for (next, count) in row.iter().enumerate() {
+                assert_eq!(*count, usize::from(previous != next));
+            }
+        }
+    }
 
     /// <summary>两组最差轮不同时不能直接相减，所有差值为负时也不能截为零。</summary>
     #[test]
