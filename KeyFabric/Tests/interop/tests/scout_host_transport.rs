@@ -35,7 +35,7 @@ use keynexus_transport::{
 };
 use keynexus_types::{
     AuthScheme, CertFingerprint, ControlResourceWatermarks, ControlRuntimeId, GrantCapabilities,
-    GrantId, OwnerId, ProviderId, ShutdownDeadline, TlsBoundary,
+    GrantId, NexusError, OwnerId, ProviderId, ShutdownDeadline, TlsBoundary,
 };
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
@@ -188,8 +188,53 @@ impl Served {
 }
 
 impl Drop for Served {
+    /// 监听线程要等每条连接结束。宿主时钟不会自己前进，所以先让宿主放弃这些连接：场景中途
+    /// 失败时，测试一侧未必已经断开。
     fn drop(&mut self) {
+        self.control.request_stop();
         self.close_listener();
+    }
+}
+
+/// 在另一线程里连续请求，直到被拒、断线或要求停下。场景中途失败时也会停下并回收线程。
+struct Requests {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<u32>>,
+}
+
+impl Requests {
+    fn start(mut scout: Scout) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let (start, mut answered) = (Instant::now(), 0);
+            while !stopped.load(Ordering::SeqCst) && start.elapsed() < LIMIT {
+                match scout.read_slot() {
+                    Ok(Reply::Slot(_)) => answered += 1,
+                    Ok(Reply::Refused(_)) | Err(ExchangeError::Lost) => break,
+                    other => panic!("停机时不应得到 {other:?}"),
+                }
+            }
+            answered
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// 等请求自己结束，返回得到应答的次数。
+    fn ended(mut self) -> u32 {
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -602,6 +647,7 @@ fn everything() {
     nobody_else_gets_in(&run);
     the_host_ends_what_it_no_longer_allows(&run);
     stopping_midway_gives_everything_back(&run);
+    a_scene_that_fails_midway_still_ends(&run);
     drop(run);
     a_host_process_comes_and_goes();
     println!("KeyScout over the real endpoint vs KeyNexus control runtime: 7/7 scenes");
@@ -873,16 +919,7 @@ fn stopping_midway_gives_everything_back(run: &RunDirectory) {
     let rev = idle.slot().rev;
     assert!(matches!(idle.acquire(rev), Outcome::Acquired { .. }));
 
-    let working = std::thread::spawn(move || {
-        let mut answered = 0_u32;
-        loop {
-            match busy.read_slot() {
-                Ok(Reply::Slot(_)) => answered += 1,
-                Ok(Reply::Refused(_)) | Err(ExchangeError::Lost) => return answered,
-                other => panic!("停机时不应得到 {other:?}"),
-            }
-        }
-    });
+    let requests = Requests::start(busy);
     let _unbound = open(&unbound.0, &unbound.1, LIMIT).unwrap();
     // 握手最多等 2 秒，所以这两条最后才连上，随后立即停止。
     let _silent = touch(&instance);
@@ -903,11 +940,13 @@ fn stopping_midway_gives_everything_back(run: &RunDirectory) {
     assert!(took < Duration::from_secs(1), "停止用了 {took:?}");
 
     let _ = served.last_end(5);
-    // 四条没有在途请求的连接都由宿主结束，不是等到超时。
+    // 四条没有在途请求的连接都由宿主结束，原因是宿主给出的，不是等到超时。
     let ended = served.ended.lock().unwrap().clone();
-    let by_host = |end: &&Result<(), ServeError>| matches!(end, Err(ServeError::Host(_)));
+    let by_host = |end: &&Result<(), ServeError>| {
+        matches!(end, Err(ServeError::Host(NexusError::Unavailable)))
+    };
     assert!(ended.iter().filter(by_host).count() >= 4, "{ended:?}");
-    assert!(working.join().unwrap() > 0);
+    assert!(requests.ended() > 0);
     assert_eq!(idle.read_slot().err(), Some(ExchangeError::Lost));
     let left = served.control.resource_watermarks().unwrap();
     assert_eq!(left.control_registrations, 0);
@@ -931,4 +970,39 @@ fn stopping_midway_gives_everything_back(run: &RunDirectory) {
     let mut fresh = Scout::new(next.pair());
     assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
     assert_eq!(fresh.slot().credential_rev, None, "外部值没有留下");
+}
+
+/// 场景在连续请求已经开始、宿主还没有停止时失败：清理仍须结束，不留下线程。
+fn a_scene_that_fails_midway_still_ends(run: &RunDirectory) {
+    let (finished, finish) = std::sync::mpsc::channel::<()>();
+    // 清理若挂住，`catch_unwind` 不会返回，只能由另一线程终止测试。
+    let watchdog = std::thread::spawn(move || {
+        if finish.recv_timeout(LIMIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("失败的场景没有清理完");
+            std::process::exit(101);
+        }
+    });
+    let control = std::cell::OnceCell::new();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let served = Served::start(run);
+        let _ = control.set(served.control.clone());
+        let paired = served.pair();
+        let instance = paired.0.target.instance_id;
+        let mut busy = Scout::new(paired);
+        assert!(matches!(busy.bind(), Ok(Reply::Bound)));
+        let _requests = Requests::start(busy);
+        let _silent = touch(&instance);
+        served.until("连接没有就位", |now| {
+            now.prebind_connections.in_use == 1
+        });
+        // 不经过 panic 钩子，输出里不出现误导人的失败信息。
+        std::panic::resume_unwind(Box::new("midway"));
+    }));
+    assert_eq!(failed.unwrap_err().downcast_ref(), Some(&"midway"));
+    let left = control.get().unwrap().resource_watermarks().unwrap();
+    assert_eq!(left.control_registrations, 0);
+    assert_eq!(left.prebind_connections.in_use, 0);
+    assert_eq!(left.bound_connections.in_use, 0);
+    drop(finished);
+    watchdog.join().unwrap();
 }
