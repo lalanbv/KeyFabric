@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use keynexus_types::{NexusError, RuntimeLifecycleState, ShutdownDeadline};
+use loom::sync::mpsc;
 use loom::thread;
 
 use gate::{RuntimeGate, acquire_dual_permits};
@@ -108,16 +109,21 @@ fn waiter_observes_sealing_then_drain() {
         gate.request_stop();
         assert!(!gate.is_sealed());
         let other = Arc::clone(&gate);
+        let (sealed_sender, sealed_receiver) = mpsc::channel();
         let waiter = thread::spawn(move || {
             let deadline = ShutdownDeadline::from_millis(60_000);
             other.wait_sealed(deadline).unwrap();
             assert!(other.is_sealed());
             assert_eq!(other.active_permits(), 0);
+            assert!(!other.is_drained());
+            sealed_sender.send(()).unwrap();
             other.wait_drained(deadline).unwrap();
             assert!(other.is_drained());
         });
         permit.release();
         assert!(gate.is_sealed() && !gate.is_drained());
+        // 等待者确认封闭后才能释放登记，防止排空通知掩盖封闭通知缺失。
+        sealed_receiver.recv().unwrap();
         registration.finish();
         waiter.join().unwrap();
         assert_stopped(&gate);
