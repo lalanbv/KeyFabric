@@ -6,7 +6,7 @@
 //!
 //! Usage:
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
-//!     --example perf_nexus_latency -- [--quick]
+//!     --features control --example perf_nexus_latency -- [--quick]
 
 use std::env;
 use std::hint::black_box;
@@ -70,23 +70,29 @@ fn elapsed_ns(start: Instant) -> u64 {
 }
 
 fn fmt_us(ns: u64) -> String {
-    format!("{:.2} us", (ns as f64) / 1_000.0)
+    format!("{:.3} us", (ns as f64) / 1_000.0)
 }
 
 fn report_rounds(name: &str, rounds: usize, mut run_round: impl FnMut() -> LatencySummary) -> u64 {
+    let summaries: Vec<_> = (0..rounds).map(|_| run_round()).collect();
+    print_rounds(name, &summaries)
+}
+
+/// <summary>独立打印每条路径的分轮分布；跨轮最大值不用于推算配对差值。</summary>
+fn print_rounds(name: &str, summaries: &[LatencySummary]) -> u64 {
     let mut worst_p99 = 0u64;
     let mut worst_max = 0u64;
-    for r in 1..=rounds {
-        let s = run_round();
-        worst_p99 = worst_p99.max(s.p99_ns);
-        worst_max = worst_max.max(s.max_ns);
+    for (index, summary) in summaries.iter().enumerate() {
+        worst_p99 = worst_p99.max(summary.p99_ns);
+        worst_max = worst_max.max(summary.max_ns);
         println!(
-            "| {name} | {r} | {} | {} | {} | {} | {} |",
-            s.samples,
-            fmt_us(s.p50_ns),
-            fmt_us(s.p95_ns),
-            fmt_us(s.p99_ns),
-            fmt_us(s.max_ns),
+            "| {name} | {} | {} | {} | {} | {} | {} |",
+            index + 1,
+            summary.samples,
+            fmt_us(summary.p50_ns),
+            fmt_us(summary.p95_ns),
+            fmt_us(summary.p99_ns),
+            fmt_us(summary.max_ns),
         );
     }
     println!(
@@ -673,11 +679,12 @@ fn bench_disarm_under_g18_overload(samples: usize) -> LatencySummary {
     summarize(&mut buf)
 }
 
+/// <summary>将同一宿主的直连选择与路由固定到同一叶子，逐对交换计时顺序。</summary>
 fn bench_route_admission(
     members_per_group: usize,
     warmup: usize,
     samples: usize,
-) -> LatencySummary {
+) -> (LatencySummary, LatencySummary) {
     let key = synthetic_key(256);
     let mut builder = NexusBuilder::new(ApplicationId::new("route-lat").unwrap());
     let p = builder
@@ -781,33 +788,22 @@ fn bench_route_admission(
         is_gateway_entry: false,
         opaque_downstream_accepted: false,
     };
-    let alias_63 = ProviderModelId::new("grp-63").unwrap();
+    let alias = ProviderModelId::new(format!("grp-{}", MAX_ROUTES_PER_PROFILE - 1)).unwrap();
     let host_name = format!("r{last}.lat.test");
-    let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
-    for _ in 0..warmup {
-        let attempt = runtime
-            .prepare_route_attempt(&p, target_route, Some(&alias_63), leaf)
-            .unwrap();
-        let vconn = VerifiedConnection::verify_route_attempt(
-            &attempt,
-            bindings[last].destination.clone(),
-            &host_name,
-            true,
+    runtime
+        .confirm_selection(
+            runtime.selection_snapshot(&p).unwrap().selection_rev,
+            SelectionSpec {
+                profile_id: p.clone(),
+                setting_id: leaf.setting_id,
+                model_entry_id: Some(leaf.model_entry_id),
+                operation: leaf.operation,
+            },
         )
         .unwrap();
-        let rec = runtime
-            .admit_route_attempt_record_into(&attempt, &vconn, &mut out)
-            .unwrap();
-        black_box(out.as_bytes());
-        black_box(rec);
-        out.clear();
-    }
-    let mut buf = Vec::with_capacity(samples);
-    for _ in 0..samples {
-        let attempt = runtime
-            .prepare_route_attempt(&p, target_route, Some(&alias_63), leaf)
-            .unwrap();
-        let vconn = VerifiedConnection::verify_route_attempt(
+    let direct = |out: &mut AuthBuffer<MAX_API_KEY_LEN>| {
+        let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
+        let connection = VerifiedConnection::verify(
             &attempt,
             bindings[last].destination.clone(),
             &host_name,
@@ -815,16 +811,82 @@ fn bench_route_admission(
         )
         .unwrap();
         let start = Instant::now();
-        let rec = runtime
-            .admit_route_attempt_record_into(&attempt, &vconn, &mut out)
+        let record = runtime
+            .admit_prepared_auth_record_into(&attempt, &connection, out)
             .unwrap();
         black_box(out.as_bytes());
-        black_box(rec);
+        black_box(record);
         out.clear();
-        buf.push(elapsed_ns(start));
+        elapsed_ns(start)
+    };
+    let routed = |out: &mut AuthBuffer<MAX_API_KEY_LEN>| {
+        let attempt = runtime
+            .prepare_route_attempt(&p, target_route, Some(&alias), leaf)
+            .unwrap();
+        let connection = VerifiedConnection::verify_route_attempt(
+            &attempt,
+            bindings[last].destination.clone(),
+            &host_name,
+            true,
+        )
+        .unwrap();
+        let start = Instant::now();
+        let record = runtime
+            .admit_route_attempt_record_into(&attempt, &connection, out)
+            .unwrap();
+        black_box(out.as_bytes());
+        black_box(record);
+        out.clear();
+        elapsed_ns(start)
+    };
+    let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    let mut direct_samples = Vec::with_capacity(samples);
+    let mut route_samples = Vec::with_capacity(samples);
+    for index in 0..warmup + samples {
+        let (direct_ns, route_ns) = if index % 2 == 0 {
+            (direct(&mut out), routed(&mut out))
+        } else {
+            let route_ns = routed(&mut out);
+            (direct(&mut out), route_ns)
+        };
+        if index >= warmup {
+            direct_samples.push(direct_ns);
+            route_samples.push(route_ns);
+        }
     }
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
-    summarize(&mut buf)
+    (
+        summarize(&mut direct_samples),
+        summarize(&mut route_samples),
+    )
+}
+
+/// <summary>逐轮采集同叶直连与路由的样本，分别报告两条路径的分布。</summary>
+fn report_route_rounds(members: usize, rounds: usize, warmup: usize, samples: usize) -> i128 {
+    let mut direct = Vec::with_capacity(rounds);
+    let mut routed = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let (baseline, route) = bench_route_admission(members, warmup, samples);
+        assert_eq!(baseline.samples, samples);
+        assert_eq!(route.samples, samples);
+        direct.push(baseline);
+        routed.push(route);
+    }
+    let size = format!("{MAX_ROUTES_PER_PROFILE} 路由 x {members} 成员");
+    print_rounds(&format!("同叶直连（{size}）"), &direct);
+    print_rounds(&format!("Route 准入（{size}）"), &routed);
+    max_paired_p99_delta(&direct, &routed)
+}
+
+/// <summary>先在同一轮内相减再取最大值，保留负差值，避免不同轮次互相抵消。</summary>
+fn max_paired_p99_delta(direct: &[LatencySummary], routed: &[LatencySummary]) -> i128 {
+    assert_eq!(direct.len(), routed.len(), "直连与路由轮次必须成对");
+    direct
+        .iter()
+        .zip(routed)
+        .map(|(baseline, route)| i128::from(route.p99_ns) - i128::from(baseline.p99_ns))
+        .max()
+        .expect("至少需要一轮路由对照")
 }
 
 fn main() -> ExitCode {
@@ -869,7 +931,7 @@ fn main() -> ExitCode {
     let _ = report_rounds("SlotCore 空槽拒绝", rounds, || {
         bench_slot_single_thread(None, warmup, samples)
     });
-    let _ = report_rounds("SlotCore 8 线程同槽竞争 256 B", rounds, || {
+    let contention_p99 = report_rounds("SlotCore 8 线程同槽竞争 256 B", rounds, || {
         bench_slot_8_thread_contention(&key256, threads, warmup, per_thread)
     });
     let _ = report_rounds("SlotCore 8 Grant 同时到期结算", rounds, || {
@@ -877,7 +939,7 @@ fn main() -> ExitCode {
     });
     let host_samples = if quick { 500 } else { 5_000 };
     let host_warmup = if quick { 50 } else { 500 };
-    let direct_host_p99 = report_rounds("宿主选择复核+准入（无控制）", rounds, || {
+    let _ = report_rounds("宿主选择复核+准入（无控制）", rounds, || {
         bench_host_selection_admission(ControlLoadMode::Disabled, host_warmup, host_samples)
     });
     let _ = report_rounds(
@@ -893,29 +955,43 @@ fn main() -> ExitCode {
     let _ = report_rounds("G18 过载下本地急停 BlockAndDisarm", rounds, || {
         bench_disarm_under_g18_overload(disarm_samples)
     });
-    let route_1_p99 = report_rounds("Route 准入（64 路由 x 1 成员）", rounds, || {
-        bench_route_admission(1, host_warmup, host_samples)
-    });
-    let route_64_p99 = report_rounds("Route 准入（64 路由 x 64 成员）", rounds, || {
-        bench_route_admission(MAX_MEMBERS_PER_ROUTE_GROUP, host_warmup, host_samples)
-    });
-
-    let route_overhead_vs_direct_ns = route_64_p99.saturating_sub(direct_host_p99);
-    let route_64_vs_1_ns = route_64_p99.saturating_sub(route_1_p99);
+    let one_member = report_route_rounds(1, rounds, host_warmup, host_samples);
+    let full_group = report_route_rounds(
+        MAX_MEMBERS_PER_ROUTE_GROUP,
+        rounds,
+        host_warmup,
+        host_samples,
+    );
     println!();
-    println!("## 关键门槛对照（取各轮最差 p99）");
+    println!("## 候选门槛对照（取各轮最差 p99 或同轮差值的最大值，不判定发行）");
     println!(
         "- SlotCore 256 B 单线程最差 p99: {}（候选门槛 ≤ 5.00 us）",
         fmt_us(single_256_p99)
     );
     println!(
-        "- 64 路由 x 64 成员相对等价直连额外 p99: {}（候选门槛 ≤ 5.00 us）",
-        fmt_us(route_overhead_vs_direct_ns)
+        "- SlotCore 256 B 8 线程同槽竞争最差 p99: {}（候选门槛 ≤ 30.00 us）",
+        fmt_us(contention_p99)
     );
-    println!(
-        "- 64 路由 x 64 成员相对 64 路由 x 1 成员增量 p99: {}（O(log N) 预索引验证）",
-        fmt_us(route_64_vs_1_ns)
-    );
+    for (members, delta_ns) in [(1, one_member), (MAX_MEMBERS_PER_ROUTE_GROUP, full_group)] {
+        println!(
+            "- {MAX_ROUTES_PER_PROFILE} 路由 x {members} 成员，同轮路由 p99 减同叶直连 p99 的最大值: {delta_ns:+} ns（候选门槛 ≤ 5000 ns）"
+        );
+    }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{max_paired_p99_delta, summarize};
+
+    /// <summary>两组最差轮不同时不能直接相减，所有差值为负时也不能截为零。</summary>
+    #[test]
+    fn route_overhead_keeps_round_pairing_and_sign() {
+        let direct = [summarize(&mut [500]), summarize(&mut [100])];
+        let routed = [summarize(&mut [400]), summarize(&mut [300])];
+        assert_eq!(max_paired_p99_delta(&direct, &routed), 200);
+        let faster = [summarize(&mut [300]), summarize(&mut [99])];
+        assert_eq!(max_paired_p99_delta(&direct, &faster), -1);
+    }
 }

@@ -34,6 +34,20 @@ cargo run --locked --release --all-features --example perf_nexus_alloc
 cargo run --locked --release --all-features --example perf_nexus_latency
 ```
 
+## 路由与同叶直连的分轮对照
+
+从本 SDK 根目录执行。复核最低工具链时用 `+1.85.0`。第一条用固定输入验证计算方法，第二条跑全量时延；后者加 `-- --quick` 仅用于快速检查，不以共享机器上的时延判定检查成败。
+
+```sh
+cargo +stable test --locked --all-features -p keynexus-host --example perf_nexus_latency
+cargo +stable run --locked --release --all-features -p keynexus-host --example perf_nexus_latency
+```
+
+- 每轮在同一宿主安装 64 条路由，每组分别取 1 或 64 个成员。直连选择与最后一条路由均使用该组最后一个叶子的配置、模型、绑定、操作和同一份 256 B 合成值。另列的无控制、空闲控制与过载三组宿主选择测试保持独立，不作为路由的直连基线。
+- 相邻两对样本交替采用直连优先、路由优先的顺序。两侧均在尝试准备、目的地核对后开始计时，包含准入、结果观测和输出缓冲清理。全量模式 5 轮，每轮预热 500 对，计量 5,000 对；快速模式 2 轮，每轮预热 50 对，计量 500 对。
+- 每轮分别按最近秩报告两条路径的 p50、p95、p99 和最大值（μs，显示到 0.001 μs，不代表时钟精度）。对每个规模先按轮计算 `路由 p99 − 同叶直连 p99`，再取最大值（有符号 ns）。这不是两边各自最差轮相减，也不是逐次时延差的 p99。负值保留，不据此断言路由更快。候选上限 5 μs 即 5,000 ns。
+- 单列 256 B 单线程和 8 线程同槽竞争的最差轮 p99，对照 5 μs 和 30 μs 候选值。时延不能证明算法复杂度或零分配；冷编译、发布、重建、网络与网关调度另测。新口径及结果见[工作单 #132](https://github.com/lalanbv/KeyFabric/issues/132)。
+
 ## 双连接池满载时的轮转基线
 
 从 `KeyFabric/KeyNexus` 目录运行；复核最低支持工具链时用 `cargo +1.85.0`。报告随 [G18 工作单](https://github.com/lalanbv/KeyFabric/issues/123) 记录源 SHA、工具链、OS、CPU 和负载。此项不随普通测试运行，不以时延或吞吐设通过门槛。
@@ -109,7 +123,7 @@ KEYNEXUS_G18_RSS=hour cargo +stable test --locked --release -p keynexus-host --f
   - `SlotCore` 8 Grant 同时到期惰性结算：**1.29 μs**
   - 宿主选择复核+准入（无控制 / 空闲控制 / G18 控制过载）：**0.17 μs / 0.17 μs / 0.38 μs**
   - G18 过载下本地急停 `BlockAndDisarm`：**0.12 μs**（最大 0.25 μs）
-  - Route 准入（64 路由 × 1 成员 / 64 路由 × 64 成员）：**0.17 μs / 0.12 μs**，相对等价直连额外 p99 **0.00 μs**（候选门槛 ≤ 5.00 μs）
+  - Route 准入（64 路由 × 1 成员 / 64 路由 × 64 成员）：**0.17 μs / 0.12 μs**。当时报告的额外 p99 **0.00 μs** 是与独立宿主两边各自最差轮相减后取非负值，不是[同叶配对结果](#路由与同叶直连的分轮对照)，不用于判定 5 μs 候选门槛。
 
 ## 本地急停审计入环分配复核
 
