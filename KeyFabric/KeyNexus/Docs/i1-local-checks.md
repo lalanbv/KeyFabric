@@ -56,6 +56,28 @@ cargo +stable test --manifest-path Cargo.toml --locked -p keynexus-core --test s
 
 这是公开调用之间的顺序对照。双许可申请视为一次调用，不在其内部插入停止；登记都先于申请，清理都晚于两侧封闭。不穷举线程和原子指令交错，也不验证操作提交、实际 I/O、唤醒进展或重开。与[独立模型及 Loom 夹具](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Tests/model/README.md#kf-08-验收夹具)分开核对，不替代另一侧独立验收。
 
+## G16：满登记时的停止、封闭和排空
+
+从本 SDK 根目录运行。第一条跑普通回归，第二条单独执行手动量测，确认输出 **1 项通过、45 行分布**。最低工具链用 `+1.85.0` 替换 `+stable`。
+
+```sh
+cargo +stable test --manifest-path Cargo.toml --locked -p keynexus-core --test shutdown_gate
+cargo +stable test --manifest-path Cargo.toml --locked --release -p keynexus-core \
+  --test shutdown_gate shutdown_phases::measure_gate_shutdown -- --exact --ignored --nocapture
+```
+
+每个样本新建一个宿主 `RuntimeGate`，本地和关联控制各 64 个登记名额。单线程按下表设置初态，不模拟 128 个并发线程。常规回归另在剩一份旧许可、剩一个关联控制登记时核对计数与状态；停止后即使池内已经腾出名额，也不得接受新登记。
+
+| 负载 | 请求停止前 | 最终封闭的观测点 | 完全排空的观测点 |
+|---|---|---|---|
+| `Idle` | 无登记、无许可 | 请求返回 | 请求返回 |
+| `Registered` | 两组满登记、无许可 | 请求返回 | 归还全部登记后 |
+| `Permitted` | 两组满登记、各登记持有一份旧许可 | 归还全部许可后 | 归还全部登记后 |
+
+- 三列阶段耗时均从调用 `request_stop` 前开始，单位 ns。请求返回时已完成的阶段沿用请求时间戳，其余记到对应数组释放返回；不是内部原子操作的精确时点。包括期间的读钟、状态观察、许可和登记的析构及门控通知，不含初态建立、计时后断言、排序和输出。
+- 每轮依次跑三组，每组预热 100 次、量测 2,000 次，共五轮。按每轮、每组、每个阶段分别报告同批样本的最近秩 p50、p95、p99 和最大值。不要把阶段分位数相加，也不能用两个分位数之差推算单阶段分布。固定组序、时钟分辨率和调度均可能影响结果，不设时延断言。
+- [工作单 #141](https://github.com/lalanbv/KeyFabric/issues/141) 只核对单个门控的内部成本，不等于[宿主整体停止调用](i7-release-and-perf-checks.md#满配额内存与宿主退场对照)。没有等待线程、业务清理耗时、外层 `BUSY`、真实连接或线程退出观测，不能据此认定 2 秒退出目标通过。
+
 ## 未覆盖项
 
 - 外部控制运行期、本机 IPC/mTLS、同槽多 grant 受理与 `GetKey` 外部读取（留待 KF-10 至 KF-12 / I2）。
