@@ -11,6 +11,8 @@ use crate::{
     VerifiedDestinationRef,
 };
 
+mod local_properties;
+
 const KEY_A: &[u8] = b"synthetic-kf08-key-alpha";
 const KEY_B: &[u8] = b"synthetic-kf08-key-beta!";
 const DIRTY: u8 = 0x7f;
