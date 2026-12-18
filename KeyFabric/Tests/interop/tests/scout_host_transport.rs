@@ -35,7 +35,7 @@ use keynexus_transport::{
 };
 use keynexus_types::{
     AuthScheme, CertFingerprint, ControlResourceWatermarks, ControlRuntimeId, GrantCapabilities,
-    GrantId, OwnerId, ProviderId, ShutdownDeadline, TlsBoundary,
+    GrantId, OwnerId, ProviderId, ShutdownDeadline, SlotId, TlsBoundary,
 };
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
@@ -43,11 +43,11 @@ use keyscout_core::{
     TrustedTarget, WriteIntent, WriteState, decode_directed_target,
 };
 use keyscout_transport::{
-    ClientIdentity, ExchangeError, FrameConnection, LocalError, OpenError, SecureStream, discover,
-    open,
+    BatchCancel, BatchItem, BatchOutcome, ClientIdentity, ExchangeError, FrameConnection,
+    KeyCancel, LocalError, OpenError, ScoutBuilder, ScoutError, SecureStream, discover, open,
 };
 use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, ProfileId, Rev};
-use nexus_host::{Host, open_control, prepare_host};
+use nexus_host::{Host, open_control, prepare_host, prepare_host_with};
 use scout_controller::{ScoutClock, seq};
 
 const KEY: &[u8] = br#"kf-endpoint-"synthetic\key"#;
@@ -114,23 +114,31 @@ impl Served {
 
     /// 完整配对一次，返回控制方导入的结果与它自己的身份。
     fn pair(&self) -> (PairedGrant, ClientIdentity, GrantId) {
-        let id = self.control.control_runtime_id();
-        let target = TrustedTarget {
-            runtime: RuntimeId {
-                instance_id: Id16::from_bytes(*id.instance_id.as_bytes()),
-                epoch: Id16::from_bytes(*id.epoch.as_bytes()),
-            },
-            profile_id: ProfileId::new(self.host.profile_id.as_str()).unwrap(),
-            slot_id: Id16::from_bytes(*self.host.slot_id.as_bytes()),
-        };
-        let (offer, identity) = propose(target);
+        let (offer, identity) = propose(self.trusted(self.host.slot_id));
         let (approval, binding, grant_id) = self.approve(&offer.encode());
         let grant = offer.import(&approval, Some(&binding)).unwrap();
         (grant, identity, grant_id)
     }
 
+    /// 用户在可信界面选定的 slot。
+    fn trusted(&self, slot: SlotId) -> TrustedTarget {
+        let id = self.control.control_runtime_id();
+        TrustedTarget {
+            runtime: RuntimeId {
+                instance_id: Id16::from_bytes(*id.instance_id.as_bytes()),
+                epoch: Id16::from_bytes(*id.epoch.as_bytes()),
+            },
+            profile_id: ProfileId::new(self.host.profile_id.as_str()).unwrap(),
+            slot_id: Id16::from_bytes(*slot.as_bytes()),
+        }
+    }
+
     /// 宿主一侧：读入提议并批准，返回批准与绑定说明两份材料。
     fn approve(&self, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
+        self.approve_on(self.host.slot_id, offer)
+    }
+
+    fn approve_on(&self, slot: SlotId, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
         let read = decode_pairing_offer_json(offer).unwrap();
         let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
         let disclosure = BindingDisclosureSpec {
@@ -149,7 +157,7 @@ impl Served {
             preview_config: false,
             edit_own_settings: false,
         };
-        let (control, profile, slot) = (&self.control, &self.host.profile_id, self.host.slot_id);
+        let (control, profile) = (&self.control, &self.host.profile_id);
         let pending = control
             .import_pairing_offer(profile, slot, read, capabilities, 600_000, Some(disclosure))
             .unwrap();
@@ -602,9 +610,10 @@ fn everything() {
     nobody_else_gets_in(&run);
     the_host_ends_what_it_no_longer_allows(&run);
     stopping_midway_gives_everything_back(&run);
+    one_runtime_manages_three_settings(&run);
     drop(run);
     a_host_process_comes_and_goes();
-    println!("KeyScout over the real endpoint vs KeyNexus control runtime: 7/7 scenes");
+    println!("KeyScout over the real endpoint vs KeyNexus control runtime: 8/8 scenes");
 }
 
 fn registration_comes_and_goes(run: &RunDirectory) {
@@ -931,4 +940,121 @@ fn stopping_midway_gives_everything_back(run: &RunDirectory) {
     let mut fresh = Scout::new(next.pair());
     assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
     assert_eq!(fresh.slot().credential_rev, None, "外部值没有留下");
+}
+
+/// 一个 `Scout` 管理同一宿主的三条配置（零个、一个、两个模型）：逐条配对，一批写入中有一项冲突，
+/// 各自取钥，撤销其中一份授权，最后整体停止。停止不撤销宿主上的授权与外部值。
+fn one_runtime_manages_three_settings(run: &RunDirectory) {
+    let (host, identity) = prepare_host_with(&[0, 1, 2], issue);
+    let control = host.control.clone();
+    let served = Served::listen(run, Arc::new(host), control, &identity);
+    let slots = served.host.slot_ids.clone();
+    let admin = |slot| served.host.runtime.local_admin(slot).unwrap();
+    let scout = ScoutBuilder::new(ScoutClock::at(100_000)).build().unwrap();
+
+    let offers: Vec<_> = slots
+        .iter()
+        .map(|&slot| scout.begin_pairing(served.trusted(slot)).unwrap())
+        .collect();
+    let mut grants = Vec::new();
+    let sessions: Vec<_> = offers
+        .iter()
+        .zip(&slots)
+        .map(|(offer, &slot)| {
+            let (approval, binding, grant) =
+                served.approve_on(slot, &offer.public_offer().unwrap());
+            grants.push(grant);
+            admin(slot).allow_external(1).unwrap();
+            offer.complete(&approval, Some(&binding)).unwrap()
+        })
+        .collect();
+
+    // 第二项用的是过时的 rev。
+    let keys = [0, 1, 2].map(|nth| format!("kf-batch-synthetic-{nth}"));
+    let items: Vec<_> = sessions
+        .iter()
+        .zip(&keys)
+        .zip([2, 1, 2])
+        .map(|((session, key), if_rev)| BatchItem {
+            session,
+            intent: WriteIntent::Acquire {
+                if_rev: Rev(if_rev),
+                mode: AcquireMode::Unleased,
+                ttl: LeaseTtl::from_millis(60_000).unwrap(),
+                api_key: ApiKeyRef::new(key.as_bytes()).unwrap(),
+            },
+        })
+        .collect();
+    let results = scout.run_batch(&items, 3, &BatchCancel::new()).unwrap();
+    for (nth, result) in results.iter().enumerate() {
+        assert_eq!(result.target, *sessions[nth].target());
+        match result.outcome {
+            BatchOutcome::Settled {
+                seq: used,
+                outcome: Outcome::Acquired { rev: 3, .. },
+            } if nth != 1 => assert_eq!(used, seq(1)),
+            BatchOutcome::Settled {
+                seq: used,
+                outcome: Outcome::Conflict,
+            } if nth == 1 => assert_eq!(used, seq(1)),
+            other => panic!("第 {nth} 项不应得到 {other:?}"),
+        }
+    }
+    let revs: Vec<_> = sessions.iter().map(|s| s.get_slot().unwrap().rev).collect();
+    assert_eq!(revs, [3, 2, 3]);
+
+    // 每个会话只取到自己写入的值。
+    let mut reveal = RevealBuffer::new();
+    for nth in [0, 2] {
+        let slot = sessions[nth].get_slot().unwrap();
+        let credential_rev = slot.credential_rev.unwrap();
+        let token = served
+            .control
+            .approve_key_read(
+                &served.host.profile_id,
+                slots[nth],
+                grants[nth],
+                slot.policy_rev,
+                credential_rev.get(),
+            )
+            .unwrap();
+        let approval = KeyReadApproval {
+            read_id: Id16::from_bytes(*token.read_id.as_bytes()),
+            expected_credential_rev: credential_rev,
+        };
+        let view = NonZeroU32::new(5_000).unwrap();
+        sessions[nth]
+            .get_key_into(approval, view, &KeyCancel::new(), &mut reveal)
+            .unwrap();
+        assert!(
+            reveal.as_bytes() == keys[nth].as_bytes(),
+            "第 {nth} 项的 key 不符"
+        );
+    }
+    reveal.clear();
+
+    // 撤销一份授权，只影响它自己。
+    admin(slots[0]).remove_grant(grants[0]).unwrap();
+    assert!(matches!(
+        sessions[0].get_slot(),
+        Err(ScoutError::Refused(ErrorCode::Forbidden) | ScoutError::Exchange(_))
+    ));
+    assert_eq!(sessions[1].get_slot().unwrap().rev, 2);
+    assert_eq!(sessions[2].get_slot().unwrap().rev, 3);
+
+    let unfinished = scout.begin_pairing(served.trusted(slots[0])).unwrap();
+    scout.stop(LIMIT).unwrap();
+    assert_eq!(unfinished.public_offer(), Err(ScoutError::OfferGone));
+    for session in &sessions {
+        assert_eq!(session.get_slot().err(), Some(ScoutError::Stopping));
+    }
+    served.until("停止后仍有连接", |now| {
+        now.bound_connections.in_use == 0
+    });
+    let left = admin(slots[2]).snapshot().unwrap();
+    assert_eq!((left.rev, left.credential_rev), (3, Some(3)));
+    assert_eq!(
+        served.control.resource_watermarks().unwrap().grants.in_use,
+        2
+    );
 }

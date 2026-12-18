@@ -1,6 +1,6 @@
 # KeyScout 应用 API
 
-以下是控制器 SDK 草案。当前示例符号待实现和验收；已实现的只有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复、快照与 `GetKey` 交付，见下文“当前实现”）、配对材料核对（`PendingOffer` 等，见下文“配对材料当前实现”）、`keyscout-transport` 的登记扫描、端点打开与收发帧（见下文“传输当前实现”）与 `keyscout-types` 中的取值类型。
+以下是控制器 SDK 草案。运行期入口 `ScoutBuilder`、`Scout`、`Pairing`、`ScoutSession` 与批次已实现，用法与名称以下文“运行期当前实现”为准，本节开头的示例仍是草案。其余已实现的有 `keyscout_core::encode_request`、`keyscout_core::ResponseDecoder`（含 `Pending`、`RevealBuffer`）、不含 I/O 的 `keyscout_core::TargetSession`（序号、唯一待决写、按 `write-recovery-2` 的未知写恢复、快照与 `GetKey` 交付，见下文“当前实现”）、配对材料核对（`PendingOffer` 等，见下文“配对材料当前实现”）、`keyscout-transport` 的登记扫描、端点打开与收发帧（见下文“传输当前实现”）与 `keyscout-types` 中的取值类型。
 
 ```rust
 let scout = ScoutBuilder::new().runtime_limits(limits).build()?;
@@ -92,7 +92,7 @@ let session = TargetSession::new(paired.target, clock);
 - **导入。** 两份材料先各自解码，超限为 `LIMIT_EXCEEDED`，不合规为 `BAD_REQUEST`。之后才核对关联：批准须与可信目标的实例、epoch、profile、slot 以及当前提议的 `offerId` 一致；绑定说明须与批准的上述各项及 `grantId` 一致。批准含 `write` 或 `get_key` 时必须有绑定说明。不一致或缺少时为 `FORBIDDEN`。绑定说明须经可信渠道取得，`import` 只核对它与批准是否对应。
 - **结果。** 导入得到 `PairedGrant`：会话目标 `Target`、能力、期限、服务端证书固定值（根证书与 leaf 的 SHA-256，供握手使用），以及绑定说明。导入成功后由调用方丢弃提议；失败时提议保留，可改用正确的材料再导入。错误不带材料内容，证书的 `Debug` 只显示长度。
 
-尚未实现：提议的持久保存与过期清理。
+提议的保管与过期清理由下文的 `Scout` 负责，只在内存中，不提供持久保存。
 
 ## 传输当前实现
 
@@ -127,6 +127,38 @@ match link.exchange(out.as_bytes(), timeout) {
 - **时限。** `timeout` 覆盖整次收发，对端逐字节拖延也不会延长。它只约束本次等待，不是恢复时钟，也不说明宿主是否已受理。
 - **失败。** 流出错、提前结束、超时、长度越界，或流的实现中断（panic）时，都丢弃流并保持关闭，之后的调用返回 `Closed`。调用方须报告 `connection_lost`，未知写按上文恢复；传输层不重连，也不重发。
 - **清理。** 应答放在固定缓冲里，`ReplyFrame` 释放、收发失败或中断时清零。调用方若遗忘了 `ReplyFrame`（如 `mem::forget`），残留内容在下一次收发、`close` 或连接释放时清零。错误值不带流的原始错误文本。TLS 的收发缓冲与未读明文由本库掌管，用过即清零。**有一处例外：** rustls 0.23 会把每条解密后的记录另存一份到自己的堆缓冲，释放时不清零，也没有接口可以清理；`GetKey` 应答因此可能在已释放的内存中留下残留，直到该内存被重用。自行实现 `TimedStream` 时，须清理自己用过的副本。
+
+## 运行期当前实现
+
+`keyscout-transport` 的 `Scout` 统一保管待批准的提议，管理多个会话的连接，并提供整体停止和有界批次。它没有后台线程，所有工作都在调用方的线程上完成：
+
+```rust
+let scout = ScoutBuilder::new(clock).runtime_limits(limits).build()?; // clock 是上文的 RecoveryClock
+
+let pairing = scout.begin_pairing(target)?;          // target 由用户在可信界面选定
+let offer = pairing.public_offer()?;                 // 交可信宿主
+let session = pairing.complete(&approval, binding.as_deref())?;
+
+let slot = session.get_slot()?;                      // 需要时自动连接并绑定
+match session.write(intent)? {                       // 返回 Err 表示什么都没发出
+    WriteReport::Settled { outcome, .. } => show(outcome),
+    WriteReport::Refused { code, .. } => explain(code),
+    WriteReport::Unknown { .. } => resolve(session.recover(still_wanted)?),
+}
+
+scout.stop(Duration::from_secs(10))?;
+```
+
+- **提议。** `begin_pairing` 每次新建 `offerId` 与客户端身份，两者只在内存中。同一 slot 同时只能有一份待批准的提议，再次发起返回 `OfferPending`；放弃 `Pairing` 即丢弃提议。材料有误时提议保留，期限不变；导入成功后立即用掉。
+- **提议期限。** 默认 10 分钟，最长 1 小时，按调用方提供的时钟计。到期、时钟读不到或倒退时丢弃提议，须重新发起。这是控制方本地的保管期限，与宿主 60 秒的确认窗口无关。
+- **会话。** 每个 `ScoutSession` 独占自己的连接、序号与缓冲，同一时刻只执行一个调用，期间的其他调用返回 `Busy`。连接空闲满 20 秒或建立满 45 秒后，下次使用前会换新的，以免写入撞上宿主的 30 秒空闲或 60 秒总时限而变成“结果未知”。
+- **写入与恢复。** 写入不自动重发。`recover(still_wanted)` 每次用一条新连接查询一次；宿主尚未见到原写且意图仍有效时，原样重发一次。`still_wanted` 为假时清除原输入，只查询。次数与时间窗口沿用上文的恢复规则。
+- **取钥。** `get_key_into` 先清空缓冲，任何错误之后缓冲都为空。每次查看使用一个新的 `KeyCancel`，可从其他线程取消；取消、会话关闭或整体停止先于交付时，应答只清理、不交付。
+- **清理。** 没有后台计时，调用方应定期调用 `tidy`：丢弃到期的提议，清除恢复窗口已关闭的原写输入，断开快要超时的空闲连接。
+- **停止。** `stop` 先拒绝一切新调用并丢弃全部提议，读取和取钥在约 100 毫秒内中断；已发出的写入会等到应答，正在建立的连接也会等到结束，最长为 `exchange_timeout`（默认 5 秒，上限 10 秒）。全部调用结束后再关闭每个会话并清除原写输入。超时返回 `StopTimedOut`，仍保持停止状态，可以再次等待。停止不撤销宿主上的授权与 lease，未知写保持未知。
+- **单独关闭。** `ScoutSession::close` 不等待，只影响这一个会话；正在执行的写入仍会收完应答。
+- **批次。** `run_batch` 以最多 4 个线程执行至多 32 项写入，一个 slot 只能出现一次，即使授权不同也不行。每项返回目标、`ifRev` 和“已决定、被拒、未知、未尝试”之一，不含 Key。取消或停止只阻止尚未开始的项，不回滚、不重试；未知项经各自的会话恢复。
+- **数量上限。** 默认并且最多 32 份提议、128 个会话。
 
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 

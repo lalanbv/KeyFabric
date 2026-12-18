@@ -24,6 +24,8 @@ pub struct Host {
     pub clock: Arc<ManualClock>,
     pub profile_id: ProfileId,
     pub slot_id: SlotId,
+    /// 全部 slot，第一个就是 `slot_id`。
+    pub slot_ids: Vec<SlotId>,
     pub target: TargetAddress,
     /// 允许外部写入之后的 slot `rev`。
     pub rev_after_allow: u64,
@@ -61,8 +63,16 @@ pub fn open_control<T>(
         .unwrap()
 }
 
-/// 注册合成配置并开启第一个控制期，见 [`open_control`]。
+/// 注册一条合成配置并开启第一个控制期，见 [`open_control`]。
 pub fn prepare_host<T>(
+    identity: impl FnOnce(ControlRuntimeId) -> (Vec<u8>, CertFingerprint, T),
+) -> (Host, T) {
+    prepare_host_with(&[1], identity)
+}
+
+/// 同一 profile 下的多条配置，各有自己的 slot 与绑定；`models` 给出每条配置的模型数。
+pub fn prepare_host_with<T>(
+    models: &[u8],
     identity: impl FnOnce(ControlRuntimeId) -> (Vec<u8>, CertFingerprint, T),
 ) -> (Host, T) {
     let profile_id = ProfileId::new("interop.main").unwrap();
@@ -73,43 +83,55 @@ pub fn prepare_host<T>(
     builder
         .register_profile(profile_id.clone(), DisplayLabel::new("Main").unwrap())
         .unwrap();
-    let binding = ProviderBinding {
-        binding_id: BindingId::from_bytes([0x41; 16]),
+    let binding = |nth: u8| ProviderBinding {
+        binding_id: BindingId::from_bytes([0x41 + nth; 16]),
         provider_id: ProviderId::new("openai").unwrap(),
         endpoint_id: EndpointId::new("primary").unwrap(),
         destination: CanonicalDestination::parse_https("https://api.example.invalid/v1").unwrap(),
         auth_mode: AuthMode::ApiKey,
         allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
     };
-    builder
-        .register_local_setting(
-            &profile_id,
-            LocalSettingSpec {
-                label: DisplayLabel::new("Synthetic Setting").unwrap(),
-                slot_label: Some(SlotLabel::new("Synthetic Slot").unwrap()),
-                binding,
-                access_policy: SlotAccessPolicy {
-                    visibility: SlotVisibility::Public,
-                    discover: true,
-                    pair: true,
-                    inspect: true,
-                    write_credential: true,
-                    get_key: true,
-                    preview_config: true,
-                    write_config: true,
+    let model = |nth: u8| ModelSpec {
+        provider_model_id: ProviderModelId::new(match nth {
+            0 => "synthetic-model",
+            _ => "synthetic-model-2",
+        })
+        .unwrap(),
+        label: DisplayLabel::new("Synthetic Model").unwrap(),
+        operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+        enabled: true,
+    };
+    for (nth, &models) in (0..).zip(models) {
+        builder
+            .register_local_setting(
+                &profile_id,
+                LocalSettingSpec {
+                    label: DisplayLabel::new("Synthetic Setting").unwrap(),
+                    slot_label: Some(SlotLabel::new("Synthetic Slot").unwrap()),
+                    binding: binding(nth),
+                    access_policy: SlotAccessPolicy {
+                        visibility: SlotVisibility::Public,
+                        discover: true,
+                        pair: true,
+                        inspect: true,
+                        write_credential: true,
+                        get_key: true,
+                        preview_config: true,
+                        write_config: true,
+                    },
+                    initial_models: (0..models).map(model).collect(),
                 },
-                initial_models: vec![ModelSpec {
-                    provider_model_id: ProviderModelId::new("synthetic-model").unwrap(),
-                    label: DisplayLabel::new("Synthetic Model").unwrap(),
-                    operations: AllowedOperations::single(OperationKind::OpenAiResponses),
-                    enabled: true,
-                }],
-            },
-        )
-        .unwrap();
+            )
+            .unwrap();
+    }
     let started = builder.start_local().unwrap();
     let runtime = started.runtime;
-    let slot_id = started.registered_settings[0].slot_id;
+    let slot_ids: Vec<_> = started
+        .registered_settings
+        .iter()
+        .map(|setting| setting.slot_id)
+        .collect();
+    let slot_id = slot_ids[0];
     let clock = ManualClock::new(10_000);
     let (control, kept) = open_control(&runtime, &clock, identity);
     let id = control.control_runtime_id();
@@ -125,6 +147,7 @@ pub fn prepare_host<T>(
         clock,
         profile_id,
         slot_id,
+        slot_ids,
         target,
         rev_after_allow: 0,
     };
