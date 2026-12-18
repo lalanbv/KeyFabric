@@ -314,6 +314,23 @@ fn fixture_request_rejects_oversized_and_incomplete_heads_before_body_reads() {
         }
     }
 
+    struct FixedBudgetRepeat {
+        remaining: usize,
+    }
+
+    impl Read for FixedBudgetRepeat {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            assert!(
+                self.remaining > 0,
+                "无界测试输入超过固定读取预算，解析器未及时拒绝"
+            );
+            let count = self.remaining.min(buffer.len());
+            buffer[..count].fill(b'x');
+            self.remaining -= count;
+            Ok(count)
+        }
+    }
+
     let head_prefix = b"POST /v1 HTTP/1.1\r\nX-Filler: ";
     let head_suffix = b"\r\nContent-Length: 0\r\n\r\n";
     let padding = FIXTURE_REQUEST_HEAD_LIMIT + 1 - head_prefix.len() - head_suffix.len();
@@ -332,8 +349,11 @@ fn fixture_request_rejects_oversized_and_incomplete_heads_before_body_reads() {
     assert_eq!(read_http_request(&mut guarded), None);
 
     let mut unbounded_head = BufReader::new(
-        std::io::Cursor::new(b"POST /v1 HTTP/1.1\r\nX-Filler: ".to_vec())
-            .chain(std::io::repeat(b'x')),
+        std::io::Cursor::new(b"POST /v1 HTTP/1.1\r\nX-Filler: ".to_vec()).chain(
+            FixedBudgetRepeat {
+                remaining: FIXTURE_REQUEST_HEAD_LIMIT + 1024,
+            },
+        ),
     );
     assert_eq!(read_http_request(&mut unbounded_head), None);
 
