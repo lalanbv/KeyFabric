@@ -115,4 +115,4 @@ cargo run --locked --release -p keynexus-host --all-features --example perf_nexu
 
 `perf_method` 检查支架本身：三种分配逐一计数、一万次中仅一次的分配也会被报出、预热不计入、空量测不算通过、其他线程的分配不计入当前窗口，以及最近秩边界、记录时不分配、缓冲不足时拒绝运行。它也检查标定对象在各场景和竞争下逐次零分配。
 
-CI 在 Windows 和 Linux 上配置 release 支架测试及两个 `--quick` 冒烟；不以托管 runner 的时延作发布门槛。I0 支架及上述生产示例均不能替代 RSS 峰值与回落、吞吐、控制面往返（`GetSlot` p99 ≤5 ms）、撤权到提交的时延、满池和慢连接对比、1 小时长跑或 Linux 实机数据。 [性能预算](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md#性能预算待实测) · [零分配与延迟门禁](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#4-资源与性能的实施预算)
+CI 在 Windows 和 Linux 上配置 release 支架测试及两个 `--quick` 冒烟；不以托管 runner 的时延作发布门槛。另可手动运行[双连接池满载时的轮转基线](i7-release-and-perf-checks.md#双连接池满载时的轮转基线)，记录进程内公平轮转、排队时延和吞吐。以上均不能替代 RSS 峰值与回落、实际控制面吞吐与往返（`GetSlot` p99 ≤5 ms）、撤权到提交的时延、满池和慢连接对比、1 小时长跑或 Linux 实机数据。 [性能预算](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/07-validation.md#性能预算待实测) · [零分配与延迟门禁](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#4-资源与性能的实施预算)
