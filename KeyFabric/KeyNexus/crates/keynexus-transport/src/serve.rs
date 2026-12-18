@@ -4,6 +4,7 @@
 //! what is answered. This only moves bytes, and cleans up in the order the host asks for:
 //! buffers and the connection itself first, the host's registration last.
 
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use keynexus_host::ControlRuntime;
@@ -15,11 +16,9 @@ use zeroize::Zeroize;
 
 use crate::accept::{AcceptError, ConnectionError, SecureConnection, TlsAcceptor};
 use crate::endpoint::Incoming;
+use crate::stream::{ASK_AGAIN, Deadline};
 use crate::tls::Bytes;
 
-/// How long a read waits before it asks the host again. This bounds how long a stopping host
-/// waits for an idle connection.
-const ASK_AGAIN: Duration = Duration::from_millis(100);
 /// Between two attempts while another controller's request is first in line.
 const NEXT_TURN: Duration = Duration::from_millis(1);
 
@@ -77,7 +76,7 @@ impl TlsAcceptor {
     pub fn serve(&self, control: &ControlRuntime, client: Incoming) -> Result<(), ServeError> {
         // Dropped in reverse order: buffers, connection, registration.
         let mut wire = control.accept_wire_connection()?;
-        let mut link = self.accept(client, time_left(&mut wire)?)?;
+        let mut link = self.accept_for(&mut wire, client)?;
         wire.finish_handshake(link.peer())?;
         let mut input = Bytes::new(MAX_WIRE_FRAME_BYTES);
         loop {
@@ -112,6 +111,27 @@ impl TlsAcceptor {
                 }
             }
         }
+    }
+}
+
+impl TlsAcceptor {
+    /// The handshake, for as long as the host wants it. Its own reason comes first.
+    fn accept_for(
+        &self,
+        wire: &mut WireConnection,
+        client: Incoming,
+    ) -> Result<SecureConnection, ServeError> {
+        let left = time_left(wire)?;
+        let (wire, refused) = (RefCell::new(wire), Cell::new(None));
+        let wanted = || match wire.borrow_mut().remaining_ms() {
+            Ok(_) => true,
+            Err(error) => {
+                refused.set(Some(error));
+                false
+            }
+        };
+        self.accept_by(client, &Deadline::while_wanted(left, &wanted))
+            .map_err(|error| refused.get().map_or(error.into(), ServeError::Host))
     }
 }
 

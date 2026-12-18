@@ -190,7 +190,11 @@ fn clients_are_served_while_others_are_connected_silent_or_gone() {
     for n in 0..6u8 {
         let mut client = os::connect(&base, &id).unwrap();
         client.write_all(&[n, n + 100]).unwrap();
-        let mut stream = listener.accept(LONG).unwrap().verify(LONG).unwrap();
+        let mut stream = listener
+            .accept(LONG)
+            .unwrap()
+            .verify(&Deadline::after(LONG))
+            .unwrap();
         let mut first = [0];
         assert_eq!(stream.read_within(&mut first, LONG).unwrap(), 1);
         let mut second = [0];
@@ -215,7 +219,11 @@ fn reads_and_writes_give_up_in_time() {
     let mut listener = Listener::bind(&base.run(), &id).unwrap();
     let mut client = os::connect(&base, &id).unwrap();
     client.write_all(b"x").unwrap();
-    let mut stream = listener.accept(LONG).unwrap().verify(LONG).unwrap();
+    let mut stream = listener
+        .accept(LONG)
+        .unwrap()
+        .verify(&Deadline::after(LONG))
+        .unwrap();
     assert_eq!(stream.read_within(&mut [0], LONG).unwrap(), 1);
     let start = Instant::now();
     let error = stream.read_within(&mut [0], SHORT).unwrap_err();

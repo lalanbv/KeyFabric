@@ -159,7 +159,7 @@ fn only_this_user_gets_through() {
             incoming.0.uid ^= 1;
         }
         // Without waiting for anything from the client.
-        let verified = incoming.verify(SHORT);
+        let verified = incoming.verify(&Deadline::after(SHORT));
         assert_eq!(
             verified.as_ref().err(),
             other.then_some(&EndpointError::WrongPeer)
