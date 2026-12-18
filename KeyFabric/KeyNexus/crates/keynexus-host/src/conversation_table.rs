@@ -125,14 +125,21 @@ impl<K: Copy + Ord, V, const N: usize> OrderedSlotTable<K, V, N> {
         self.records[slot].as_mut()
     }
 
-    /// <summary>遍历已占用记录槽；仅用于既有计数与停机封闭遍历，不参与按标识查找。</summary>
+    /// <summary>按标识顺序遍历已发布记录；计数只访问有效索引，不扫描空槽。</summary>
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
-        self.records.iter().filter_map(Option::as_ref)
+        self.index[..self.len]
+            .iter()
+            .flatten()
+            .filter_map(|entry| self.records[entry.slot].as_ref())
     }
 
-    /// <summary>可变遍历已占用记录槽，供停机时一次性封闭所有活动回合。</summary>
-    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.records.iter_mut().filter_map(Option::as_mut)
+    /// <summary>按标识顺序逐项修改已发布记录，保留原有的停机遍历顺序。</summary>
+    pub(crate) fn for_each_value_mut(&mut self, mut visit: impl FnMut(&mut V)) {
+        for entry in self.index[..self.len].iter().flatten() {
+            if let Some(record) = self.records[entry.slot].as_mut() {
+                visit(record);
+            }
+        }
     }
 
     /// <summary>移除记录并回收其固定槽；旧标识立即不可见，后续登记可复用槽但不复用身份。</summary>

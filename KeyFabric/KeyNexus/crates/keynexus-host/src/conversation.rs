@@ -560,12 +560,12 @@ impl ConversationManager {
     pub(crate) fn seal_all_for_shutdown(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.conditional_tickets.clear();
-            for conv in inner.conversations.values_mut() {
+            inner.conversations.for_each_value_mut(|conv| {
                 conv.pending_proposal = None;
                 if conv.active_turn.is_some() {
                     let _ = conv.seal_active_turn(TurnBlockedReason::Cancelled);
                 }
-            }
+            });
         }
     }
 
@@ -774,7 +774,7 @@ mod tests {
         let mode = test_mode();
         let low = ConversationId::from_bytes([1; 16]);
         let high = ConversationId::from_bytes([2; 16]);
-        let replacement = ConversationId::from_bytes([3; 16]);
+        let replacement = ConversationId::from_bytes([0; 16]);
         let mut inner = manager.inner.lock().unwrap();
 
         inner
@@ -803,6 +803,18 @@ mod tests {
         assert!(inner.conversations.get(&low).is_some());
         assert!(inner.conversations.get(&replacement).is_some());
         assert_eq!(inner.conversations.len(), 2);
+        assert!(
+            inner
+                .conversations
+                .values()
+                .map(|record| record.conversation_id)
+                .eq([replacement, low])
+        );
+        let mut expected = [replacement, low].into_iter();
+        inner.conversations.for_each_value_mut(|record| {
+            assert_eq!(Some(record.conversation_id), expected.next());
+        });
+        assert_eq!(expected.next(), None);
         drop(inner);
         registration.finish();
     }
