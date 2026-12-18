@@ -6446,6 +6446,75 @@ mod setting_commit_tests {
         runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
     }
 
+    /// <summary>两个正式建立入口均不得在宿主停止先于短许可时发布；原对话与登记计数保持可收尾。</summary>
+    #[test]
+    fn conversation_creation_rejects_registered_call_when_shutdown_wins() {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        for from_selection in [false, true] {
+            let (runtime, original_id) = runtime_with_fixed_conversation();
+            let original = runtime.conversation_state(original_id).unwrap();
+            let ConversationTargetMode::FixedLeaf(leaf) = original.target_mode else {
+                panic!("预期固定目标");
+            };
+            let selection = runtime
+                .confirm_selection(
+                    0,
+                    SelectionSpec {
+                        profile_id: original.profile_id.clone(),
+                        setting_id: leaf.setting_id,
+                        model_entry_id: Some(leaf.model_entry_id),
+                        operation: leaf.operation,
+                    },
+                )
+                .unwrap();
+            let baseline = runtime.active_registrations();
+            thread::scope(|scope| {
+                let conversations = runtime.conversations.inner.lock().unwrap();
+                let creation = scope.spawn(|| {
+                    if from_selection {
+                        runtime.create_conversation_from_selection(&selection)
+                    } else {
+                        runtime.create_conversation(&original.profile_id, original.target_mode)
+                    }
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while runtime.active_registrations() == baseline && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                let registered = runtime.active_registrations();
+
+                let shutdown = scope.spawn(|| runtime.request_stop());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !runtime.host_gate.is_stop_requested() && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                let stopping = runtime.host_gate.is_stop_requested();
+                drop(conversations);
+                let result = creation.join().unwrap();
+                shutdown.join().unwrap();
+
+                assert_eq!(registered, baseline + 1, "from_selection={from_selection}");
+                assert!(stopping, "from_selection={from_selection}");
+                assert_eq!(result, Err(NexusError::RuntimeStopping));
+            });
+            assert_eq!(runtime.active_registrations(), baseline);
+            assert_eq!(
+                runtime.resource_watermarks().unwrap().active_conversations,
+                1
+            );
+            assert_eq!(runtime.conversation_state(original_id), Ok(original));
+            runtime.close_conversation(original_id).unwrap();
+            assert_eq!(
+                runtime.resource_watermarks().unwrap().active_conversations,
+                0
+            );
+            runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+            assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        }
+    }
+
     /// <summary>检查点改选失败时，原选择、阻断原因与待决提议必须一同保留。</summary>
     #[test]
     fn turn_checkpoint_selection_exhaustion_keeps_original_target() {
