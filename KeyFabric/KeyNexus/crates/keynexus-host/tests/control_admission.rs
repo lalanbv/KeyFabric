@@ -1837,6 +1837,12 @@ fn organization_reenable_invalidates_both_key_read_stages() {
         assert_eq!(after.policy_rev, before.policy_rev);
         assert!(!after.external_writes_allowed);
 
+        // 在关闭原连接或签发新批准前单独核对旧批准，避免把其他状态变化当作失效原因。
+        assert_eq!(
+            ctrl.commit_get_key(conn, &target, grant, pending, 1).err(),
+            Some(NexusError::Forbidden)
+        );
+
         // 即使公开版本全部不变，旧应答也不能交接。审计只记录曾经准许返回。
         let mut out = RevealBuffer::<MAX_API_KEY_LEN>::new();
         assert_eq!(
