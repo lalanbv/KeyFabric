@@ -245,6 +245,7 @@ struct SlotInner {
     last_admitted_credential_rev: Option<u64>,
     access_policy: SlotAccessPolicy,
     organization_allows: bool,
+    organization_key_read_epoch: u64,
     external_writes_allowed: bool,
     recovery_fence: Option<RecoveryFence>,
     local_saved_ref: Option<SecretRefId>,
@@ -265,6 +266,7 @@ impl SlotInner {
             last_admitted_credential_rev: None,
             access_policy,
             organization_allows: true,
+            organization_key_read_epoch: 0,
             external_writes_allowed: false,
             recovery_fence: None,
             local_saved_ref: None,
@@ -399,6 +401,7 @@ impl SlotInner {
         client_leaf: CertFingerprint,
         policy_rev: u64,
         credential_rev: u64,
+        organization_key_read_epoch: u64,
         deadline_ms: u64,
         sample: ClockSample,
     ) -> bool {
@@ -408,10 +411,16 @@ impl SlotInner {
         if !matches!(self.access_policy.visibility, SlotVisibility::Public)
             || !self.access_policy.get_key
             || !self.organization_allows
+            || self.organization_key_read_epoch == CLOSED_REV
         {
             return false;
         }
         if self.policy_rev != policy_rev || self.credential_rev != Some(credential_rev) {
+            return false;
+        }
+        if organization_key_read_epoch == CLOSED_REV
+            || self.organization_key_read_epoch != organization_key_read_epoch
+        {
             return false;
         }
         if !sample.is_before(deadline_ms) {
@@ -495,9 +504,10 @@ impl SlotCore {
 
     /// Updates the host's organization policy switch for this slot (trusted local control).
     ///
-    /// When set to `false`, closes temporary external credential writes (advancing `rev` if the
-    /// gate changed), clears pending confirmations and key-read approvals, invalidates auto
-    /// recovery, and immediately rejects subsequent external admission/queries/approvals.
+    /// On transition to `false`, closes temporary external credential writes (advancing `rev` if
+    /// the gate changed), retires pending confirmations and key-read approvals, and invalidates
+    /// auto recovery. The internal read epoch rejects and clears prepared responses at their next
+    /// handoff fence, including after the policy is re-enabled.
     pub fn set_organization_allows(
         &self,
         registration: &Registration,
@@ -510,6 +520,9 @@ impl SlotCore {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let _permit = registration.try_permit()?;
         inner.require_open()?;
+        if inner.organization_allows && !allowed {
+            inner.organization_key_read_epoch = inner.organization_key_read_epoch.saturating_add(1);
+        }
         inner.organization_allows = allowed;
         if !allowed {
             inner.invalidate_recovery();
@@ -2597,12 +2610,14 @@ impl SlotCore {
             if !matches!(inner.access_policy.visibility, SlotVisibility::Public)
                 || !inner.access_policy.get_key
                 || !inner.organization_allows
+                || inner.organization_key_read_epoch == CLOSED_REV
             {
                 return Err(NexusError::Forbidden);
             }
             if inner.policy_rev != expected_policy_rev {
                 return Err(NexusError::Conflict);
             }
+            let organization_key_read_epoch = inner.organization_key_read_epoch;
             let current_cred = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
             if current_cred != expected_credential_rev {
                 return Err(NexusError::Conflict);
@@ -2641,6 +2656,7 @@ impl SlotCore {
                 client_leaf_sha256: grant.client_leaf_sha256,
                 policy_rev: expected_policy_rev,
                 credential_rev: expected_credential_rev,
+                organization_key_read_epoch,
                 deadline_ms: approval_deadline,
             });
             read_id
@@ -2778,7 +2794,14 @@ impl SlotCore {
         let mut retired = RetiredGrants::new();
         let mut read_pool_lease = read_pool_lease;
         let mut audit_pool_lease = audit_pool_lease;
-        let (approval, recorded_at_ms, buffer, read_lease, audit_lease) = {
+        let (
+            approval,
+            recorded_at_ms,
+            organization_key_read_epoch,
+            buffer,
+            read_lease,
+            audit_lease,
+        ) = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
             let (_h, _c) = acquire_dual_permits(&host_reg, &control_reg)?;
             if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
@@ -2814,6 +2837,7 @@ impl SlotCore {
                     peer.client_leaf_sha256,
                     approval.policy_rev,
                     approval.credential_rev,
+                    approval.organization_key_read_epoch,
                     approval.deadline_ms,
                     sample,
                 )
@@ -2842,6 +2866,7 @@ impl SlotCore {
             (
                 approval,
                 sample.earliest_ms(),
+                inner.organization_key_read_epoch,
                 buffer,
                 read_pool_lease.take().expect("checked present"),
                 audit_pool_lease.take().expect("checked present"),
@@ -2868,6 +2893,7 @@ impl SlotCore {
             client_leaf_sha256: peer.client_leaf_sha256,
             policy_rev: approval.policy_rev,
             credential_rev: approval.credential_rev,
+            organization_key_read_epoch,
             original_deadline_ms,
             buffer,
             available: true,
@@ -2947,6 +2973,7 @@ impl SlotCore {
                 prepared.client_leaf_sha256,
                 prepared.policy_rev,
                 prepared.credential_rev,
+                prepared.organization_key_read_epoch,
                 prepared.original_deadline_ms,
                 sample,
             ) {
