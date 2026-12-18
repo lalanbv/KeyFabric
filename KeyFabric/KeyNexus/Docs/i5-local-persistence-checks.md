@@ -86,6 +86,15 @@ cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup -- --t
 | 9. 批次撤销 | 任一需撤销条目版本耗尽时，启动事务不写新运行标记，也不部分撤销其他批准。 |
 | 10. 重启撤销重放 | 重放终态已写入但回执丢失时，启动仍报告条目阻断；核实后允许应用，不再次推进版本。 |
 
+### 已知备份恢复与版本错位
+
+从 KeyNexus 目录运行 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup known_backup_ -- --test-threads=1`。两项都从一份有效批准和完整退场标记开始，由内存后端显式告知发生了备份恢复。
+
+- **启动回执丢失。** 撤销与新运行标记已提交，但宿主不能报告已确认，也不能写入完整退场标记。下一代按异常退场处理，再正常退场一次仍须显式应用。预留的单次读取错误只在最后显式应用时触发，重试成功也不自动重新批准。
+- **只恢复旧元数据。** 原引用已被替换。撤销旧批准后，备份的元数据版本恰好等于现行版本，但两者的不可变记录版本及引用不同。显式应用原引用返回 `NotFound`（未找到），不会代用或清理新版本。
+
+这里验证宿主收到恢复信号后的行为，不证明宿主能识别未标记的完整旧副本，也不证明数据库、系统密钥库或备份机制符合生产要求。[选型条件](22-local-persistence-threat-model.md#5-后端候选与尚未决定事项)
+
 ### 元数据归属与完整退场：20 项反例
 
 在 `KeyFabric/KeyNexus` 目录运行 `cargo test --manifest-path Cargo.toml --locked --test persistence_cleanup -- --test-threads=1`。下表中的名字是测试名，单独复跑时把名字放在 `--` 前，后面加 `--exact`。例如：
