@@ -733,6 +733,7 @@ mod tests {
     use super::*;
     use keynexus_core::RuntimeGate;
     use keynexus_types::{ConversationLeaf, ModelEntryId, RuntimeLifecycleState, SettingId};
+    use std::collections::BTreeMap;
     use std::hint::black_box;
     use std::mem::size_of;
     use std::time::Instant;
@@ -1011,11 +1012,24 @@ mod tests {
     fn compare_conversation_table_layouts() {
         const CAPACITY: usize = MAX_CONVERSATIONS_PER_HOST;
         type Slots = OrderedSlotTable<ConversationId, ConversationRecord, CAPACITY>;
+        type Baseline = BTreeMap<ConversationId, ConversationRecord>;
         let gate = RuntimeGate::new(1);
         let registration = gate.register().unwrap();
         eprintln!(
             "record={} B, capacity={CAPACITY}",
             size_of::<ConversationRecord>()
+        );
+        measure_layout(
+            "baseline BTreeMap",
+            Baseline::new(),
+            size_of::<Baseline>(),
+            |table, record| {
+                let _permit = registration.try_permit().unwrap();
+                assert!(table.len() < CAPACITY);
+                table.insert(record.conversation_id, record);
+            },
+            |table, id| table.get(&id).is_some(),
+            |table, id| table.remove(&id).unwrap(),
         );
         measure_layout(
             "slots",
