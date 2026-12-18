@@ -1,0 +1,164 @@
+//! G1：直接编译宿主门控实现，仅将门控状态、分组计数和等待通知交给 Loom 调度。
+
+use std::sync::Arc;
+
+use keynexus_types::{NexusError, RuntimeLifecycleState, ShutdownDeadline};
+use loom::thread;
+
+use gate::{RuntimeGate, acquire_dual_permits};
+
+mod gate_sync {
+    pub(super) use loom::sync::atomic::{AtomicU64, AtomicUsize};
+    pub(super) use loom::sync::{Condvar, Mutex};
+}
+
+#[path = "../../../../KeyNexus/crates/keynexus-core/src/gate.rs"]
+pub mod gate;
+
+/// <summary>只探索两线程、至多两次抢占；不以墙钟或运行次数截断搜索。</summary>
+fn explore(scenario: impl Fn() + Send + Sync + 'static) {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(2);
+    model.check(scenario);
+}
+
+/// <summary>等全部参与者退出后再查分组，避免把尚未提交的临时预留当作泄漏。</summary>
+fn assert_stopped(gate: &Arc<RuntimeGate>) {
+    assert_eq!(gate.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert!(gate.is_stop_requested() && gate.is_sealed() && gate.is_drained());
+    assert_eq!(gate.active_permits(), 0);
+    assert_eq!(gate.active_registrations(), 0);
+    assert_eq!(gate.active_local_registrations(), 0);
+    assert_eq!(gate.active_control_linked_registrations(), 0);
+    assert_eq!(gate.register().err(), Some(NexusError::RuntimeStopping));
+    assert_eq!(
+        gate.register_control_linked().err(),
+        Some(NexusError::RuntimeStopping)
+    );
+}
+
+/// <summary>控制登记与停止竞争时，本地登记始终有效，失败的预留必须归还。</summary>
+#[test]
+fn stop_races_with_partitioned_registration() {
+    explore(|| {
+        let gate = RuntimeGate::new_partitioned(1, 1);
+        let local = gate.register().unwrap();
+        let other = Arc::clone(&gate);
+        let registering = thread::spawn(move || other.register_control_linked());
+        gate.request_stop();
+        assert_eq!(local.try_permit().err(), Some(NexusError::RuntimeStopping));
+        assert!(!gate.is_drained());
+        match registering.join().unwrap() {
+            Ok(linked) => {
+                assert_eq!(gate.active_registrations(), 2);
+                assert_eq!(gate.active_control_linked_registrations(), 1);
+                assert_eq!(linked.try_permit().err(), Some(NexusError::RuntimeStopping));
+                linked.finish();
+            }
+            Err(error) => assert_eq!(error, NexusError::RuntimeStopping),
+        }
+        assert_eq!(gate.active_registrations(), 1);
+        assert_eq!(gate.active_local_registrations(), 1);
+        local.finish();
+        assert_stopped(&gate);
+    });
+}
+
+/// <summary>总容量仅一份，两组各有余量也只能提交一份，失败方的分组可再次使用。</summary>
+#[test]
+fn groups_compete_for_the_last_registration() {
+    explore(|| {
+        let gate = RuntimeGate::new(1);
+        let other = Arc::clone(&gate);
+        let registering = thread::spawn(move || other.register_control_linked());
+        let local = gate.register();
+        let linked = registering.join().unwrap();
+        assert_eq!(gate.active_registrations(), 1);
+        assert_eq!(
+            gate.active_local_registrations(),
+            usize::from(local.is_ok())
+        );
+        assert_eq!(
+            gate.active_control_linked_registrations(),
+            usize::from(linked.is_ok())
+        );
+        match (local, linked) {
+            (Ok(held), Err(NexusError::CapacityExhausted)) => {
+                drop(held);
+                gate.register_control_linked().unwrap().finish();
+            }
+            (Err(NexusError::CapacityExhausted), Ok(held)) => {
+                drop(held);
+                gate.register().unwrap().finish();
+            }
+            _ => panic!("共享登记名额必须恰好授予一组"),
+        }
+        gate.request_stop();
+        assert_stopped(&gate);
+    });
+}
+
+/// <summary>停止先于许可归还，封闭和排空分别受最后许可与登记约束；等待者不能遗漏通知。</summary>
+#[test]
+fn waiter_observes_sealing_then_drain() {
+    explore(|| {
+        let gate = RuntimeGate::new(1);
+        let registration = gate.register().unwrap();
+        let permit = registration.try_permit().unwrap();
+        gate.request_stop();
+        assert!(!gate.is_sealed());
+        let other = Arc::clone(&gate);
+        let waiter = thread::spawn(move || {
+            let deadline = ShutdownDeadline::from_millis(60_000);
+            other.wait_sealed(deadline).unwrap();
+            assert!(other.is_sealed());
+            assert_eq!(other.active_permits(), 0);
+            other.wait_drained(deadline).unwrap();
+            assert!(other.is_drained());
+        });
+        permit.release();
+        assert!(gate.is_sealed() && !gate.is_drained());
+        registration.finish();
+        waiter.join().unwrap();
+        assert_stopped(&gate);
+    });
+}
+
+/// <summary>停止控制期与双许可竞争，任何失败都须立即归还宿主许可且不妨碍本地决定。</summary>
+#[test]
+fn control_stop_never_strands_a_host_permit() {
+    explore(|| {
+        let host = RuntimeGate::new_partitioned(1, 1);
+        let control = RuntimeGate::new(1);
+        let linked = host.register_control_linked().unwrap();
+        let remote = control.register().unwrap();
+        let stopping = Arc::clone(&control);
+        let worker = thread::spawn(move || stopping.request_stop());
+        match acquire_dual_permits(&linked, &remote) {
+            Ok((host_permit, control_permit)) => {
+                assert!(!control.is_sealed());
+                assert_eq!(host.active_permits(), 1);
+                assert_eq!(control.active_permits(), 1);
+                control_permit.release();
+                host_permit.release();
+            }
+            Err(error) => assert_eq!(error, NexusError::RuntimeStopping),
+        }
+        assert_eq!(host.active_permits(), 0);
+        worker.join().unwrap();
+        assert_eq!(
+            acquire_dual_permits(&linked, &remote).err(),
+            Some(NexusError::RuntimeStopping)
+        );
+        assert_eq!(host.active_permits(), 0);
+        assert!(control.is_sealed() && !control.is_drained());
+        remote.finish();
+        assert_stopped(&control);
+        let local = host.register().unwrap();
+        local.try_permit().unwrap().release();
+        local.finish();
+        linked.finish();
+        host.request_stop();
+        assert_stopped(&host);
+    });
+}
