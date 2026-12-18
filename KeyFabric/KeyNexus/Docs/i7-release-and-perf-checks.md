@@ -72,6 +72,24 @@ done
 - 计时包括准入、结果观测及输出清理。只合并同场八个线程的 4,000 或 80,000 个样本，按最近秩列出 p50、p95、p99 及最大值，单位 **ns**，不同于全量和快速表的 μs。逐场对照候选 p99 ≤ 30,000 ns，保留所有超出记录，不跨场合池、不按时延判退出状态。
 - 最低工具链用 `+1.85.0` 替换 `+stable`。交接记录源 SHA、工具链、平台、CPU、电源和调度条件、批次、启动顺序、空闲后或连续运行及各场原表。未测条件记为未知。本机结果不能定位锁等待或调度原因，也不替代目标平台独立验收。
 
+## 八线程同槽准入的阶段探针
+
+在 [#134](https://github.com/lalanbv/KeyFabric/issues/134) 的固定次序上，用示例的显式 `--contention-locks` 入口分开观察线程起步、同槽锁探测和整项准入。一次进程只选 `0` 至 `3` 中一个次序；与快速、全量或 `--contention-order` 互斥。以下命令先跑原口径，再跑探针，结果分别保存。
+
+```sh
+for order in 0 1 2 3; do
+  cargo +stable run --locked --release --all-features -p keynexus-host \
+    --example perf_nexus_latency -- --contention-order "$order" || exit 1
+  cargo +stable run --locked --release --all-features -p keynexus-host \
+    --example perf_nexus_latency -- --contention-locks "$order" || exit 1
+done
+```
+
+- 每场共用一个含 256 B 合成输入的槽和八个线程。每阶段先预分配样本空间、预热，全员会合后各线程立即读取单调时刻 `Instant`，再开始逐项采样。**所有线程完成准入采样后才允许任何线程预热快照**，快照采样前再次会合。
+- 每场八行，行号是线程创建请求的顺序，不代表调度顺序。每行的准入起步与探测起步分别为该线程从对应屏障返回后读到的时刻减去同场同阶段最早读数（ns）。每列至少一个零，允许并列，不含首项耗时，也不代表从屏障内部释放到实际运行的绝对等待时间。
+- 整项准入包括结果观测和输出清理；快照是同一槽上另一次 `SlotCore::snapshot` 调用，包含元数据复制。两列各按本线程本阶段的全部样本计算最近秩分位数，排序和输出在采样结束后。**快照不等于 `admit_auth_into` 内部的锁等待或持锁时间**，不能相减推算。探针不扣除时钟开销，屏障、调度和缓存状态都可能影响结果。[内部锁区间仍待独立验证](https://github.com/lalanbv/KeyFabric/issues/143)。
+- 保留原快速与全量入口、`--contention-order` 的场景和样本量。未知或冲突参数退出非零。本机或正式平台均须记录源 SHA、工具链、CPU、电源和调度条件，分别报告原口径与探针；探针结果不能调整 30 μs 候选门槛、证明真实业务能力或替代 B／平台验收。
+
 ## 双连接池满载时的轮转基线
 
 从 `KeyFabric/KeyNexus` 目录运行；复核最低支持工具链时用 `cargo +1.85.0`。报告随 [G18 工作单](https://github.com/lalanbv/KeyFabric/issues/123) 记录源 SHA、工具链、OS、CPU 和负载。此项不随普通测试运行，不以时延或吞吐设通过门槛。
