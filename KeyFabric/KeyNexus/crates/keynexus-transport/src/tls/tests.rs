@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -484,7 +484,7 @@ fn a_silent_or_trickling_client_cannot_extend_the_handshake() {
             let mut next = [0x16, 3, 1, 0x3f, 0, 1]
                 .into_iter()
                 .chain(std::iter::repeat(0));
-            while stopped.recv_timeout(Duration::from_millis(5)).is_err() {
+            while stopped.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
                 if trickle {
                     let _ = peer.write_all(&[next.next().unwrap()]);
                 }
@@ -519,23 +519,23 @@ fn a_handshake_the_host_no_longer_wants_ends_early() {
             let mut next = [0x16, 3, 1, 0x3f, 0, 1]
                 .into_iter()
                 .chain(std::iter::repeat(0));
-            while stopped.recv_timeout(Duration::from_millis(5)).is_err() {
+            while stopped.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
                 if trickle {
                     let _ = peer.write_all(&[next.next().unwrap()]);
                 }
             }
         });
         let asked = std::cell::Cell::new(0);
-        let wanted = || {
+        let ask = || {
             asked.set(asked.get() + 1);
-            asked.get() < 3
+            (asked.get() < 3).then_some(LONG)
         };
         let start = Instant::now();
         let error = TlsStream::accept(
             socket,
             config(&host, client.paired()).unwrap(),
             RUNTIME,
-            &Deadline::while_wanted(LONG, &wanted),
+            &Deadline::asking(LONG, &ask),
         )
         .err();
         assert_eq!(error, Some(HandshakeError::TimedOut));

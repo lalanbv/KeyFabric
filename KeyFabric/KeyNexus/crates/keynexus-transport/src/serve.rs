@@ -123,14 +123,12 @@ impl TlsAcceptor {
     ) -> Result<SecureConnection, ServeError> {
         let left = time_left(wire)?;
         let (wire, refused) = (RefCell::new(wire), Cell::new(None));
-        let wanted = || match wire.borrow_mut().remaining_ms() {
-            Ok(_) => true,
-            Err(error) => {
-                refused.set(Some(error));
-                false
-            }
+        let ask = || {
+            time_left(&mut wire.borrow_mut())
+                .map_err(|error| refused.set(Some(error)))
+                .ok()
         };
-        self.accept_by(client, &Deadline::while_wanted(left, &wanted))
+        self.accept_by(client, &Deadline::asking(left, &ask))
             .map_err(|error| refused.get().map_or(error.into(), ServeError::Host))
     }
 }
