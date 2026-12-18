@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_LOCAL_VIEWS, MAX_LOCAL_WRITE_PREPARATIONS};
 use keynexus_types::{
-    AuthMode, BindingId, EndpointId, HostRunId, NexusError, ProfileId, ProviderId,
-    SlotAccessPolicy, SlotId, SlotSpec, SlotStateKind, SlotVisibility,
+    AuthMode, BindingId, EndpointId, GrantId, HostRunId, NexusError, ProfileId, ProviderId,
+    SlotAccessPolicy, SlotId, SlotSpec, SlotStateKind, SlotVisibility, VerifiedPeerIdentity,
 };
 
 use crate::{
@@ -382,6 +382,177 @@ fn fixed_capacity_and_secret_validation_reject_invalid_inputs_without_mutating_s
         Ok(MAX_API_KEY_LEN)
     );
     assert_eq!(reveal.as_bytes(), &max_key);
+}
+
+/// <summary>用合成绑定为测试槽建立一份仅可取钥的有效授权，避免把缺少授权误判为代际拒绝。</summary>
+fn grant_key_read(
+    slot: &SlotCore,
+    host: &crate::Registration,
+    control: &crate::Registration,
+    clock: &crate::ControlClockGuard,
+) -> (VerifiedPeerIdentity, GrantId) {
+    use keynexus_types::{
+        ApprovedGrantMaterial, AuthScheme, BindingConfirmation, CanonicalDestination,
+        CertFingerprint, EpochId, GrantCapabilities, InstanceId, OfferId, PairingApproval,
+        TlsBoundary,
+    };
+    let peer = VerifiedPeerIdentity {
+        instance_id: InstanceId::from_bytes([1; 16]),
+        epoch: EpochId::from_bytes([2; 16]),
+        client_leaf_sha256: CertFingerprint::from_bytes([3; 32]),
+    };
+    let grant_id = GrantId::from_bytes([4; 16]);
+    let capabilities = GrantCapabilities {
+        get_key: true,
+        ..GrantCapabilities::empty()
+    };
+    let approval = PairingApproval {
+        offer_id: OfferId::from_bytes([5; 16]),
+        instance_id: peer.instance_id,
+        epoch: peer.epoch,
+        profile_id: slot.spec().profile_id.clone(),
+        slot_id: slot.slot_id(),
+        grant_id,
+        capabilities,
+        grant_ttl_ms: 100_000,
+        server_ca_der: vec![0x30, 0x01, 0x01],
+        server_leaf_sha256: CertFingerprint::from_bytes([6; 32]),
+    };
+    let binding = BindingConfirmation {
+        offer_id: approval.offer_id,
+        instance_id: peer.instance_id,
+        epoch: peer.epoch,
+        profile_id: approval.profile_id.clone(),
+        slot_id: slot.slot_id(),
+        grant_id,
+        binding_id: slot.spec().binding_id,
+        audience: "synthetic".to_owned(),
+        base_url: CanonicalDestination::parse_https("https://example.test/v1").unwrap(),
+        dialect: slot.spec().provider_id.clone(),
+        api_version: None,
+        auth_scheme: AuthScheme::Bearer,
+        scope: None,
+        tls_boundary: TlsBoundary::Direct,
+        setting_id: None,
+    };
+    approval.validate().unwrap();
+    binding.validate().unwrap();
+    slot.commit_initial_onboarding_grant(
+        host,
+        control,
+        clock,
+        peer.control_runtime(),
+        peer.client_leaf_sha256,
+        capabilities,
+        approval.grant_ttl_ms,
+        true,
+        crate::PreparedGrantApproval::new(
+            grant_id,
+            ApprovedGrantMaterial {
+                approval,
+                binding_confirmation: Some(binding),
+            },
+            BoundedPool::new(1).try_reserve().unwrap(),
+        ),
+    )
+    .unwrap();
+    (peer, grant_id)
+}
+
+/// <summary>最后可用代际仍可提交；耗尽后清零待交接结果，不重开外部读取，也不关闭本地槽。</summary>
+#[test]
+fn organization_read_epoch_ceiling_retires_output_without_closing_local_slot() {
+    use keynexus_types::ReadId;
+
+    let host_gate = RuntimeGate::new(8);
+    let control_gate = RuntimeGate::new(8);
+    let host = host_gate.register().unwrap();
+    let control = control_gate.register().unwrap();
+    let clock = crate::ControlClockGuard::verify_and_new(crate::ManualClock::new(10_000)).unwrap();
+    let slot = make_slot(1, 2, 3, &host_gate);
+    let policy = SlotAccessPolicy {
+        visibility: SlotVisibility::Public,
+        pair: true,
+        get_key: true,
+        ..SlotAccessPolicy::private()
+    };
+    let policy_rev = slot.set_access_policy(&host, 0, policy).unwrap();
+    let (peer, grant) = grant_key_read(&slot, &host, &control, &clock);
+    let credential_rev = set_value(&slot, &host, &BoundedPool::new(1), KEY_A);
+    let before = slot.snapshot().unwrap();
+    let approve = |read_id| {
+        slot.approve_external_key_read(
+            &host,
+            &control,
+            &clock,
+            peer.control_runtime(),
+            grant,
+            read_id,
+            policy_rev,
+            credential_rev,
+        )
+    };
+
+    slot.approach_read_epoch_ceiling_for_test();
+    slot.set_organization_allows(&host, false).unwrap();
+    slot.set_organization_allows(&host, false).unwrap();
+    slot.set_organization_allows(&host, true).unwrap();
+    let read_id = ReadId::from_bytes([7; 16]);
+    approve(read_id).unwrap();
+    let reads = BoundedPool::new(1);
+    let (mut prepared, _audit, _audit_lease) = slot
+        .commit_external_key_read(
+            host_gate.register().unwrap(),
+            control_gate.register().unwrap(),
+            &clock,
+            1,
+            peer,
+            grant,
+            read_id,
+            credential_rev,
+            Some(reads.try_reserve().unwrap()),
+            Some(BoundedPool::new(1).try_reserve().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(prepared.organization_key_read_epoch, u64::MAX - 1);
+    assert_eq!(prepared.buffer.as_bytes(), KEY_A);
+
+    slot.set_organization_allows(&host, false).unwrap();
+    slot.set_organization_allows(&host, true).unwrap();
+    let mut output = RevealBuffer::<MAX_API_KEY_LEN>::new();
+    output.dirty_for_test(DIRTY);
+    assert_eq!(
+        slot.handoff_external_key_read(&clock, &mut prepared, true, &mut output),
+        Err(NexusError::ConnectionClosed)
+    );
+    assert!(!prepared.is_available());
+    for buffer in [&output, &prepared.buffer] {
+        assert!(buffer.is_empty());
+        assert!(buffer.backing_for_test().iter().all(|&byte| byte == 0));
+    }
+    prepared.cancel_and_clear();
+    assert_eq!(reads.in_use(), 0);
+
+    // 先核对刚耗尽的状态，再经过一次完整开关，防止溢出回到可用代际。
+    assert_eq!(
+        approve(ReadId::from_bytes([8; 16])).err(),
+        Some(NexusError::Forbidden)
+    );
+    slot.set_organization_allows(&host, false).unwrap();
+    slot.set_organization_allows(&host, true).unwrap();
+    assert_eq!(
+        approve(ReadId::from_bytes([9; 16])).err(),
+        Some(NexusError::Forbidden)
+    );
+    assert_eq!(
+        slot.active_grant_count(peer.control_runtime(), &clock),
+        Ok(1)
+    );
+    assert_eq!(slot.snapshot().unwrap(), before);
+    slot.get_key_into(&host, &BoundedPool::new(1), credential_rev, &mut output)
+        .unwrap();
+    assert_eq!(output.as_bytes(), KEY_A);
+    output.clear();
 }
 
 #[test]

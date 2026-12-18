@@ -3518,6 +3518,12 @@ impl SlotCore {
         inner.rev = rev;
     }
 
+    /// <summary>仅在单元测试中跳到倒数第二个可用代际，后续转换仍由组织策略入口执行。</summary>
+    #[cfg(test)]
+    pub(crate) fn approach_read_epoch_ceiling_for_test(&self) {
+        self.inner.lock().unwrap().organization_key_read_epoch = u64::MAX - 2;
+    }
+
     #[cfg(test)]
     pub(crate) fn secret_is_zeroed_for_test(&self) -> bool {
         let inner = self.inner.lock().unwrap();
