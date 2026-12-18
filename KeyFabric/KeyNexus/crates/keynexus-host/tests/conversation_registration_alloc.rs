@@ -3,8 +3,13 @@ use std::cell::Cell;
 use std::hint::black_box;
 
 use keynexus_core::RuntimeGate;
+use keynexus_host::{LocalSettingSpec, ModelSpec, NexusBuilder, SelectionSpec};
 use keynexus_types::limits::MAX_CONVERSATIONS_PER_HOST;
-use keynexus_types::{ConversationId, NexusError};
+use keynexus_types::{
+    AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, ConversationId,
+    ConversationLeaf, ConversationTargetMode, DisplayLabel, EndpointId, NexusError, OperationKind,
+    ProfileId, ProviderBinding, ProviderId, ProviderModelId, ShutdownDeadline, SlotAccessPolicy,
+};
 
 #[path = "../src/conversation_table.rs"]
 #[allow(
@@ -214,6 +219,111 @@ fn short_permit_publish_is_allocation_free_through_capacity_lifecycle() {
     assert_eq!(table.get(&key(251)).unwrap().value, 251);
     assert_eq!(total.total(), 0);
     registration.finish();
+}
+
+/// <summary>分别量测两个正式入口建立固定对话，覆盖空表、满额拒绝和回收再建。</summary>
+/// <remarks>只在已配置的宿主上计调用线程的分配，不计建宿主、选择、读取快照与关闭。短许可另用独立探针覆盖。</remarks>
+#[test]
+fn runtime_fixed_conversation_creation_paths_do_not_allocate() {
+    let mut builder = NexusBuilder::new(ApplicationId::new("com.example.conversations").unwrap());
+    let profile = builder
+        .register_profile(
+            ProfileId::new("workspace").unwrap(),
+            DisplayLabel::new("Workspace").unwrap(),
+        )
+        .unwrap();
+    let operation = OperationKind::OpenAiResponses;
+    let operations = AllowedOperations::single(operation);
+    let setting = builder
+        .register_local_setting(
+            &profile,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Provider").unwrap(),
+                slot_label: None,
+                binding: ProviderBinding {
+                    binding_id: BindingId::from_bytes([0x31; 16]),
+                    provider_id: ProviderId::new("openai").unwrap(),
+                    endpoint_id: EndpointId::new("primary").unwrap(),
+                    destination: CanonicalDestination::parse_https("https://up.example.test/v1")
+                        .unwrap(),
+                    auth_mode: AuthMode::ApiKey,
+                    allowed_operations: operations,
+                },
+                access_policy: SlotAccessPolicy::private(),
+                initial_models: vec![ModelSpec {
+                    provider_model_id: ProviderModelId::new("example-model").unwrap(),
+                    label: DisplayLabel::new("Model").unwrap(),
+                    operations,
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+    let runtime = builder.start_local().unwrap().runtime;
+    let leaf = ConversationLeaf {
+        setting_id: setting.setting_id,
+        model_entry_id: setting.model_entry_ids[0],
+        operation,
+    };
+    let mode = ConversationTargetMode::FixedLeaf(leaf);
+    let selection = runtime
+        .confirm_selection(
+            0,
+            SelectionSpec {
+                profile_id: profile.clone(),
+                setting_id: leaf.setting_id,
+                model_entry_id: Some(leaf.model_entry_id),
+                operation,
+            },
+        )
+        .unwrap();
+    let zero_counts = AllocCounts::default();
+
+    for from_selection in [false, true] {
+        let create = || {
+            count_window(|| {
+                if from_selection {
+                    runtime.create_conversation_from_selection(&selection)
+                } else {
+                    runtime.create_conversation(&profile, mode)
+                }
+            })
+        };
+        let mut ids = Vec::with_capacity(MAX_CONVERSATIONS_PER_HOST);
+        for count in 0..MAX_CONVERSATIONS_PER_HOST {
+            let (result, counts) = create();
+            ids.push(result.unwrap());
+            assert_eq!(
+                counts, zero_counts,
+                "from_selection={from_selection}, count={count}"
+            );
+        }
+        let (rejected, counts) = create();
+        assert_eq!(rejected, Err(NexusError::CapacityExhausted));
+        assert_eq!(counts, zero_counts, "from_selection={from_selection}, full");
+
+        let closed = ids.swap_remove(MAX_CONVERSATIONS_PER_HOST / 2);
+        runtime.close_conversation(closed).unwrap();
+        let (replacement, counts) = create();
+        let replacement = replacement.unwrap();
+        assert_ne!(replacement, closed);
+        assert_eq!(
+            counts, zero_counts,
+            "from_selection={from_selection}, reuse"
+        );
+        assert_eq!(
+            runtime.conversation_state(closed),
+            Err(NexusError::NotFound)
+        );
+        let state = runtime.conversation_state(replacement).unwrap();
+        assert_eq!(state.profile_id, profile);
+        assert_eq!(state.target_mode, mode);
+        ids.push(replacement);
+        for id in ids {
+            runtime.close_conversation(id).unwrap();
+        }
+    }
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
 /// <summary>满表拒绝后，在归还许可之后才允许释放未发布记录。</summary>
