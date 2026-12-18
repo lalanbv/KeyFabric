@@ -421,13 +421,19 @@ fn fixture_response_rejects_prefixes_and_invalid_framing() {
             "invalid fixture response {index}"
         );
     }
-    let oversized = b"HTTP/1.1 200 OK\r\nX-Filler: "
-        .as_slice()
-        .chain(std::io::repeat(b'x'));
-    assert_eq!(
-        read_fixture_response(oversized),
-        Err(NexusError::Unavailable)
-    );
+}
+
+#[test]
+fn fixture_response_limits_headers_without_discarding_buffered_body() {
+    let head_start = "HTTP/1.1 200 OK\r\nX-Filler: ";
+    let head_end = "\r\nContent-Length: 15\r\n\r\n";
+    let limit = FIXTURE_RESPONSE_HEAD_LIMIT as usize;
+    for (head_len, expected) in [(limit, Ok(())), (limit + 1, Err(NexusError::Unavailable))] {
+        let padding = "x".repeat(head_len - head_start.len() - head_end.len());
+        let mut response = format!("{head_start}{padding}{head_end}").into_bytes();
+        response.extend_from_slice(FIXTURE_RESPONSE_BODY);
+        assert_eq!(read_fixture_response(response.as_slice()), expected);
+    }
 }
 
 #[test]
