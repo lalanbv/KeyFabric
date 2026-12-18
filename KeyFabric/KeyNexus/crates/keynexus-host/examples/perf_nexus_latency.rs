@@ -6,7 +6,8 @@
 //!
 //! Usage:
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
-//!     --features control --example perf_nexus_latency -- [--quick | --contention-order 0..3]
+//!     --features control --example perf_nexus_latency -- \
+//!     [--quick | --contention-order 0..3 | --contention-locks 0..3]
 
 use std::env;
 use std::ffi::OsString;
@@ -922,16 +923,61 @@ fn parse_mode(args: &[OsString]) -> Option<BenchmarkMode> {
     }
 }
 
-#[derive(Clone, Debug)]
-struct ContentionPhases {
-    thread_id: u64,
-    thread_start: u64,
-    item: u64,
+/// <summary>每线程每阶段只保存一个屏障返回时刻，不把首项耗时算作起步偏移。</summary>
+struct ContentionPhase {
+    warmup_started: Instant,
+    warmed: Instant,
+    started: Instant,
+    finished: Instant,
+    samples: Vec<u64>,
+    #[cfg(test)]
+    worker: thread::ThreadId,
+    #[cfg(test)]
+    slot: Arc<SlotCore>,
 }
 
-/// <summary>只以同一实验组的最早线程时刻为零点，不混用不同实验的时间基准。</summary>
-fn relative_start_ns(start: u64, earliest: u64) -> u64 {
-    start.saturating_sub(earliest)
+/// <summary>先分配样本空间和预热，再会合；每项只计操作本身，不计写入样本的时间。</summary>
+fn measure_phase(
+    slot: &Arc<SlotCore>,
+    barrier: &Barrier,
+    warmup: usize,
+    per_thread: usize,
+    mut operation: impl FnMut(&SlotCore),
+) -> ContentionPhase {
+    let mut samples = Vec::with_capacity(per_thread);
+    let warmup_started = Instant::now();
+    for _ in 0..warmup {
+        operation(slot);
+    }
+    let warmed = Instant::now();
+    barrier.wait();
+    let started = Instant::now();
+    for _ in 0..per_thread {
+        let entered = Instant::now();
+        operation(slot);
+        samples.push(elapsed_ns(entered));
+    }
+    ContentionPhase {
+        warmup_started,
+        warmed,
+        started,
+        finished: Instant::now(),
+        samples,
+        #[cfg(test)]
+        worker: thread::current().id(),
+        #[cfg(test)]
+        slot: Arc::clone(slot),
+    }
+}
+
+/// <summary>同一阶段内所有线程的实际起步时刻减去本阶段最早值，保留线程顺序。</summary>
+fn phase_offsets(phases: &[ContentionPhase]) -> Vec<u64> {
+    let earliest = phases.iter().map(|phase| phase.started).min().unwrap();
+    assert!(phases.iter().all(|phase| phase.warmed <= earliest));
+    phases
+        .iter()
+        .map(|phase| u64::try_from(phase.started.duration_since(earliest).as_nanos()).unwrap())
+        .collect()
 }
 
 /// <summary>同一批线程、同一个槽实例依序完成准入与快照，两组起步时刻各自归零。</summary>
@@ -940,87 +986,41 @@ fn bench_slot_8_thread_contention_phases(
     threads: usize,
     warmup: usize,
     per_thread: usize,
-) -> (Vec<ContentionPhases>, Vec<ContentionPhases>) {
+) -> (Vec<ContentionPhase>, Vec<ContentionPhase>) {
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
-    let admission_ready = Arc::new(Barrier::new(threads));
-    let admission_released = Arc::new(Barrier::new(threads));
-    let lock_ready = Arc::new(Barrier::new(threads));
-    let lock_released = Arc::new(Barrier::new(threads));
+    let barrier = Arc::new(Barrier::new(threads));
     let mut handles = Vec::with_capacity(threads);
-    for thread_id in 0..u64::try_from(threads).unwrap() {
+    for _ in 0..threads {
         let gate = Arc::clone(&gate);
         let slot = Arc::clone(&slot);
-        let admission_ready = Arc::clone(&admission_ready);
-        let admission_released = Arc::clone(&admission_released);
-        let lock_ready = Arc::clone(&lock_ready);
-        let lock_released = Arc::clone(&lock_released);
+        let barrier = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
             let reg = gate.register().unwrap();
             let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
-            for _ in 0..warmup {
+            let admission = measure_phase(&slot, &barrier, warmup, per_thread, |slot| {
                 let record = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
                 black_box(out.as_bytes());
                 black_box(record);
                 out.clear();
-            }
-            admission_ready.wait();
-            admission_released.wait();
-            let admission_start = Instant::now();
-            let mut admission = Vec::with_capacity(per_thread);
-            for _ in 0..per_thread {
-                let entered = Instant::now();
-                let record = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
-                black_box(out.as_bytes());
-                black_box(record);
-                out.clear();
-                admission.push(ContentionPhases {
-                    thread_id,
-                    thread_start: admission_start.elapsed().as_nanos() as u64,
-                    item: elapsed_ns(entered),
-                });
-            }
-            for _ in 0..warmup {
+            });
+            // 所有准入样本都已收齐才允许快照预热，避免快线程改变慢线程的竞争负载。
+            barrier.wait();
+            let lock_probe = measure_phase(&slot, &barrier, warmup, per_thread, |slot| {
                 black_box(slot.snapshot().unwrap());
-            }
-            lock_ready.wait();
-            lock_released.wait();
-            let lock_start = Instant::now();
-            let mut lock_probe = Vec::with_capacity(per_thread);
-            for _ in 0..per_thread {
-                let entered = Instant::now();
-                black_box(slot.snapshot().unwrap());
-                lock_probe.push(ContentionPhases {
-                    thread_id,
-                    thread_start: lock_start.elapsed().as_nanos() as u64,
-                    item: elapsed_ns(entered),
-                });
-            }
+            });
             (admission, lock_probe)
         }));
     }
-    let mut admission = Vec::with_capacity(threads * per_thread);
-    let mut lock_probe = Vec::with_capacity(threads * per_thread);
-    for handle in handles {
-        let (thread_admission, thread_lock_probe) = handle.join().unwrap();
-        assert_eq!(thread_admission.len(), per_thread);
-        assert_eq!(thread_lock_probe.len(), per_thread);
-        assert_eq!(
-            thread_admission[0].thread_id,
-            thread_lock_probe[0].thread_id
-        );
-        assert!(
-            thread_admission
-                .iter()
-                .all(|sample| sample.thread_id == thread_admission[0].thread_id)
-        );
-        assert!(
-            thread_lock_probe
-                .iter()
-                .all(|sample| sample.thread_id == thread_lock_probe[0].thread_id)
-        );
-        admission.extend(thread_admission);
-        lock_probe.extend(thread_lock_probe);
-    }
+    let (admission, lock_probe): (Vec<_>, Vec<_>) = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .unzip();
+    let last_admission = admission.iter().map(|phase| phase.finished).max().unwrap();
+    assert!(
+        lock_probe
+            .iter()
+            .all(|phase| phase.warmup_started >= last_admission)
+    );
     (admission, lock_probe)
 }
 
@@ -1035,37 +1035,21 @@ fn report_contention_locks(order: usize) {
     println!("|---|---:|---:|---:|---:|---:|---|---|");
     for (position, index) in CONTENTION_ORDERS[order].into_iter().enumerate() {
         let (warmup, samples_per_thread) = CONTENTION_CASES[index];
-        let (admission_samples, lock_samples) =
+        let (mut admission, mut probes) =
             bench_slot_8_thread_contention_phases(&key, THREADS, warmup, samples_per_thread);
-        assert_eq!(admission_samples.len(), THREADS * samples_per_thread);
-        assert_eq!(lock_samples.len(), THREADS * samples_per_thread);
-        let admission_earliest = admission_samples
-            .iter()
-            .map(|sample| sample.thread_start)
-            .min()
-            .unwrap();
-        let lock_earliest = lock_samples
-            .iter()
-            .map(|sample| sample.thread_start)
-            .min()
-            .unwrap();
+        let admission_starts = phase_offsets(&admission);
+        let probe_starts = phase_offsets(&probes);
         for thread in 0..THREADS {
-            let thread_samples: Vec<_> = admission_samples
-                [thread * samples_per_thread..(thread + 1) * samples_per_thread]
-                .to_vec();
-            let thread_locks: Vec<_> = lock_samples
-                [thread * samples_per_thread..(thread + 1) * samples_per_thread]
-                .to_vec();
-            let mut items: Vec<_> = thread_samples.iter().map(|sample| sample.item).collect();
-            let mut intervals: Vec<_> = thread_locks.iter().map(|sample| sample.item).collect();
-            let item = summarize(&mut items);
-            let interval = summarize(&mut intervals);
+            let item = summarize(&mut admission[thread].samples);
+            let interval = summarize(&mut probes[thread].samples);
+            assert_eq!(item.samples, samples_per_thread);
+            assert_eq!(interval.samples, samples_per_thread);
             println!(
                 "| {} | {warmup} | {samples_per_thread} | {} | {} | {} | {}/{}/{}/{} | {}/{}/{}/{} |",
                 position + 1,
                 thread + 1,
-                relative_start_ns(thread_samples[0].thread_start, admission_earliest),
-                relative_start_ns(thread_locks[0].thread_start, lock_earliest),
+                admission_starts[thread],
+                probe_starts[thread],
                 interval.p50_ns,
                 interval.p95_ns,
                 interval.p99_ns,
@@ -1247,7 +1231,13 @@ mod tests {
         }
         for invalid in ["", "-1", "4", "00", "x", "--quick"] {
             assert_eq!(parse(&["--contention-order", invalid]), None);
+            assert_eq!(parse(&["--contention-locks", invalid]), None);
         }
+        assert_eq!(parse(&["--contention-locks", "0", "--quick"]), None);
+        assert_eq!(
+            parse(&["--contention-order", "0", "--contention-locks", "1"]),
+            None
+        );
         assert_eq!(parse(&["--contention-order"]), None);
         assert_eq!(parse(&["--contention-locks"]), None);
         assert_eq!(parse(&["--quick", "--contention-order", "0"]), None);
@@ -1287,27 +1277,51 @@ mod tests {
     fn contention_phases_reuse_threads_and_slot() {
         let key = super::synthetic_key(256);
         let (admission, lock_probe) = bench_slot_8_thread_contention_phases(&key, 8, 2, 3);
-        assert_eq!(admission.len(), 24);
-        assert_eq!(lock_probe.len(), 24);
-        let admission_threads: Vec<_> = admission.iter().map(|sample| sample.thread_id).collect();
-        let lock_threads: Vec<_> = lock_probe.iter().map(|sample| sample.thread_id).collect();
-        assert_eq!(admission_threads, lock_threads);
-        for group in 0..8 {
-            assert_eq!(
-                admission_threads[group * 3],
-                admission_threads[group * 3 + 1]
+        assert_eq!(admission.len(), 8);
+        assert_eq!(lock_probe.len(), 8);
+        let mut workers = std::collections::HashSet::new();
+        for (item, probe) in admission.iter().zip(&lock_probe) {
+            assert!(workers.insert(item.worker));
+            assert_eq!(item.worker, probe.worker);
+            assert!(super::Arc::ptr_eq(&item.slot, &admission[0].slot));
+            assert!(super::Arc::ptr_eq(&probe.slot, &item.slot));
+            assert_eq!((item.samples.len(), probe.samples.len()), (3, 3));
+            assert!(
+                admission
+                    .iter()
+                    .all(|other| other.finished <= probe.warmup_started)
             );
-            assert_eq!(
-                admission_threads[group * 3],
-                admission_threads[group * 3 + 2]
-            );
-            if group < 7 {
-                assert_ne!(
-                    admission_threads[group * 3],
-                    admission_threads[(group + 1) * 3]
+        }
+        for phases in [&admission, &lock_probe] {
+            let first = phases.iter().map(|phase| phase.started).min().unwrap();
+            let offsets = super::phase_offsets(phases);
+            for (phase, offset) in phases.iter().zip(offsets) {
+                assert!(phase.warmup_started <= phase.warmed && phase.warmed <= first);
+                assert!(phase.started <= phase.finished);
+                assert_eq!(
+                    phase.started,
+                    first + std::time::Duration::from_nanos(offset)
                 );
             }
         }
+    }
+
+    /// <summary>最早返回屏障的线程不必排在首行；两阶段各自归零且允许并列起步。</summary>
+    #[test]
+    fn phase_offsets_use_independent_origins() {
+        use std::time::{Duration, Instant};
+
+        let key = super::synthetic_key(256);
+        let (mut admission, mut probes) = bench_slot_8_thread_contention_phases(&key, 3, 0, 1);
+        let base = Instant::now();
+        for (phase, delay) in admission.iter_mut().zip([30, 10, 20]) {
+            phase.started = base + Duration::from_micros(delay);
+        }
+        for (phase, delay) in probes.iter_mut().zip([100, 140, 100]) {
+            phase.started = base + Duration::from_micros(delay);
+        }
+        assert_eq!(super::phase_offsets(&admission), [20_000, 0, 10_000]);
+        assert_eq!(super::phase_offsets(&probes), [0, 40_000, 0]);
     }
 
     /// <summary>两组最差轮不同时不能直接相减，所有差值为负时也不能截为零。</summary>
