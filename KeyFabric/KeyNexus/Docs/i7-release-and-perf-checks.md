@@ -34,6 +34,18 @@ cargo run --locked --release --all-features --example perf_nexus_alloc
 cargo run --locked --release --all-features --example perf_nexus_latency
 ```
 
+## 双连接池满载时的轮转基线
+
+从 `KeyFabric/KeyNexus` 目录运行；复核最低支持工具链时用 `cargo +1.85.0`。报告随 [G18 工作单](https://github.com/lalanbv/KeyFabric/issues/123) 记录源 SHA、工具链、OS、CPU 和负载。此项不随普通测试运行，不以时延或吞吐设通过门槛。
+
+```sh
+cargo test --locked --release --all-features -p keynexus-host --test control_overload_g18 g18_measure_ready_rotation_under_pool_pressure -- --ignored --nocapture
+```
+
+- 每轮重建宿主，填满 4 个预绑定和 12 个已绑定名额。两槽各有 6 个合成只读授权，每个授权完成后立即重新排队。预热 100 次完整轮转，再量测 2,000 次轮转；共 5 轮，每轮 24,000 个样本。
+- 每个样本始于入队前，止于同一授权完成 `GetSlot` 并归还在途守卫。报告同轮最近秩 p50/p95/p99 和最大值。吞吐用量测窗口墙钟耗时计算，含结果核对、采样和重新入队，不含宿主建立、预热、排序、表格输出和清理。
+- 每轮核对轮转次序、授权与槽、每授权完成数（2,000）及连续两次服务之间最多完成的其他请求数（11）。固定合成时钟和单线程调度只说明该就绪队列有进展；不模拟慢连接、真实时限、IPC/TLS、OS 线程或端到端性能。超限、恢复及服务端写受理仍用同文件的普通 G18 回归分别核对；本量测不替代这些用例，也不是完整 G18 验收。
+
 ## 本机参考实测记录（2026-12-12）
 
 环境：`macos/aarch64`，18 逻辑核心，`rustc 1.100.1`，默认 Release 构建（未锁定 CPU 频率或隔离系统后台负载，仅作本机参考观测，不构成硬实时或全进程 0GC 承诺）。

@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::Instant;
 
 use keynexus_core::{AuthBuffer, ManualClock, RevealBuffer, SecretInput};
 use keynexus_host::{
@@ -632,6 +633,135 @@ fn g18_fair_round_robin_scheduler_prevents_starvation_under_noisy_polling_and_fu
     assert_eq!(sched.disconnected_dropped_count(), 1);
 
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+}
+
+/// 记录双连接池满载、各授权持续就绪时的进程内轮转基线。
+#[test]
+#[ignore = "手动运行的 Release 性能量测，不使用托管时延作为门槛"]
+fn g18_measure_ready_rotation_under_pool_pressure() {
+    const ROUNDS: usize = 5;
+    const WARMUP_ROTATIONS: usize = 100;
+    const MEASURED_ROTATIONS: usize = 2_000;
+    let warmup_count = WARMUP_ROTATIONS * MAX_BOUND_CONNECTIONS;
+    let sample_count = MEASURED_ROTATIONS * MAX_BOUND_CONNECTIONS;
+
+    println!(
+        "G18 · {}/{} · 预绑定 {} · 就绪授权 {} · 每轮预热 {} 次轮转",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        MAX_PREBIND_CONNECTIONS,
+        MAX_BOUND_CONNECTIONS,
+        WARMUP_ROTATIONS,
+    );
+    println!(
+        "| 轮 | 完成数 | 完成/秒 | p50 (μs) | p95 (μs) | p99 (μs) | 最大 (μs) | 每授权完成数（最少–最多） | 最大间隔（其他完成数） |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+    for round in 1..=ROUNDS {
+        let (runtime, ctrl, _clock, profile_id, managed_a, managed_b, _local_only) =
+            start_g18_host(1_000);
+        let mut scheduler = ControlFairScheduler::new();
+        let mut ready = Vec::with_capacity(MAX_BOUND_CONNECTIONS);
+        for index in 0..MAX_BOUND_CONNECTIONS {
+            let slot_id = if index % 2 == 0 {
+                managed_a.slot_id
+            } else {
+                managed_b.slot_id
+            };
+            let (grant_id, offer) = approve_grant(
+                &ctrl,
+                &profile_id,
+                slot_id,
+                u8::try_from(index + 1).unwrap(),
+                GrantCapabilities {
+                    inspect: true,
+                    write: false,
+                    renew: false,
+                    get_key: false,
+                    preview_config: false,
+                    edit_own_settings: false,
+                },
+            );
+            let conn_id = bind_grant(&ctrl, &profile_id, slot_id, grant_id, &offer).unwrap();
+            ready.push((conn_id, target_for(&ctrl, &profile_id, slot_id), grant_id));
+        }
+        for _ in 0..MAX_PREBIND_CONNECTIONS {
+            ctrl.accept_connection().unwrap();
+        }
+        assert_eq!(ctrl.prebind_connection_count(), MAX_PREBIND_CONNECTIONS);
+        assert_eq!(ctrl.bound_connection_count(), MAX_BOUND_CONNECTIONS);
+        let enqueue = |scheduler: &mut ControlFairScheduler<(usize, Instant)>, index: usize| {
+            let (conn_id, target, grant_id) = &ready[index];
+            scheduler
+                .enqueue(
+                    &ctrl,
+                    *conn_id,
+                    target.clone(),
+                    *grant_id,
+                    None,
+                    (index, Instant::now()),
+                )
+                .unwrap();
+        };
+        for index in 0..ready.len() {
+            enqueue(&mut scheduler, index);
+        }
+
+        let mut samples = Vec::with_capacity(sample_count);
+        let mut completions = [0; MAX_BOUND_CONNECTIONS];
+        let mut last_completion = [None; MAX_BOUND_CONNECTIONS];
+        let mut max_gap = 0;
+        let mut measurement_started = None;
+        for turn in 0..(warmup_count + sample_count) {
+            if turn == warmup_count {
+                measurement_started = Some(Instant::now());
+            }
+            let (guard, (index, enqueued)) = scheduler.dequeue_next(&ctrl).unwrap().unwrap();
+            let (_, target, grant_id) = &ready[index];
+            assert_eq!(index, turn % ready.len());
+            assert_eq!(guard.grant_id(), *grant_id);
+            assert_eq!(
+                ctrl.get_slot(guard.conn_id(), guard.target(), guard.grant_id())
+                    .unwrap()
+                    .slot_id,
+                target.slot_id,
+            );
+            guard.finish();
+            if turn >= warmup_count {
+                samples.push(enqueued.elapsed());
+                completions[index] += 1;
+                if let Some(previous) = last_completion[index].replace(turn) {
+                    max_gap = max_gap.max(turn - previous - 1);
+                }
+            }
+            enqueue(&mut scheduler, index);
+        }
+        let measurement_time = measurement_started.unwrap().elapsed().as_secs_f64();
+        assert!(measurement_time > 0.0);
+        assert_eq!(samples.len(), sample_count);
+        assert_eq!(completions, [MEASURED_ROTATIONS; MAX_BOUND_CONNECTIONS]);
+        assert_eq!(max_gap, ready.len() - 1);
+        while let Some((guard, _)) = scheduler.dequeue_next(&ctrl).unwrap() {
+            guard.finish();
+        }
+        runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+        samples.sort_unstable();
+        let percentile_us = |percent: usize| {
+            samples[(percent * samples.len()).div_ceil(100) - 1].as_secs_f64() * 1_000_000.0
+        };
+        println!(
+            "| {round} | {} | {:.0} | {:.2} | {:.2} | {:.2} | {:.2} | {}–{} | {max_gap} |",
+            samples.len(),
+            samples.len() as f64 / measurement_time,
+            percentile_us(50),
+            percentile_us(95),
+            percentile_us(99),
+            percentile_us(100),
+            completions.iter().min().unwrap(),
+            completions.iter().max().unwrap(),
+        );
+    }
 }
 
 #[test]
