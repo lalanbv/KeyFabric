@@ -221,10 +221,10 @@ fn short_permit_publish_is_allocation_free_through_capacity_lifecycle() {
     registration.finish();
 }
 
-/// <summary>分别量测两个正式入口建立固定对话，覆盖空表、满额拒绝和回收再建。</summary>
+/// <summary>量测正式入口建立显式固定、跟随路由组和按工作区固定的对话，覆盖空表、满额拒绝和回收再建。</summary>
 /// <remarks>只在已配置的宿主上计调用线程的分配，不计建宿主、选择、读取快照与关闭。短许可另用独立探针覆盖。</remarks>
 #[test]
-fn runtime_fixed_conversation_creation_paths_do_not_allocate() {
+fn runtime_conversation_creation_paths_do_not_allocate() {
     let mut builder = NexusBuilder::new(ApplicationId::new("com.example.conversations").unwrap());
     let profile = builder
         .register_profile(
@@ -265,7 +265,11 @@ fn runtime_fixed_conversation_creation_paths_do_not_allocate() {
         model_entry_id: setting.model_entry_ids[0],
         operation,
     };
-    let mode = ConversationTargetMode::FixedLeaf(leaf);
+    let fixed = ConversationTargetMode::FixedLeaf(leaf);
+    let group = runtime.register_route_group(&profile, vec![leaf]).unwrap();
+    let follow = ConversationTargetMode::FollowRouteGroup {
+        group_id: group.group_id,
+    };
     let selection = runtime
         .confirm_selection(
             0,
@@ -279,7 +283,11 @@ fn runtime_fixed_conversation_creation_paths_do_not_allocate() {
         .unwrap();
     let zero_counts = AllocCounts::default();
 
-    for from_selection in [false, true] {
+    for (label, mode, from_selection) in [
+        ("fixed", fixed, false),
+        ("follow", follow, false),
+        ("workspace", fixed, true),
+    ] {
         let create = || {
             count_window(|| {
                 if from_selection {
@@ -293,24 +301,18 @@ fn runtime_fixed_conversation_creation_paths_do_not_allocate() {
         for count in 0..MAX_CONVERSATIONS_PER_HOST {
             let (result, counts) = create();
             ids.push(result.unwrap());
-            assert_eq!(
-                counts, zero_counts,
-                "from_selection={from_selection}, count={count}"
-            );
+            assert_eq!(counts, zero_counts, "{label}, count={count}");
         }
         let (rejected, counts) = create();
         assert_eq!(rejected, Err(NexusError::CapacityExhausted));
-        assert_eq!(counts, zero_counts, "from_selection={from_selection}, full");
+        assert_eq!(counts, zero_counts, "{label}, full");
 
         let closed = ids.swap_remove(MAX_CONVERSATIONS_PER_HOST / 2);
         runtime.close_conversation(closed).unwrap();
         let (replacement, counts) = create();
         let replacement = replacement.unwrap();
         assert_ne!(replacement, closed);
-        assert_eq!(
-            counts, zero_counts,
-            "from_selection={from_selection}, reuse"
-        );
+        assert_eq!(counts, zero_counts, "{label}, reuse");
         assert_eq!(
             runtime.conversation_state(closed),
             Err(NexusError::NotFound)
