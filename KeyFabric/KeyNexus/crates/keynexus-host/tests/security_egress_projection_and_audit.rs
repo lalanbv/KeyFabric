@@ -11,6 +11,9 @@
 //! 4. Bounded host audit ring (`MAX_HOST_AUDIT_EVENTS = 256`), failing audit sink resilience,
 //!    watermark counters, and zero secret sentinel leakage.
 
+#[path = "support/audit_sentinel.rs"]
+mod audit_sentinel;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -584,10 +587,26 @@ fn migration_deadline_expiry_and_single_use_conditional_turn_ticket_fences() {
     rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>验证含轮换后缀的合成文本和字节列表都能命中，不匹配无关的事件摘要。</summary>
+#[test]
+fn audit_marker_detects_both_renderings_with_and_without_rotation_suffix() {
+    let marker = "synthetic-audit-control-942";
+    let other = "synthetic-audit-control-943";
+    for suffix in ["", "-268"] {
+        let value = format!("{marker}{suffix}");
+        let text = format!("event({value:?})");
+        let bytes = format!("event({:?})", value.as_bytes());
+        assert!(audit_sentinel::contains_marker(&text, marker));
+        assert!(audit_sentinel::contains_marker(&bytes, marker));
+        assert!(!audit_sentinel::contains_marker(&text, other));
+        assert!(!audit_sentinel::contains_marker(&bytes, other));
+    }
+}
+
 #[test]
 fn bounded_host_audit_ring_handles_failing_sink_overflow_and_zero_sentinel_leakage() {
-    let sentinel = b"sk-AUDIT-SENTINEL-DO-NOT-LEAK-998877";
-    let (rt, _profile, reg_a, _reg_b) = setup_two_settings(sentinel, b"sk-other");
+    let marker = "synthetic-audit-ring-621";
+    let (rt, _profile, reg_a, _reg_b) = setup_two_settings(marker.as_bytes(), b"sk-other");
     let admin = rt.local_admin(reg_a.slot_id).unwrap();
 
     // Failing sink MUST NOT block set_local, clear_local, or emergency block_and_disarm!
@@ -596,8 +615,8 @@ fn bounded_host_audit_ring_handles_failing_sink_overflow_and_zero_sentinel_leaka
 
     // Generate > MAX_HOST_AUDIT_EVENTS (256) mutations to verify ring bounding & dropped counter.
     let mut rev = admin.snapshot().unwrap().rev;
-    for i in 0..(MAX_HOST_AUDIT_EVENTS + 12) {
-        let key = format!("sk-AUDIT-SENTINEL-DO-NOT-LEAK-{i}");
+    for index in 0..(MAX_HOST_AUDIT_EVENTS + 12) {
+        let key = format!("{marker}-{index}");
         rev = admin
             .set_local(rev, SecretInput::from_bytes(key.as_bytes()).unwrap())
             .unwrap();
@@ -628,7 +647,7 @@ fn bounded_host_audit_ring_handles_failing_sink_overflow_and_zero_sentinel_leaka
 
     // Debug representation of every audit event must NEVER contain the secret sentinel.
     let rendered = format!("{events:?}");
-    assert!(!rendered.contains("AUDIT-SENTINEL"));
+    assert!(!audit_sentinel::contains_marker(&rendered, marker));
 
     rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }

@@ -43,6 +43,12 @@ cargo run --locked --release --all-features --example perf_nexus_alloc -- --quic
 cargo run --locked --release --all-features --example perf_nexus_latency -- --quick
 ```
 
+## 审计合成标记对照
+
+`durable_audit_policy` 将同一合成输入用于设置、交付核对和两处审计检查：专用读取事件及模拟持久后端留存的事件。`security_egress_projection_and_audit` 在初始值和每次轮换值中保留同一标记，再检查满环后排出的事件。即使最早的事件已被覆盖，标记仍对应当前留存事件的输入。
+
+两项检查都针对上述事件集合的 `Debug` 输出，匹配完整标记文本和以该标记开头的 Rust 默认十进制字节列表。`audit_marker_detects_both_renderings_with_and_without_rotation_suffix` 用相同及不同标记、带后缀及无后缀的输入校验判据。标记断言不输出被测内容。这不是对部分片段、其他编码、外部归档文件或生产日志的检查。[复验记录 #137](https://github.com/lalanbv/KeyFabric/issues/137)
+
 ## 边界说明
 
 - 本页交付全部位于 A 线写域（`KeyFabric/KeyNexus/crates/{keynexus-types,keynexus-core,keynexus-host}` 与 `KeyFabric/KeyNexus/Docs/`），不引入外部依赖，不修改 B 线 `KeyScout`、传输/平台层或跨组件契约夹具；`admit_prepared_auth_record_into` 与 `admit_route_attempt_record_into` 热路径继续保持 Release 零堆分配。
