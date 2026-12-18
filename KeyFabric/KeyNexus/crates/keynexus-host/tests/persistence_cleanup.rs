@@ -2113,6 +2113,187 @@ fn unknown_approval_write_never_restores_the_old_approval_after_crash() {
         .unwrap();
 }
 
+/// <summary>保留一次完整退场的非秘密记录。原批准和引用均有效，不用损坏数据替代备份恢复。</summary>
+fn approved_backup(
+    backend: &Arc<InMemoryPersistenceBackend>,
+) -> (PersistedMetadataRecord, CleanExitMarker) {
+    let store = manager(backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store
+        .apply_saved_credential(&host, &profile, setting, saved.storage_rev, 0)
+        .unwrap();
+    let approval = store
+        .approve_auto_recovery(&host, &profile, setting, saved.storage_rev)
+        .unwrap();
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+    let record = backend.get_entry(setting).unwrap().unwrap();
+    let marker = backend.read_exit_marker().unwrap().unwrap();
+    assert_eq!(record.auto_recovery, Some(approval));
+    assert_eq!(marker.state, keynexus_types::RunExitMarkerState::CleanExit);
+    assert!(!marker.restored_from_backup);
+    (record, marker)
+}
+
+/// <summary>已知备份恢复时撤销已提交但回执丢失，后续异常及正常重启均不能复活原批准。</summary>
+#[test]
+fn known_backup_revocation_survives_lost_startup_ack_and_clean_restart() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let (mut expected, _) = approved_backup(&backend);
+    let setting = expected.setting_id;
+    let deadline = ShutdownDeadline::from_millis(500);
+    backend.simulate_backup_restore();
+    backend.configure_faults(|faults| faults.next_vault_get_err = Some(StorageError::Unavailable));
+    let (first, _, _) = runtime();
+    let restored = manager(&backend);
+    *restored.metadata().lose_startup_ack.lock().unwrap() = true;
+    let report = restored.recover_on_startup(&first).unwrap();
+    assert!(!report.clean_previous_exit);
+    assert!(!report.revoked_stale_approvals);
+    expected.storage_rev += 1;
+    expected.auto_recovery = None;
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::WaitingExplicitUserApply {
+            setting_id: setting,
+            storage_rev: expected.storage_rev,
+            reason: RecoveryHoldReason::StartupMarkerWriteFailed,
+        }]
+    );
+    let blocked = first
+        .local_admin(expected.slot_id)
+        .unwrap()
+        .snapshot()
+        .unwrap();
+    assert_eq!(blocked.state, keynexus_types::SlotStateKind::Blocked);
+    assert_eq!(blocked.rev, 0);
+    assert_eq!(
+        backend.get_entry(setting).unwrap().as_ref(),
+        Some(&expected)
+    );
+    let running = backend.read_exit_marker().unwrap().unwrap();
+    assert_eq!(running.state, keynexus_types::RunExitMarkerState::Running);
+    assert_eq!(running.last_host_run_id, first.host_run_id());
+    assert!(!running.restored_from_backup);
+    assert_eq!(
+        restored.mark_clean_exit(&first, deadline),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(backend.read_exit_marker().unwrap(), Some(running));
+    first.stop(deadline).unwrap();
+
+    for (clean, reason) in [
+        (false, RecoveryHoldReason::UncleanPreviousExit),
+        (true, RecoveryHoldReason::ManualApplyDefault),
+    ] {
+        let (host, profile, _) = runtime();
+        let store = manager(&backend);
+        let report = store.recover_on_startup(&host).unwrap();
+        assert_eq!(report.clean_previous_exit, clean);
+        assert_eq!(
+            report.entries,
+            [EntryRecoveryOutcome::WaitingExplicitUserApply {
+                setting_id: setting,
+                storage_rev: expected.storage_rev,
+                reason,
+            }]
+        );
+        assert_eq!(
+            backend.get_entry(setting).unwrap().as_ref(),
+            Some(&expected)
+        );
+        let admin = host.local_admin(expected.slot_id).unwrap();
+        let before = admin.snapshot().unwrap();
+        assert_eq!(before.state, keynexus_types::SlotStateKind::Blocked);
+        assert_eq!(before.rev, 0);
+        if clean {
+            // 只有本次显式应用才应消耗预留故障，证明三次启动都没有尝试读取。
+            let apply =
+                || store.apply_saved_credential(&host, &profile, setting, expected.storage_rev, 0);
+            assert_eq!(apply(), Err(NexusError::Unavailable));
+            assert_eq!(admin.snapshot().unwrap(), before);
+            assert_eq!(apply(), Ok(1));
+            let applied = backend.get_entry(setting).unwrap().unwrap();
+            assert!(applied.auto_recovery.is_none());
+            assert_eq!(applied.active_secret_ref, expected.active_secret_ref);
+        }
+        store.mark_clean_exit(&host, deadline).unwrap();
+    }
+}
+
+/// <summary>仅恢复旧元数据后，即使同一设置另有较新版本，也不得自动替用或回收它。</summary>
+#[test]
+fn known_backup_missing_original_reference_preserves_newer_version() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let (old, marker) = approved_backup(&backend);
+    let setting = old.setting_id;
+    let deadline = ShutdownDeadline::from_millis(500);
+    let (current, profile, _) = runtime();
+    let store = manager(&backend);
+    let report = store.recover_on_startup(&current).unwrap();
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::AutoRecovered {
+            setting_id: setting,
+            slot_rev: 1,
+            storage_rev: old.storage_rev,
+        }]
+    );
+    let replacement = save(&store, &current, &profile, setting);
+    store.mark_clean_exit(&current, deadline).unwrap();
+    let latest = replacement.active_secret_ref.unwrap();
+    assert_ne!(Some(latest), old.active_secret_ref);
+    assert!(!backend.vault_contains(old.active_secret_ref.unwrap()));
+    assert!(backend.vault_contains(latest));
+
+    // 重放原记录和原完整退场标记，保留更新后的假密钥库。恢复信号来自后端，不靠版本猜测。
+    let metadata = Arc::new(InMemoryPersistenceBackend::new());
+    metadata.put_entry(old.clone()).unwrap();
+    metadata.write_exit_marker(marker).unwrap();
+    metadata.simulate_backup_restore();
+    let restored = manager_with_vault(&metadata, Arc::clone(&backend));
+    let (fresh, _, _) = runtime();
+    let report = restored.recover_on_startup(&fresh).unwrap();
+    assert!(!report.clean_previous_exit);
+    assert!(report.revoked_stale_approvals);
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::WaitingExplicitUserApply {
+            setting_id: setting,
+            storage_rev: old.storage_rev + 1,
+            reason: RecoveryHoldReason::RestoredFromBackup,
+        }]
+    );
+    let retired = metadata.get_entry(setting).unwrap().unwrap();
+    assert!(retired.auto_recovery.is_none());
+    // 元数据版本恰好相同，仍须按原不可变版本和精确引用读取。
+    assert_eq!(retired.storage_rev, replacement.storage_rev);
+    assert_eq!(retired.active_secret_ref, old.active_secret_ref);
+    assert_eq!(
+        retired.active_secret_storage_rev,
+        old.active_secret_storage_rev
+    );
+    assert_ne!(
+        retired.active_secret_storage_rev,
+        replacement.active_secret_storage_rev
+    );
+    assert_eq!(
+        restored.apply_saved_credential(&fresh, &profile, setting, retired.storage_rev, 0),
+        Err(NexusError::NotFound)
+    );
+    let snapshot = fresh.local_admin(old.slot_id).unwrap().snapshot().unwrap();
+    assert_eq!(snapshot.state, keynexus_types::SlotStateKind::Blocked);
+    assert_eq!(snapshot.rev, 0);
+    assert_eq!(restored.reconcile_pending_cleanups(), Ok(0));
+    restored.mark_clean_exit(&fresh, deadline).unwrap();
+    assert_eq!(metadata.get_entry(setting).unwrap(), Some(retired));
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(replacement));
+    assert_eq!(backend.vault_entry_count(), 1);
+    assert!(backend.vault_contains(latest));
+}
+
 /// <summary>启动事务已经写入本代标记但回执丢失，不得恢复或记录本代完整退场。</summary>
 #[test]
 fn lost_startup_ack_cannot_be_replaced_by_reading_the_new_marker() {
