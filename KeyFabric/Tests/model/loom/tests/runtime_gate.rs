@@ -16,10 +16,13 @@ mod gate_sync {
 #[path = "../../../../KeyNexus/crates/keynexus-core/src/gate.rs"]
 pub mod gate;
 
-/// <summary>只探索两线程、至多两次抢占；不以墙钟或运行次数截断搜索。</summary>
+/// <summary>从初始调度探索两线程、至多两次抢占；不以墙钟或运行次数截断搜索。</summary>
 fn explore(scenario: impl Fn() + Send + Sync + 'static) {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = Some(2);
+    model.max_duration = None;
+    model.max_permutations = None;
+    model.checkpoint_file = None;
     model.check(scenario);
 }
 
