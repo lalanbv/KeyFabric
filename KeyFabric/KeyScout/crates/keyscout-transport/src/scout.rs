@@ -75,6 +75,9 @@ impl ScoutLimits {
     }
 }
 
+/// Between two looks at a session that someone else has for a moment.
+const LOOK_AGAIN: Duration = Duration::from_millis(1);
+
 /// Why a call did nothing more. Carries no material, key or endpoint name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScoutError {
@@ -423,20 +426,29 @@ impl Scout {
 
     /// Refuses new calls, drops all offers, ends reads and key views, and waits up to
     /// `timeout` for running calls. A connection that is being opened, and a write that was
-    /// sent, still take up to [`ScoutLimits::exchange_timeout`]. Then every session is closed.
+    /// sent, still take up to [`ScoutLimits::exchange_timeout`]. Then every session is closed;
+    /// `timeout` covers that too. After `Ok` no connection is open and no input is retained.
     ///
     /// Nothing on any host is revoked or released, and an unknown write stays unknown.
     ///
     /// # Errors
     /// [`ScoutError::StopTimedOut`]. The runtime keeps stopping and this may be called again.
     pub fn stop(&self, timeout: Duration) -> Result<(), ScoutError> {
+        let start = Instant::now();
         self.inner.gate.stop();
         lock(&self.inner.offers).waiting.clear();
         if !self.inner.gate.wait(timeout) {
             return Err(ScoutError::StopTimedOut);
         }
+        // `tidy` and the calls that only look at a session are not counted, and one of them may
+        // have a session now. A closed session stays closed, so each is waited for once.
         for session in self.inner.live_sessions() {
-            session.finish();
+            while !session.finish() {
+                if start.elapsed() >= timeout {
+                    return Err(ScoutError::StopTimedOut);
+                }
+                std::thread::sleep(LOOK_AGAIN);
+            }
         }
         Ok(())
     }

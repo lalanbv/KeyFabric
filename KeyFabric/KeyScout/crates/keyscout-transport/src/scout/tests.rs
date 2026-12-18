@@ -25,6 +25,8 @@ struct Clock {
     reads: AtomicUsize,
     fails: AtomicBool,
     panics: AtomicBool,
+    /// Runs once, during the given reading.
+    hook: Mutex<Option<(usize, Hook)>>,
 }
 
 impl Clock {
@@ -35,7 +37,11 @@ impl Clock {
 
 impl RecoveryClock for Clock {
     fn now_ms(&self) -> Option<u64> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
+        let reading = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        let hook = lock(&self.hook).take_if(|(at, _)| *at == reading);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
         assert!(!self.panics.swap(false, Ordering::SeqCst), "clock");
         (!self.fails.load(Ordering::SeqCst)).then(|| self.now.load(Ordering::SeqCst))
     }
@@ -650,6 +656,79 @@ fn stop_waits_for_the_reply_of_a_write_that_was_sent() {
     assert_eq!(unknown.recover(true).err(), Some(ScoutError::Stopping));
 }
 
+/// `tidy` and the status calls are not counted as running, but they hold a session too.
+#[test]
+fn stop_succeeds_only_once_every_session_is_closed() {
+    type Look = fn(&Scout, &ScoutSession);
+    // The session's clock is read while it is held: the second reading of `tidy`, the first of
+    // `recovery`.
+    let looks: [(&str, usize, Look); 2] = [
+        ("tidy", 2, |scout, _| scout.tidy()),
+        ("recovery", 1, |_, session| {
+            session.recovery().unwrap();
+        }),
+    ];
+    for (name, reading, look) in looks {
+        for in_time in [false, true] {
+            let bench = bench(|request| match &*request.method {
+                "Release" => Act::Lost,
+                _ => Act::Reply(error(request.id, ErrorCode::Busy)),
+            });
+            let (held, other) = (bench.pair(3), bench.pair(4));
+            // An unknown write with its input, and then a connection that is still open.
+            held.write(release(7)).unwrap();
+            held.get_slot().unwrap_err();
+            assert!(held.shared().is_connected());
+
+            let (entered, enter) = mpsc::channel();
+            let (leave, left) = mpsc::channel();
+            let at = bench.clock.reads.load(Ordering::SeqCst) + reading;
+            *lock(&bench.clock.hook) = Some((
+                at,
+                Box::new(move || {
+                    entered.send(()).unwrap();
+                    left.recv_timeout(LONG).unwrap();
+                }),
+            ));
+            std::thread::scope(|scope| {
+                let looking = scope.spawn(|| look(&bench.scout, &held));
+                enter.recv_timeout(LONG).unwrap();
+                let begun = Instant::now();
+                if in_time {
+                    // It ends while `stop` is waiting.
+                    let stopping = scope.spawn(|| {
+                        let stopped = bench.scout.stop(LONG);
+                        (
+                            stopped,
+                            held.shared().is_closed(),
+                            other.shared().is_closed(),
+                        )
+                    });
+                    std::thread::sleep(Duration::from_millis(50));
+                    assert!(!stopping.is_finished(), "{name}: stopped too early");
+                    leave.send(()).unwrap();
+                    assert_eq!(stopping.join().unwrap(), (Ok(()), true, true), "{name}");
+                } else {
+                    let limit = Duration::from_millis(100);
+                    assert_eq!(
+                        bench.scout.stop(limit),
+                        Err(ScoutError::StopTimedOut),
+                        "{name}"
+                    );
+                    assert!(begun.elapsed() >= limit && begun.elapsed() < SOON);
+                    leave.send(()).unwrap();
+                    assert_eq!(bench.scout.stop(LONG), Ok(()), "{name}: again");
+                    assert!(held.shared().is_closed() && other.shared().is_closed());
+                }
+                assert!(!held.shared().is_connected(), "{name}");
+                looking.join().unwrap();
+            });
+            let status = held.recovery().unwrap().unwrap();
+            assert!(!status.window_open && !status.input_retained, "{name}");
+        }
+    }
+}
+
 #[test]
 fn closing_one_session_leaves_the_others_alone() {
     let (started, start) = mpsc::channel();
@@ -866,7 +945,24 @@ fn a_batch_takes_each_slot_once_and_only_its_own_sessions() {
     ] {
         assert_eq!(run(items, width), Err(ScoutError::InvalidBatch));
     }
-    assert_eq!(ours.connections(3), 0, "nothing was sent");
+    // A list that is too long is refused before its items are looked at.
+    let endless = vec![item(&first); 100_000];
+    let compared = batch::COMPARED.get();
+    assert_eq!(run(&endless, 1), Err(ScoutError::InvalidBatch));
+    assert_eq!(run(&too_many, 1), Err(ScoutError::InvalidBatch));
+    assert_eq!(
+        run(&most, MAX_BATCH_WIDTH + 1),
+        Err(ScoutError::InvalidBatch)
+    );
+    assert_eq!(batch::COMPARED.get(), compared);
+    for session in many.iter().chain([&first, &twin]) {
+        let slot = session.target().slot_id.as_bytes()[0];
+        assert_eq!(ours.connections(slot), 0, "nothing was sent");
+        assert_eq!(
+            session.write_state(),
+            Ok(WriteState::Ready { next: seq(1) })
+        );
+    }
     assert_eq!(run(&most, MAX_BATCH_WIDTH), Ok(MAX_BATCH_ITEMS));
 }
 

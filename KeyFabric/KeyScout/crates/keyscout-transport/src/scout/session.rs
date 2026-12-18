@@ -294,11 +294,14 @@ impl Shared {
         })
     }
 
-    /// Closes the session, unless someone has the state, who then does it.
-    pub(super) fn finish(&self) {
-        if let Ok(mut state) = self.try_state() {
-            state.close();
-        }
+    /// Closes the session and returns `true`, unless someone has the state, who then closes it
+    /// afterwards.
+    pub(super) fn finish(&self) -> bool {
+        let Ok(mut state) = self.try_state() else {
+            return false;
+        };
+        state.close();
+        true
     }
 
     pub(super) fn tidy(&self) {

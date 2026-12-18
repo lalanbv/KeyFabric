@@ -83,6 +83,22 @@ fn same_slot(a: &Target, b: &Target) -> bool {
         && a.slot_id == b.slot_id
 }
 
+fn names_a_slot_twice(items: &[BatchItem<'_>]) -> bool {
+    #[cfg(test)]
+    COMPARED.set(COMPARED.get() + 1);
+    items.iter().enumerate().any(|(at, item)| {
+        items[..at]
+            .iter()
+            .any(|earlier| same_slot(earlier.session.target(), item.session.target()))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread compared the items of a batch.
+    pub(super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Scout {
     /// Runs `items` in order on up to `width` threads and returns one result each, in the same
     /// order. Items neither wait for nor undo each other; nothing is retried, rolled back or
@@ -96,18 +112,14 @@ impl Scout {
         width: usize,
         cancel: &BatchCancel,
     ) -> Result<Vec<BatchResult>, ScoutError> {
+        // First what costs nothing, so that the comparison of pairs has a bound.
+        if !(1..=MAX_BATCH_ITEMS).contains(&items.len()) || !(1..=MAX_BATCH_WIDTH).contains(&width)
+        {
+            return Err(ScoutError::InvalidBatch);
+        }
         let ours =
             |item: &BatchItem<'_>| std::ptr::eq(item.session.shared().gate(), &*self.inner.gate);
-        let repeated = items.iter().enumerate().any(|(at, item)| {
-            items[..at]
-                .iter()
-                .any(|earlier| same_slot(earlier.session.target(), item.session.target()))
-        });
-        if !(1..=MAX_BATCH_ITEMS).contains(&items.len())
-            || !(1..=MAX_BATCH_WIDTH).contains(&width)
-            || repeated
-            || !items.iter().all(ours)
-        {
+        if !items.iter().all(ours) || names_a_slot_twice(items) {
             return Err(ScoutError::InvalidBatch);
         }
         let next = AtomicUsize::new(0);
