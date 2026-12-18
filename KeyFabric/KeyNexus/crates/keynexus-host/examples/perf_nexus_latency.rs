@@ -902,6 +902,7 @@ enum BenchmarkMode {
     Full,
     Quick,
     Contention(usize),
+    ContentionLocks(usize),
 }
 
 /// <summary>一次进程只运行一种模式；拒绝模糊输入，避免误把全量或快速结果记为交叉实验。</summary>
@@ -913,7 +914,164 @@ fn parse_mode(args: &[OsString]) -> Option<BenchmarkMode> {
             let index = order.to_str()?.parse::<usize>().ok()?;
             (index < CONTENTION_ORDERS.len()).then_some(BenchmarkMode::Contention(index))
         }
+        [flag, order] if flag == "--contention-locks" && order.len() == 1 => {
+            let index = order.to_str()?.parse::<usize>().ok()?;
+            (index < CONTENTION_ORDERS.len()).then_some(BenchmarkMode::ContentionLocks(index))
+        }
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ContentionPhases {
+    thread_start: u64,
+    item: u64,
+}
+
+/// <summary>探针先记录进入函数时刻，再记录整项返回时刻，并另测同一槽锁的公开快照。</summary>
+fn bench_slot_8_thread_contention_phases(
+    key_bytes: &[u8],
+    threads: usize,
+    warmup: usize,
+    per_thread: usize,
+) -> (LatencySummary, Vec<ContentionPhases>) {
+    let (gate, slot, dest) = make_slot_core(Some(key_bytes));
+    let ready = Arc::new(Barrier::new(threads));
+    let released = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let gate = Arc::clone(&gate);
+        let slot = Arc::clone(&slot);
+        let ready = Arc::clone(&ready);
+        let released = Arc::clone(&released);
+        handles.push(thread::spawn(move || {
+            let reg = gate.register().unwrap();
+            let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
+            for _ in 0..warmup {
+                let record = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+                black_box(out.as_bytes());
+                black_box(record);
+                out.clear();
+            }
+            ready.wait();
+            let thread_start = Instant::now();
+            released.wait();
+            let item_start = thread_start.elapsed().as_nanos() as u64;
+            let mut samples = Vec::with_capacity(per_thread);
+            for _ in 0..per_thread {
+                let entered = Instant::now();
+                let record = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+                black_box(out.as_bytes());
+                black_box(record);
+                out.clear();
+                samples.push(ContentionPhases {
+                    thread_start: item_start,
+                    item: elapsed_ns(entered),
+                });
+            }
+            samples
+        }));
+    }
+    let mut merged = Vec::with_capacity(threads * per_thread);
+    let mut values = Vec::with_capacity(threads * per_thread);
+    for handle in handles {
+        for sample in handle.join().unwrap() {
+            values.push(sample.item);
+            merged.push(sample);
+        }
+    }
+    (summarize(&mut values), merged)
+}
+
+/// <summary>用同一槽的快照入口独立取得槽锁，不把它冒充准入内部的精确锁区间。</summary>
+fn bench_slot_8_thread_lock_probe(
+    threads: usize,
+    warmup: usize,
+    per_thread: usize,
+) -> Vec<ContentionPhases> {
+    let (gate, slot, _dest) = make_slot_core(None);
+    let ready = Arc::new(Barrier::new(threads));
+    let released = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let gate = Arc::clone(&gate);
+        let slot = Arc::clone(&slot);
+        let ready = Arc::clone(&ready);
+        let released = Arc::clone(&released);
+        handles.push(thread::spawn(move || {
+            let _reg = gate.register().unwrap();
+            for _ in 0..warmup {
+                black_box(slot.snapshot().unwrap());
+            }
+            ready.wait();
+            let started = Instant::now();
+            released.wait();
+            let mut samples = Vec::with_capacity(per_thread);
+            for _ in 0..per_thread {
+                let entered = Instant::now();
+                black_box(slot.snapshot().unwrap());
+                samples.push(ContentionPhases {
+                    thread_start: started.elapsed().as_nanos() as u64,
+                    item: elapsed_ns(entered),
+                });
+            }
+            samples
+        }));
+    }
+    let mut merged = Vec::with_capacity(threads * per_thread);
+    for handle in handles {
+        merged.extend(handle.join().unwrap());
+    }
+    merged
+}
+
+/// <summary>每场按线程分列起步、锁区间及整项；不同阶段和线程不合池推断差值。</summary>
+fn report_contention_locks(order: usize) {
+    const THREADS: usize = 8;
+    let key = synthetic_key(256);
+    println!("# 256 B 八线程同槽准入阶段探针 · 次序 {order}（ns，不判定发行）");
+    println!(
+        "| 场次 | 每线程预热 | 每线程采样 | 线程 | 相对起步 | 同槽锁探测 p50/p95/p99/最大 | 整项 p50/p95/p99/最大 |"
+    );
+    println!("|---|---:|---:|---:|---:|---|---|");
+    for (position, index) in CONTENTION_ORDERS[order].into_iter().enumerate() {
+        let (warmup, samples_per_thread) = CONTENTION_CASES[index];
+        let (merged, samples) =
+            bench_slot_8_thread_contention_phases(&key, THREADS, warmup, samples_per_thread);
+        let lock_samples = bench_slot_8_thread_lock_probe(THREADS, warmup, samples_per_thread);
+        assert_eq!(merged.samples, THREADS * samples_per_thread);
+        assert_eq!(lock_samples.len(), THREADS * samples_per_thread);
+        let earliest = samples
+            .iter()
+            .chain(&lock_samples)
+            .map(|sample| sample.thread_start)
+            .min()
+            .unwrap();
+        for thread in 0..THREADS {
+            let thread_samples: Vec<_> =
+                samples[thread * samples_per_thread..(thread + 1) * samples_per_thread].to_vec();
+            let thread_locks: Vec<_> = lock_samples
+                [thread * samples_per_thread..(thread + 1) * samples_per_thread]
+                .to_vec();
+            let mut items: Vec<_> = thread_samples.iter().map(|sample| sample.item).collect();
+            let mut intervals: Vec<_> = thread_locks.iter().map(|sample| sample.item).collect();
+            let item = summarize(&mut items);
+            let interval = summarize(&mut intervals);
+            println!(
+                "| {} | {warmup} | {samples_per_thread} | {} | {} | {}/{}/{}/{} | {}/{}/{}/{} |",
+                position + 1,
+                thread + 1,
+                thread_samples[0].thread_start - earliest,
+                interval.p50_ns,
+                interval.p95_ns,
+                interval.p99_ns,
+                interval.max_ns,
+                item.p50_ns,
+                item.p95_ns,
+                item.p99_ns,
+                item.max_ns,
+            );
+        }
     }
 }
 
@@ -958,8 +1116,14 @@ fn main() -> ExitCode {
             report_contention_order(order);
             return ExitCode::SUCCESS;
         }
+        Some(BenchmarkMode::ContentionLocks(order)) => {
+            report_contention_locks(order);
+            return ExitCode::SUCCESS;
+        }
         None => {
-            eprintln!("用法：perf_nexus_latency [--quick | --contention-order 0..3]");
+            eprintln!(
+                "用法：perf_nexus_latency [--quick | --contention-order 0..3 | --contention-locks 0..3]"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -1072,11 +1236,16 @@ mod tests {
                 parse(&["--contention-order", &order.to_string()]),
                 Some(BenchmarkMode::Contention(order))
             );
+            assert_eq!(
+                parse(&["--contention-locks", &order.to_string()]),
+                Some(BenchmarkMode::ContentionLocks(order))
+            );
         }
         for invalid in ["", "-1", "4", "00", "x", "--quick"] {
             assert_eq!(parse(&["--contention-order", invalid]), None);
         }
         assert_eq!(parse(&["--contention-order"]), None);
+        assert_eq!(parse(&["--contention-locks"]), None);
         assert_eq!(parse(&["--quick", "--contention-order", "0"]), None);
         assert_eq!(parse(&["--contention-order", "0", "1"]), None);
         assert_eq!(parse(&["--unknown"]), None);
