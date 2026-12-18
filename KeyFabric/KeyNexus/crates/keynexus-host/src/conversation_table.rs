@@ -163,3 +163,92 @@ impl<K: Copy + Ord, V, const N: usize> OrderedSlotTable<K, V, N> {
         self.len
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::OrderedSlotTable;
+    use keynexus_core::RuntimeGate;
+    use keynexus_types::limits::MAX_CONVERSATIONS_PER_HOST;
+    use keynexus_types::{ConversationId, NexusError};
+    use std::collections::BTreeMap;
+
+    /// <summary>用首尾字节打散标识顺序，也覆盖首字节相同但完整标识不同的记录。</summary>
+    fn conversation_id(sequence: usize) -> ConversationId {
+        let [upper, lower] = u16::try_from(sequence).unwrap().to_be_bytes();
+        let mut bytes = [0xA5; 16];
+        bytes[0] = lower % 7;
+        bytes[14] = upper;
+        bytes[15] = lower;
+        ConversationId::from_bytes(bytes)
+    }
+
+    /// <summary>逐步对照旧表，覆盖每个移除位置、放弃候选、重复键及固定槽多次复用。</summary>
+    #[test]
+    fn repeated_recycling_matches_ordered_map() {
+        const CAPACITY: usize = MAX_CONVERSATIONS_PER_HOST;
+        let gate = RuntimeGate::new(1);
+        let registration = gate.register().unwrap();
+        let mut table = OrderedSlotTable::<_, _, CAPACITY>::new();
+        let mut expected = BTreeMap::new();
+        for sequence in 0..CAPACITY {
+            let id = conversation_id(sequence);
+            let record = (id, sequence);
+            table
+                .prepare_insert(id, record)
+                .commit(&registration)
+                .unwrap();
+            assert_eq!(expected.insert(id, record), None);
+        }
+
+        for step in 0..CAPACITY * 5 {
+            let removed = *expected.keys().nth(step % CAPACITY).unwrap();
+            assert_eq!(table.remove(&removed), expected.remove(&removed));
+            assert_eq!(table.remove(&removed), None);
+
+            let retained = *expected.first_key_value().unwrap().0;
+            let updated = (retained, step);
+            assert_eq!(
+                table
+                    .prepare_insert(retained, (retained, usize::MAX))
+                    .commit(&registration),
+                Err(NexusError::Conflict)
+            );
+            assert_eq!(table.get(&retained), expected.get(&retained));
+            *table.get_mut(&retained).unwrap() = updated;
+            *expected.get_mut(&retained).unwrap() = updated;
+
+            let sequence = CAPACITY + step;
+            let replacement = conversation_id(sequence);
+            let record = (replacement, sequence);
+            {
+                let _abandoned = table.prepare_insert(replacement, record);
+            }
+            assert!(table.get(&replacement).is_none());
+            assert_eq!(table.len(), expected.len());
+            table
+                .prepare_insert(replacement, record)
+                .commit(&registration)
+                .unwrap();
+            assert_eq!(expected.insert(replacement, record), None);
+            assert_eq!(table.get(&removed), None);
+            assert_eq!(table.len(), expected.len());
+            assert!(table.values().eq(expected.values()), "step={step}");
+            for (id, record) in &expected {
+                assert_eq!(table.get(id), Some(record), "step={step}");
+            }
+        }
+
+        while let Some((id, record)) = expected.pop_last() {
+            assert_eq!(table.remove(&id), Some(record));
+            assert!(table.values().eq(expected.values()));
+        }
+        assert_eq!(table.len(), 0);
+        let id = conversation_id(CAPACITY * 6);
+        table
+            .prepare_insert(id, (id, 0))
+            .commit(&registration)
+            .unwrap();
+        assert_eq!(table.get(&id), Some(&(id, 0)));
+        registration.finish();
+    }
+}
