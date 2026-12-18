@@ -68,12 +68,17 @@ pub struct ExternalSettingGrantContext {
 }
 
 /// Single-use external `GetKey` approval bound to `(target, peer, grant, policyRev, credentialRev)`.
+///
+/// Organization-policy changes retire approvals through the slot-local read epoch without
+/// publishing a wire or snapshot revision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PendingKeyReadApproval {
     pub(crate) read_id: ReadId,
     pub(crate) client_leaf_sha256: CertFingerprint,
     pub(crate) policy_rev: u64,
     pub(crate) credential_rev: u64,
+    /// <summary>使组织禁止前签发的批准在策略恢复后仍保持失效。</summary>
+    pub(crate) organization_key_read_epoch: u64,
     pub(crate) deadline_ms: u64,
 }
 
@@ -407,7 +412,9 @@ pub struct KeyReadConnection {
 ///
 /// Zeroizes the internal buffer on drop and then releases the read capacity and registrations.
 /// After successful admission, retain this handle until the caller-owned output has been handed
-/// off and cleared. `cancel_and_clear` releases the registrations after discarding a read.
+/// off and cleared. Organization denial retires this handle at the next handoff fence, even if
+/// the policy is re-enabled before the fence. `cancel_and_clear` releases registrations after
+/// discarding a read.
 pub struct PreparedExternalKeyRead {
     pub(crate) control_runtime: ControlRuntimeId,
     pub(crate) slot_id: keynexus_types::SlotId,
@@ -419,6 +426,8 @@ pub struct PreparedExternalKeyRead {
     pub(crate) client_leaf_sha256: CertFingerprint,
     pub(crate) policy_rev: u64,
     pub(crate) credential_rev: u64,
+    /// <summary>组织禁止时推进的内部代际，防止恢复后交付旧读取。</summary>
+    pub(crate) organization_key_read_epoch: u64,
     pub(crate) original_deadline_ms: u64,
     pub(crate) buffer: RevealBuffer<MAX_API_KEY_LEN>,
     pub(crate) available: bool,

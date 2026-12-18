@@ -1787,3 +1787,81 @@ fn organization_policy_blocks_external_credential_writes_and_notifies_subscriber
 
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+/// <summary>组织禁止必须同时撤销待消费批准和已提交但未发送的读取，重新允许后须重新批准。</summary>
+#[test]
+fn organization_reenable_invalidates_both_key_read_stages() {
+    for open in [false, true] {
+        let (host, ctrl, _clock, profile, managed, _) =
+            start_host_and_control(10_000, public_full_policy());
+        let slot = managed.slot_id;
+        let admin = host.local_admin(slot).unwrap();
+        let target = target_for(&ctrl, &profile, slot);
+        let secret = b"synthetic-organization-getkey";
+        admin
+            .set_local(0, SecretInput::from_bytes(secret).unwrap())
+            .unwrap();
+        if open {
+            admin.allow_external(1).unwrap();
+        }
+        let (grant, conn, offer) = approve_and_bind(
+            &ctrl,
+            &profile,
+            slot,
+            70,
+            80,
+            GrantCapabilities {
+                get_key: true,
+                ..GrantCapabilities::empty()
+            },
+            100_000,
+            true,
+        );
+        let approve = || {
+            ctrl.approve_key_read(&profile, slot, grant, 0, 1)
+                .unwrap()
+                .read_id
+        };
+        let consumed = approve();
+        let mut prepared = ctrl
+            .commit_get_key(conn, &target, grant, consumed, 1)
+            .unwrap();
+        let pending = approve();
+        let before = admin.snapshot().unwrap();
+        admin.set_organization_allows(false).unwrap();
+        admin.set_organization_allows(false).unwrap();
+        admin.set_organization_allows(true).unwrap();
+        let after = admin.snapshot().unwrap();
+        assert_eq!(after.rev, before.rev + u64::from(open));
+        assert_eq!(after.credential_rev, before.credential_rev);
+        assert_eq!(after.policy_rev, before.policy_rev);
+        assert!(!after.external_writes_allowed);
+
+        // 即使公开版本全部不变，旧应答也不能交接。审计只记录曾经准许返回。
+        let mut out = RevealBuffer::<MAX_API_KEY_LEN>::new();
+        assert_eq!(
+            ctrl.handoff_get_key(&target, &mut prepared, &mut out),
+            Err(NexusError::ConnectionClosed)
+        );
+        assert!(out.as_bytes().is_empty());
+        assert!(!prepared.is_available());
+        assert_eq!(ctrl.drain_key_read_audit_events().unwrap().len(), 1);
+
+        // 同一授权重新绑定。迟到的两个旧编号均不能消费新批准。
+        let next = ctrl.accept_connection().unwrap();
+        ctrl.bind_target(next, Some(peer_from_offer(&offer)), target.clone(), grant)
+            .unwrap();
+        let fresh = approve();
+        for stale in [consumed, pending] {
+            assert_eq!(
+                ctrl.commit_get_key(next, &target, grant, stale, 1).err(),
+                Some(NexusError::Forbidden)
+            );
+        }
+        let mut current = ctrl.commit_get_key(next, &target, grant, fresh, 1).unwrap();
+        ctrl.handoff_get_key(&target, &mut current, &mut out)
+            .unwrap();
+        assert_eq!(out.as_bytes(), secret);
+        out.clear();
+    }
+}
