@@ -5,15 +5,16 @@
 //!
 //! Usage:
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
-//!     --example perf_nexus_alloc -- [--quick]
+//!     --features control --example perf_nexus_alloc -- [--quick]
+
+mod contention;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::env;
 use std::hint::black_box;
 use std::process::ExitCode;
-use std::sync::{Arc, Barrier};
-use std::thread;
+use std::sync::Arc;
 
 use keynexus_core::{
     AuthBuffer, BoundedPool, ManualClock, RuntimeGate, SecretInput, SlotCore,
@@ -385,39 +386,39 @@ fn main() -> ExitCode {
         )
         .unwrap();
     slot.set_local(&reg, prep256).unwrap();
-    let barrier = Arc::new(Barrier::new(threads));
-    let mut handles = Vec::with_capacity(threads);
-    for _ in 0..threads {
-        let s = Arc::clone(&slot);
-        let g = Arc::clone(&gate);
-        let b = Arc::clone(&barrier);
-        handles.push(thread::spawn(move || {
-            let r = g.register().unwrap();
+    let counts = contention::collect(threads, |_| {
+        let slot = Arc::clone(&slot);
+        let gate = Arc::clone(&gate);
+        move |round: &contention::Round| {
+            let registration = gate.register().unwrap();
             let mut local_out = AuthBuffer::<MAX_API_KEY_LEN>::new();
             for _ in 0..warmup {
-                let rec = s.admit_auth_into(&r, dest, None, &mut local_out).unwrap();
+                let rec = slot
+                    .admit_auth_into(&registration, dest, None, &mut local_out)
+                    .unwrap();
                 black_box(local_out.as_bytes());
                 black_box(rec);
                 local_out.clear();
             }
-            b.wait();
+            round.wait()?;
             let (_, counts) = count_window(|| {
                 for _ in 0..contended_per_thread {
-                    let rec = s.admit_auth_into(&r, dest, None, &mut local_out).unwrap();
+                    let rec = slot
+                        .admit_auth_into(&registration, dest, None, &mut local_out)
+                        .unwrap();
                     black_box(local_out.as_bytes());
                     black_box(rec);
                     local_out.clear();
                 }
             });
-            counts
-        }));
-    }
+            Some(counts)
+        }
+    });
     let mut total_contended = AllocCounts::default();
-    for h in handles {
-        let c = h.join().unwrap();
-        total_contended.alloc += c.alloc;
-        total_contended.alloc_zeroed += c.alloc_zeroed;
-        total_contended.realloc += c.realloc;
+    for count in counts {
+        total_contended.alloc += count.alloc;
+        total_contended.alloc_zeroed += count.alloc_zeroed;
+        total_contended.realloc += count.realloc;
     }
     record_row(
         "SlotCore::admit_auth_into（8 线程同槽竞争 256 B）",
