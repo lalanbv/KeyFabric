@@ -27,8 +27,8 @@ from urllib.parse import unquote
 REPO_URL = re.compile(r"^https://github\.com/lalanbv/KeyFabric/(?:blob|tree)/main/([^#?]*)(?:#(.*))?$")
 LINK = re.compile(r"(?<!!)\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
-INDENTED = re.compile(r"^(?: {4}| {0,3}\t)")
+FENCE = re.compile(r"(`{3,}|~{3,})")
+LIST_ITEM = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
 MARKDOWN_SUFFIXES = (b".md", b".mD", b".Md", b".MD")
 
 
@@ -73,32 +73,51 @@ def slug(text: str) -> str:
     return "".join(kept).replace(" ", "-")
 
 
+def item_content(line: str, column: int, margins: list[int]) -> int:
+    """<summary>按列表正文列维护相对缩进；标记后超过四个空格时只取一个作为分隔。</summary>"""
+    while column < margins[-1]:
+        margins.pop()
+    while column < margins[-1] + 4:
+        item = LIST_ITEM.match(line, column)
+        if not item:
+            break
+        padding = len(item.group(1))
+        margins.append(item.start(1) + (padding if 1 <= padding <= 4 else 1))
+        column = item.end()
+    return column
+
+
 def lines_outside_fences(path: Path) -> Iterator[tuple[int, str]]:
     """<summary>逐行读取正文，保留原始行号，不缓存整篇文档。</summary>
 
-    <remarks>顶层围栏最多缩进三个空格；结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。
-    缩进示例只在缩进范围内跳过，恢复正文时重新判断当前行。不推断嵌套容器层级。</remarks>
+    <remarks>开闭围栏各自最多相对所在列表缩进三列。示例内不更新列表层级；
+    离开容器的首行重新判定。结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。</remarks>
     """
+    margins = [0]
     fence = ""
-    indented_example = False
+    minimum = 0
     with path.open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
-            if indented_example and not INDENTED.match(line) and line.strip():
-                fence = ""
-                indented_example = False
-            match = FENCE.match(line)
-            if fence:
+            if not line.strip():
+                continue
+            expanded = line.expandtabs(4)
+            column = len(expanded) - len(expanded.lstrip(" "))
+            if fence and column >= minimum:
+                match = FENCE.match(expanded, column)
                 if (
                     match
-                    and (indented_example or not INDENTED.match(line))
+                    and column < minimum + 4
                     and match.group(1).startswith(fence)
-                    and not line[match.end():].strip()
+                    and not expanded[match.end():].strip()
                 ):
                     fence = ""
-                    indented_example = False
-            elif match and (match.group(1)[0] == "~" or "`" not in line[match.end():]):
+                continue
+            fence = ""
+            column = item_content(expanded, column, margins)
+            match = FENCE.match(expanded, column)
+            if match and (match.group(1)[0] == "~" or "`" not in expanded[match.end():]):
                 fence = match.group(1)
-                indented_example = bool(INDENTED.match(line))
+                minimum = margins[-1] + (4 if column >= margins[-1] + 4 else 0)
             else:
                 yield line_number, line.rstrip("\n")
 

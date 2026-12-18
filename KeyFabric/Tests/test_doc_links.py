@@ -115,6 +115,24 @@ class DocLinkTests(unittest.TestCase):
         self.assertIn("index.md:7 → missing.md", result.stdout)
         self.assertIn("0/1 links resolved", result.stdout)
 
+    def test_list_fence_indentation_is_relative_to_the_item(self):
+        """<summary>列表内的开闭围栏各自相对正文起点缩进，空行与示例中的列表不改变起点。</summary>"""
+        result = self.check_docs({
+            "guide.md": (
+                "- item\n\n  ```md\n  [示例](first.md)\n    ```\n\n"
+                "# 恢复\n[正文](#恢复)\n[缺失](one.md)\n\n"
+                "- item\n    ~~~\n  [示例](second.md)\n  ~~~\n\n"
+                "10. item\n    - nested\n      ```\n      - inner\n      [示例](third.md)\n"
+                "         ```\n    [正文](two.md)\n\n"
+                "- ```md\n  [示例](fourth.md)\n  ```\n\n[正文](three.md)\n"
+            ),
+        })
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("guide.md:9 → one.md", result.stdout)
+        self.assertIn("guide.md:22 → two.md", result.stdout)
+        self.assertIn("guide.md:28 → three.md", result.stdout)
+        self.assertIn("1/4 links resolved", result.stdout)
+
     def test_matching_fence_and_real_links(self):
         """<summary>短围栏、异种围栏和带正文的行都不能提前结束代码示例。</summary>"""
         result = self.check_docs({
