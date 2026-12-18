@@ -12,8 +12,8 @@ use keynexus_host::{
     SelectionSpec, VerifiedConnection,
 };
 use keynexus_types::limits::{
-    MAX_API_KEY_LEN, MAX_BOUND_CONNECTIONS, MAX_KEY_READ_AUDIT_EVENTS, MAX_PREBIND_CONNECTIONS,
-    MAX_RECEIPTS_PER_GRANT,
+    MAX_API_KEY_LEN, MAX_BOUND_CONNECTIONS, MAX_GRANTS_PER_INSTANCE, MAX_KEY_READ_AUDIT_EVENTS,
+    MAX_PREBIND_CONNECTIONS, MAX_RECEIPTS_PER_GRANT, MAX_SLOTS_PER_HOST,
 };
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
@@ -762,6 +762,154 @@ fn g18_measure_ready_rotation_under_pool_pressure() {
             completions.iter().max().unwrap(),
         );
     }
+}
+
+/// <summary>建立同样的本地目录，按所选模式观测进程内资源占用和退出。</summary>
+fn measure_resource_reference(with_control: bool) {
+    const SCANS: usize = 256;
+    let mut builder = NexusBuilder::new(ApplicationId::new("g18-resources").unwrap());
+    let profile = builder
+        .register_profile(
+            ProfileId::new("main").unwrap(),
+            DisplayLabel::new("Resource reference").unwrap(),
+        )
+        .unwrap();
+    let mut slots = Vec::with_capacity(MAX_SLOTS_PER_HOST);
+    for index in 0..MAX_SLOTS_PER_HOST {
+        let setting = builder
+            .register_local_setting(
+                &profile,
+                LocalSettingSpec {
+                    label: DisplayLabel::new(format!("Reference {index}")).unwrap(),
+                    slot_label: None,
+                    binding: make_binding(u8::try_from(index + 1).unwrap(), "https://ref.test/v1"),
+                    access_policy: if index == 0 {
+                        SlotAccessPolicy::private()
+                    } else {
+                        public_full_policy()
+                    },
+                    initial_models: Vec::new(),
+                },
+            )
+            .unwrap();
+        slots.push(setting.slot_id);
+    }
+    let runtime = builder.start_local().unwrap().runtime;
+    let local_admin = runtime.local_admin(slots[0]).unwrap();
+    let local_snapshot = local_admin.snapshot().unwrap();
+    let mut bound = Vec::with_capacity(MAX_BOUND_CONNECTIONS);
+    let control = if with_control {
+        let control = runtime
+            .start_control(ControlStartConfig {
+                clock: ManualClock::new(1_000),
+                server_ca_der: vec![0x30, 0x82, 0x01, 0x05],
+                server_leaf_sha256: CertFingerprint::from_bytes([0xf1; 32]),
+                registry_label: None,
+            })
+            .unwrap();
+        control
+            .mark_listener_ready(control.control_runtime_id())
+            .unwrap();
+        let managed_slots = &slots[1..];
+        for index in 0..MAX_GRANTS_PER_INSTANCE {
+            let slot_id = managed_slots[index % managed_slots.len()];
+            let (grant, offer) = approve_grant(
+                &control,
+                &profile,
+                slot_id,
+                u8::try_from(index + 1).unwrap(),
+                GrantCapabilities {
+                    inspect: true,
+                    write: false,
+                    renew: false,
+                    get_key: false,
+                    preview_config: false,
+                    edit_own_settings: false,
+                },
+            );
+            if bound.len() < MAX_BOUND_CONNECTIONS {
+                let conn_id = bind_grant(&control, &profile, slot_id, grant, &offer).unwrap();
+                bound.push((conn_id, target_for(&control, &profile, slot_id), grant));
+            }
+        }
+        for _ in 0..MAX_PREBIND_CONNECTIONS {
+            control.accept_connection().unwrap();
+        }
+        assert_eq!(control.bound_connection_count(), MAX_BOUND_CONNECTIONS);
+        assert_eq!(control.prebind_connection_count(), MAX_PREBIND_CONNECTIONS);
+        let mut grant_count = 0;
+        for slot_id in &slots {
+            grant_count += runtime
+                .local_admin(*slot_id)
+                .unwrap()
+                .list_grants()
+                .unwrap()
+                .len();
+        }
+        assert_eq!(grant_count, MAX_GRANTS_PER_INSTANCE);
+        Some(control)
+    } else {
+        None
+    };
+
+    for _ in 0..SCANS {
+        for slot_id in &slots {
+            let snapshot = runtime.local_admin(*slot_id).unwrap().snapshot().unwrap();
+            assert_eq!(snapshot.state, SlotStateKind::Blocked);
+        }
+        if let Some(control) = &control {
+            for (conn_id, target, grant_id) in &bound {
+                let snapshot = control.get_slot(*conn_id, target, *grant_id).unwrap();
+                assert_eq!(snapshot.slot_id, target.slot_id);
+            }
+        }
+    }
+    if let Some(control) = control {
+        let started = Instant::now();
+        runtime
+            .stop_control(ShutdownDeadline::from_millis(2_000))
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(control.bound_connection_count(), 0);
+        assert_eq!(control.prebind_connection_count(), 0);
+        for slot_id in &slots {
+            let admin = runtime.local_admin(*slot_id).unwrap();
+            assert!(admin.list_grants().unwrap().is_empty());
+        }
+        let after = local_admin.snapshot().unwrap();
+        assert_eq!(after.rev, local_snapshot.rev);
+        assert_eq!(after.state, local_snapshot.state);
+        println!("控制退场: {:.3} ms", elapsed.as_secs_f64() * 1_000.0);
+    }
+    let started = Instant::now();
+    runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+    let elapsed = started.elapsed();
+    println!(
+        "{} · 本地槽 {} · 本地读取 {} · 控制读取 {} · 宿主退场: {:.3} ms",
+        if with_control {
+            "满载控制"
+        } else {
+            "无控制"
+        },
+        slots.len(),
+        SCANS * slots.len(),
+        SCANS * bound.len(),
+        elapsed.as_secs_f64() * 1_000.0,
+    );
+}
+
+/// <summary>供外部峰值 RSS 工具独立启动的无控制对照。</summary>
+#[test]
+#[ignore = "手动运行的 Release 资源量测"]
+fn g18_measure_resource_baseline() {
+    measure_resource_reference(false);
+}
+
+/// <summary>供外部峰值 RSS 工具独立启动的控制满载组。</summary>
+#[test]
+#[ignore = "手动运行的 Release 资源量测"]
+fn g18_measure_resource_full_control() {
+    measure_resource_reference(true);
 }
 
 #[test]
