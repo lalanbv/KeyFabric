@@ -249,7 +249,12 @@ fn read_fixture_response(stream: impl Read) -> Result<(), NexusError> {
             break;
         }
         let (name, value) = header.split_once(':').ok_or(NexusError::Unavailable)?;
-        if name.eq_ignore_ascii_case("transfer-encoding") {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
             return Err(NexusError::Unavailable);
         }
         if name.eq_ignore_ascii_case("content-length") {
@@ -411,6 +416,7 @@ fn fixture_response_rejects_prefixes_and_invalid_framing() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"status\":\"ok\"}",
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\ncontent-length: 15\r\n\r\n{\"status\":\"ok\"}",
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nTransfer-Encoding: chunked\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nTransfer-Encoding : chunked\r\n\r\n{\"status\":\"ok\"}",
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"",
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"no\"}",
     ];
