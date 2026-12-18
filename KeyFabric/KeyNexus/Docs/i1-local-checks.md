@@ -36,6 +36,26 @@ cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release --te
 
 `local_https_e2e` 在同一个本地 profile 中给两条配置各绑定一个 `localhost` 端口及一套独立证书。B 完成 TLS 握手后、尚未准入时明确切换到 A，旧请求被拒绝，只有新请求到达 A。切回 B 不重设 Key；随后 B 急停不影响 A。两端分别断言收到的完整请求数、路径、认证和请求正文；这是合成接收证据，不验证生产网络、上游或控制器。合入源取证见 [KF-09 工单](https://github.com/lalanbv/KeyFabric/issues/125)。
 
+## G1 与 G16：双门控的有限顺序对照
+
+从本 SDK 根目录运行。最低工具链用 `+1.85.0` 替换 `+stable`。去掉 `ordered_shutdown` 可同时复跑双等待者、超时后重试、回调重入和分池并发等用例。
+
+```sh
+cargo +stable test --manifest-path Cargo.toml --locked -p keynexus-core --test shutdown_gate ordered_shutdown
+```
+
+`ordered_shutdown` 使用实际 `RuntimeGate`，预先取得三个登记：宿主本地（0）、宿主关联控制（1）、控制期（2）。宿主两池各一个名额，控制期一个名额。对照[登记、许可和清理合同](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#1-提交域与工作所有权)，仅从事件位置推导每步的预期，不以被测门控的返回值推算下一步。
+
+| 决定点 | 预期与观察 |
+|---|---|
+| 本地申请与双许可申请 | 本地只受宿主停止影响；双许可须早于两个停止请求。若只有控制期已停止，`acquire_dual_permits` 返回时不得多占宿主许可。申请失败后对应的归还事件为空操作。 |
+| 两侧分别停止、归还 | 每步核对两门控的许可数、各池及总登记数、停止请求、封闭、排空与生命周期。已停止接收新工作的门控在自己的最后一个许可归还后封闭，不等另一侧，也不能用封闭代替任务清理。 |
+| 三个登记清理 | 两门都封闭后，分别按六种次序完成清理。只有本门最后一个登记归还才从 `Draining` 变成 `Stopped`。这是门控层的完成状态，不代表外层宿主已经执行完全部退出步骤。 |
+
+七个事件包括两次申请、三次归还及两个停止请求。每次申请早于自己的归还，两侧归还顺序不限，因此有 `7! / (2 × 3) = 840` 种顺序。按本地／双许可结果分为均拒绝 160、仅双许可成功 120、仅本地成功 176、均成功 384。再配六种清理顺序，共 5,040 条轨迹。[工作单 #135](https://github.com/lalanbv/KeyFabric/issues/135)记录实测。
+
+这是公开调用之间的顺序对照。双许可申请视为一次调用，不在其内部插入停止；登记都先于申请，清理都晚于两侧封闭。不穷举线程和原子指令交错，也不验证操作提交、实际 I/O、唤醒进展或重开。与[独立模型及 Loom 夹具](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Tests/model/README.md#kf-08-验收夹具)分开核对，不替代另一侧独立验收。
+
 ## 未覆盖项
 
 - 外部控制运行期、本机 IPC/mTLS、同槽多 grant 受理与 `GetKey` 外部读取（留待 KF-10 至 KF-12 / I2）。
