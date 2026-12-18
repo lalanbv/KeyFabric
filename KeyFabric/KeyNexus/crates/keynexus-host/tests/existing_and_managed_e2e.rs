@@ -253,6 +253,9 @@ fn read_fixture_response(stream: impl Read) -> Result<(), NexusError> {
             || !name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            || value
+                .bytes()
+                .any(|byte| byte.is_ascii_control() && byte != b'\t')
             || name.eq_ignore_ascii_case("transfer-encoding")
         {
             return Err(NexusError::Unavailable);
@@ -417,6 +420,9 @@ fn fixture_response_rejects_prefixes_and_invalid_framing() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\ncontent-length: 15\r\n\r\n{\"status\":\"ok\"}",
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nTransfer-Encoding: chunked\r\n\r\n{\"status\":\"ok\"}",
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nTransfer-Encoding : chunked\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nX-Fixture: a\0b\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nX-Fixture: a\rb\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nX-Fixture: a\x7fb\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"",
         b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"no\"}",
     ];
@@ -452,7 +458,7 @@ fn fixture_response_reads_declared_body_without_waiting_for_eof() {
         }
     }
 
-    let headers = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n";
+    let headers = b"HTTP/1.1 200 OK\r\nX-Fixture: a\tb\r\nContent-Length: 15\r\n\r\n";
     let complete = headers
         .as_slice()
         .chain(FIXTURE_RESPONSE_BODY.as_slice())
