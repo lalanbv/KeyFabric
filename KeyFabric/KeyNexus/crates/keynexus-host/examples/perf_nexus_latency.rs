@@ -928,7 +928,12 @@ struct ContentionPhases {
     item: u64,
 }
 
-/// <summary>探针先记录进入函数时刻，再记录整项返回时刻，并另测同一槽锁的公开快照。</summary>
+/// <summary>只以同一实验组的最早线程时刻为零点，不混用不同实验的时间基准。</summary>
+fn relative_start_ns(start: u64, earliest: u64) -> u64 {
+    start.saturating_sub(earliest)
+}
+
+/// <summary>探针在同一批线程内分别记录准入与快照阶段；两组起步时刻各自归零。</summary>
 fn bench_slot_8_thread_contention_phases(
     key_bytes: &[u8],
     threads: usize,
@@ -936,6 +941,7 @@ fn bench_slot_8_thread_contention_phases(
     per_thread: usize,
 ) -> (LatencySummary, Vec<ContentionPhases>) {
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
+    let process_started = Instant::now();
     let ready = Arc::new(Barrier::new(threads));
     let released = Arc::new(Barrier::new(threads));
     let mut handles = Vec::with_capacity(threads);
@@ -954,9 +960,8 @@ fn bench_slot_8_thread_contention_phases(
                 out.clear();
             }
             ready.wait();
-            let thread_start = Instant::now();
             released.wait();
-            let item_start = thread_start.elapsed().as_nanos() as u64;
+            let thread_start = process_started.elapsed().as_nanos() as u64;
             let mut samples = Vec::with_capacity(per_thread);
             for _ in 0..per_thread {
                 let entered = Instant::now();
@@ -965,7 +970,7 @@ fn bench_slot_8_thread_contention_phases(
                 black_box(record);
                 out.clear();
                 samples.push(ContentionPhases {
-                    thread_start: item_start,
+                    thread_start,
                     item: elapsed_ns(entered),
                 });
             }
@@ -983,13 +988,14 @@ fn bench_slot_8_thread_contention_phases(
     (summarize(&mut values), merged)
 }
 
-/// <summary>用同一槽的快照入口独立取得槽锁，不把它冒充准入内部的精确锁区间。</summary>
+/// <summary>在同一槽状态上用快照入口独立取得槽锁，不冒充准入内部的精确锁区间。</summary>
 fn bench_slot_8_thread_lock_probe(
     threads: usize,
     warmup: usize,
     per_thread: usize,
 ) -> Vec<ContentionPhases> {
-    let (gate, slot, _dest) = make_slot_core(None);
+    let (gate, slot, _dest) = make_slot_core(Some(&synthetic_key(256)));
+    let process_started = Instant::now();
     let ready = Arc::new(Barrier::new(threads));
     let released = Arc::new(Barrier::new(threads));
     let mut handles = Vec::with_capacity(threads);
@@ -1004,14 +1010,14 @@ fn bench_slot_8_thread_lock_probe(
                 black_box(slot.snapshot().unwrap());
             }
             ready.wait();
-            let started = Instant::now();
             released.wait();
+            let thread_start = process_started.elapsed().as_nanos() as u64;
             let mut samples = Vec::with_capacity(per_thread);
             for _ in 0..per_thread {
                 let entered = Instant::now();
                 black_box(slot.snapshot().unwrap());
                 samples.push(ContentionPhases {
-                    thread_start: started.elapsed().as_nanos() as u64,
+                    thread_start,
                     item: elapsed_ns(entered),
                 });
             }
@@ -1025,15 +1031,15 @@ fn bench_slot_8_thread_lock_probe(
     merged
 }
 
-/// <summary>每场按线程分列起步、锁区间及整项；不同阶段和线程不合池推断差值。</summary>
+/// <summary>每场分别按线程分列准入与快照起步，两阶段不合池推断差值。</summary>
 fn report_contention_locks(order: usize) {
     const THREADS: usize = 8;
     let key = synthetic_key(256);
     println!("# 256 B 八线程同槽准入阶段探针 · 次序 {order}（ns，不判定发行）");
     println!(
-        "| 场次 | 每线程预热 | 每线程采样 | 线程 | 相对起步 | 同槽锁探测 p50/p95/p99/最大 | 整项 p50/p95/p99/最大 |"
+        "| 场次 | 每线程预热 | 每线程采样 | 线程 | 准入起步 | 探测起步 | 同槽快照 p50/p95/p99/最大 | 整项准入 p50/p95/p99/最大 |"
     );
-    println!("|---|---:|---:|---:|---:|---|---|");
+    println!("|---|---:|---:|---:|---:|---:|---|---|");
     for (position, index) in CONTENTION_ORDERS[order].into_iter().enumerate() {
         let (warmup, samples_per_thread) = CONTENTION_CASES[index];
         let (merged, samples) =
@@ -1041,9 +1047,13 @@ fn report_contention_locks(order: usize) {
         let lock_samples = bench_slot_8_thread_lock_probe(THREADS, warmup, samples_per_thread);
         assert_eq!(merged.samples, THREADS * samples_per_thread);
         assert_eq!(lock_samples.len(), THREADS * samples_per_thread);
-        let earliest = samples
+        let admission_earliest = samples
             .iter()
-            .chain(&lock_samples)
+            .map(|sample| sample.thread_start)
+            .min()
+            .unwrap();
+        let lock_earliest = lock_samples
+            .iter()
             .map(|sample| sample.thread_start)
             .min()
             .unwrap();
@@ -1058,10 +1068,11 @@ fn report_contention_locks(order: usize) {
             let item = summarize(&mut items);
             let interval = summarize(&mut intervals);
             println!(
-                "| {} | {warmup} | {samples_per_thread} | {} | {} | {}/{}/{}/{} | {}/{}/{}/{} |",
+                "| {} | {warmup} | {samples_per_thread} | {} | {} | {} | {}/{}/{}/{} | {}/{}/{}/{} |",
                 position + 1,
                 thread + 1,
-                thread_samples[0].thread_start - earliest,
+                relative_start_ns(thread_samples[0].thread_start, admission_earliest),
+                relative_start_ns(thread_locks[0].thread_start, lock_earliest),
                 interval.p50_ns,
                 interval.p95_ns,
                 interval.p99_ns,
