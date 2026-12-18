@@ -71,3 +71,4 @@ required-features = ["control"]
 [[example]]
 name = "perf_nexus_latency"
 required-features = ["control"]
+test = true
