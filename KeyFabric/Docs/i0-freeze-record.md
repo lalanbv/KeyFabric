@@ -1,6 +1,6 @@
 # KF-07 · I0 冻结候选与放行记录
 
-**I0 / M0 待冻结。** A 线最新交接输入及结果见 [2026-12-18 同源复跑](#2026-12-18-同源复跑)。2026-12-09 的固定候选和 2026-12-10 的集成候选各自保留原证据。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
+**I0 / M0 待冻结。** 当前复跑输入以 [KF-07 工单](https://github.com/lalanbv/KeyFabric/issues/73) 最新明确登记的完整 SHA 为准，不跟随浮动的 `main`。本页最近的已复跑输入见 [KF-07 同源交接](#kf-07-同源交接)。以下历史候选和结果各自保留原源。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
 
 ## 源版本与公共制品
 
@@ -198,7 +198,19 @@ A 从候选用 `git archive` 导出干净源码，在 macOS 27.2.1 arm64 上按[
 | 两套 SDK | 两套工具链各通过 KeyNexus 默认 285、全功能 443 和 KeyScout 全功能 141。 | macOS 存在平台传输依赖未使用的警告。登记满额后禁止重放已答复编号，未加载配置的损坏来源版本阻止完整退场。后者限内存参考后端。[持久化 #32](https://github.com/lalanbv/KeyFabric/issues/32) |
 | 宿主性能 | 候选工作区分别运行 [全量准入样本](../KeyNexus/Docs/i7-release-and-perf-checks.md)。每套工具链预热后 740,384 次操作未检测到分配，故意分配的对照均检出 100/100。256 字节单线程成功路径五轮最差 p99 均为 0.08 微秒。 | 只覆盖该机器和被计数的路径。进程内存峰值、持续负载、端到端时延仍待实测。 |
 
-**配对待核对。** 同槽八份授权占满时，短授权到期前一毫秒只拒绝容量，保留旧确认。到期时版本由 8 推进至 9，旧确认失效，重新导入并批准后版本为 10。B 的独立模型仍期望到期不变更版本，允许旧确认获批。两套测试分别通过，不能据此判定双方一致。详见[对应回归和处置 #7](https://github.com/lalanbv/KeyFabric/issues/7#issuecomment-7814491428)。[冻结前交接](#冻结前交接)继续适用，独立复跑以本节源提交为准。
+**配对待核对。** 同槽八份授权占满时，短授权到期前一毫秒只拒绝容量，保留旧确认。到期时版本由 8 推进至 9，旧确认失效，重新导入并批准后版本为 10。B 的独立模型仍期望到期不变更版本，允许旧确认获批。两套测试分别通过，不能据此判定双方一致。详见[对应回归和处置 #7](https://github.com/lalanbv/KeyFabric/issues/7#issuecomment-7814491428)。本节源用于复跑本节的历史结果，新的独立复跑取 [KF-07 同源交接](#kf-07-同源交接)所指的工单输入。
+
+## KF-07 同源交接
+
+2026-12-18，A 线从 `2c917f7a7c9d837c8a59b5ce1a631725f465d080` 导出主库和各 SDK 子树。[该源的托管 Ubuntu、Windows、Rust 1.85 检查](https://github.com/lalanbv/KeyFabric/actions/runs/50287486840)均通过。分别核对六份 Git 对象的原始字节 SHA-256，均与[候选摘要表](#公共制品与摘要)一致，契约与向量版本不变，仍未冻结。
+
+| 证据 | 本次输入与结果 |
+|---|---|
+| 本机契约与跨 SDK | macOS 27.2.1 arm64，Rust 1.100.1／1.85.0、Python 3.11、.NET SDK 11.0.101。三种实现各通过请求 200 条，Rust、Python 各通过应答 367 条、配对 129 条；两套 Rust 各通过契约 36 项、互操作 17 项。 |
+| 独立 SDK 和宿主夹具 | 两套 Rust 从独立导出用 `cargo test --workspace --locked --offline` 及相应的 `--all-features`，各通过 Nexus 默认 288、全功能 470（手动 G18 量测不随普通测试运行），Scout 全功能 141；运行时 93、宿主独立核对 26、本地槽 9、Loom 5。RT-02 五个回环场景通过，本机正常握手协商 TLS 1.2。 |
+| 保留原源的观测 | [G1：b51d57a 的 TLC 有限状态复跑](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-7838379228)未在本轮重跑；相对该源，模型、契约与 B 独立夹具无变动。[G18 本机轮转](https://github.com/lalanbv/KeyFabric/issues/123)仍按 `d07ba56` 记录。[I1 双回环](https://github.com/lalanbv/KeyFabric/issues/125)的复验源为 `2c917f7`。不得把历史结果改记为在新 SHA 执行。 |
+
+接手方从工单登记的精确 SHA 干净复跑，分开报告源、平台、工具链、运行命令、实际观察和未覆盖项。工单换源时，先比对公共制品、被验证实现及夹具；注明未变的证据仍来自原运行源，对受影响检查重新取证。当前 A 的复跑不替代 B 的独立结论；[同槽到期判定](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7838271022)尚不一致。团队登记、平台时钟和双进程证据仍在 [#3](https://github.com/lalanbv/KeyFabric/issues/3)、[#5](https://github.com/lalanbv/KeyFabric/issues/5)、[#58](https://github.com/lalanbv/KeyFabric/issues/58) 按各自门禁收集。
 
 ## 冻结决定与下一阶段
 
