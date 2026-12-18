@@ -2,8 +2,8 @@
 
 //! KF-09 / I1 end-to-end local acceptance suite over real loopback TLS 1.3 HTTPS.
 //!
-//! Uses only synthetic keys and an ephemeral self-signed local CA + loopback
-//! fake HTTPS upstream that records every received request's path, Authorization
+//! Uses only synthetic keys and loopback fake HTTPS upstreams with independent
+//! ephemeral local CAs. Each upstream records the received path, Authorization
 //! header, and model field (`07-validation.md` G5/G8, `29-two-person-development-plan.md` KF-09).
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -65,7 +65,7 @@ fn generate_tls_material(server_san: &str) -> EphemeralTlsMaterial {
     let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
 
     let server_config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
@@ -206,16 +206,19 @@ fn send_once_over_verified_https(
     dial_addr: SocketAddr,
     trusted_ca: &CertificateDer<'static>,
     tls_sni_override: Option<&str>,
-    pre_admit_hook: Option<Box<dyn FnOnce()>>,
+    pre_admit_hook: Option<Box<dyn FnOnce() + '_>>,
 ) -> Result<String, NexusError> {
     let attempt = runtime.prepare_selected_dispatch(profile_id)?;
+    if !dial_addr.ip().is_loopback() || dial_addr.port() != attempt.destination().port() {
+        return Err(NexusError::DestinationMismatch);
+    }
 
     let mut roots = RootCertStore::empty();
     roots
         .add(trusted_ca.clone())
         .map_err(|_| NexusError::DestinationMismatch)?;
     let client_cfg = ClientConfig::builder_with_provider(test_crypto_provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| NexusError::Unavailable)?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -298,10 +301,11 @@ fn send_once_over_verified_https(
 }
 
 #[test]
-fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_paths() {
-    let upstream = FakeHttpsUpstream::start("localhost");
+fn i1_local_closed_loop_keeps_configurations_and_upstream_requests_separate() {
+    let upstream_a = FakeHttpsUpstream::start("localhost");
+    let upstream_b = FakeHttpsUpstream::start("localhost");
+    assert_ne!(upstream_a.addr.port(), upstream_b.addr.port());
     let untrusted_ca = generate_tls_material("localhost").ca_der;
-    let base_url = upstream.base_url("localhost");
 
     let mut builder = NexusBuilder::new(ApplicationId::new("keynexus.i1-e2e").unwrap())
         .application_version(VersionLabel::new("0.1.0+i1").unwrap());
@@ -323,7 +327,10 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
                     binding_id: BindingId::from_bytes([0x11; 16]),
                     provider_id: ProviderId::new("openai").unwrap(),
                     endpoint_id: EndpointId::new("local-a").unwrap(),
-                    destination: CanonicalDestination::parse_https(&base_url).unwrap(),
+                    destination: CanonicalDestination::parse_https(
+                        &upstream_a.base_url("localhost"),
+                    )
+                    .unwrap(),
                     auth_mode: AuthMode::ApiKey,
                     allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
                 },
@@ -344,7 +351,10 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
                     binding_id: BindingId::from_bytes([0x22; 16]),
                     provider_id: ProviderId::new("openai").unwrap(),
                     endpoint_id: EndpointId::new("local-b").unwrap(),
-                    destination: CanonicalDestination::parse_https(&base_url).unwrap(),
+                    destination: CanonicalDestination::parse_https(
+                        &upstream_b.base_url("localhost"),
+                    )
+                    .unwrap(),
                     auth_mode: AuthMode::ApiKey,
                     allowed_operations: AllowedOperations::from_slice(&[
                         OperationKind::OpenAiResponses,
@@ -374,7 +384,7 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
         .unwrap();
 
     let started = builder.start_local().unwrap();
-    let runtime = Arc::new(started.runtime);
+    let runtime = started.runtime;
     let cfg_a = &started.registered_settings[0];
     let cfg_b = &started.registered_settings[1];
     let model_b_mini = cfg_b.model_entry_ids[0];
@@ -415,14 +425,15 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
         send_once_over_verified_https(
             &runtime,
             &profile,
-            upstream.addr,
-            &upstream.ca_der,
+            upstream_a.addr,
+            &upstream_a.ca_der,
             None,
             None
         ),
         Err(NexusError::NoModelSelected)
     );
-    assert_eq!(upstream.recorded().len(), 0);
+    assert!(upstream_a.recorded().is_empty());
+    assert!(upstream_b.recorded().is_empty());
 
     // 2. Configure Key B and select Config B / Mini -> real HTTPS request hits fake upstream with exact Key B + Mini.
     assert_eq!(
@@ -447,8 +458,8 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
     let resp1 = send_once_over_verified_https(
         &runtime,
         &profile,
-        upstream.addr,
-        &upstream.ca_der,
+        upstream_b.addr,
+        &upstream_b.ca_der,
         None,
         None,
     )
@@ -474,8 +485,8 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
     let resp2 = send_once_over_verified_https(
         &runtime,
         &profile,
-        upstream.addr,
-        &upstream.ca_der,
+        upstream_b.addr,
+        &upstream_b.ca_der,
         None,
         None,
     )
@@ -484,38 +495,30 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
 
     // 4. Negative TLS checks: untrusted CA and wrong SNI must fail before admission with 0 new requests.
     assert_eq!(
-        send_once_over_verified_https(&runtime, &profile, upstream.addr, &untrusted_ca, None, None),
+        send_once_over_verified_https(
+            &runtime,
+            &profile,
+            upstream_b.addr,
+            &untrusted_ca,
+            None,
+            None
+        ),
         Err(NexusError::DestinationMismatch)
     );
     assert_eq!(
         send_once_over_verified_https(
             &runtime,
             &profile,
-            upstream.addr,
-            &upstream.ca_der,
+            upstream_b.addr,
+            &upstream_b.ca_der,
             Some("wrong-host.invalid"),
             None
         ),
         Err(NexusError::DestinationMismatch)
     );
-    assert_eq!(upstream.recorded().len(), 2);
+    assert_eq!(upstream_b.recorded().len(), 2);
 
-    // 5. Emergency disarm after TLS handshake but before admission rejects the attempt with 0 new requests.
-    let disarm_admin_b = runtime.local_admin(cfg_b.slot_id).unwrap();
-    let res_disarmed = send_once_over_verified_https(
-        &runtime,
-        &profile,
-        upstream.addr,
-        &upstream.ca_der,
-        None,
-        Some(Box::new(move || {
-            disarm_admin_b.block_and_disarm().unwrap();
-        })),
-    );
-    assert_eq!(res_disarmed, Err(NexusError::NoCurrentValue));
-    assert_eq!(upstream.recorded().len(), 2);
-
-    // 6. Config A remains unaffected: add a model to A, select A, and verify exact Key A + model A reaches upstream.
+    // 5. Switch to A after B's TLS handshake but before admission. Only a fresh attempt can send to A.
     let (model_a_id, _) = runtime
         .add_model(
             &profile,
@@ -529,51 +532,116 @@ fn i1_local_closed_loop_delivers_exact_key_and_model_and_blocks_all_negative_pat
             },
         )
         .unwrap();
+    let selection_a = SelectionSpec {
+        profile_id: profile.clone(),
+        setting_id: cfg_a.setting_id,
+        model_entry_id: Some(model_a_id),
+        operation: OperationKind::OpenAiResponses,
+    };
+    let stale = send_once_over_verified_https(
+        &runtime,
+        &profile,
+        upstream_b.addr,
+        &upstream_b.ca_der,
+        None,
+        Some(Box::new(|| {
+            runtime.confirm_selection(2, selection_a.clone()).unwrap();
+        })),
+    );
+    assert_eq!(stale, Err(NexusError::Conflict));
+    assert_eq!(upstream_b.recorded().len(), 2);
+    assert!(upstream_a.recorded().is_empty());
+
+    let send_to_a = || {
+        send_once_over_verified_https(
+            &runtime,
+            &profile,
+            upstream_a.addr,
+            &upstream_a.ca_der,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(send_to_a().starts_with("HTTP/1.1 200 OK"));
+
     runtime
         .confirm_selection(
-            2,
+            3,
             SelectionSpec {
                 profile_id: profile.clone(),
-                setting_id: cfg_a.setting_id,
-                model_entry_id: Some(model_a_id),
-                operation: OperationKind::OpenAiResponses,
+                setting_id: cfg_b.setting_id,
+                model_entry_id: Some(model_b_pro),
+                operation: OperationKind::OpenAiChatCompletions,
             },
         )
         .unwrap();
-    let resp3 = send_once_over_verified_https(
+    let back_to_b = send_once_over_verified_https(
         &runtime,
         &profile,
-        upstream.addr,
-        &upstream.ca_der,
+        upstream_b.addr,
+        &upstream_b.ca_der,
         None,
         None,
     )
     .unwrap();
-    assert!(resp3.starts_with("HTTP/1.1 200 OK"));
+    assert!(back_to_b.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(admin_b.snapshot().unwrap().credential_rev, Some(1));
+    assert_eq!(upstream_b.recorded().len(), 3);
 
-    // Verify exact upstream observations (3 valid requests, 0 unexpected requests).
-    let records = upstream.recorded();
+    // 6. Emergency disarm after TLS handshake but before admission rejects the attempt with 0 new requests.
+    let res_disarmed = send_once_over_verified_https(
+        &runtime,
+        &profile,
+        upstream_b.addr,
+        &upstream_b.ca_der,
+        None,
+        Some(Box::new(|| {
+            admin_b.block_and_disarm().unwrap();
+        })),
+    );
+    assert_eq!(res_disarmed, Err(NexusError::NoCurrentValue));
+    assert_eq!(upstream_a.recorded().len(), 1);
+    runtime.confirm_selection(4, selection_a).unwrap();
+    assert!(send_to_a().starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(admin_a.snapshot().unwrap().credential_rev, Some(1));
+
+    // Verify exact upstream observations (5 valid requests, 0 unexpected requests).
+    let records = upstream_b.recorded();
     assert_eq!(records.len(), 3);
     assert_eq!(records[0].path, "/v1/responses");
     assert_eq!(
         records[0].authorization.as_deref(),
         Some("Bearer synthetic-key-B-bravo")
     );
-    assert!(records[0].body.contains("\"model\":\"gpt-4.1-mini\""));
+    assert_eq!(
+        records[0].body,
+        r#"{"model":"gpt-4.1-mini","input":"synthetic-ping"}"#
+    );
 
     assert_eq!(records[1].path, "/v1/chat/completions");
     assert_eq!(
         records[1].authorization.as_deref(),
         Some("Bearer synthetic-key-B-bravo")
     );
-    assert!(records[1].body.contains("\"model\":\"gpt-4.1-pro\""));
-
-    assert_eq!(records[2].path, "/v1/responses");
     assert_eq!(
-        records[2].authorization.as_deref(),
+        records[1].body,
+        r#"{"model":"gpt-4.1-pro","input":"synthetic-ping"}"#
+    );
+    assert_eq!(records[2], records[1]);
+
+    let records = upstream_a.recorded();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].path, "/v1/responses");
+    assert_eq!(
+        records[0].authorization.as_deref(),
         Some("Bearer synthetic-key-A-alpha")
     );
-    assert!(records[2].body.contains("\"model\":\"o4-mini\""));
+    assert_eq!(
+        records[0].body,
+        r#"{"model":"o4-mini","input":"synthetic-ping"}"#
+    );
+    assert_eq!(records[1], records[0]);
 
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
