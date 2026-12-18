@@ -233,3 +233,177 @@ fn shared_gate_still_limits_total_and_accepts_full_capacity_range() {
         assert_eq!(gate.active_control_linked_registrations(), 1);
     }
 }
+
+mod ordered_shutdown {
+    use keynexus_core::{RuntimeGate, acquire_dual_permits};
+    use keynexus_types::{NexusError, RuntimeLifecycleState};
+
+    /// <summary>双许可申请是一个公开调用；两个许可的归还可以分别观察。</summary>
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        TakeLocal,
+        ReturnLocal,
+        TakeBoth,
+        ReturnHost,
+        ReturnControl,
+        StopHost,
+        StopControl,
+    }
+
+    /// <summary>固定前缀后逐个交换剩余事件，遍历完成后恢复原数组。</summary>
+    fn permutations<Step>(events: &mut [Step], start: usize, visit: &mut impl FnMut(&[Step])) {
+        if start == events.len() {
+            visit(events);
+            return;
+        }
+        for index in start..events.len() {
+            events.swap(start, index);
+            permutations(events, start + 1, visit);
+            events.swap(start, index);
+        }
+    }
+
+    /// <summary>按合同区分停止请求、最后一份短许可归还和最后一个登记清理。</summary>
+    #[track_caller]
+    fn check_gate(
+        gate: &RuntimeGate,
+        stopping: bool,
+        permits: usize,
+        (local, linked): (usize, usize),
+        events: &[Event],
+        cleanup: &[usize],
+    ) {
+        let sealed = stopping && permits == 0;
+        let drained = sealed && local + linked == 0;
+        let expected = if drained {
+            RuntimeLifecycleState::Stopped
+        } else if stopping {
+            RuntimeLifecycleState::Draining
+        } else {
+            RuntimeLifecycleState::Serving
+        };
+        assert_eq!(
+            (
+                gate.active_permits(),
+                gate.active_local_registrations(),
+                gate.active_control_linked_registrations(),
+                gate.active_registrations(),
+            ),
+            (permits, local, linked, local + linked),
+            "事件 {events:?}，清理 {cleanup:?}"
+        );
+        assert_eq!(
+            (
+                gate.is_stop_requested(),
+                gate.is_sealed(),
+                gate.is_drained(),
+                gate.lifecycle_state(),
+            ),
+            (stopping, sealed, drained, expected),
+            "事件 {events:?}，清理 {cleanup:?}"
+        );
+    }
+
+    /// <summary>以事件位置推导许可区间，不用运行期返回的状态生成预期。</summary>
+    fn replay(events: &[Event], cleanup: &[usize], local_allowed: bool, dual_allowed: bool) {
+        use Event::*;
+
+        let host = RuntimeGate::new_partitioned(1, 1);
+        let control = RuntimeGate::new(1);
+        let local = host.register().unwrap();
+        let linked = host.register_control_linked().unwrap();
+        let remote = control.register().unwrap();
+        let mut local_permit = None;
+        let mut host_permit = None;
+        let mut control_permit = None;
+        for (index, event) in events.iter().enumerate() {
+            match event {
+                TakeLocal if local_allowed => local_permit = Some(local.try_permit().unwrap()),
+                TakeLocal => {
+                    assert_eq!(local.try_permit().err(), Some(NexusError::RuntimeStopping));
+                }
+                TakeBoth if dual_allowed => {
+                    let (first, second) = acquire_dual_permits(&linked, &remote).unwrap();
+                    host_permit = Some(first);
+                    control_permit = Some(second);
+                }
+                TakeBoth => assert_eq!(
+                    acquire_dual_permits(&linked, &remote).err(),
+                    Some(NexusError::RuntimeStopping)
+                ),
+                ReturnLocal => drop(local_permit.take()),
+                ReturnHost => drop(host_permit.take()),
+                ReturnControl => drop(control_permit.take()),
+                StopHost => host.request_stop(),
+                StopControl => control.request_stop(),
+            }
+            let prefix = &events[..=index];
+            let seen = |step| prefix.contains(&step);
+            let local_held = local_allowed && seen(TakeLocal) && !seen(ReturnLocal);
+            let dual_started = dual_allowed && seen(TakeBoth);
+            let host_held = dual_started && !seen(ReturnHost);
+            let control_held = dual_started && !seen(ReturnControl);
+            check_gate(
+                &host,
+                seen(StopHost),
+                usize::from(local_held) + usize::from(host_held),
+                (1, 1),
+                prefix,
+                &[],
+            );
+            check_gate(
+                &control,
+                seen(StopControl),
+                usize::from(control_held),
+                (1, 0),
+                prefix,
+                &[],
+            );
+        }
+        drop((local_permit, host_permit, control_permit));
+
+        let mut registrations = [Some(local), Some(linked), Some(remote)];
+        for (index, owner) in cleanup.iter().enumerate() {
+            registrations[*owner].take().unwrap().finish();
+            let done = &cleanup[..=index];
+            let pending = |owner| usize::from(!done.contains(&owner));
+            check_gate(&host, true, 0, (pending(0), pending(1)), events, done);
+            check_gate(&control, true, 0, (pending(2), 0), events, done);
+        }
+    }
+
+    /// <summary>覆盖本地与双门控许可成败的四种组合，以及三个登记的全部清理次序。</summary>
+    #[test]
+    fn local_and_dual_permits_follow_each_gate_until_its_last_owner_leaves() {
+        use Event::*;
+
+        let mut events = [
+            TakeLocal,
+            ReturnLocal,
+            TakeBoth,
+            ReturnHost,
+            ReturnControl,
+            StopHost,
+            StopControl,
+        ];
+        let mut counts = [[0; 2]; 2];
+        let mut traces = 0;
+        permutations(&mut events, 0, &mut |order| {
+            let position = |event| order.iter().position(|step| *step == event).unwrap();
+            if position(TakeLocal) > position(ReturnLocal)
+                || position(TakeBoth) > position(ReturnHost).min(position(ReturnControl))
+            {
+                return;
+            }
+            let local_allowed = position(TakeLocal) < position(StopHost);
+            let dual_allowed = position(TakeBoth) < position(StopHost).min(position(StopControl));
+            counts[usize::from(local_allowed)][usize::from(dual_allowed)] += 1;
+            permutations(&mut [0, 1, 2], 0, &mut |cleanup| {
+                replay(order, cleanup, local_allowed, dual_allowed);
+                traces += 1;
+            });
+        });
+        assert_eq!(counts, [[160, 120], [176, 384]]);
+        assert_eq!(traces, 5_040);
+    }
+}
