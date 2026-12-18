@@ -6397,6 +6397,55 @@ mod setting_commit_tests {
         })
     }
 
+    /// <summary>满表仍先报告目标核验错误；关闭后只回收槽位且旧标识不可见。</summary>
+    #[test]
+    fn conversation_capacity_recycles_closed_entry_without_masking_target_validation() {
+        use keynexus_types::limits::MAX_CONVERSATIONS_PER_HOST;
+
+        let (runtime, first) = runtime_with_fixed_conversation();
+        let initial = runtime.conversation_state(first).unwrap();
+        let ConversationTargetMode::FixedLeaf(leaf) = initial.target_mode else {
+            panic!("预期固定目标");
+        };
+        let profile = initial.profile_id.clone();
+        let mut ids = Vec::with_capacity(MAX_CONVERSATIONS_PER_HOST);
+        ids.push(first);
+        while ids.len() < MAX_CONVERSATIONS_PER_HOST {
+            ids.push(
+                runtime
+                    .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            runtime.create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf)),
+            Err(NexusError::CapacityExhausted)
+        );
+
+        let invalid = ConversationLeaf {
+            setting_id: leaf.setting_id,
+            model_entry_id: ModelEntryId::from_bytes([0xEE; 16]),
+            operation: leaf.operation,
+        };
+        assert_eq!(
+            runtime.create_conversation(&profile, ConversationTargetMode::FixedLeaf(invalid)),
+            Err(NexusError::NoModelSelected)
+        );
+
+        let closed = ids.swap_remove(7);
+        runtime.close_conversation(closed).unwrap();
+        assert_eq!(
+            runtime.conversation_state(closed),
+            Err(NexusError::NotFound)
+        );
+        let replacement = runtime
+            .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+            .unwrap();
+        assert_ne!(replacement, closed);
+        assert!(runtime.conversation_state(replacement).is_ok());
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+
     /// <summary>检查点改选失败时，原选择、阻断原因与待决提议必须一同保留。</summary>
     #[test]
     fn turn_checkpoint_selection_exhaustion_keeps_original_target() {

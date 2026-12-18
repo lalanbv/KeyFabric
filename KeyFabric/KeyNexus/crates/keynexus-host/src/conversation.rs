@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +11,8 @@ use keynexus_types::{
     RouteGroupId, RouteMemberUseId, SettingId, SlotId, ToolActionId, ToolActionOutcome,
     TurnBindingSnapshot, TurnBlockedReason, TurnId, TurnState, UseAuthId,
 };
+
+use crate::conversation_table::OrderedSlotTable;
 
 /// <summary>对话选择和历史均保留最大值；版本耗尽不能复用上一版或回绕。</summary>
 pub(crate) fn next_conversation_rev(current: u64) -> Result<u64, NexusError> {
@@ -185,7 +186,8 @@ pub(crate) struct IssuedTicket {
 }
 
 pub(crate) struct ConversationManagerInner {
-    pub(crate) conversations: BTreeMap<ConversationId, ConversationRecord>,
+    pub(crate) conversations:
+        OrderedSlotTable<ConversationId, ConversationRecord, MAX_CONVERSATIONS_PER_HOST>,
     /// 固定容量票據表。容量在管理器建立時預留，短許可內只能移動已構造的票據。
     pub(crate) conditional_tickets: Vec<IssuedTicket>,
 }
@@ -208,7 +210,7 @@ pub(crate) struct ConversationManager {
 impl ConversationManager {
     pub(crate) fn new() -> Arc<Self> {
         let inner = Mutex::new(ConversationManagerInner {
-            conversations: BTreeMap::new(),
+            conversations: OrderedSlotTable::new(),
             conditional_tickets: Vec::with_capacity(MAX_CONDITIONAL_TURN_TICKETS),
         });
         drop(inner.lock());
@@ -231,11 +233,7 @@ impl ConversationManager {
         profile_id: ProfileId,
         target_mode: ConversationTargetMode,
     ) -> Result<ConversationId, NexusError> {
-        let _permit = reg.try_permit()?;
-        if inner.conversations.len() >= MAX_CONVERSATIONS_PER_HOST {
-            return Err(NexusError::CapacityExhausted);
-        }
-        inner.conversations.insert(
+        let prepared = inner.conversations.prepare_insert(
             conversation_id,
             ConversationRecord {
                 conversation_id,
@@ -250,6 +248,7 @@ impl ConversationManager {
                 approved_next_recipient: None,
             },
         );
+        prepared.commit(reg)?;
         Ok(conversation_id)
     }
 
@@ -654,10 +653,12 @@ impl ConversationManager {
         {
             return Err(NexusError::Busy);
         }
-        inner.conversations.remove(&conversation_id);
+        let removed = inner.conversations.remove(&conversation_id);
         inner
             .conditional_tickets
             .retain(|item| item.ticket.conversation_id != conversation_id);
+        drop(inner);
+        drop(removed);
         Ok(())
     }
 
@@ -725,4 +726,346 @@ pub(crate) struct TurnStepPin {
     pub(crate) route_member_use_id: Option<RouteMemberUseId>,
     pub(crate) sealed: Arc<AtomicBool>,
     pub(crate) _step_token: TurnStepToken,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keynexus_core::RuntimeGate;
+    use keynexus_types::{ConversationLeaf, ModelEntryId, RuntimeLifecycleState, SettingId};
+    use std::hint::black_box;
+    use std::mem::size_of;
+    use std::time::Instant;
+
+    fn test_mode() -> ConversationTargetMode {
+        ConversationTargetMode::FixedLeaf(ConversationLeaf {
+            setting_id: SettingId::from_bytes([0x11; 16]),
+            model_entry_id: ModelEntryId::from_bytes([0x22; 16]),
+            operation: OperationKind::OpenAiResponses,
+        })
+    }
+
+    fn test_record(
+        conversation_id: ConversationId,
+        profile_id: &ProfileId,
+        target_mode: ConversationTargetMode,
+    ) -> ConversationRecord {
+        ConversationRecord {
+            conversation_id,
+            profile_id: profile_id.clone(),
+            selection_rev: 0,
+            settled_history_rev: 0,
+            target_mode,
+            turn_state: TurnState::Idle,
+            active_turn: None,
+            pending_proposal: None,
+            last_committed_target: None,
+            approved_next_recipient: None,
+        }
+    }
+
+    /// <summary>倒序发布两个已准备标识，核对回收槽不会让旧标识命中新记录。</summary>
+    #[test]
+    fn conversation_table_publishes_in_order_and_isolates_recycled_slots() {
+        let gate = RuntimeGate::new(8);
+        let registration = gate.register().unwrap();
+        let manager = ConversationManager::new();
+        let profile = ProfileId::new("work").unwrap();
+        let mode = test_mode();
+        let low = ConversationId::from_bytes([1; 16]);
+        let high = ConversationId::from_bytes([2; 16]);
+        let replacement = ConversationId::from_bytes([3; 16]);
+        let mut inner = manager.inner.lock().unwrap();
+
+        inner
+            .conversations
+            .prepare_insert(high, test_record(high, &profile, mode))
+            .commit(&registration)
+            .unwrap();
+        inner
+            .conversations
+            .prepare_insert(low, test_record(low, &profile, mode))
+            .commit(&registration)
+            .unwrap();
+        assert!(inner.conversations.get(&low).is_some());
+        assert!(inner.conversations.get(&high).is_some());
+        assert_eq!(inner.conversations.len(), 2);
+
+        let removed = inner.conversations.remove(&high).unwrap();
+        assert_eq!(removed.conversation_id, high);
+        assert!(inner.conversations.get(&high).is_none());
+        inner
+            .conversations
+            .prepare_insert(replacement, test_record(replacement, &profile, mode))
+            .commit(&registration)
+            .unwrap();
+        assert!(inner.conversations.get(&high).is_none());
+        assert!(inner.conversations.get(&low).is_some());
+        assert!(inner.conversations.get(&replacement).is_some());
+        assert_eq!(inner.conversations.len(), 2);
+        drop(inner);
+        registration.finish();
+    }
+
+    /// <summary>覆盖首次、满额、拒绝、回收后再建及满表不能遮蔽停止错误。</summary>
+    #[test]
+    fn conversation_table_capacity_and_recycle_preserve_error_priority() {
+        let gate = RuntimeGate::new(MAX_CONVERSATIONS_PER_HOST + 4);
+        let registration = gate.register().unwrap();
+        let manager = ConversationManager::new();
+        let profile = ProfileId::new("work").unwrap();
+        let mode = test_mode();
+        let mut inner = manager.inner.lock().unwrap();
+
+        for index in (0..MAX_CONVERSATIONS_PER_HOST).rev() {
+            let id = ConversationId::from_bytes([u8::try_from(index).unwrap(); 16]);
+            ConversationManager::insert_conversation(
+                &mut inner,
+                &registration,
+                id,
+                profile.clone(),
+                mode,
+            )
+            .unwrap();
+        }
+        assert_eq!(inner.conversations.len(), MAX_CONVERSATIONS_PER_HOST);
+        for index in 0..MAX_CONVERSATIONS_PER_HOST {
+            let id = ConversationId::from_bytes([u8::try_from(index).unwrap(); 16]);
+            assert!(inner.conversations.get(&id).is_some());
+        }
+
+        let extra = ConversationId::from_bytes([0xEE; 16]);
+        assert_eq!(
+            ConversationManager::insert_conversation(
+                &mut inner,
+                &registration,
+                extra,
+                profile.clone(),
+                mode,
+            ),
+            Err(NexusError::CapacityExhausted)
+        );
+        assert_eq!(inner.conversations.len(), MAX_CONVERSATIONS_PER_HOST);
+        assert!(inner.conversations.get(&extra).is_none());
+
+        let closed = ConversationId::from_bytes([0x2A; 16]);
+        let removed = inner.conversations.remove(&closed).unwrap();
+        assert_eq!(removed.conversation_id, closed);
+        let replacement = ConversationId::from_bytes([0xEF; 16]);
+        ConversationManager::insert_conversation(
+            &mut inner,
+            &registration,
+            replacement,
+            profile.clone(),
+            mode,
+        )
+        .unwrap();
+        assert!(inner.conversations.get(&closed).is_none());
+        assert!(inner.conversations.get(&replacement).is_some());
+        assert_eq!(inner.conversations.len(), MAX_CONVERSATIONS_PER_HOST);
+
+        gate.request_stop();
+        let rejected = ConversationId::from_bytes([0xF0; 16]);
+        assert_eq!(
+            ConversationManager::insert_conversation(
+                &mut inner,
+                &registration,
+                rejected,
+                profile,
+                mode,
+            ),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(inner.conversations.len(), MAX_CONVERSATIONS_PER_HOST);
+        assert!(inner.conversations.get(&rejected).is_none());
+        drop(inner);
+        registration.finish();
+    }
+
+    /// <summary>受控核对三种停止决定次序：登记后停止保留，许可后停止可发布，停止先于许可则拒绝。</summary>
+    #[test]
+    fn conversation_registration_orders_stop_and_permit_decisions() {
+        let profile = ProfileId::new("work").unwrap();
+        let mode = test_mode();
+
+        let gate = RuntimeGate::new(4);
+        let registration = gate.register().unwrap();
+        let manager = ConversationManager::new();
+        let id = ConversationId::from_bytes([0x31; 16]);
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            ConversationManager::insert_conversation(
+                &mut inner,
+                &registration,
+                id,
+                profile.clone(),
+                mode,
+            )
+            .unwrap();
+        }
+        gate.request_stop();
+        assert!(manager.conversation_state(id).is_ok());
+        manager.close_conversation(id).unwrap();
+        registration.finish();
+        assert_eq!(gate.lifecycle_state(), RuntimeLifecycleState::Stopped);
+
+        let gate = RuntimeGate::new(4);
+        let registration = gate.register().unwrap();
+        let manager = ConversationManager::new();
+        let id = ConversationId::from_bytes([0x32; 16]);
+        let mut inner = manager.inner.lock().unwrap();
+        let mut prepared = inner
+            .conversations
+            .prepare_insert(id, test_record(id, &profile, mode));
+        let permit = registration.try_permit().unwrap();
+        gate.request_stop();
+        assert_eq!(gate.active_permits(), 1);
+        assert_eq!(gate.lifecycle_state(), RuntimeLifecycleState::Draining);
+        prepared.publish(&permit).unwrap();
+        drop(permit);
+        drop(prepared);
+        assert!(inner.conversations.get(&id).is_some());
+        drop(inner);
+        registration.finish();
+        assert_eq!(gate.lifecycle_state(), RuntimeLifecycleState::Stopped);
+
+        let gate = RuntimeGate::new(4);
+        let registration = gate.register().unwrap();
+        let manager = ConversationManager::new();
+        let id = ConversationId::from_bytes([0x33; 16]);
+        gate.request_stop();
+        let mut inner = manager.inner.lock().unwrap();
+        assert_eq!(
+            ConversationManager::insert_conversation(&mut inner, &registration, id, profile, mode,),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(inner.conversations.len(), 0);
+        drop(inner);
+        registration.finish();
+    }
+
+    /// <summary>以正式记录比较空表、逆序登记、密集查询与反复回收；时间仅用于本地选型。</summary>
+    fn measure_layout<Table>(
+        label: &str,
+        mut table: Table,
+        empty_bytes: usize,
+        mut insert: impl FnMut(&mut Table, ConversationRecord),
+        get: impl Fn(&Table, ConversationId) -> bool,
+        remove: impl Fn(&mut Table, ConversationId) -> ConversationRecord,
+    ) {
+        let profile = ProfileId::new("work").unwrap();
+        let key = |value| ConversationId::from_bytes([value; 16]);
+        let size = u8::try_from(MAX_CONVERSATIONS_PER_HOST).unwrap();
+        let records: Vec<_> = (0..size)
+            .rev()
+            .map(|index| test_record(key(index), &profile, test_mode()))
+            .collect();
+
+        let started = Instant::now();
+        for record in records {
+            insert(&mut table, black_box(record));
+        }
+        let reverse_insert = started.elapsed();
+        let started = Instant::now();
+        for index in 0..1_048_576 {
+            assert!(get(
+                black_box(&table),
+                black_box(key((index % usize::from(size)) as u8))
+            ));
+        }
+        let lookup = started.elapsed();
+        let started = Instant::now();
+        let mut current = key(size / 2);
+        for _ in 0..65_536 {
+            let mut record = remove(black_box(&mut table), current);
+            current = if current == key(size / 2) {
+                key(size)
+            } else {
+                key(size / 2)
+            };
+            record.conversation_id = current;
+            insert(black_box(&mut table), black_box(record));
+        }
+        let recycle = started.elapsed();
+        assert!(get(&table, current));
+        eprintln!(
+            "{label}: empty={empty_bytes} B, reverse={reverse_insert:?}, lookup={lookup:?}, recycle={recycle:?}"
+        );
+    }
+
+    /// <summary>运行优化版量测；不把单台机器的耗时当成跨平台门槛。</summary>
+    #[test]
+    #[ignore = "本地选型量测，不设耗时断言"]
+    fn compare_conversation_table_layouts() {
+        const CAPACITY: usize = MAX_CONVERSATIONS_PER_HOST;
+        type Slots = OrderedSlotTable<ConversationId, ConversationRecord, CAPACITY>;
+        let gate = RuntimeGate::new(1);
+        let registration = gate.register().unwrap();
+        eprintln!(
+            "record={} B, capacity={CAPACITY}",
+            size_of::<ConversationRecord>()
+        );
+        measure_layout(
+            "slots",
+            Slots::new(),
+            size_of::<Slots>() + CAPACITY * size_of::<Option<ConversationRecord>>(),
+            |table, record| {
+                table
+                    .prepare_insert(record.conversation_id, record)
+                    .commit(&registration)
+                    .unwrap()
+            },
+            |table, id| table.get(&id).is_some(),
+            |table, id| table.remove(&id).unwrap(),
+        );
+        measure_layout(
+            "reserved Vec",
+            Vec::<ConversationRecord>::with_capacity(CAPACITY),
+            size_of::<Vec<ConversationRecord>>() + CAPACITY * size_of::<ConversationRecord>(),
+            |table, record| {
+                let position = table
+                    .binary_search_by_key(&record.conversation_id, |row| row.conversation_id)
+                    .unwrap_err();
+                let _permit = registration.try_permit().unwrap();
+                table.insert(position, record);
+            },
+            |table, id| {
+                table
+                    .binary_search_by_key(&id, |row| row.conversation_id)
+                    .is_ok()
+            },
+            |table, id| {
+                let position = table
+                    .binary_search_by_key(&id, |row| row.conversation_id)
+                    .unwrap();
+                table.remove(position)
+            },
+        );
+        measure_layout(
+            "reserved Vec of Boxes",
+            Vec::<Box<ConversationRecord>>::with_capacity(CAPACITY),
+            size_of::<Vec<Box<ConversationRecord>>>()
+                + CAPACITY * size_of::<Box<ConversationRecord>>(),
+            |table, record| {
+                let position = table
+                    .binary_search_by_key(&record.conversation_id, |row| row.conversation_id)
+                    .unwrap_err();
+                let candidate = Box::new(record);
+                let _permit = registration.try_permit().unwrap();
+                table.insert(position, candidate);
+            },
+            |table, id| {
+                table
+                    .binary_search_by_key(&id, |row| row.conversation_id)
+                    .is_ok()
+            },
+            |table, id| {
+                let position = table
+                    .binary_search_by_key(&id, |row| row.conversation_id)
+                    .unwrap();
+                *table.remove(position)
+            },
+        );
+        registration.finish();
+    }
 }

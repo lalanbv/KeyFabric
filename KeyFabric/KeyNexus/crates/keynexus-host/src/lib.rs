@@ -14,6 +14,7 @@ pub mod catalog;
 #[cfg(feature = "control")]
 pub mod control;
 pub mod conversation;
+mod conversation_table;
 pub mod directory;
 pub mod dispatch;
 pub mod id_gen;
