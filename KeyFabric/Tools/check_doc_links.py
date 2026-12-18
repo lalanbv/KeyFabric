@@ -29,6 +29,7 @@ LINK = re.compile(r"(?<!!)\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)(?:\s+\"[^\"]*\"
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"(`{3,}|~{3,})")
 LIST_ITEM = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
+THEMATIC_BREAK = re.compile(r"(?:-(?: *-){2,}|\*(?: *\*){2,}) *$")
 MARKDOWN_SUFFIXES = (b".md", b".mD", b".Md", b".MD")
 
 
@@ -74,9 +75,11 @@ def slug(text: str) -> str:
 
 
 def item_content(line: str, column: int, margins: list[int]) -> int:
-    """<summary>按列表正文列维护相对缩进；标记后超过四个空格时只取一个作为分隔。</summary>"""
+    """<summary>分隔线优先于列表。按列表正文列维护相对缩进；标记后超过四个空格时只取一个作为分隔。</summary>"""
     while column < margins[-1]:
         margins.pop()
+    if THEMATIC_BREAK.match(line, column):
+        return column
     while column < margins[-1] + 4:
         item = LIST_ITEM.match(line, column)
         if not item:

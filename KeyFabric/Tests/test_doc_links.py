@@ -133,6 +133,21 @@ class DocLinkTests(unittest.TestCase):
         self.assertIn("guide.md:28 → three.md", result.stdout)
         self.assertIn("1/4 links resolved", result.stdout)
 
+    def test_thematic_break_is_not_a_list(self):
+        """<summary>水平分隔线优先于列表标记，不能把后续顶层围栏变成列表内围栏。</summary>"""
+        for separator in ("- - -", "* * *", "  ** *  *  ", "*\t*\t*", "-  --"):
+            with self.subTest(separator=separator):
+                result = self.check_docs({
+                    "index.md": (
+                        f"{separator}\n\n  ```md\n[示例](sample.md)\n  ```\n\n"
+                        "# Real\n[正文](#real) [缺失](missing.md)\n"
+                    ),
+                })
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("index.md:8 → missing.md", result.stdout)
+                self.assertNotIn("sample.md", result.stdout)
+                self.assertIn("1/2 links resolved", result.stdout)
+
     def test_matching_fence_and_real_links(self):
         """<summary>短围栏、异种围栏和带正文的行都不能提前结束代码示例。</summary>"""
         result = self.check_docs({
