@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use keynexus_core::{AuthBuffer, ManualClock, RevealBuffer, SecretInput};
 use keynexus_host::{
@@ -764,9 +764,33 @@ fn g18_measure_ready_rotation_under_pool_pressure() {
     }
 }
 
+/// <summary>峰值对照只跑固定轮数；当前驻留量采样另用分段持续负载。</summary>
+enum ResourceMode {
+    Baseline,
+    FullControl,
+    Residency { windows: usize, interval: Duration },
+}
+
+/// <summary>只取当前测试进程的驻留量，采样失败时不以零或历史峰值替代。</summary>
+fn current_rss_kib() -> u64 {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p"])
+        .arg(std::process::id().to_string())
+        .output()
+        .expect("无法启动 /bin/ps");
+    assert!(output.status.success(), "读取当前 RSS 失败");
+    let rss = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .expect("需要一条以 KiB 为单位的 RSS 记录");
+    assert!(rss > 0);
+    rss
+}
+
 /// <summary>建立同样的本地目录，按所选模式观测进程内资源占用和退出。</summary>
-fn measure_resource_reference(with_control: bool) {
-    const SCANS: usize = 256;
+fn measure_resource_reference(mode: ResourceMode) {
+    const REFERENCE_SCANS: usize = 256;
     let mut builder = NexusBuilder::new(ApplicationId::new("g18-resources").unwrap());
     let profile = builder
         .register_profile(
@@ -797,6 +821,34 @@ fn measure_resource_reference(with_control: bool) {
     let runtime = builder.start_local().unwrap().runtime;
     let local_admin = runtime.local_admin(slots[0]).unwrap();
     let local_snapshot = local_admin.snapshot().unwrap();
+    let scan_local = || {
+        for slot_id in &slots {
+            let snapshot = runtime.local_admin(*slot_id).unwrap().snapshot().unwrap();
+            assert_eq!(snapshot.state, SlotStateKind::Blocked);
+        }
+    };
+    let with_control = !matches!(mode, ResourceMode::Baseline);
+    let sampling = matches!(mode, ResourceMode::Residency { .. });
+    if sampling {
+        for _ in 0..REFERENCE_SCANS {
+            scan_local();
+        }
+        println!("本地预热后: {} KiB", current_rss_kib());
+    }
+    let check_capacity = |control: &ControlRuntime| {
+        assert_eq!(control.bound_connection_count(), MAX_BOUND_CONNECTIONS);
+        assert_eq!(control.prebind_connection_count(), MAX_PREBIND_CONNECTIONS);
+        let mut grant_count = 0;
+        for slot_id in &slots {
+            grant_count += runtime
+                .local_admin(*slot_id)
+                .unwrap()
+                .list_grants()
+                .unwrap()
+                .len();
+        }
+        assert_eq!(grant_count, MAX_GRANTS_PER_INSTANCE);
+    };
     let mut bound = Vec::with_capacity(MAX_BOUND_CONNECTIONS);
     let control = if with_control {
         let control = runtime
@@ -835,35 +887,56 @@ fn measure_resource_reference(with_control: bool) {
         for _ in 0..MAX_PREBIND_CONNECTIONS {
             control.accept_connection().unwrap();
         }
-        assert_eq!(control.bound_connection_count(), MAX_BOUND_CONNECTIONS);
-        assert_eq!(control.prebind_connection_count(), MAX_PREBIND_CONNECTIONS);
-        let mut grant_count = 0;
-        for slot_id in &slots {
-            grant_count += runtime
-                .local_admin(*slot_id)
-                .unwrap()
-                .list_grants()
-                .unwrap()
-                .len();
-        }
-        assert_eq!(grant_count, MAX_GRANTS_PER_INSTANCE);
+        check_capacity(&control);
         Some(control)
     } else {
         None
     };
 
-    for _ in 0..SCANS {
-        for slot_id in &slots {
-            let snapshot = runtime.local_admin(*slot_id).unwrap().snapshot().unwrap();
-            assert_eq!(snapshot.state, SlotStateKind::Blocked);
-        }
+    let scan = || {
+        scan_local();
         if let Some(control) = &control {
             for (conn_id, target, grant_id) in &bound {
                 let snapshot = control.get_slot(*conn_id, target, *grant_id).unwrap();
                 assert_eq!(snapshot.slot_id, target.slot_id);
             }
         }
-    }
+    };
+    let scans = if let ResourceMode::Residency { windows, interval } = mode {
+        let started = Instant::now();
+        let mut previous = started;
+        let mut total = 0;
+        for window in 1..=windows {
+            let start = Instant::now();
+            let mut completed = 0;
+            let mut max_gap = Duration::ZERO;
+            while start.elapsed() < interval {
+                scan();
+                let now = Instant::now();
+                max_gap = max_gap.max(now.duration_since(previous));
+                previous = now;
+                completed += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(completed > 0);
+            total += completed;
+            check_capacity(control.as_ref().unwrap());
+            let rss = current_rss_kib();
+            let sampled = Instant::now();
+            max_gap = max_gap.max(sampled.duration_since(previous));
+            println!(
+                "满载 {window}/{windows} · 累计 {:.3} s · 本段 {completed} 轮 · 最长间隔 {:.3} ms · {rss} KiB",
+                sampled.duration_since(started).as_secs_f64(),
+                max_gap.as_secs_f64() * 1_000.0,
+            );
+        }
+        total
+    } else {
+        for _ in 0..REFERENCE_SCANS {
+            scan();
+        }
+        REFERENCE_SCANS
+    };
     if let Some(control) = control {
         let started = Instant::now();
         runtime
@@ -881,6 +954,12 @@ fn measure_resource_reference(with_control: bool) {
         assert_eq!(after.state, local_snapshot.state);
         println!("控制退场: {:.3} ms", elapsed.as_secs_f64() * 1_000.0);
     }
+    let bound_count = bound.len();
+    if sampling {
+        drop(bound);
+        scan_local();
+        println!("控制退场并释放连接记录后: {} KiB", current_rss_kib());
+    }
     let started = Instant::now();
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
     let elapsed = started.elapsed();
@@ -892,8 +971,8 @@ fn measure_resource_reference(with_control: bool) {
             "无控制"
         },
         slots.len(),
-        SCANS * slots.len(),
-        SCANS * bound.len(),
+        scans * slots.len(),
+        scans * bound_count,
         elapsed.as_secs_f64() * 1_000.0,
     );
 }
@@ -902,14 +981,35 @@ fn measure_resource_reference(with_control: bool) {
 #[test]
 #[ignore = "手动运行的 Release 资源量测"]
 fn g18_measure_resource_baseline() {
-    measure_resource_reference(false);
+    measure_resource_reference(ResourceMode::Baseline);
 }
 
 /// <summary>供外部峰值 RSS 工具独立启动的控制满载组。</summary>
 #[test]
 #[ignore = "手动运行的 Release 资源量测"]
 fn g18_measure_resource_full_control() {
-    measure_resource_reference(true);
+    measure_resource_reference(ResourceMode::FullControl);
+}
+
+/// <summary>在单独的测试进程内观察满载、停控及宿主对象全部释放后的当前 RSS。</summary>
+#[test]
+#[ignore = "手动运行的 Release 驻留内存分段采样，需 macOS 或 Linux 的 /bin/ps"]
+fn g18_measure_resource_residency() {
+    if !matches!(std::env::consts::OS, "macos" | "linux") {
+        panic!("当前平台不支持本项 RSS 采样");
+    }
+    let (windows, seconds) = match std::env::var("KEYNEXUS_G18_RSS") {
+        Err(std::env::VarError::NotPresent) => (5, 1),
+        Ok(value) if value == "hour" => (60, 60),
+        _ => panic!("KEYNEXUS_G18_RSS 只接受 hour；短测请移除此变量"),
+    };
+    measure_resource_reference(ResourceMode::Residency {
+        windows,
+        interval: Duration::from_secs(seconds),
+    });
+    println!("宿主释放后: {} KiB", current_rss_kib());
+    thread::sleep(Duration::from_secs(5));
+    println!("宿主释放并等待 5 s 后: {} KiB", current_rss_kib());
 }
 
 #[test]

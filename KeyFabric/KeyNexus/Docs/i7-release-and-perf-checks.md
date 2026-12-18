@@ -77,6 +77,25 @@ done
 - 记录源 SHA、工具链、OS、CPU、至少五对运行及两组各自的最高 RSS，统一换算为 MiB：macOS `time -l` 报字节，Linux GNU `time -v` 报 KiB。只比较同一二进制及相同环境，不吞并两组数据，不从一次差值推导分配器开销或逐池峰值。[工作单 #128](https://github.com/lalanbv/KeyFabric/issues/128)记录实测。
 - OS 峰值是进程从启动到退出的水位，含测试框架和分配器，不能量出停止后的 RSS 回落。没有实际 IPC/TLS、帧缓冲、满写回执、慢连接或一小时长跑证据；不作为 16 MiB 或 2 s 的完整发布验收。
 
+## 同一进程的稳态与退场后驻留内存
+
+从本 SDK 根目录运行。仅适用于 macOS 或提供 `/bin/ps` 且 `rss` 单位为 KiB 的 Linux。每次只启动这一项测试，确认输出为 **1 项通过**，避免其他测试改变同一进程的内存水位。最低工具链用 `+1.85.0` 替换 `+stable`。
+
+```bash
+# 短测：五段，每段至少一秒。
+env -u KEYNEXUS_G18_RSS cargo +stable test --locked --release -p keynexus-host --features control \
+  --test control_overload_g18 g18_measure_resource_residency -- --exact --ignored --nocapture
+
+# 长测：六十段，每段至少一分钟，另计装载、采样与退场时间。
+KEYNEXUS_G18_RSS=hour cargo +stable test --locked --release -p keynexus-host --features control \
+  --test control_overload_g18 g18_measure_resource_residency -- --exact --ignored --nocapture
+```
+
+- 先对 64 个本地槽预热 256 轮并采样，再装入与[峰值对照](#满配额内存与宿主退场对照)相同的只读负载。每轮扫描 64 个本地槽和 12 条已绑定连接，轮后等待约 10 ms。每段至少完成一轮；段末核对 128 份授权和 12+4 名额，再用 `/bin/ps -o rss= -p <测试进程 PID>` 采样。不以吞吐或时延判定通过。
+- 满载累计时间取单调时钟，含采样。最长间隔按相邻两轮完成时刻计算，含跨段开销，并计入首轮前和段末至采样结束的间隔。读取总数只统计满载扫描，不含本地预热或停控后核对。记录每段时间、轮数、最长间隔及当前 RSS。固定合成业务时钟不推进授权或连接期限；若机器挂起、负载中断或输出不全，不作持续负载证据。
+- 停控后核对两池和授权清空，释放控制句柄及连接记录，再扫本地槽并采样；宿主停止且测试中的宿主对象全部离开作用域后，立即及等待 5 秒后各采样一次。采样只看测试进程，包含分配器、测试框架与调用采样工具的开销，不含 Cargo 或 `ps` 进程的 RSS。采样点不是全程峰值。资源归还不保证 RSS 下降，未下降也不单独证明泄漏。
+- [工作单 #130](https://github.com/lalanbv/KeyFabric/issues/130)按源 SHA、工具链、平台和负载分别登记。短测不替代一小时实测；即使长测完整，也只覆盖进程内只读负载，不含真实 IPC/TLS、慢连接、满写回执、在途 I/O 或完整发行门槛。
+
 ## 本机参考实测记录（2026-12-12）
 
 环境：`macos/aarch64`，18 逻辑核心，`rustc 1.100.1`，默认 Release 构建（未锁定 CPU 频率或隔离系统后台负载，仅作本机参考观测，不构成硬实时或全进程 0GC 承诺）。
