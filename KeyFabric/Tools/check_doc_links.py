@@ -78,9 +78,11 @@ def item_content(line: str, column: int, margins: list[int]) -> int:
     """<summary>分隔线优先于列表。按列表正文列维护相对缩进；标记后超过四个空格时只取一个作为分隔。</summary>"""
     while column < margins[-1]:
         margins.pop()
-    if THEMATIC_BREAK.match(line, column):
-        return column
+    # 只在同种标记组成的行尾尝试匹配分隔线，避免逐层重复扫描长列表前缀。
+    rule_start = min(len(line.rstrip(" -\n")), len(line.rstrip(" *\n")))
     while column < margins[-1] + 4:
+        if column >= rule_start and THEMATIC_BREAK.match(line, column):
+            break
         item = LIST_ITEM.match(line, column)
         if not item:
             break
@@ -94,22 +96,26 @@ def lines_outside_fences(path: Path) -> Iterator[tuple[int, str]]:
     """<summary>逐行读取正文，保留原始行号，不缓存整篇文档。</summary>
 
     <remarks>开闭围栏各自最多相对所在列表缩进三列。示例内不更新列表层级；
-    离开容器的首行重新判定。结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。</remarks>
+    离开容器的首行重新判定。结束围栏必须同种、至少等长且没有正文，短围栏可以出现在示例中。
+    超出三列的缩进示例中，围栏只是示例文本，不能代替退格结束缩进区间。</remarks>
     """
     margins = [0]
     fence = ""
-    minimum = 0
+    indentation = 0
     with path.open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
             if not line.strip():
                 continue
             expanded = line.expandtabs(4)
             column = len(expanded) - len(expanded.lstrip(" "))
-            if fence and column >= minimum:
+            if indentation and column >= indentation:
+                continue
+            indentation = 0
+            if fence and column >= margins[-1]:
                 match = FENCE.match(expanded, column)
                 if (
                     match
-                    and column < minimum + 4
+                    and column < margins[-1] + 4
                     and match.group(1).startswith(fence)
                     and not expanded[match.end():].strip()
                 ):
@@ -118,9 +124,10 @@ def lines_outside_fences(path: Path) -> Iterator[tuple[int, str]]:
             fence = ""
             column = item_content(expanded, column, margins)
             match = FENCE.match(expanded, column)
-            if match and (match.group(1)[0] == "~" or "`" not in expanded[match.end():]):
+            if match and column >= margins[-1] + 4:
+                indentation = margins[-1] + 4
+            elif match and (match.group(1)[0] == "~" or "`" not in expanded[match.end():]):
                 fence = match.group(1)
-                minimum = margins[-1] + (4 if column >= margins[-1] + 4 else 0)
             else:
                 yield line_number, line.rstrip("\n")
 

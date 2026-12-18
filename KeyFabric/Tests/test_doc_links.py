@@ -148,6 +148,33 @@ class DocLinkTests(unittest.TestCase):
                 self.assertNotIn("sample.md", result.stdout)
                 self.assertIn("1/2 links resolved", result.stdout)
 
+    def test_thematic_break_inside_a_list_item(self):
+        """<summary>列表起始行内的分隔线不应产生额外列表层级。</summary>"""
+        for marker in ("- * * *", "+ - --", "* - - -"):
+            with self.subTest(marker=marker):
+                result = self.check_docs({
+                    "index.md": (
+                        f"{marker}\n\n    ```md\n  [示例](sample.md)\n"
+                        "    ```\n\n  [正文](missing.md)\n"
+                    ),
+                })
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("index.md:7 → missing.md", result.stdout)
+                self.assertNotIn("sample.md", result.stdout)
+                self.assertIn("0/1 links resolved", result.stdout)
+
+    def test_indented_example_contains_literal_closing_markers(self):
+        """<summary>缩进代码中的字面围栏不结束代码；只在退回正文列时恢复检查。</summary>"""
+        result = self.check_docs({
+            "index.md": (
+                "    ```md\n    ```\n    [示例](first.md)\n\n"
+                "    [仍为示例](second.md)\n\n[正文](missing.md)\n"
+            ),
+        })
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("index.md:7 → missing.md", result.stdout)
+        self.assertIn("0/1 links resolved", result.stdout)
+
     def test_matching_fence_and_real_links(self):
         """<summary>短围栏、异种围栏和带正文的行都不能提前结束代码示例。</summary>"""
         result = self.check_docs({
