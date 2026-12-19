@@ -858,19 +858,16 @@ fn bench_host_selection_admission(
                 client_ca_der: vec![0x30, 0x82, 0x01, 0x09],
                 client_leaf_sha256: CertFingerprint::from_bytes([0x09; 32]),
             };
+            let capabilities = GrantCapabilities {
+                inspect: true,
+                ..GrantCapabilities::empty()
+            };
             let pending = ctrl
                 .import_pairing_offer(
                     &p,
                     reg_ctrl.slot_id,
                     offer.clone(),
-                    GrantCapabilities {
-                        inspect: true,
-                        write: false,
-                        renew: false,
-                        get_key: false,
-                        preview_config: false,
-                        edit_own_settings: false,
-                    },
+                    capabilities,
                     600_000,
                     None,
                 )
@@ -910,9 +907,16 @@ fn bench_host_selection_admission(
                     Err(_) => false,
                 };
                 pool_full
-                    && control
-                        .get_slot(conn, &target, gid)
-                        .is_ok_and(|snapshot| snapshot.slot_id == target.slot_id)
+                    && control.get_slot(conn, &target, gid).is_ok_and(|snapshot| {
+                        snapshot.instance_id == target.instance_id
+                            && snapshot.epoch == target.epoch
+                            && snapshot.profile_id == target.profile_id
+                            && snapshot.slot_id == target.slot_id
+                            && snapshot.state == SlotStateKind::Blocked
+                            && snapshot.credential_rev.is_none()
+                            && snapshot.lease.is_none()
+                            && snapshot.capabilities == capabilities
+                    })
             });
         }
         ctrl_opt = Some(ctrl);
@@ -1044,9 +1048,11 @@ fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, Ben
                 .unwrap();
             let armed_rev = admin.snapshot().unwrap().rev;
             let start = Instant::now();
-            let disarm_result = admin.block_and_disarm();
+            let disarmed_rev = admin
+                .block_and_disarm()
+                .map_err(|_| BenchmarkError::ControlOperation)?;
+            black_box(disarmed_rev);
             let sample_ns = elapsed_ns(start);
-            let disarmed_rev = disarm_result.map_err(|_| BenchmarkError::ControlOperation)?;
             let snapshot = admin.snapshot().unwrap();
             if disarmed_rev <= armed_rev
                 || snapshot.rev != disarmed_rev
@@ -1054,7 +1060,6 @@ fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, Ben
             {
                 return Err(BenchmarkError::ControlOperation);
             }
-            black_box(disarmed_rev);
             buf.push(sample_ns);
         }
         let load_progress = load.finish_sampling(sample_window_start)?;
