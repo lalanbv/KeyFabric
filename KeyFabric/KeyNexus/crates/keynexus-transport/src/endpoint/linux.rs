@@ -377,7 +377,7 @@ pub(super) struct Incoming {
 
 impl Incoming {
     /// Needs nothing from the client, so there is nothing to wait for.
-    pub(super) fn verify(self, _: Duration) -> Result<Stream, EndpointError> {
+    pub(super) fn verify(self, _: &Deadline) -> Result<Stream, EndpointError> {
         check_peer(&self.stream, self.uid)?;
         Ok(Stream(self.stream))
     }

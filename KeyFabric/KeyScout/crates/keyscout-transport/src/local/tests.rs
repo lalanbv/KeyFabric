@@ -202,7 +202,8 @@ fn a_paired_host_is_reached_over_the_real_endpoint() {
             let stream = host::accept_one(&dir, &id);
             crate::tls::tests::answer(stream, &identity, &pin, REQUEST, REPLY)
         });
-        let opened = secure(reach(&base, &id), &grant, &client, &Deadline::after(LONG));
+        let opened = secure(reach(&base, &id), &grant, &client, &Deadline::after(LONG))
+            .map(FrameConnection::new);
         if paired {
             let mut conn = opened.unwrap();
             assert_eq!(&*conn.exchange(REQUEST, LONG).unwrap(), REPLY);

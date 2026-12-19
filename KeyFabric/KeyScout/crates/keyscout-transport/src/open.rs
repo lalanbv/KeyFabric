@@ -103,6 +103,14 @@ pub fn open(
     identity: &ClientIdentity,
     timeout: Duration,
 ) -> Result<FrameConnection<SecureStream>, OpenError> {
+    open_stream(grant, identity, timeout).map(FrameConnection::new)
+}
+
+pub(crate) fn open_stream(
+    grant: &PairedGrant,
+    identity: &ClientIdentity,
+    timeout: Duration,
+) -> Result<SecureStream, OpenError> {
     let deadline = Deadline::after(timeout);
     let stream = local::connect(&grant.target.instance_id, timeout)?;
     secure(stream, grant, identity, &deadline)
@@ -113,7 +121,7 @@ pub(crate) fn secure(
     grant: &PairedGrant,
     identity: &ClientIdentity,
     deadline: &Deadline,
-) -> Result<FrameConnection<SecureStream>, OpenError> {
+) -> Result<SecureStream, OpenError> {
     let stream = TlsStream::connect(
         stream,
         &grant.target.instance_id,
@@ -121,5 +129,5 @@ pub(crate) fn secure(
         identity,
         deadline,
     )?;
-    Ok(FrameConnection::new(SecureStream(stream)))
+    Ok(SecureStream(stream))
 }

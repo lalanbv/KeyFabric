@@ -10,6 +10,8 @@ use std::time::Duration;
 use keynexus_host::wire::encode_registry_candidate_json;
 use keynexus_types::{InstanceId, RegistryCandidate};
 
+use crate::stream::Deadline;
+
 #[cfg(target_os = "linux")]
 #[path = "endpoint/linux.rs"]
 mod sys;
@@ -145,8 +147,8 @@ pub struct Incoming(sys::Incoming);
 impl Incoming {
     /// On Windows this takes the client's first byte, because only then does the system tell
     /// who it is.
-    pub(crate) fn verify(self, timeout: Duration) -> Result<Stream, EndpointError> {
-        self.0.verify(timeout)
+    pub(crate) fn verify(self, deadline: &Deadline) -> Result<Stream, EndpointError> {
+        self.0.verify(deadline)
     }
 }
 

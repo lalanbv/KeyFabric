@@ -567,9 +567,9 @@ pub(super) struct Incoming {
 impl Incoming {
     /// Waits for the client's first byte, then compares its token. The byte is kept for the
     /// reader; nothing is done with it before the comparison.
-    pub(super) fn verify(mut self, timeout: Duration) -> Result<Stream, EndpointError> {
+    pub(super) fn verify(mut self, deadline: &Deadline) -> Result<Stream, EndpointError> {
         let mut first = [0];
-        match self.stream.read_within(&mut first, timeout) {
+        match deadline.retry(|left| self.stream.read_within(&mut first, left)) {
             Ok(1) => {}
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 return Err(EndpointError::TimedOut);

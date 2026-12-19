@@ -17,7 +17,9 @@ const PREFIX_BYTES: usize = 4;
 /// An ordered byte stream whose calls give up after `timeout`.
 ///
 /// Implementations must not keep readable copies of the bytes once a call returns. `Ok(0)`
-/// means the stream has ended.
+/// means the stream has ended. `Interrupted` means that the call did nothing and may be made
+/// again. After any other error of a write or flush the same bytes must not be written again:
+/// some may have left.
 pub trait TimedStream {
     fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize>;

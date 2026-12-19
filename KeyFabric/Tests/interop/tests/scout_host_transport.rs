@@ -1,10 +1,10 @@
 //! KeyScout 与 KeyNexus 经真实端点的对照（KF-12）：真实的命名管道或 Unix socket、同用户核验、
 //! TLS 1.3 与双方证书核对，宿主一侧是真实的 `ControlRuntime`。
-//! 前五个场景中两侧在同一进程的不同线程里运行，最后一个场景的宿主在另一个进程里。
+//! 最后一个场景的宿主在另一个进程里，其余场景中两侧在同一进程的不同线程里运行。
 //!
-//! 配对材料全部经双方公开的编解码函数交换。`start_control` 目前要求先给证书、后生成实例 ID，
-//! 所以批准材料中的两项服务端证书字段由测试在编码前换成为该实例生成的证书；控制方的根证书由
-//! 测试记录。这两处等 A 线补齐接口后改为直接取用（#58）。
+//! 配对材料全部经双方公开的编解码函数交换，测试不改动其中任何字段。宿主证书在
+//! `start_control_with_identity` 的回调中按预留的实例生成；控制方的根证书在每次握手时经
+//! `ControlRuntime::client_ca_der` 向宿主查询。
 //!
 //! 会在本用户的运行目录中短暂发布一份合成登记，结束时撤下，并删除由本测试新建的空目录。
 //! 只用合成 key；不打印帧。
@@ -16,7 +16,6 @@ mod nexus_host;
 #[path = "support/scout_controller.rs"]
 mod scout_controller;
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::num::NonZeroU32;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -35,8 +34,8 @@ use keynexus_transport::{
     ServerIdentity, TlsAcceptor,
 };
 use keynexus_types::{
-    AuthScheme, CertFingerprint, GrantCapabilities, GrantId, OwnerId, ProviderId, ShutdownDeadline,
-    TlsBoundary,
+    AuthScheme, CertFingerprint, ControlResourceWatermarks, ControlRuntimeId, GrantCapabilities,
+    GrantId, NexusError, OwnerId, ProviderId, ShutdownDeadline, SlotId, TlsBoundary,
 };
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
@@ -44,23 +43,21 @@ use keyscout_core::{
     TrustedTarget, WriteIntent, WriteState, decode_directed_target,
 };
 use keyscout_transport::{
-    ClientIdentity, ExchangeError, FrameConnection, LocalError, OpenError, SecureStream, discover,
-    open,
+    BatchCancel, BatchItem, BatchOutcome, ClientIdentity, ExchangeError, FrameConnection,
+    KeyCancel, LocalError, OpenError, ScoutBuilder, ScoutError, SecureStream, discover, open,
 };
 use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, ProfileId, Rev};
-use nexus_host::{Host, start_host};
+use nexus_host::{Host, open_control, prepare_host, prepare_host_with};
 use scout_controller::{ScoutClock, seq};
 
 const KEY: &[u8] = br#"kf-endpoint-"synthetic\key"#;
 const LIMIT: Duration = Duration::from_secs(20);
 
-type Roots = Arc<Mutex<HashMap<CertFingerprint, Vec<u8>>>>;
-
 /// 一个正在监听的宿主。
 struct Served {
     host: Arc<Host>,
-    identity: ServerIdentity,
-    roots: Roots,
+    /// 本次端点所属的控制期。
+    control: ControlRuntime,
     /// 每条已结束连接的结果。
     ended: Arc<Mutex<Vec<Result<(), ServeError>>>>,
     stop: Arc<AtomicBool>,
@@ -69,27 +66,39 @@ struct Served {
 
 impl Served {
     fn start(run: &RunDirectory) -> Self {
-        let host = Arc::new(start_host());
         // 批准把 rev 推进；外部写入在首次配对之后开启。
-        let runtime = host.control.control_runtime_id();
-        let identity = ServerIdentity::generate(&runtime.instance_id).unwrap();
-        let roots = Roots::default();
-        let known = Arc::clone(&roots);
-        let clients =
-            Arc::new(move |leaf: &CertFingerprint| known.lock().unwrap().get(leaf).cloned());
-        let acceptor = TlsAcceptor::new(runtime, &identity, clients).unwrap();
+        let (host, identity) = prepare_host(issue);
+        let control = host.control.clone();
+        Self::listen(run, Arc::new(host), control, &identity)
+    }
+
+    /// 同一宿主停止上一个控制期之后，再开启一个。
+    fn again(run: &RunDirectory, host: &Arc<Host>) -> Self {
+        let (control, identity) = open_control(&host.runtime, &host.clock, issue);
+        Self::listen(run, Arc::clone(host), control, &identity)
+    }
+
+    fn listen(
+        run: &RunDirectory,
+        host: Arc<Host>,
+        control: ControlRuntime,
+        identity: &ServerIdentity,
+    ) -> Self {
+        let runtime = control.control_runtime_id();
+        let source = control.clone();
+        let clients = Arc::new(move |leaf: &CertFingerprint| source.client_ca_der(leaf));
+        let acceptor = TlsAcceptor::new(runtime, identity, clients).unwrap();
         let mut listener = Listener::bind(run, &runtime.instance_id).unwrap();
+        control.mark_listener_ready(runtime).unwrap();
         let ended = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let listening = {
-            let (control, ended, stop) =
-                (host.control.clone(), Arc::clone(&ended), Arc::clone(&stop));
+            let (control, ended, stop) = (control.clone(), Arc::clone(&ended), Arc::clone(&stop));
             std::thread::spawn(move || listen(&mut listener, &acceptor, &control, &ended, &stop))
         };
         Self {
             host,
-            identity,
-            roots,
+            control,
             ended,
             stop,
             listening: Some(listening),
@@ -105,25 +114,32 @@ impl Served {
 
     /// 完整配对一次，返回控制方导入的结果与它自己的身份。
     fn pair(&self) -> (PairedGrant, ClientIdentity, GrantId) {
-        let id = self.host.control.control_runtime_id();
-        let target = TrustedTarget {
-            runtime: RuntimeId {
-                instance_id: Id16::from_bytes(*id.instance_id.as_bytes()),
-                epoch: Id16::from_bytes(*id.epoch.as_bytes()),
-            },
-            profile_id: ProfileId::new(self.host.profile_id.as_str()).unwrap(),
-            slot_id: Id16::from_bytes(*self.host.slot_id.as_bytes()),
-        };
-        let (offer, identity) = propose(target);
+        let (offer, identity) = propose(self.trusted(self.host.slot_id));
         let (approval, binding, grant_id) = self.approve(&offer.encode());
         let grant = offer.import(&approval, Some(&binding)).unwrap();
         (grant, identity, grant_id)
     }
 
+    /// 用户在可信界面选定的 slot。
+    fn trusted(&self, slot: SlotId) -> TrustedTarget {
+        let id = self.control.control_runtime_id();
+        TrustedTarget {
+            runtime: RuntimeId {
+                instance_id: Id16::from_bytes(*id.instance_id.as_bytes()),
+                epoch: Id16::from_bytes(*id.epoch.as_bytes()),
+            },
+            profile_id: ProfileId::new(self.host.profile_id.as_str()).unwrap(),
+            slot_id: Id16::from_bytes(*slot.as_bytes()),
+        }
+    }
+
     /// 宿主一侧：读入提议并批准，返回批准与绑定说明两份材料。
     fn approve(&self, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
+        self.approve_on(self.host.slot_id, offer)
+    }
+
+    fn approve_on(&self, slot: SlotId, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
         let read = decode_pairing_offer_json(offer).unwrap();
-        let (leaf, root) = (read.client_leaf_sha256, read.client_ca_der.clone());
         let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
         let disclosure = BindingDisclosureSpec {
             audience: "api.example.invalid".to_owned(),
@@ -141,23 +157,28 @@ impl Served {
             preview_config: false,
             edit_own_settings: false,
         };
-        let (control, profile, slot) =
-            (&self.host.control, &self.host.profile_id, self.host.slot_id);
+        let (control, profile) = (&self.control, &self.host.profile_id);
         let pending = control
             .import_pairing_offer(profile, slot, read, capabilities, 600_000, Some(disclosure))
             .unwrap();
-        let (_, mut material) = control
+        let (_, material) = control
             .approve_grant_with_owner(&pending, Some(owner))
             .unwrap();
-        self.roots.lock().unwrap().insert(leaf, root);
-        material.approval.server_ca_der = self.identity.ca_der().to_vec();
-        material.approval.server_leaf_sha256 = self.identity.leaf_sha256();
         let binding = material.binding_confirmation.as_ref().unwrap();
         (
             encode_pairing_approval_json(&material.approval).unwrap(),
             encode_binding_confirmation_json(binding).unwrap(),
             material.approval.grant_id,
         )
+    }
+
+    /// 等到宿主的计数符合条件。
+    fn until(&self, what: &str, done: impl Fn(&ControlResourceWatermarks) -> bool) {
+        let start = Instant::now();
+        while !done(&self.control.resource_watermarks().unwrap()) {
+            assert!(start.elapsed() < LIMIT, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn last_end(&self, count: usize) -> Result<(), ServeError> {
@@ -175,9 +196,60 @@ impl Served {
 }
 
 impl Drop for Served {
+    /// 监听线程要等每条连接结束。宿主时钟不会自己前进，所以先让宿主放弃这些连接：场景中途
+    /// 失败时，测试一侧未必已经断开。
     fn drop(&mut self) {
+        self.control.request_stop();
         self.close_listener();
     }
+}
+
+/// 在另一线程里连续请求，直到被拒、断线或要求停下。场景中途失败时也会停下并回收线程。
+struct Requests {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<u32>>,
+}
+
+impl Requests {
+    fn start(mut scout: Scout) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let (start, mut answered) = (Instant::now(), 0);
+            while !stopped.load(Ordering::SeqCst) && start.elapsed() < LIMIT {
+                match scout.read_slot() {
+                    Ok(Reply::Slot(_)) => answered += 1,
+                    Ok(Reply::Refused(_)) | Err(ExchangeError::Lost) => break,
+                    other => panic!("停机时不应得到 {other:?}"),
+                }
+            }
+            answered
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// 等请求自己结束，返回得到应答的次数。
+    fn ended(mut self) -> u32 {
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// 按宿主预留的实例生成证书。
+fn issue(id: ControlRuntimeId) -> (Vec<u8>, CertFingerprint, ServerIdentity) {
+    let identity = ServerIdentity::generate(&id.instance_id).unwrap();
+    (identity.ca_der().to_vec(), identity.leaf_sha256(), identity)
 }
 
 fn listen(
@@ -369,32 +441,40 @@ fn inner() {
 /// 子进程输出中属于协议的行。测试框架自己的输出没有这个前缀。
 const MARK: &str = "KFHOST ";
 
-/// 独立进程中的宿主。从标准输入读命令：`offer <十六进制>` 批准一份提议，`quit` 正常停机。
+/// 独立进程中的宿主。从标准输入读命令：`offer <十六进制>` 批准一份提议，`revoke` 撤销最近一次
+/// 批准，`quit` 正常停机。
 #[test]
 #[ignore = "由 a_host_process_comes_and_goes 在另一进程中运行"]
 fn host_process() {
     let run = RunDirectory::open().unwrap();
     let mut served = Served::start(&run);
-    let candidate = served.host.control.discovery_candidate().unwrap();
+    let candidate = served.control.discovery_candidate().unwrap();
     let published = run.publish(&candidate).unwrap();
-    let locator = served.host.control.directed_target().unwrap();
+    let locator = served.control.directed_target().unwrap();
     println!(
         "\n{MARK}{} {} {}",
         hex::encode(encode_directed_target_json(&locator).unwrap()),
         served.host.profile_id.as_str(),
         hex::encode(served.host.slot_id.as_bytes())
     );
+    let mut latest = None;
     for line in std::io::stdin().lines() {
         let line = line.unwrap();
-        let Some(offer) = line.strip_prefix("offer ") else {
-            break;
-        };
-        let (approval, binding, _) = served.approve(&hex::decode(offer).unwrap());
         let admin = served
             .host
             .runtime
             .local_admin(served.host.slot_id)
             .unwrap();
+        if line == "revoke" {
+            admin.remove_grant(latest.take().unwrap()).unwrap();
+            println!("\n{MARK}revoked");
+            continue;
+        }
+        let Some(offer) = line.strip_prefix("offer ") else {
+            break;
+        };
+        let (approval, binding, grant) = served.approve(&hex::decode(offer).unwrap());
+        latest = Some(grant);
         admin.allow_external(admin.snapshot().unwrap().rev).unwrap();
         println!("\n{MARK}{} {}", hex::encode(approval), hex::encode(binding));
     }
@@ -548,6 +628,13 @@ fn a_host_process_comes_and_goes() {
     assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
     assert_eq!(fresh.slot().credential_rev, None);
 
+    // 撤权：旧连接的下一次请求被拒，同一身份重连止于握手。重新配对后可用。
+    writeln!(second.input, "revoke").unwrap();
+    assert_eq!(next_words(&mut second.output), ["revoked"]);
+    refused_after_revocation(&mut fresh);
+    let mut fresh = second.pair();
+    assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
+
     // 正常停机：撤下自己的登记，不碰别人留下的；连接由宿主结束。
     writeln!(second.input, "quit").unwrap();
     assert_eq!(next_words(&mut second.output), ["stopped"]);
@@ -567,14 +654,17 @@ fn everything() {
     everyone_gets_a_turn(&run);
     nobody_else_gets_in(&run);
     the_host_ends_what_it_no_longer_allows(&run);
+    stopping_midway_gives_everything_back(&run);
+    one_runtime_manages_three_settings(&run);
+    a_scene_that_fails_midway_still_ends(&run);
     drop(run);
     a_host_process_comes_and_goes();
-    println!("KeyScout over the real endpoint vs KeyNexus control runtime: 6/6 scenes");
+    println!("KeyScout over the real endpoint vs KeyNexus control runtime: 8/8 scenes");
 }
 
 fn registration_comes_and_goes(run: &RunDirectory) {
     let served = Served::start(run);
-    let id = served.host.control.control_runtime_id();
+    let id = served.control.control_runtime_id();
     let listed = || {
         discover().unwrap().candidates.into_iter().find(|c| {
             c.runtime.instance_id.as_bytes() == id.instance_id.as_bytes()
@@ -582,7 +672,7 @@ fn registration_comes_and_goes(run: &RunDirectory) {
         })
     };
     assert!(listed().is_none());
-    let candidate = served.host.control.discovery_candidate().unwrap();
+    let candidate = served.control.discovery_candidate().unwrap();
     let published = run.publish(&candidate).unwrap();
     let label = listed().expect("应能发现").label.unwrap();
     assert_eq!(label.as_str(), "Interop Host");
@@ -620,7 +710,6 @@ fn two_controllers_work_side_by_side(run: &RunDirectory) {
     // 受控取钥：一次批准交付一次。
     let credential_rev = mine.credential_rev.unwrap();
     let token = served
-        .host
         .control
         .approve_key_read(
             &served.host.profile_id,
@@ -740,7 +829,7 @@ fn nobody_else_gets_in(run: &RunDirectory) {
 fn the_host_ends_what_it_no_longer_allows(run: &RunDirectory) {
     let mut served = Served::start(run);
     let (revoked, idle, kept) = (served.pair(), served.pair(), served.pair());
-    let (leaf, grant) = (*revoked.1.pin().leaf_sha256(), revoked.2);
+    let grant = revoked.2;
     let mut scouts = [Scout::new(revoked), Scout::new(idle), Scout::new(kept)];
     for scout in &mut scouts {
         assert!(matches!(scout.bind(), Ok(Reply::Bound)));
@@ -754,17 +843,12 @@ fn the_host_ends_what_it_no_longer_allows(run: &RunDirectory) {
         .local_admin(served.host.slot_id)
         .unwrap();
     admin.remove_grant(grant).unwrap();
-    served
-        .roots
-        .lock()
-        .unwrap()
-        .remove(&CertFingerprint::from_bytes(leaf));
-    match revoked.read_slot() {
-        Ok(Reply::Refused(ErrorCode::Forbidden)) | Err(ExchangeError::Lost) => {}
-        other => panic!("撤权后不应得到 {other:?}"),
-    }
-    revoked.hang_up();
-    assert_eq!(revoked.bind().err(), Some(ExchangeError::Lost));
+    refused_after_revocation(revoked);
+    assert_eq!(
+        served.last_end(2),
+        Err(ServeError::Accept(AcceptError::ClientNotVerified)),
+        "应止于握手"
+    );
 
     // 宿主时钟越过 30 秒空闲期：连接由宿主关闭，grant 仍有效，可以重连。
     let _ = kept.slot();
@@ -784,4 +868,267 @@ fn the_host_ends_what_it_no_longer_allows(run: &RunDirectory) {
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(idle.read_slot().err(), Some(ExchangeError::Lost));
     served.close_listener();
+}
+
+/// 撤权后，已有连接的下一次请求被拒，同一身份也不能再连上。
+fn refused_after_revocation(scout: &mut Scout) {
+    match scout.read_slot() {
+        Ok(Reply::Refused(ErrorCode::Forbidden)) | Err(ExchangeError::Lost) => {}
+        other => panic!("撤权后不应得到 {other:?}"),
+    }
+    scout.hang_up();
+    assert_eq!(scout.bind().err(), Some(ExchangeError::Lost));
+}
+
+/// 只连到端点，不开始握手。
+#[cfg(windows)]
+fn touch(id: &Id16) -> std::fs::File {
+    let start = Instant::now();
+    loop {
+        let name = keyscout_transport::pipe_name(id);
+        match std::fs::File::options().read(true).write(true).open(name) {
+            Ok(pipe) => return pipe,
+            // 上一个实例刚被占用，宿主还没有补上新的。
+            Err(_) if start.elapsed() < LIMIT => std::thread::sleep(Duration::from_millis(1)),
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn touch(id: &Id16) -> std::os::unix::net::UnixStream {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let base = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    let path = keyscout_transport::socket_path(
+        base.join("keyfabric").as_os_str().as_bytes(),
+        id,
+        keyscout_transport::SUN_PATH_CAPACITY_LINUX,
+    )
+    .unwrap();
+    std::os::unix::net::UnixStream::connect(std::ffi::OsString::from_vec(path)).unwrap()
+}
+
+/// 停止控制期时，连接正处在各个阶段：未开始握手、握手中途、握手后未绑定、绑定后空闲、正在请求。
+/// 名额、登记和授权全部归还；旧身份不再有效；同一宿主随即可以开启新的控制期。
+fn stopping_midway_gives_everything_back(run: &RunDirectory) {
+    let mut served = Served::start(run);
+    let (idle, busy, unbound) = (served.pair(), served.pair(), served.pair());
+    let instance = idle.0.target.instance_id;
+    let leaf = CertFingerprint::from_bytes(*idle.1.pin().leaf_sha256());
+    assert!(served.control.client_ca_der(&leaf).is_some());
+    let admin = served
+        .host
+        .runtime
+        .local_admin(served.host.slot_id)
+        .unwrap();
+    admin.allow_external(3).unwrap();
+    let (mut idle, mut busy) = (Scout::new(idle), Scout::new(busy));
+    assert!(matches!(idle.bind(), Ok(Reply::Bound)));
+    assert!(matches!(busy.bind(), Ok(Reply::Bound)));
+    let rev = idle.slot().rev;
+    assert!(matches!(idle.acquire(rev), Outcome::Acquired { .. }));
+
+    let requests = Requests::start(busy);
+    let _unbound = open(&unbound.0, &unbound.1, LIMIT).unwrap();
+    // 握手最多等 2 秒，所以这两条最后才连上，随后立即停止。
+    let _silent = touch(&instance);
+    let mut partial = touch(&instance);
+    // TLS 记录头，正文始终不来。
+    partial.write_all(&[0x16, 3, 1, 0, 200]).unwrap();
+    served.until("各阶段的连接没有就位", |now| {
+        (now.prebind_connections.in_use, now.bound_connections.in_use) == (3, 2)
+    });
+
+    let start = Instant::now();
+    let stopped = served
+        .host
+        .runtime
+        .stop_control(ShutdownDeadline::from_millis(5_000));
+    let took = start.elapsed();
+    stopped.unwrap();
+    assert!(took < Duration::from_secs(1), "停止用了 {took:?}");
+
+    let _ = served.last_end(5);
+    // 四条没有在途请求的连接都由宿主结束，原因是宿主给出的，不是等到超时。
+    let ended = served.ended.lock().unwrap().clone();
+    let by_host = |end: &&Result<(), ServeError>| {
+        matches!(end, Err(ServeError::Host(NexusError::Unavailable)))
+    };
+    assert!(ended.iter().filter(by_host).count() >= 4, "{ended:?}");
+    assert!(requests.ended() > 0);
+    assert_eq!(idle.read_slot().err(), Some(ExchangeError::Lost));
+    let left = served.control.resource_watermarks().unwrap();
+    assert_eq!(left.control_registrations, 0);
+    assert_eq!(left.prebind_connections.in_use, 0);
+    assert_eq!(left.bound_connections.in_use, 0);
+    assert_eq!(left.in_flight_bound_requests, 0);
+    assert_eq!(left.grants.in_use, 0);
+    assert_eq!(served.host.runtime.active_registrations(), 0);
+    assert!(served.control.client_ca_der(&leaf).is_none());
+
+    // 端点还在监听，但已停止的控制期不再接待任何人。
+    assert!(!try_bind(&mut idle));
+    served.close_listener();
+
+    let next = Served::again(run, &served.host);
+    assert_ne!(
+        next.control.control_runtime_id().instance_id,
+        served.control.control_runtime_id().instance_id
+    );
+    assert!(next.control.client_ca_der(&leaf).is_none());
+    let mut fresh = Scout::new(next.pair());
+    assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
+    assert_eq!(fresh.slot().credential_rev, None, "外部值没有留下");
+}
+
+/// 一个 `Scout` 管理同一宿主的三条配置（零个、一个、两个模型）：逐条配对，一批写入中有一项冲突，
+/// 各自取钥，撤销其中一份授权，最后整体停止。停止不撤销宿主上的授权与外部值。
+fn one_runtime_manages_three_settings(run: &RunDirectory) {
+    let (host, identity) = prepare_host_with(&[0, 1, 2], issue);
+    let control = host.control.clone();
+    let served = Served::listen(run, Arc::new(host), control, &identity);
+    let slots = served.host.slot_ids.clone();
+    let admin = |slot| served.host.runtime.local_admin(slot).unwrap();
+    let scout = ScoutBuilder::new(ScoutClock::at(100_000)).build().unwrap();
+
+    let offers: Vec<_> = slots
+        .iter()
+        .map(|&slot| scout.begin_pairing(served.trusted(slot)).unwrap())
+        .collect();
+    let mut grants = Vec::new();
+    let sessions: Vec<_> = offers
+        .iter()
+        .zip(&slots)
+        .map(|(offer, &slot)| {
+            let (approval, binding, grant) =
+                served.approve_on(slot, &offer.public_offer().unwrap());
+            grants.push(grant);
+            admin(slot).allow_external(1).unwrap();
+            offer.complete(&approval, Some(&binding)).unwrap()
+        })
+        .collect();
+
+    // 第二项用的是过时的 rev。
+    let keys = [0, 1, 2].map(|nth| format!("kf-batch-synthetic-{nth}"));
+    let items: Vec<_> = sessions
+        .iter()
+        .zip(&keys)
+        .zip([2, 1, 2])
+        .map(|((session, key), if_rev)| BatchItem {
+            session,
+            intent: WriteIntent::Acquire {
+                if_rev: Rev(if_rev),
+                mode: AcquireMode::Unleased,
+                ttl: LeaseTtl::from_millis(60_000).unwrap(),
+                api_key: ApiKeyRef::new(key.as_bytes()).unwrap(),
+            },
+        })
+        .collect();
+    let results = scout.run_batch(&items, 3, &BatchCancel::new()).unwrap();
+    for (nth, result) in results.iter().enumerate() {
+        assert_eq!(result.target, *sessions[nth].target());
+        match result.outcome {
+            BatchOutcome::Settled {
+                seq: used,
+                outcome: Outcome::Acquired { rev: 3, .. },
+            } if nth != 1 => assert_eq!(used, seq(1)),
+            BatchOutcome::Settled {
+                seq: used,
+                outcome: Outcome::Conflict,
+            } if nth == 1 => assert_eq!(used, seq(1)),
+            other => panic!("第 {nth} 项不应得到 {other:?}"),
+        }
+    }
+    let revs: Vec<_> = sessions.iter().map(|s| s.get_slot().unwrap().rev).collect();
+    assert_eq!(revs, [3, 2, 3]);
+
+    // 每个会话只取到自己写入的值。
+    let mut reveal = RevealBuffer::new();
+    for nth in [0, 2] {
+        let slot = sessions[nth].get_slot().unwrap();
+        let credential_rev = slot.credential_rev.unwrap();
+        let token = served
+            .control
+            .approve_key_read(
+                &served.host.profile_id,
+                slots[nth],
+                grants[nth],
+                slot.policy_rev,
+                credential_rev.get(),
+            )
+            .unwrap();
+        let approval = KeyReadApproval {
+            read_id: Id16::from_bytes(*token.read_id.as_bytes()),
+            expected_credential_rev: credential_rev,
+        };
+        let view = NonZeroU32::new(5_000).unwrap();
+        sessions[nth]
+            .get_key_into(approval, view, &KeyCancel::new(), &mut reveal)
+            .unwrap();
+        assert!(
+            reveal.as_bytes() == keys[nth].as_bytes(),
+            "第 {nth} 项的 key 不符"
+        );
+    }
+    reveal.clear();
+
+    // 撤销一份授权，只影响它自己。
+    admin(slots[0]).remove_grant(grants[0]).unwrap();
+    assert!(matches!(
+        sessions[0].get_slot(),
+        Err(ScoutError::Refused(ErrorCode::Forbidden) | ScoutError::Exchange(_))
+    ));
+    assert_eq!(sessions[1].get_slot().unwrap().rev, 2);
+    assert_eq!(sessions[2].get_slot().unwrap().rev, 3);
+
+    let unfinished = scout.begin_pairing(served.trusted(slots[0])).unwrap();
+    scout.stop(LIMIT).unwrap();
+    assert_eq!(unfinished.public_offer(), Err(ScoutError::OfferGone));
+    for session in &sessions {
+        assert_eq!(session.get_slot().err(), Some(ScoutError::Stopping));
+    }
+    served.until("停止后仍有连接", |now| {
+        now.bound_connections.in_use == 0
+    });
+    let left = admin(slots[2]).snapshot().unwrap();
+    assert_eq!((left.rev, left.credential_rev), (3, Some(3)));
+    assert_eq!(
+        served.control.resource_watermarks().unwrap().grants.in_use,
+        2
+    );
+}
+
+/// 场景在连续请求已经开始、宿主还没有停止时失败：清理仍须结束，不留下线程。
+fn a_scene_that_fails_midway_still_ends(run: &RunDirectory) {
+    let (finished, finish) = std::sync::mpsc::channel::<()>();
+    // 清理若挂住，`catch_unwind` 不会返回，只能由另一线程终止测试。
+    let watchdog = std::thread::spawn(move || {
+        if finish.recv_timeout(LIMIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("失败的场景没有清理完");
+            std::process::exit(101);
+        }
+    });
+    let control = std::cell::OnceCell::new();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let served = Served::start(run);
+        let _ = control.set(served.control.clone());
+        let paired = served.pair();
+        let instance = paired.0.target.instance_id;
+        let mut busy = Scout::new(paired);
+        assert!(matches!(busy.bind(), Ok(Reply::Bound)));
+        let _requests = Requests::start(busy);
+        let _silent = touch(&instance);
+        served.until("连接没有就位", |now| {
+            now.prebind_connections.in_use == 1
+        });
+        // 不经过 panic 钩子，输出里不出现误导人的失败信息。
+        std::panic::resume_unwind(Box::new("midway"));
+    }));
+    assert_eq!(failed.unwrap_err().downcast_ref(), Some(&"midway"));
+    let left = control.get().unwrap().resource_watermarks().unwrap();
+    assert_eq!(left.control_registrations, 0);
+    assert_eq!(left.prebind_connections.in_use, 0);
+    assert_eq!(left.bound_connections.in_use, 0);
+    drop(finished);
+    watchdog.join().unwrap();
 }
