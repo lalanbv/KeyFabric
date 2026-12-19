@@ -754,6 +754,7 @@ fn waiting_ends_at_the_deadline() {
     assert!(!wait_for(&no_time, || false, no_pause));
     // Something had to be waited for, so being done at once no longer makes up for the time.
     assert!(!wait_for(&no_time, || true, no_pause));
+    assert!(lock_within(&Mutex::new(()), &no_time).is_none());
 
     // Done before the deadline.
     let mut asked = 0;
@@ -818,7 +819,8 @@ fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
         assert!(session.shared().is_connected());
 
         let gate = &bench.scout.inner.gate;
-        let call = gate.enter().unwrap();
+        // Ended by hand below: dropping it while the count is held would wait for itself.
+        std::mem::forget(gate.enter().unwrap());
         let limit = StopLimit::after(if in_time { LONG } else { SOON });
         std::thread::scope(|scope| {
             let stopping = scope.spawn(|| bench.scout.stop_within(&limit));
@@ -826,19 +828,17 @@ fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
                 assert!(!stopping.is_finished(), "the call is still running");
                 std::thread::yield_now();
             }
-            let running = lock(&gate.running);
+            let mut running = lock(&gate.running);
             assert_eq!(*running, 1);
             assert!(limit.is_kept(), "this machine is too slow to tell");
-            let end = |mut running: MutexGuard<'_, usize>| {
-                *running = 0;
-                std::mem::forget(call);
-            };
             if in_time {
-                end(running);
+                *running = 0;
+                drop(running);
                 assert_eq!(stopping.join().unwrap(), Ok(()));
             } else {
                 assert!(ends(&stopping), "still waiting for the count");
-                end(running);
+                *running = 0;
+                drop(running);
                 assert_eq!(stopping.join().unwrap(), Err(ScoutError::StopTimedOut));
             }
         });
