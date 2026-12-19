@@ -108,38 +108,40 @@ impl Signals {
     }
 }
 
-/// Waits in short steps and breaks the connection off once it is no longer wanted.
+/// Reads in short steps and breaks the connection off once it is no longer wanted.
 struct Guarded {
     stream: AnyStream,
     signals: Arc<Signals>,
 }
 
 impl Guarded {
-    fn step(
-        &mut self,
-        timeout: Duration,
-        call: impl FnOnce(&mut AnyStream, Duration) -> io::Result<usize>,
-    ) -> io::Result<usize> {
+    fn still_wanted(&self) -> io::Result<()> {
         if self.signals.ending() && !self.signals.writing.load(Ordering::SeqCst) {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        let wait = timeout.min(ASK_AGAIN);
-        call(&mut self.stream, wait).map_err(|error| match error.kind() {
-            // Only this step is over. `exchange` tries again with what is left of its time.
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock if wait < timeout => {
-                io::ErrorKind::Interrupted.into()
-            }
-            _ => error,
-        })
+        Ok(())
     }
 }
 
 impl TimedStream for Guarded {
     fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        self.step(timeout, |stream, wait| stream.read_within(buf, wait))
+        self.still_wanted()?;
+        let wait = timeout.min(ASK_AGAIN);
+        self.stream
+            .read_within(buf, wait)
+            .map_err(|error| match error.kind() {
+                // Only this step is over. `exchange` goes on with what is left of its time.
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock if wait < timeout => {
+                    io::ErrorKind::Interrupted.into()
+                }
+                _ => error,
+            })
     }
+    /// Not in steps: after a timeout nobody knows how much has left, so it ends the exchange
+    /// and with it the connection.
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
-        self.step(timeout, |stream, wait| stream.write_within(buf, wait))
+        self.still_wanted()?;
+        self.stream.write_within(buf, timeout)
     }
     fn flush_within(&mut self, timeout: Duration) -> io::Result<()> {
         self.stream.flush_within(timeout)

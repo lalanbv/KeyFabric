@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
+use std::time::Instant;
 
 use keyscout_core::{KeyReadApproval, Outcome, RevealBuffer, WriteState};
 use keyscout_types::{CredentialRev, ProfileId, Rev};
@@ -71,12 +72,24 @@ enum Act {
 
 type Script = dyn FnMut(&Request) -> Act + Send;
 
+/// Happens once, to the next write or flush.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fault {
+    /// Times out after an unknown part has left.
+    Write,
+    /// Times out after everything was written.
+    Flush,
+    /// Takes this long, if it is given the time.
+    Slow(Duration),
+}
+
 struct FakeStream {
     script: Arc<Mutex<Box<Script>>>,
     slot: u8,
     connection: usize,
     request: Vec<u8>,
     act: Option<Act>,
+    fault: Arc<Mutex<Option<Fault>>>,
 }
 
 fn member(body: &str, name: &str) -> Option<String> {
@@ -124,7 +137,18 @@ impl TimedStream for FakeStream {
         Ok(len)
     }
 
-    fn write_within(&mut self, buf: &[u8], _: Duration) -> io::Result<usize> {
+    fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
+        let fault = lock(&self.fault).take_if(|fault| *fault != Fault::Flush);
+        match fault {
+            Some(Fault::Slow(needed)) => {
+                std::thread::sleep(needed.min(timeout));
+                if needed > timeout {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            Some(_) => return Err(io::ErrorKind::TimedOut.into()),
+            None => {}
+        }
         self.request.extend_from_slice(buf);
         let whole = self
             .request
@@ -149,11 +173,15 @@ impl TimedStream for FakeStream {
     }
 
     fn flush_within(&mut self, _: Duration) -> io::Result<()> {
-        Ok(())
+        match lock(&self.fault).take_if(|fault| *fault == Fault::Flush) {
+            Some(_) => Err(io::ErrorKind::TimedOut.into()),
+            None => Ok(()),
+        }
     }
 }
 
 struct Bench {
+    fault: Arc<Mutex<Option<Fault>>>,
     clock: Arc<Clock>,
     scout: Scout,
     connections: Arc<Mutex<HashMap<u8, usize>>>,
@@ -170,6 +198,8 @@ fn bench_with(
     let script: Arc<Mutex<Box<Script>>> = Arc::new(Mutex::new(Box::new(script)));
     let connections = Arc::new(Mutex::new(HashMap::new()));
     let counted = Arc::clone(&connections);
+    let fault = Arc::new(Mutex::new(None));
+    let next_fault = Arc::clone(&fault);
     let scout = ScoutBuilder::new(clock.clone())
         .runtime_limits(limits)
         .build_with(Arc::new(move |grant: &PairedGrant, _: &_, _| {
@@ -186,10 +216,12 @@ fn bench_with(
                 connection: *connection,
                 request: Vec::new(),
                 act: None,
+                fault: Arc::clone(&next_fault),
             }) as AnyStream)
         }))
         .unwrap();
     Bench {
+        fault,
         clock,
         scout,
         connections,
@@ -656,6 +688,106 @@ fn stop_waits_for_the_reply_of_a_write_that_was_sent() {
     assert_eq!(unknown.recover(true).err(), Some(ScoutError::Stopping));
 }
 
+/// All parts of a stop share one time limit, counted from its start. Here clearing the offers
+/// takes all of it, and then a running call, or a look at a session, is still not over.
+#[test]
+fn stop_gives_no_part_its_own_time() {
+    for looking in [false, true] {
+        let go_on = Arc::new(AtomicBool::new(false));
+        let (entered, enter) = mpsc::channel();
+        let (flag, started) = (Arc::clone(&go_on), entered.clone());
+        let bench = bench(move |request| {
+            if looking {
+                return Act::Lost;
+            }
+            started.send(()).unwrap();
+            Act::Hold(Arc::clone(&flag), revised(request.id, request.seq, 8))
+        });
+        let session = bench.pair(3);
+        if looking {
+            session.write(release(7)).unwrap();
+            let flag = Arc::clone(&go_on);
+            let at = bench.clock.reads.load(Ordering::SeqCst) + 1;
+            *lock(&bench.clock.hook) = Some((
+                at,
+                Box::new(move || {
+                    entered.send(()).unwrap();
+                    while !flag.load(Ordering::SeqCst) {
+                        std::thread::sleep(LOOK_AGAIN);
+                    }
+                }),
+            ));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                if looking {
+                    session.recovery().unwrap();
+                } else {
+                    session.write(release(7)).unwrap();
+                }
+            });
+            enter.recv_timeout(LONG).unwrap();
+            let offers = lock(&bench.scout.inner.offers);
+            let limit = Duration::from_secs(1);
+            let (stopped, stop) = mpsc::channel();
+            let scout = bench.scout.clone();
+            scope.spawn(move || stopped.send(scout.stop(limit)));
+            while !bench.scout.is_stopping() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(limit);
+            drop(offers);
+            let result = stop.recv_timeout(limit / 2);
+            go_on.store(true, Ordering::SeqCst);
+            assert_eq!(result, Ok(Err(ScoutError::StopTimedOut)), "{looking}");
+        });
+        assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "nothing is left");
+        assert!(session.shared().is_closed());
+    }
+}
+
+#[test]
+fn waiting_ends_at_the_deadline() {
+    let no_time = Deadline::after(Duration::ZERO);
+    let no_pause = |_| panic!("there is nothing to wait for");
+    assert!(wait_for(&no_time, || true, no_pause));
+    assert!(!wait_for(&no_time, || false, no_pause));
+
+    // Done before the deadline.
+    let mut asked = 0;
+    let third = || {
+        asked += 1;
+        asked == 3
+    };
+    assert!(wait_for(&Deadline::after(LONG), third, |pause| {
+        assert!(!pause.is_zero() && pause <= LOOK_AGAIN);
+    }));
+    assert_eq!(asked, 3);
+
+    // Done only after it, during the pause.
+    let limit = Duration::from_millis(50);
+    let mut asked = 0;
+    let second = || {
+        asked += 1;
+        asked == 2
+    };
+    assert!(!wait_for(&Deadline::after(limit), second, |_| {
+        std::thread::sleep(limit);
+    }));
+    assert_eq!(asked, 1);
+
+    // The pause is cut to what is left.
+    let short = LOOK_AGAIN / 2;
+    wait_for(
+        &Deadline::after(short),
+        || false,
+        |pause| {
+            assert!(pause <= short);
+            std::thread::sleep(pause);
+        },
+    );
+}
+
 /// `tidy` and the status calls are not counted as running, but they hold a session too.
 #[test]
 fn stop_succeeds_only_once_every_session_is_closed() {
@@ -998,4 +1130,98 @@ fn cancelling_or_stopping_a_batch_only_keeps_items_from_starting() {
         assert_eq!((bench.connections(4), bench.connections(5)), (0, 0));
         *lock(&runtime) = None;
     }
+}
+
+/// A write or flush that timed out may have left in part: it ends the connection, and only
+/// recovery may send the input again.
+#[test]
+fn what_could_not_be_sent_is_not_sent_again_by_itself() {
+    for fault in [Fault::Write, Fault::Flush] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let bench = bench(move |request| {
+            lock(&log).push((request.method.clone(), request.connection));
+            Act::Reply(match &*request.method {
+                "Release" => revised(request.id, request.seq, 8),
+                "GetOperation" => not_seen(request.id, request.seq),
+                _ => error(request.id, ErrorCode::Busy),
+            })
+        });
+        let session = bench.pair(3);
+        let busy = Some(ScoutError::Refused(ErrorCode::Busy));
+        assert_eq!(session.get_slot().err(), busy);
+        lock(&seen).clear();
+
+        *lock(&bench.fault) = Some(fault);
+        assert_eq!(
+            session.write(release(7)),
+            Ok(WriteReport::Unknown { seq: seq(1) }),
+            "{fault:?}"
+        );
+        assert!(!session.shared().is_connected(), "{fault:?}");
+        let release_on = |connection| ("Release".to_owned(), connection);
+        // After a failed flush the host has it, but no reply is waited for.
+        let sent = match fault {
+            Fault::Flush => vec![release_on(1)],
+            _ => vec![],
+        };
+        assert_eq!(*lock(&seen), sent, "{fault:?}");
+
+        // New writes stay blocked, and reads do not bring the old one back.
+        assert!(matches!(
+            session.write(release(7)),
+            Err(ScoutError::Session(_))
+        ));
+        assert_eq!(session.get_slot().err(), busy);
+        assert!(lock(&seen).iter().filter(|s| s.0 == "Release").eq(&sent));
+        assert_eq!(
+            session.write_state(),
+            Ok(WriteState::Unknown { seq: seq(1) })
+        );
+
+        // Recovery asks first and then sends the original once.
+        lock(&seen).clear();
+        assert_eq!(
+            session.recover(true),
+            Ok(Recovered::Settled {
+                seq: seq(1),
+                outcome: Outcome::Revised { rev: 8 }
+            })
+        );
+        let asked = ("GetOperation".to_owned(), 3);
+        assert_eq!(*lock(&seen), [asked, release_on(3)], "{fault:?}");
+    }
+}
+
+/// A read or key view that could not be sent ends too, without a second try.
+#[test]
+fn a_read_that_could_not_be_sent_is_reported() {
+    for fault in [Fault::Write, Fault::Flush] {
+        let bench = bench(|request| Act::Reply(error(request.id, ErrorCode::Busy)));
+        let session = bench.pair(3);
+        session.get_slot().unwrap_err();
+        *lock(&bench.fault) = Some(fault);
+        let timed_out = Some(ScoutError::Exchange(ExchangeError::TimedOut));
+        assert_eq!(session.get_slot().err(), timed_out, "{fault:?}");
+        assert!(!session.shared().is_connected());
+        session.get_slot().unwrap_err();
+        *lock(&bench.fault) = Some(fault);
+        let mut reveal = RevealBuffer::new();
+        let viewed = view(&session, &KeyCancel::new(), &mut reveal);
+        assert_eq!(viewed.err(), timed_out, "{fault:?}");
+        assert!(!session.shared().is_connected() && reveal.as_bytes().is_empty());
+    }
+}
+
+/// A host that is slow to take a request is given the whole exchange time.
+#[test]
+fn a_slow_write_is_not_cut_into_steps() {
+    let bench = bench(|request| Act::Reply(revised(request.id, request.seq, 8)));
+    let session = bench.pair(3);
+    *lock(&bench.fault) = Some(Fault::Slow(Duration::from_millis(250)));
+    assert_eq!(
+        settled(session.write(release(7))),
+        Outcome::Revised { rev: 8 }
+    );
+    assert_eq!(bench.connections(3), 1);
 }

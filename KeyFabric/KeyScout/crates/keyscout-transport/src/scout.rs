@@ -16,7 +16,7 @@ mod tests;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use keyscout_core::{
     PairedGrant, PairingError, PendingOffer, RecoveryClock, SessionError, TrustedTarget,
@@ -29,7 +29,7 @@ pub use batch::{
 };
 pub use session::{KeyCancel, Recovered, ScoutSession, WriteReport};
 
-use crate::exchange::{ExchangeError, TimedStream};
+use crate::exchange::{Deadline, ExchangeError, TimedStream};
 use crate::identity::ClientIdentity;
 use crate::local::{self, Discovery, LocalError};
 use crate::open::{self, OpenError};
@@ -216,15 +216,11 @@ impl Gate {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Whether the last call ended within `timeout`.
-    fn wait(&self, timeout: Duration) -> bool {
-        let start = Instant::now();
+    /// Whether the last call ended in time. If none is running, the time does not matter.
+    fn wait(&self, deadline: &Deadline) -> bool {
         let mut running = lock(&self.running);
         while *running > 0 {
-            let Some(left) = timeout
-                .checked_sub(start.elapsed())
-                .filter(|left| !left.is_zero())
-            else {
+            let Ok(left) = deadline.remaining() else {
                 return false;
             };
             running = self
@@ -235,6 +231,25 @@ impl Gate {
         }
         true
     }
+}
+
+/// Asks `done` until it holds or the time is up, with `pause` in between. The first answer
+/// counts at any time; later ones only count before the deadline.
+fn wait_for(
+    deadline: &Deadline,
+    mut done: impl FnMut() -> bool,
+    mut pause: impl FnMut(Duration),
+) -> bool {
+    if done() {
+        return true;
+    }
+    while let Ok(left) = deadline.remaining() {
+        pause(left.min(LOOK_AGAIN));
+        if deadline.remaining().is_ok() && done() {
+            return true;
+        }
+    }
+    false
 }
 
 struct Running(Arc<Gate>);
@@ -424,30 +439,29 @@ impl Scout {
         }
     }
 
-    /// Refuses new calls, drops all offers, ends reads and key views, and waits up to
-    /// `timeout` for running calls. A connection that is being opened, and a write that was
-    /// sent, still take up to [`ScoutLimits::exchange_timeout`]. Then every session is closed;
-    /// `timeout` covers that too. After `Ok` no connection is open and no input is retained.
+    /// Refuses new calls, drops all offers, ends reads and key views, and waits for running
+    /// calls. A connection that is being opened, a request the host is slow to take, and a
+    /// write that was sent still take up to [`ScoutLimits::exchange_timeout`]. Then every
+    /// session is closed. `timeout` covers all of it, counted from the start of this call; if
+    /// nothing has to be waited for, zero is enough. After `Ok` no connection is open and no
+    /// input is retained.
     ///
     /// Nothing on any host is revoked or released, and an unknown write stays unknown.
     ///
     /// # Errors
     /// [`ScoutError::StopTimedOut`]. The runtime keeps stopping and this may be called again.
     pub fn stop(&self, timeout: Duration) -> Result<(), ScoutError> {
-        let start = Instant::now();
+        let deadline = Deadline::after(timeout);
         self.inner.gate.stop();
         lock(&self.inner.offers).waiting.clear();
-        if !self.inner.gate.wait(timeout) {
+        if !self.inner.gate.wait(&deadline) {
             return Err(ScoutError::StopTimedOut);
         }
         // `tidy` and the calls that only look at a session are not counted, and one of them may
         // have a session now. A closed session stays closed, so each is waited for once.
         for session in self.inner.live_sessions() {
-            while !session.finish() {
-                if start.elapsed() >= timeout {
-                    return Err(ScoutError::StopTimedOut);
-                }
-                std::thread::sleep(LOOK_AGAIN);
+            if !wait_for(&deadline, || session.finish(), std::thread::sleep) {
+                return Err(ScoutError::StopTimedOut);
             }
         }
         Ok(())
