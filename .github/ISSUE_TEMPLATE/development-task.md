@@ -19,7 +19,8 @@ about: 确认依赖、写入范围、主备、排期与验收
 ## 验收与关闭条件
 
 - 交付物 / 平台、环境和合成复现步骤：
-- 必过的正向、负向和回归用例 / 已知边界：
-- 待填：验收源 SHA / 检查或报告链接 / 下一责任人：
+- 编号列出必过的正向、负向和回归用例 / 已知边界：
+- 待填：实际合入源 SHA / 对侧逐项复验结果及链接 / 未完成依赖 / 下一责任人：
+- 合入后先标待验收，逐项确认后再关单。非代码工单填证据包版本和处置依据。
 
 开工时核对写入边界与适用验收，按协作规则处理阻塞、评审与交接。不要填写真实密钥、用户数据或私人行程。 [开发规范](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/30-development-standards.md) · [协作规则](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/25-team-collaboration.md)
