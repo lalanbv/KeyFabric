@@ -731,6 +731,23 @@ mod tests {
         out
     }
 
+    /// <summary>直接用 FIPS 180-4 已知答案覆盖 SHA-256 空消息、短消息与多块消息。</summary>
+    #[test]
+    fn sha256_matches_fips_180_4_known_answer_vectors() {
+        assert_eq!(
+            sha256(b""),
+            hex_32("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(
+            sha256(b"abc"),
+            hex_32("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(
+            sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            hex_32("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        );
+    }
+
     /// <summary>分段位置和空片段不改变校验结果；只报告合成用例，不打印摘要。</summary>
     #[test]
     fn canonical_mac_fragments_match_contiguous_input() {
