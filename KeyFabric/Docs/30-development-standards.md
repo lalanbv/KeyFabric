@@ -47,3 +47,14 @@ KeyFabric 统一维护两个 SDK 及其公共契约。本规范约定代码归�
 | 跨 SDK 行为或镜像路径 | 两侧取同一源 SHA。已有 SDK 构建入口时在各自子树独立构建，在主库复跑受影响的互操作用例。镜像路径变更先核对快进与发布后的文件树。 [镜像预检](08-mirrors.md#本地检查与发布) |
 
 目前可直接复跑 I0 的公共契约与 KeyNexus 运行时验收。真实平台、生产 SDK 及阶段放行以对应实现和测试证据登记。 [I0 冻结产物](24-implementation-contract-audit.md#m0-冻结产物)
+
+### Rust 依赖公告离线复核
+
+改变锁文件或核查 RustSec 告警时，可用 [全仓锁文件审计](../Tools/audit_rust_locks.py) 复跑。先从 [RustSec 公告库](https://github.com/RustSec/advisory-db) 获取新鲜、干净的 Git 快照，审计期间不更新它。从主库根目录用 Python 3.11+ 和独立安装的 `cargo-audit`（验证版本 `0.22.2`）运行：
+
+```sh
+python3 -B KeyFabric/Tools/audit_rust_locks.py --db "$RUSTSEC_DB"
+python3 -B KeyFabric/Tests/test_audit_rust_locks.py
+```
+
+`RUSTSEC_DB` 指向公告库根目录。报告记录当前 `HEAD`、公告库提交及其时间和审计器版本；仅扫描该提交中全部 `Cargo.lock`，不包含暂存或工作区修改。它不联网更新公告库，不检查 crates.io 撤回状态，不配置忽略项；任一锁文件审计非零、输入缺失或不是普通文件均不能判通过。锁文件命中公告后，按受影响版本、启用 feature 和实际入口复核可达性。该工具不是代码扫描、GitHub 告警开关或必需 CI 检查，也不替代运行测试。
