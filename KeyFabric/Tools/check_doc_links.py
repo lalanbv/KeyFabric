@@ -8,6 +8,9 @@
 相对链接解析到子树之外即判为失效（镜像检出中不存在该文件），离开子树的
 链接须改用上述绝对链接。绝对链接仍按本仓库核对。
 
+链接先按字面拆成路径、查询与片段，再解码：查询不参与核对，文件名中的问号须写成 %3F。
+行内代码按行识别，等长反引号配对，未配对的按正文处理；跨行的行内代码不支持。
+
 锚点按 GitHub 规则生成：取标题的渲染文本，转小写，删除字母、数字、
 标记、连接符标点、空格和连字符以外的字符，空格换成连字符，重名依次加 -1、-2。
 
@@ -24,8 +27,10 @@ from pathlib import Path
 from typing import Iterator
 from urllib.parse import unquote
 
-REPO_URL = re.compile(r"^https://github\.com/lalanbv/KeyFabric/(?:blob|tree)/main/([^#?]*)(?:#(.*))?$")
+REPO_URL = re.compile(r"^https://github\.com/lalanbv/KeyFabric/(?:blob|tree)/main/([^?#]*)(?:\?[^#]*)?(?:#(.*))?$")
 LINK = re.compile(r"(?<!!)\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+# 依次为转义字符、等长反引号包住的行内代码、未配对的反引号串。
+CODE_SPAN = re.compile(r"\\.|(`+)(?!`).+?(?<!`)\1(?!`)|`+")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"(`{3,}|~{3,})")
 LIST_ITEM = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
@@ -160,9 +165,16 @@ def anchors_of(path: Path, cache: dict[Path, set[str]]) -> set[str]:
 def links_in(path: Path) -> Iterator[tuple[int, str]]:
     """<summary>枚举正文链接，跳过行内代码。</summary>"""
     for line_number, line in lines_outside_fences(path):
-        code_free = re.sub(r"`[^`]*`", "", line)
+        # 留一个空格，避免代码两侧的文字拼成新的链接。
+        code_free = CODE_SPAN.sub(lambda span: " " if span.group(1) else span.group(), line)
         for match in LINK.finditer(code_free):
             yield line_number, match.group(1)
+
+
+def split_target(target: str) -> tuple[str, str]:
+    """<summary>把相对链接拆成未解码的路径与片段，去掉查询。</summary>"""
+    path_part, _, fragment = target.partition("#")
+    return path_part.partition("?")[0], fragment
 
 
 def resolve(root: Path, src: Path, target: str):
@@ -172,7 +184,7 @@ def resolve(root: Path, src: Path, target: str):
         return root / unquote(m.group(1)), unquote(m.group(2)) if m.group(2) else None
     if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):
         return None
-    path_part, _, anchor = target.partition("#")
+    path_part, anchor = split_target(target)
     if path_part.startswith("/"):
         # GitHub 把以 / 开头的链接解析到仓库根，而非文件系统根。
         dest = root / unquote(path_part.lstrip("/"))
@@ -191,7 +203,7 @@ def outside(dest: Path, mirror: Path) -> bool:
 
 def leaves_mirror(src: Path, target: str, mirror: Path) -> bool:
     """按链接字面判断：路径任一步越过子树根即在镜像中失效，即使之后又回到子树内。"""
-    path_part = unquote(target.partition("#")[0])
+    path_part = unquote(split_target(target)[0])
     if not path_part:
         return False
     if path_part.startswith("/"):
