@@ -216,11 +216,11 @@ impl Gate {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Whether the last call ended in time. If none is running, the time does not matter.
-    fn wait(&self, deadline: &Deadline) -> bool {
+    /// Whether the last call ended in time.
+    fn wait(&self, limit: &StopLimit) -> bool {
         let mut running = lock(&self.running);
         while *running > 0 {
-            let Ok(left) = deadline.remaining() else {
+            let Some(left) = limit.left_to_wait() else {
                 return false;
             };
             running = self
@@ -229,27 +229,51 @@ impl Gate {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        true
+        limit.is_kept()
     }
 }
 
-/// Asks `done` until it holds or the time is up, with `pause` in between. The first answer
-/// counts at any time; later ones only count before the deadline.
+/// The time limit all parts of a stop share. It does not matter as long as nothing had to be
+/// waited for. After the first wait, whatever ends past the deadline is too late, in that part
+/// and in every later one.
+struct StopLimit {
+    deadline: Deadline,
+    waited: AtomicBool,
+}
+
+impl StopLimit {
+    fn after(timeout: Duration) -> Self {
+        Self {
+            deadline: Deadline::after(timeout),
+            waited: AtomicBool::new(false),
+        }
+    }
+
+    /// For a caller that has to wait now.
+    fn left_to_wait(&self) -> Option<Duration> {
+        self.waited.store(true, Ordering::SeqCst);
+        self.deadline.remaining().ok()
+    }
+
+    fn is_kept(&self) -> bool {
+        !self.waited.load(Ordering::SeqCst) || self.deadline.remaining().is_ok()
+    }
+}
+
+/// Asks `done` until it holds or the time is up, with `pause` in between. Returns whether it
+/// held in time.
 fn wait_for(
-    deadline: &Deadline,
+    limit: &StopLimit,
     mut done: impl FnMut() -> bool,
     mut pause: impl FnMut(Duration),
 ) -> bool {
-    if done() {
-        return true;
-    }
-    while let Ok(left) = deadline.remaining() {
+    while !done() {
+        let Some(left) = limit.left_to_wait() else {
+            return false;
+        };
         pause(left.min(LOOK_AGAIN));
-        if deadline.remaining().is_ok() && done() {
-            return true;
-        }
     }
-    false
+    limit.is_kept()
 }
 
 struct Running(Arc<Gate>);
@@ -443,24 +467,28 @@ impl Scout {
     /// calls. A connection that is being opened, a request the host is slow to take, and a
     /// write that was sent still take up to [`ScoutLimits::exchange_timeout`]. Then every
     /// session is closed. `timeout` covers all of it, counted from the start of this call; if
-    /// nothing has to be waited for, zero is enough. After `Ok` no connection is open and no
-    /// input is retained.
+    /// nothing has to be waited for, zero is enough. Otherwise what ends only after `timeout`
+    /// is reported as a timeout, and the next call finds it done. After `Ok` no connection is
+    /// open and no input is retained.
     ///
     /// Nothing on any host is revoked or released, and an unknown write stays unknown.
     ///
     /// # Errors
     /// [`ScoutError::StopTimedOut`]. The runtime keeps stopping and this may be called again.
     pub fn stop(&self, timeout: Duration) -> Result<(), ScoutError> {
-        let deadline = Deadline::after(timeout);
+        self.stop_within(&StopLimit::after(timeout))
+    }
+
+    fn stop_within(&self, limit: &StopLimit) -> Result<(), ScoutError> {
         self.inner.gate.stop();
         lock(&self.inner.offers).waiting.clear();
-        if !self.inner.gate.wait(&deadline) {
+        if !self.inner.gate.wait(limit) {
             return Err(ScoutError::StopTimedOut);
         }
         // `tidy` and the calls that only look at a session are not counted, and one of them may
         // have a session now. A closed session stays closed, so each is waited for once.
         for session in self.inner.live_sessions() {
-            if !wait_for(&deadline, || session.finish(), std::thread::sleep) {
+            if !wait_for(limit, || session.finish(), std::thread::sleep) {
                 return Err(ScoutError::StopTimedOut);
             }
         }

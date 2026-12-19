@@ -748,10 +748,12 @@ fn stop_gives_no_part_its_own_time() {
 
 #[test]
 fn waiting_ends_at_the_deadline() {
-    let no_time = Deadline::after(Duration::ZERO);
+    let no_time = StopLimit::after(Duration::ZERO);
     let no_pause = |_| panic!("there is nothing to wait for");
     assert!(wait_for(&no_time, || true, no_pause));
     assert!(!wait_for(&no_time, || false, no_pause));
+    // Something had to be waited for, so being done at once no longer makes up for the time.
+    assert!(!wait_for(&no_time, || true, no_pause));
 
     // Done before the deadline.
     let mut asked = 0;
@@ -759,33 +761,87 @@ fn waiting_ends_at_the_deadline() {
         asked += 1;
         asked == 3
     };
-    assert!(wait_for(&Deadline::after(LONG), third, |pause| {
+    assert!(wait_for(&StopLimit::after(LONG), third, |pause| {
         assert!(!pause.is_zero() && pause <= LOOK_AGAIN);
     }));
     assert_eq!(asked, 3);
 
-    // Done only after it, during the pause.
+    // Done only after it, during the pause or while asking.
     let limit = Duration::from_millis(50);
-    let mut asked = 0;
-    let second = || {
-        asked += 1;
-        asked == 2
-    };
-    assert!(!wait_for(&Deadline::after(limit), second, |_| {
-        std::thread::sleep(limit);
-    }));
-    assert_eq!(asked, 1);
+    for pausing in [true, false] {
+        let mut asked = 0;
+        let second = || {
+            asked += 1;
+            if asked == 2 && !pausing {
+                std::thread::sleep(limit);
+            }
+            asked == 2
+        };
+        assert!(!wait_for(&StopLimit::after(limit), second, |_| {
+            if pausing {
+                std::thread::sleep(limit);
+            }
+        }));
+        assert_eq!(asked, 2, "{pausing}");
+    }
 
     // The pause is cut to what is left.
     let short = LOOK_AGAIN / 2;
     wait_for(
-        &Deadline::after(short),
+        &StopLimit::after(short),
         || false,
         |pause| {
             assert!(pause <= short);
             std::thread::sleep(pause);
         },
     );
+}
+
+/// The last call ends while `stop` waits for it, once before and once after the deadline. The
+/// count is held from before the deadline until the call has ended, so `stop` cannot look at
+/// it in between and only ever sees that nothing is running any more.
+#[test]
+fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
+    for in_time in [true, false] {
+        let bench = bench(|request| Act::Reply(error(request.id, ErrorCode::Busy)));
+        let session = bench.pair(3);
+        session.get_slot().unwrap_err();
+        assert!(session.shared().is_connected());
+
+        let gate = &bench.scout.inner.gate;
+        let call = gate.enter().unwrap();
+        let limit = StopLimit::after(if in_time { LONG } else { SOON });
+        std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| bench.scout.stop_within(&limit));
+            while !limit.waited.load(Ordering::SeqCst) {
+                assert!(!stopping.is_finished(), "the call is still running");
+                std::thread::yield_now();
+            }
+            // It is set with the count locked, which only waiting gives free.
+            let mut running = lock(&gate.running);
+            assert_eq!(*running, 1);
+            assert!(limit.is_kept(), "this machine is too slow to tell");
+            if !in_time {
+                while let Ok(left) = limit.deadline.remaining() {
+                    std::thread::sleep(left);
+                }
+            }
+            *running = 0;
+            std::mem::forget(call);
+            gate.changed.notify_all();
+            drop(running);
+
+            let expected = if in_time {
+                Ok(())
+            } else {
+                Err(ScoutError::StopTimedOut)
+            };
+            assert_eq!(stopping.join().unwrap(), expected);
+        });
+        assert_eq!(session.shared().is_closed(), in_time);
+        assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "nothing is left");
+        assert!(session.shared().is_closed() && !session.shared().is_connected());
+    }
 }
 
 /// `tidy` and the status calls are not counted as running, but they hold a session too.
