@@ -731,7 +731,7 @@ mod tests {
         out
     }
 
-    /// <summary>直接用 FIPS 180-4 已知答案覆盖 SHA-256 空消息、短消息与多块消息。</summary>
+    /// <summary>直接用 FIPS 180-4 已知答案覆盖 SHA-256 空消息、短消息、填充边界与完整数据块路径。</summary>
     #[test]
     fn sha256_matches_fips_180_4_known_answer_vectors() {
         assert_eq!(
@@ -745,6 +745,12 @@ mod tests {
         assert_eq!(
             sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             hex_32("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        );
+        assert_eq!(
+            sha256(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            hex_32("cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
         );
     }
 
