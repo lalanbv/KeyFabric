@@ -637,7 +637,7 @@ impl ConversationManager {
     }
 
     /// Closes a conversation, releasing its slot in the bounded conversation table.
-    /// <summary>仅在对话空闲或已排空阻断时回收对话及其票据。</summary>
+    /// <summary>只回收空闲或已排空阻断的对话；待决提议与票据清理完成前不对外归还容量。</summary>
     pub(crate) fn close_conversation(
         &self,
         conversation_id: ConversationId,
@@ -653,12 +653,10 @@ impl ConversationManager {
         {
             return Err(NexusError::Busy);
         }
-        let removed = inner.conversations.remove(&conversation_id);
+        drop(inner.conversations.remove(&conversation_id));
         inner
             .conditional_tickets
             .retain(|item| item.ticket.conversation_id != conversation_id);
-        drop(inner);
-        drop(removed);
         Ok(())
     }
 

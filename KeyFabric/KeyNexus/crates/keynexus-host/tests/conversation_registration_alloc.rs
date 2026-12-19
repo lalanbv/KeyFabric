@@ -172,7 +172,8 @@ fn allocation_probe_counts_each_operation() {
     );
 }
 
-/// <summary>只计短许可内的发布与失败路径，覆盖首次、增长边界、满表拒绝和回收后再建。</summary>
+/// <summary>计量候选准备后的整个提交调用，含许可取得、发布、归还与失败候选析构。</summary>
+/// <remarks>覆盖首次、增长边界、满表拒绝和回收后再建，不单独归因各子区间。</remarks>
 #[test]
 fn short_permit_publish_is_allocation_free_through_capacity_lifecycle() {
     let gate = RuntimeGate::new(4);

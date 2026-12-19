@@ -6397,7 +6397,7 @@ mod setting_commit_tests {
         })
     }
 
-    /// <summary>满表仍先报告目标核验错误；关闭后只回收槽位且旧标识不可见。</summary>
+    /// <summary>满表先报告目标核验错误；关闭清除待决提议，新对话不继承旧标识及提议。</summary>
     #[test]
     fn conversation_capacity_recycles_closed_entry_without_masking_target_validation() {
         use keynexus_types::limits::MAX_CONVERSATIONS_PER_HOST;
@@ -6433,6 +6433,20 @@ mod setting_commit_tests {
         );
 
         let closed = ids.swap_remove(7);
+        let proposal = runtime
+            .propose_conversation_switch(
+                closed,
+                ConversationTargetMode::FixedLeaf(leaf),
+                MigrationContextPolicy::ApprovedLocalSummary {
+                    approved_categories: vec!["summary".to_owned()],
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.conversation_state(closed).unwrap().pending_proposal,
+            Some(proposal.clone())
+        );
         runtime.close_conversation(closed).unwrap();
         assert_eq!(
             runtime.conversation_state(closed),
@@ -6442,8 +6456,23 @@ mod setting_commit_tests {
             .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
             .unwrap();
         assert_ne!(replacement, closed);
-        assert!(runtime.conversation_state(replacement).is_ok());
+        assert_eq!(
+            runtime
+                .conversation_state(replacement)
+                .unwrap()
+                .pending_proposal,
+            None
+        );
+        assert_eq!(
+            runtime.cancel_conversation_switch(closed, proposal.proposal_id),
+            Err(NexusError::NotFound)
+        );
         runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        runtime.close_conversation(replacement).unwrap();
+        assert_eq!(
+            runtime.resource_watermarks().unwrap().active_conversations,
+            MAX_CONVERSATIONS_PER_HOST - 1
+        );
     }
 
     /// <summary>两个正式建立入口均不得在宿主停止先于短许可时发布；原对话与登记计数保持可收尾。</summary>
