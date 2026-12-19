@@ -6,14 +6,17 @@
 //!
 //! Usage:
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
-//!     --features control --example perf_nexus_latency -- [--quick | --contention-order 0..3]
+//!     --features control --example perf_nexus_latency -- \
+//!     [--quick | --contention-order 0..3 | --contention-locks 0..3]
+
+mod contention;
 
 use std::env;
 use std::ffi::OsString;
 use std::hint::black_box;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
@@ -197,37 +200,34 @@ fn bench_slot_8_thread_contention(
     per_thread: usize,
 ) -> LatencySummary {
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
-    let barrier = Arc::new(Barrier::new(threads));
-    let mut handles = Vec::with_capacity(threads);
-    for _ in 0..threads {
-        let g = Arc::clone(&gate);
-        let s = Arc::clone(&slot);
-        let b = Arc::clone(&barrier);
-        handles.push(thread::spawn(move || {
-            let reg = g.register().unwrap();
+    let samples = contention::collect(threads, |_| {
+        let gate = Arc::clone(&gate);
+        let slot = Arc::clone(&slot);
+        move |round: &contention::Round| {
+            let reg = gate.register().unwrap();
             let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
             for _ in 0..warmup {
-                let rec = s.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+                let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
                 black_box(out.as_bytes());
                 black_box(rec);
                 out.clear();
             }
             let mut local_buf = Vec::with_capacity(per_thread);
-            b.wait();
+            round.wait()?;
             for _ in 0..per_thread {
                 let start = Instant::now();
-                let rec = s.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+                let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
                 black_box(out.as_bytes());
                 black_box(rec);
                 out.clear();
                 local_buf.push(elapsed_ns(start));
             }
-            local_buf
-        }));
-    }
+            Some(local_buf)
+        }
+    });
     let mut merged = Vec::with_capacity(threads * per_thread);
-    for h in handles {
-        merged.extend(h.join().unwrap());
+    for batch in samples {
+        merged.extend(batch);
     }
     summarize(&mut merged)
 }
@@ -397,6 +397,42 @@ enum ControlLoadMode {
     Overloaded,
 }
 
+/// <summary>过载线程与当前量测同寿命，创建中断或主线程异常也必须停止并回收。</summary>
+#[derive(Default)]
+struct LoadWorkers {
+    stop: Arc<AtomicBool>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl LoadWorkers {
+    /// <summary>每次负载操作前检查本轮停止标记，操作不持有量测协调锁。</summary>
+    fn spawn(&mut self, mut operation: impl FnMut() + Send + 'static) {
+        let stop = Arc::clone(&self.stop);
+        self.handles.push(thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                operation();
+            }
+        }));
+    }
+
+    /// <summary>先通知全部线程，再逐个回收；保留第一个错误而不短路后续等待。</summary>
+    fn stop(&mut self) -> thread::Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut result = Ok(());
+        for handle in self.handles.drain(..) {
+            result = result.and(handle.join());
+        }
+        result
+    }
+}
+
+impl Drop for LoadWorkers {
+    /// <summary>展开路径同样等到线程退出，不以负载错误覆盖原异常。</summary>
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
 fn bench_host_selection_admission(
     mode: ControlLoadMode,
     warmup: usize,
@@ -470,10 +506,9 @@ fn bench_host_selection_admission(
         )
         .unwrap();
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let mut bg_workers = Vec::new();
     let mut prebinds = Vec::new();
     let mut ctrl_opt = None;
+    let mut load = LoadWorkers::default();
 
     if !matches!(mode, ControlLoadMode::Disabled) {
         let clock = ManualClock::new(10_000);
@@ -534,16 +569,13 @@ fn bench_host_selection_admission(
                 prebinds.push(ctrl.accept_connection().unwrap());
             }
             for _ in 0..2 {
-                let c = ctrl.clone();
-                let t = target.clone();
+                let control = ctrl.clone();
+                let target = target.clone();
                 let gid = mat.approval.grant_id;
-                let sf = Arc::clone(&stop_flag);
-                bg_workers.push(thread::spawn(move || {
-                    while !sf.load(Ordering::Relaxed) {
-                        let _ = c.accept_connection();
-                        let _ = c.get_slot(conn, &t, gid);
-                    }
-                }));
+                load.spawn(move || {
+                    let _ = control.accept_connection();
+                    let _ = control.get_slot(conn, &target, gid);
+                });
             }
         }
         ctrl_opt = Some(ctrl);
@@ -586,10 +618,7 @@ fn bench_host_selection_admission(
         buf.push(elapsed_ns(start));
     }
 
-    stop_flag.store(true, Ordering::Relaxed);
-    for w in bg_workers {
-        w.join().unwrap();
-    }
+    load.stop().unwrap();
     if let Some(ctrl) = ctrl_opt {
         for c in prebinds {
             ctrl.disconnect(c);
@@ -644,16 +673,12 @@ fn bench_disarm_under_g18_overload(samples: usize) -> LatencySummary {
     for _ in 0..MAX_PREBIND_CONNECTIONS {
         prebinds.push(ctrl.accept_connection().unwrap());
     }
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let mut bg = Vec::new();
+    let mut load = LoadWorkers::default();
     for _ in 0..2 {
-        let c = ctrl.clone();
-        let sf = Arc::clone(&stop_flag);
-        bg.push(thread::spawn(move || {
-            while !sf.load(Ordering::Relaxed) {
-                let _ = c.accept_connection();
-            }
-        }));
+        let control = ctrl.clone();
+        load.spawn(move || {
+            let _ = control.accept_connection();
+        });
     }
 
     let admin = runtime.local_admin(reg.slot_id).unwrap();
@@ -669,10 +694,7 @@ fn bench_disarm_under_g18_overload(samples: usize) -> LatencySummary {
         buf.push(elapsed_ns(start));
     }
 
-    stop_flag.store(true, Ordering::Relaxed);
-    for w in bg {
-        w.join().unwrap();
-    }
+    load.stop().unwrap();
     for c in prebinds {
         ctrl.disconnect(c);
     }
@@ -902,6 +924,7 @@ enum BenchmarkMode {
     Full,
     Quick,
     Contention(usize),
+    ContentionLocks(usize),
 }
 
 /// <summary>一次进程只运行一种模式；拒绝模糊输入，避免误把全量或快速结果记为交叉实验。</summary>
@@ -913,7 +936,145 @@ fn parse_mode(args: &[OsString]) -> Option<BenchmarkMode> {
             let index = order.to_str()?.parse::<usize>().ok()?;
             (index < CONTENTION_ORDERS.len()).then_some(BenchmarkMode::Contention(index))
         }
+        [flag, order] if flag == "--contention-locks" && order.len() == 1 => {
+            let index = order.to_str()?.parse::<usize>().ok()?;
+            (index < CONTENTION_ORDERS.len()).then_some(BenchmarkMode::ContentionLocks(index))
+        }
         _ => None,
+    }
+}
+
+/// <summary>每线程每阶段只保存一个屏障返回时刻，不把首项耗时算作起步偏移。</summary>
+struct ContentionPhase {
+    warmup_started: Instant,
+    warmed: Instant,
+    started: Instant,
+    finished: Instant,
+    samples: Vec<u64>,
+    #[cfg(test)]
+    worker: thread::ThreadId,
+    #[cfg(test)]
+    slot: Arc<SlotCore>,
+}
+
+/// <summary>先分配样本空间和预热，再会合；每项只计操作本身，不计写入样本的时间。</summary>
+fn measure_phase(
+    slot: &Arc<SlotCore>,
+    round: &contention::Round,
+    warmup: usize,
+    per_thread: usize,
+    mut operation: impl FnMut(&SlotCore),
+) -> Option<ContentionPhase> {
+    let mut samples = Vec::with_capacity(per_thread);
+    let warmup_started = Instant::now();
+    for _ in 0..warmup {
+        operation(slot);
+    }
+    let warmed = Instant::now();
+    round.wait()?;
+    let started = Instant::now();
+    for _ in 0..per_thread {
+        let entered = Instant::now();
+        operation(slot);
+        samples.push(elapsed_ns(entered));
+    }
+    Some(ContentionPhase {
+        warmup_started,
+        warmed,
+        started,
+        finished: Instant::now(),
+        samples,
+        #[cfg(test)]
+        worker: thread::current().id(),
+        #[cfg(test)]
+        slot: Arc::clone(slot),
+    })
+}
+
+/// <summary>同一阶段内所有线程的实际起步时刻减去本阶段最早值，保留线程顺序。</summary>
+fn phase_offsets(phases: &[ContentionPhase]) -> Vec<u64> {
+    let earliest = phases.iter().map(|phase| phase.started).min().unwrap();
+    assert!(phases.iter().all(|phase| phase.warmed <= earliest));
+    phases
+        .iter()
+        .map(|phase| u64::try_from(phase.started.duration_since(earliest).as_nanos()).unwrap())
+        .collect()
+}
+
+/// <summary>同一批线程、同一个槽实例依序完成准入与快照，两组起步时刻各自归零。</summary>
+fn bench_slot_8_thread_contention_phases(
+    key_bytes: &[u8],
+    threads: usize,
+    warmup: usize,
+    per_thread: usize,
+) -> (Vec<ContentionPhase>, Vec<ContentionPhase>) {
+    let (gate, slot, dest) = make_slot_core(Some(key_bytes));
+    let phases = contention::collect(threads, |_| {
+        let gate = Arc::clone(&gate);
+        let slot = Arc::clone(&slot);
+        move |round: &contention::Round| {
+            let reg = gate.register().unwrap();
+            let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
+            let admission = measure_phase(&slot, round, warmup, per_thread, |slot| {
+                let record = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+                black_box(out.as_bytes());
+                black_box(record);
+                out.clear();
+            })?;
+            // 所有准入样本都已收齐才允许快照预热，避免快线程改变慢线程的竞争负载。
+            round.wait()?;
+            let lock_probe = measure_phase(&slot, round, warmup, per_thread, |slot| {
+                black_box(slot.snapshot().unwrap());
+            })?;
+            Some((admission, lock_probe))
+        }
+    });
+    let (admission, lock_probe): (Vec<_>, Vec<_>) = phases.into_iter().unzip();
+    let last_admission = admission.iter().map(|phase| phase.finished).max().unwrap();
+    assert!(
+        lock_probe
+            .iter()
+            .all(|phase| phase.warmup_started >= last_admission)
+    );
+    (admission, lock_probe)
+}
+
+/// <summary>每场分别按线程分列准入与快照起步，两阶段不合池推断差值。</summary>
+fn report_contention_locks(order: usize) {
+    const THREADS: usize = 8;
+    let key = synthetic_key(256);
+    println!("# 256 B 八线程同槽准入阶段探针 · 次序 {order}（ns，不判定发行）");
+    println!(
+        "| 场次 | 每线程预热 | 每线程采样 | 线程 | 准入起步 | 探测起步 | 同槽快照 p50/p95/p99/最大 | 整项准入 p50/p95/p99/最大 |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---|---|");
+    for (position, index) in CONTENTION_ORDERS[order].into_iter().enumerate() {
+        let (warmup, samples_per_thread) = CONTENTION_CASES[index];
+        let (mut admission, mut probes) =
+            bench_slot_8_thread_contention_phases(&key, THREADS, warmup, samples_per_thread);
+        let admission_starts = phase_offsets(&admission);
+        let probe_starts = phase_offsets(&probes);
+        for thread in 0..THREADS {
+            let item = summarize(&mut admission[thread].samples);
+            let interval = summarize(&mut probes[thread].samples);
+            assert_eq!(item.samples, samples_per_thread);
+            assert_eq!(interval.samples, samples_per_thread);
+            println!(
+                "| {} | {warmup} | {samples_per_thread} | {} | {} | {} | {}/{}/{}/{} | {}/{}/{}/{} |",
+                position + 1,
+                thread + 1,
+                admission_starts[thread],
+                probe_starts[thread],
+                interval.p50_ns,
+                interval.p95_ns,
+                interval.p99_ns,
+                interval.max_ns,
+                item.p50_ns,
+                item.p95_ns,
+                item.p99_ns,
+                item.max_ns,
+            );
+        }
     }
 }
 
@@ -958,8 +1119,14 @@ fn main() -> ExitCode {
             report_contention_order(order);
             return ExitCode::SUCCESS;
         }
+        Some(BenchmarkMode::ContentionLocks(order)) => {
+            report_contention_locks(order);
+            return ExitCode::SUCCESS;
+        }
         None => {
-            eprintln!("用法：perf_nexus_latency [--quick | --contention-order 0..3]");
+            eprintln!(
+                "用法：perf_nexus_latency [--quick | --contention-order 0..3 | --contention-locks 0..3]"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -1056,9 +1223,48 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchmarkMode, CONTENTION_CASES, CONTENTION_ORDERS, OsString, max_paired_p99_delta,
-        parse_mode, summarize,
+        BenchmarkMode, CONTENTION_CASES, CONTENTION_ORDERS, OsString,
+        bench_slot_8_thread_contention_phases, max_paired_p99_delta, parse_mode, summarize,
     };
+    use std::sync::Arc;
+
+    /// <summary>主量测展开时，即使没有执行显式停止，也必须等所有负载归还持有的资源。</summary>
+    #[test]
+    fn load_workers_are_joined_on_unwind() {
+        let owners = Arc::new(());
+        let result = std::panic::catch_unwind(|| {
+            let mut load = super::LoadWorkers::default();
+            for _ in 0..2 {
+                let owner = Arc::clone(&owners);
+                load.spawn(move || {
+                    std::hint::black_box(&owner);
+                });
+            }
+            panic!("measurement");
+        });
+        assert!(result.is_err());
+        assert_eq!(Arc::strong_count(&owners), 1);
+    }
+
+    /// <summary>第一条负载线程失败不能截断回收；第二次停止不得再次返回旧错误。</summary>
+    #[test]
+    fn failed_load_still_joins_remaining_workers() {
+        let mut load = super::LoadWorkers::default();
+        let owners = Arc::new(());
+        let owner = Arc::clone(&owners);
+        let (started, ready) = std::sync::mpsc::sync_channel(0);
+        load.spawn(move || {
+            started.send(()).unwrap();
+            panic!("overload");
+        });
+        load.spawn(move || {
+            std::hint::black_box(&owner);
+        });
+        ready.recv().unwrap();
+        assert!(load.stop().is_err());
+        assert_eq!(Arc::strong_count(&owners), 1);
+        assert!(load.stop().is_ok());
+    }
 
     /// <summary>保留全量和快速入口，交叉实验必须明确选定唯一有效次序。</summary>
     #[test]
@@ -1072,11 +1278,22 @@ mod tests {
                 parse(&["--contention-order", &order.to_string()]),
                 Some(BenchmarkMode::Contention(order))
             );
+            assert_eq!(
+                parse(&["--contention-locks", &order.to_string()]),
+                Some(BenchmarkMode::ContentionLocks(order))
+            );
         }
         for invalid in ["", "-1", "4", "00", "x", "--quick"] {
             assert_eq!(parse(&["--contention-order", invalid]), None);
+            assert_eq!(parse(&["--contention-locks", invalid]), None);
         }
+        assert_eq!(parse(&["--contention-locks", "0", "--quick"]), None);
+        assert_eq!(
+            parse(&["--contention-order", "0", "--contention-locks", "1"]),
+            None
+        );
         assert_eq!(parse(&["--contention-order"]), None);
+        assert_eq!(parse(&["--contention-locks"]), None);
         assert_eq!(parse(&["--quick", "--contention-order", "0"]), None);
         assert_eq!(parse(&["--contention-order", "0", "1"]), None);
         assert_eq!(parse(&["--unknown"]), None);
@@ -1107,6 +1324,58 @@ mod tests {
                 assert_eq!(*count, usize::from(previous != next));
             }
         }
+    }
+
+    /// <summary>同一阶段的八个采样组必须来自同一批线程和同一个槽；快照阶段不另建槽。</summary>
+    #[test]
+    fn contention_phases_reuse_threads_and_slot() {
+        let key = super::synthetic_key(256);
+        let (admission, lock_probe) = bench_slot_8_thread_contention_phases(&key, 8, 2, 3);
+        assert_eq!(admission.len(), 8);
+        assert_eq!(lock_probe.len(), 8);
+        let mut workers = std::collections::HashSet::new();
+        for (item, probe) in admission.iter().zip(&lock_probe) {
+            assert!(workers.insert(item.worker));
+            assert_eq!(item.worker, probe.worker);
+            assert!(super::Arc::ptr_eq(&item.slot, &admission[0].slot));
+            assert!(super::Arc::ptr_eq(&probe.slot, &item.slot));
+            assert_eq!((item.samples.len(), probe.samples.len()), (3, 3));
+            assert!(
+                admission
+                    .iter()
+                    .all(|other| other.finished <= probe.warmup_started)
+            );
+        }
+        for phases in [&admission, &lock_probe] {
+            let first = phases.iter().map(|phase| phase.started).min().unwrap();
+            let offsets = super::phase_offsets(phases);
+            for (phase, offset) in phases.iter().zip(offsets) {
+                assert!(phase.warmup_started <= phase.warmed && phase.warmed <= first);
+                assert!(phase.started <= phase.finished);
+                assert_eq!(
+                    phase.started,
+                    first + std::time::Duration::from_nanos(offset)
+                );
+            }
+        }
+    }
+
+    /// <summary>最早返回屏障的线程不必排在首行；两阶段各自归零且允许并列起步。</summary>
+    #[test]
+    fn phase_offsets_use_independent_origins() {
+        use std::time::{Duration, Instant};
+
+        let key = super::synthetic_key(256);
+        let (mut admission, mut probes) = bench_slot_8_thread_contention_phases(&key, 3, 0, 1);
+        let base = Instant::now();
+        for (phase, delay) in admission.iter_mut().zip([30, 10, 20]) {
+            phase.started = base + Duration::from_micros(delay);
+        }
+        for (phase, delay) in probes.iter_mut().zip([100, 140, 100]) {
+            phase.started = base + Duration::from_micros(delay);
+        }
+        assert_eq!(super::phase_offsets(&admission), [20_000, 0, 10_000]);
+        assert_eq!(super::phase_offsets(&probes), [0, 40_000, 0]);
     }
 
     /// <summary>两组最差轮不同时不能直接相减，所有差值为负时也不能截为零。</summary>

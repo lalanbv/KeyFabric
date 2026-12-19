@@ -66,6 +66,16 @@ struct Grant {
     leaf: u32,
     deadline: u64,
     revoked: bool,
+    /// Its expiry has been settled on the slot, see [`Host::settle`].
+    settled: bool,
+}
+
+/// A key read whose one-time approval is consumed, not yet handed to the
+/// transport (04 §4: 交给 TLS 前须再次……复核).
+#[derive(Clone, Copy, Debug)]
+struct Read {
+    slot: u8,
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,6 +154,13 @@ struct Host {
     write_allowed: [bool; SLOTS],
     get_key_allowed: [bool; SLOTS],
     organization_allows: [bool; SLOTS],
+    /// The temporary external-write gate, separate from the organization switch.
+    external_write: [bool; SLOTS],
+    /// The unconsumed key-read approval, by its exact identity.
+    read_approval: [Option<u32>; SLOTS],
+    /// Internal generation that invalidates consumed reads (27 §1 组织禁止).
+    read_generation: [u64; SLOTS],
+    next_read: u32,
     /// Whether the approval material can be prepared right now.
     material_ready: bool,
     slot_rev: [u64; SLOTS],
@@ -179,6 +196,10 @@ impl Host {
             write_allowed: [true; SLOTS],
             get_key_allowed: [true; SLOTS],
             organization_allows: [true; SLOTS],
+            external_write: [false; SLOTS],
+            read_approval: [None; SLOTS],
+            read_generation: [0; SLOTS],
+            next_read: 1,
             material_ready: true,
             slot_rev: [3; SLOTS],
             registration: None,
@@ -215,6 +236,25 @@ impl Host {
             .iter()
             .filter(|g| g.target.slot == slot && self.valid(g))
             .count()
+    }
+
+    /// 04 §3: 一次时钟采样发现的到期项在同一临界区结算，有状态变化时只递增一次.
+    /// Every decision on a slot samples the clock once and settles first. The
+    /// grants of this slot found expired by that sample advance `rev` once
+    /// together, and the changed `rev` retires the slot's confirmation.
+    fn settle(&mut self, slot: u8) {
+        let (now, t, s) = (self.now, target(self.epoch, slot), usize::from(slot));
+        let mut changed = false;
+        for g in &mut self.grants {
+            if g.target == t && !g.revoked && !g.settled && now >= g.deadline {
+                g.settled = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.slot_rev[s] += 1;
+            self.pending[s] = None;
+        }
     }
 
     fn ready(&self) -> bool {
@@ -260,6 +300,7 @@ impl Host {
             return Err(Refusal::WrongEpoch);
         }
         let s = usize::from(slot);
+        self.settle(slot);
         if let Some(p) = self.pending[s] {
             if self.now < p.deadline && p.seen_rev == self.slot_rev[s] {
                 return Err(Refusal::ConfirmationPending);
@@ -310,6 +351,9 @@ impl Host {
             Some(p) if p.id == confirmation => p,
             _ => return Err(Refusal::NoMatchingConfirmation),
         };
+        // An expiry on this slot changes the `rev` the user saw, so `p` is
+        // then refused below for its revision (pairing.md 同槽授权满额).
+        self.settle(slot);
         if let Some(refusal) = self.lasting_refusal(s, &p) {
             self.pending[s] = None;
             return Err(refusal);
@@ -367,6 +411,7 @@ impl Host {
             leaf: p.offer.leaf,
             deadline: self.now + ttl_ms,
             revoked: false,
+            settled: false,
         });
         self.materials.push(Material {
             offer: p.offer.id,
@@ -403,14 +448,65 @@ impl Host {
         Ok(*m)
     }
 
-    /// The organization policy for this slot. Tightening it retires the
-    /// confirmation at once (04 §3: 组织禁止……时清退). The text gives it no `rev`.
+    /// The organization switch for this slot (04 §3 and 27 §1 组织禁止).
+    /// Forbidding retires the confirmation, the read approval and any consumed
+    /// read, and closes the temporary write gate. Only an open gate that closes
+    /// advances `rev`. Allowing again restores nothing.
     fn set_organization_allows(&mut self, slot: u8, allows: bool) {
         let s = usize::from(slot);
         self.organization_allows[s] = allows;
         if !allows {
             self.pending[s] = None;
+            self.read_approval[s] = None;
+            self.read_generation[s] += 1;
+            if self.external_write[s] {
+                self.external_write[s] = false;
+                self.slot_rev[s] += 1;
+            }
         }
+    }
+
+    /// `AllowExternal` (04 §3): needs the organization's permission; only an
+    /// actual change of the gate advances `rev`.
+    fn allow_external(&mut self, slot: u8) -> bool {
+        let s = usize::from(slot);
+        if !self.ready() || !self.organization_allows[s] || !self.write_allowed[s] {
+            return false;
+        }
+        if !self.external_write[s] {
+            self.external_write[s] = true;
+            self.slot_rev[s] += 1;
+            self.pending[s] = None;
+        }
+        true
+    }
+
+    /// The trusted host approves one key read. Grant, revisions and the time
+    /// limit of 04 §4 are not modelled; only the switch's effect is.
+    fn approve_read(&mut self, slot: u8) -> u32 {
+        let id = self.next_read;
+        self.next_read += 1;
+        self.read_approval[usize::from(slot)] = Some(id);
+        id
+    }
+
+    /// Consumes exactly the named approval.
+    fn consume_read(&mut self, slot: u8, approval: u32) -> Option<Read> {
+        let s = usize::from(slot);
+        if !self.organization_allows[s] || self.read_approval[s] != Some(approval) {
+            return None;
+        }
+        self.read_approval[s] = None;
+        Some(Read {
+            slot,
+            generation: self.read_generation[s],
+        })
+    }
+
+    /// The last check before the response goes to the transport.
+    fn may_send(&self, read: Read) -> bool {
+        let s = usize::from(read.slot);
+        self.organization_allows[s] && read.generation == self.read_generation[s]
     }
 
     /// Everything a refused approval must leave alone (04 §3: 拒绝本身不发布
@@ -428,14 +524,13 @@ impl Host {
     /// `RemoveGrant(expectedGrantId)` on `slot` (04 §3; 27 §1 撤权). Only a
     /// grant of this slot that is still in force is actually removed; then
     /// `rev` advances once and the slot's pending confirmation is cleared.
-    /// Otherwise `rev` and the confirmation stay as they are.
+    /// Otherwise `rev` and the confirmation stay as they are. It needs no
+    /// clock, so it settles nothing; a settled grant is already gone.
     fn remove_grant(&mut self, slot: u8, expected_grant: u32) -> bool {
         let (epoch, s) = (self.epoch, usize::from(slot));
-        let Some(g) = self
-            .grants
-            .iter_mut()
-            .find(|g| g.id == expected_grant && g.target == target(epoch, slot) && !g.revoked)
-        else {
+        let Some(g) = self.grants.iter_mut().find(|g| {
+            g.id == expected_grant && g.target == target(epoch, slot) && !g.revoked && !g.settled
+        }) else {
             return false;
         };
         g.revoked = true;
@@ -1087,23 +1182,104 @@ fn unavailable_material_keeps_the_confirmation_and_its_deadline() {
     }
 }
 
-// Same rule for capacity. An expiring grant frees a place without touching
-// `rev`, so the original confirmation can still be approved.
+// pairing.md 同槽授权满额，确认仍有效: 仅因容量不足而拒绝时保留原确认和原截止。若随后由同槽授权
+// 到期腾出名额，在同次采样中结算并推进一次 `rev`，旧确认失效。须按新版本重新导入、确认并批准.
 #[test]
 fn a_full_slot_keeps_the_confirmation_until_a_grant_expires() {
-    let mut h = Host::new();
-    for id in 1..GRANTS_PER_SLOT as u32 {
-        pair(&mut h, 0, id, HOUR);
+    // `probed`: whether a refused retry one millisecond earlier comes first.
+    for (late, probed) in [(0, true), (0, false), (1, false)] {
+        let mut h = Host::new();
+        h.slot_rev = [0; SLOTS];
+        for id in 1..GRANTS_PER_SLOT as u32 {
+            pair(&mut h, 0, id, HOUR);
+        }
+        let short = pair(&mut h, 0, 50, 30_000);
+        let offer = h.offer(100);
+        let c = h.import_offer(0, offer).unwrap();
+        let other = h.import_offer(1, h.offer(200)).unwrap();
+        let before = h.published();
+        assert_eq!(h.slot_rev, [8, 0]);
+
+        if probed {
+            h.advance(29_999);
+            assert_eq!(h.approve(0, c, HOUR), Err(Refusal::GrantCapacityFull));
+            assert_eq!(h.pending[0].map(|p| p.id), Some(c), "kept");
+            assert_eq!(h.published(), before);
+            h.advance(1);
+        } else {
+            h.advance(30_000 + late);
+        }
+
+        // The expiry is settled once; the old confirmation is refused and
+        // cleared without spending the offer, its leaf or a grant identity.
+        let next_grant = h.next_grant;
+        assert_eq!(h.approve(0, c, HOUR), Err(Refusal::RevisionChanged));
+        assert!(h.pending[0].is_none());
+        let (grants, materials, offers, leaves, _) = before;
+        let settled = (grants, materials, offers, leaves, [9, 0]);
+        assert_eq!(h.published(), settled);
+        assert_eq!(h.next_grant, next_grant);
+        assert!(!h.valid(&h.grant(short)));
+        assert_eq!(
+            h.approve(0, c, HOUR),
+            Err(Refusal::NoMatchingConfirmation),
+            "not revived"
+        );
+        assert_eq!(h.published(), settled, "one expiry counts once");
+
+        let again = h.import_offer(0, offer).expect("imported anew");
+        assert_ne!(again, c);
+        h.approve(0, again, HOUR).expect("the freed place");
+        assert_eq!(h.slot_rev, [10, 0]);
+        assert_eq!(h.valid_grants_on(0), GRANTS_PER_SLOT);
+
+        // Full again: the place was freed once, not left open.
+        let full = h.import_offer(0, h.offer(101)).unwrap();
+        assert_eq!(h.approve(0, full, HOUR), Err(Refusal::GrantCapacityFull));
+        assert_eq!(h.slot_rev, [10, 0]);
+        h.approve(1, other, HOUR).expect("other slot untouched");
     }
-    pair(&mut h, 0, 50, 30_000);
-    let c = h.import_offer(0, h.offer(100)).unwrap();
-    let before = h.published();
-    h.advance(29_999);
-    assert_eq!(h.approve(0, c, HOUR), Err(Refusal::GrantCapacityFull));
-    assert_eq!(h.pending[0].map(|p| p.id), Some(c));
-    assert_eq!(h.published(), before);
-    h.advance(1);
-    h.approve(0, c, HOUR).expect("a place is free");
+}
+
+// 04 §3: 一次时钟采样发现的到期项……有状态变化时只递增一次. The rule does not
+// depend on the slot being full.
+#[test]
+fn each_clock_sample_settles_the_expired_grants_of_its_slot_once() {
+    let mut h = Host::new();
+    h.slot_rev = [0; SLOTS];
+    pair(&mut h, 0, 1, 10_000);
+    pair(&mut h, 0, 2, 10_000);
+    let third = pair(&mut h, 0, 3, 20_000);
+    pair(&mut h, 1, 4, 10_000);
+    assert_eq!(h.slot_rev, [3, 1]);
+    let c = h.import_offer(0, h.offer(5)).unwrap();
+
+    h.advance(10_000);
+    let next = h.offer(6);
+    let d = h
+        .import_offer(0, next)
+        .expect("the expiry retired the old one");
+    assert_ne!(c, d);
+    assert_eq!(h.slot_rev, [4, 1], "two grants, one sample, this slot only");
+
+    h.import_offer(1, h.offer(7)).unwrap();
+    assert_eq!(h.slot_rev, [4, 2], "the other slot settles its own");
+
+    h.advance(10_000);
+    assert_eq!(h.approve(0, d, HOUR), Err(Refusal::RevisionChanged));
+    assert_eq!(h.slot_rev, [5, 2], "a later sample counts again");
+    assert!(!h.remove_grant(0, third), "already settled");
+    assert_eq!(h.slot_rev, [5, 2]);
+
+    // RemoveGrant needs no clock. Before any sample it removes the grant, and
+    // the later sample does not count the same grant a second time.
+    let mut h = Host::new();
+    let g = pair(&mut h, 0, 1, 10_000);
+    let rev = h.slot_rev[0];
+    h.advance(10_000);
+    assert!(h.remove_grant(0, g));
+    h.import_offer(0, h.offer(2)).unwrap();
+    assert_eq!(h.slot_rev[0], rev + 1);
 }
 
 // 04 §3 / 27 §1: 重试须重新核对全部条件。A retained confirmation gets no
@@ -1169,6 +1345,18 @@ fn the_final_check_follows_the_same_rule_as_the_precheck() {
     assert_eq!(h.commit(0, c, HOUR), Err(Refusal::ConfirmationExpired));
     assert!(h.pending[0].is_none() && h.grants.is_empty());
 
+    // Lasting: a grant of the same slot expires in between.
+    let mut h = Host::new();
+    pair(&mut h, 0, 1, 30_000);
+    let c = h.import_offer(0, h.offer(2)).unwrap();
+    let rev = h.slot_rev[0];
+    h.advance(29_999);
+    h.review(0, c).expect("precheck");
+    h.advance(1);
+    assert_eq!(h.commit(0, c, HOUR), Err(Refusal::RevisionChanged));
+    assert!(h.pending[0].is_none());
+    assert_eq!((h.grants.len(), h.slot_rev[0]), (1, rev + 1));
+
     // Shortage: the other slot takes the last used record.
     let mut h = Host::new();
     for id in 1..USED_CAP as u32 {
@@ -1214,7 +1402,7 @@ fn a_late_approval_never_retires_a_newer_confirmation() {
 }
 
 // 04 §3: 组织禁止……时清退. Allowing again does not revive the confirmation,
-// though neither step is given a `rev` change in the text.
+// even though `rev` is the same as before while the write gate is closed.
 #[test]
 fn an_organization_ban_retires_the_confirmation_at_once() {
     let mut h = Host::new();
@@ -1228,6 +1416,60 @@ fn an_organization_ban_retires_the_confirmation_at_once() {
     assert!(h.grants.is_empty() && h.used_offers.is_empty());
     h.approve(1, other, HOUR).expect("other slot untouched");
     pair(&mut h, 0, 1, HOUR);
+}
+
+// 04 §3 / 27 §1 组织禁止: 仅当门控从开变关时推进一次 `rev`，重复禁止或重新允许均不推进.
+// `policyRev` is not modelled. The gate and the retired approvals are observed separately.
+#[test]
+fn an_organization_ban_moves_rev_only_by_closing_the_write_gate() {
+    for (gate_open, start, after) in [(false, 0, 0), (true, 1, 2)] {
+        let mut h = Host::new();
+        h.slot_rev = [0; SLOTS];
+        if gate_open {
+            assert!(h.allow_external(0));
+            assert!(h.allow_external(0), "already open");
+        }
+        assert_eq!(h.slot_rev, [start, 0]);
+        let offer = h.offer(1);
+        let c = h.import_offer(0, offer).unwrap();
+        let consumed = h.approve_read(0);
+        let in_flight = h.consume_read(0, consumed).expect("approved");
+        assert!(h.may_send(in_flight));
+        let unused = h.approve_read(0);
+        let other = h.import_offer(1, h.offer(2)).unwrap();
+        let other_read = h.approve_read(1);
+
+        for (step, allows) in [("ban", false), ("ban again", false), ("allow", true)] {
+            h.set_organization_allows(0, allows);
+            assert_eq!(h.slot_rev, [after, 0], "{step}");
+            assert!(!h.external_write[0], "{step}: gate stays closed");
+            assert!(h.pending[0].is_none(), "{step}");
+            assert!(h.consume_read(0, unused).is_none(), "{step}");
+            assert!(!h.may_send(in_flight), "{step}");
+            assert_eq!(
+                h.approve(0, c, HOUR),
+                Err(Refusal::NoMatchingConfirmation),
+                "{step}"
+            );
+            if !allows {
+                assert!(!h.allow_external(0), "{step}");
+            }
+        }
+        assert!(h.grants.is_empty() && h.used_offers.is_empty());
+        assert_eq!(h.pending[1].map(|p| p.id), Some(other), "other slot");
+        assert!(h.consume_read(1, other_read).is_some(), "other slot");
+
+        // Each right has to be given again on its own.
+        let fresh = h.import_offer(0, offer).unwrap();
+        assert_ne!(fresh, c);
+        h.approve(0, fresh, HOUR).expect("a fresh confirmation");
+        let read = h.approve_read(0);
+        let read = h.consume_read(0, read).expect("a fresh approval");
+        assert!(h.may_send(read));
+        assert!(!h.external_write[0]);
+        assert!(h.allow_external(0));
+        assert_eq!(h.slot_rev, [after + 2, 0]);
+    }
 }
 
 // 04 §1: 对成功提交的 offerId 和 leaf 保留本 epoch 内的已用记录，撤销或过期后不得再兑现。
