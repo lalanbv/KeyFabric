@@ -158,8 +158,9 @@ struct Host {
     external_write: [bool; SLOTS],
     /// The unconsumed key-read approval, by its exact identity.
     read_approval: [Option<u32>; SLOTS],
-    /// Internal generation that invalidates consumed reads (27 §1 组织禁止).
-    read_generation: [u64; SLOTS],
+    /// Internal generation that invalidates consumed reads (27 §1 组织禁止). `None` once a ban
+    /// found no next one: the slot takes no external key reads any more.
+    read_generation: [Option<u64>; SLOTS],
     next_read: u32,
     /// Whether the approval material can be prepared right now.
     material_ready: bool,
@@ -198,7 +199,7 @@ impl Host {
             organization_allows: [true; SLOTS],
             external_write: [false; SLOTS],
             read_approval: [None; SLOTS],
-            read_generation: [0; SLOTS],
+            read_generation: [Some(0); SLOTS],
             next_read: 1,
             material_ready: true,
             slot_rev: [3; SLOTS],
@@ -451,14 +452,18 @@ impl Host {
     /// The organization switch for this slot (04 §3 and 27 §1 组织禁止).
     /// Forbidding retires the confirmation, the read approval and any consumed
     /// read, and closes the temporary write gate. Only an open gate that closes
-    /// advances `rev`. Allowing again restores nothing.
+    /// advances `rev`, and only a ban that was not in force advances the read
+    /// generation, which never wraps. Allowing again restores nothing.
     fn set_organization_allows(&mut self, slot: u8, allows: bool) {
         let s = usize::from(slot);
+        let newly_banned = self.organization_allows[s] && !allows;
         self.organization_allows[s] = allows;
+        if newly_banned {
+            self.read_generation[s] = self.read_generation[s].and_then(|now| now.checked_add(1));
+        }
         if !allows {
             self.pending[s] = None;
             self.read_approval[s] = None;
-            self.read_generation[s] += 1;
             if self.external_write[s] {
                 self.external_write[s] = false;
                 self.slot_rev[s] += 1;
@@ -482,12 +487,18 @@ impl Host {
     }
 
     /// The trusted host approves one key read. Grant, revisions and the time
-    /// limit of 04 §4 are not modelled; only the switch's effect is.
-    fn approve_read(&mut self, slot: u8) -> u32 {
+    /// limit of 04 §4 are not modelled; only the switch's effect is. Refused
+    /// while the organization forbids it and once the generation is exhausted.
+    fn approve_read(&mut self, slot: u8) -> Option<u32> {
+        let s = usize::from(slot);
+        if !self.organization_allows[s] {
+            return None;
+        }
+        self.read_generation[s]?;
         let id = self.next_read;
         self.next_read += 1;
-        self.read_approval[usize::from(slot)] = Some(id);
-        id
+        self.read_approval[s] = Some(id);
+        Some(id)
     }
 
     /// Consumes exactly the named approval.
@@ -496,17 +507,15 @@ impl Host {
         if !self.organization_allows[s] || self.read_approval[s] != Some(approval) {
             return None;
         }
+        let generation = self.read_generation[s]?;
         self.read_approval[s] = None;
-        Some(Read {
-            slot,
-            generation: self.read_generation[s],
-        })
+        Some(Read { slot, generation })
     }
 
     /// The last check before the response goes to the transport.
     fn may_send(&self, read: Read) -> bool {
         let s = usize::from(read.slot);
-        self.organization_allows[s] && read.generation == self.read_generation[s]
+        self.organization_allows[s] && self.read_generation[s] == Some(read.generation)
     }
 
     /// Everything a refused approval must leave alone (04 §3: 拒绝本身不发布
@@ -1432,12 +1441,12 @@ fn an_organization_ban_moves_rev_only_by_closing_the_write_gate() {
         assert_eq!(h.slot_rev, [start, 0]);
         let offer = h.offer(1);
         let c = h.import_offer(0, offer).unwrap();
-        let consumed = h.approve_read(0);
+        let consumed = h.approve_read(0).expect("allowed");
         let in_flight = h.consume_read(0, consumed).expect("approved");
         assert!(h.may_send(in_flight));
-        let unused = h.approve_read(0);
+        let unused = h.approve_read(0).expect("allowed");
         let other = h.import_offer(1, h.offer(2)).unwrap();
-        let other_read = h.approve_read(1);
+        let other_read = h.approve_read(1).expect("allowed");
 
         for (step, allows) in [("ban", false), ("ban again", false), ("allow", true)] {
             h.set_organization_allows(0, allows);
@@ -1453,6 +1462,7 @@ fn an_organization_ban_moves_rev_only_by_closing_the_write_gate() {
             );
             if !allows {
                 assert!(!h.allow_external(0), "{step}");
+                assert!(h.approve_read(0).is_none(), "{step}");
             }
         }
         assert!(h.grants.is_empty() && h.used_offers.is_empty());
@@ -1463,13 +1473,55 @@ fn an_organization_ban_moves_rev_only_by_closing_the_write_gate() {
         let fresh = h.import_offer(0, offer).unwrap();
         assert_ne!(fresh, c);
         h.approve(0, fresh, HOUR).expect("a fresh confirmation");
-        let read = h.approve_read(0);
+        let read = h.approve_read(0).expect("allowed");
         let read = h.consume_read(0, read).expect("a fresh approval");
         assert!(h.may_send(read));
         assert!(!h.external_write[0]);
         assert!(h.allow_external(0));
         assert_eq!(h.slot_rev, [after + 2, 0]);
     }
+}
+
+// get-key.md 授权与交付: 重复禁止不再推进槽内取钥代际；代际耗尽后该槽拒绝新的外部取钥，不回绕.
+// Which number the last generation has is not observable and not settled by the contract.
+#[test]
+fn only_a_new_ban_uses_up_a_read_generation_and_the_last_one_closes_the_slot() {
+    let mut h = Host::new();
+    h.read_generation[0] = Some(u64::MAX - 2);
+    let mut retired = Vec::new();
+    for left in [1, 0] {
+        let approval = h.approve_read(0).expect("not exhausted");
+        retired.push(h.consume_read(0, approval).expect("approved"));
+        for allows in [false, false, true, true] {
+            h.set_organization_allows(0, allows);
+            assert_eq!(h.read_generation[0], Some(u64::MAX - left));
+            assert!(retired.iter().all(|read| !h.may_send(*read)));
+        }
+    }
+    // The last generation still works like any other.
+    let approval = h.approve_read(0).expect("not exhausted");
+    let last = h.consume_read(0, approval).expect("approved");
+    assert!(h.may_send(last));
+    let unused = h.approve_read(0).expect("not exhausted");
+    let other = h.approve_read(1).expect("other slot");
+    let other_read = h.consume_read(1, other).expect("approved");
+    let rev = h.slot_rev;
+
+    for allows in [false, false, true, false, true] {
+        h.set_organization_allows(0, allows);
+        assert_eq!(h.read_generation[0], None, "closed, not wrapped");
+        assert!(h.consume_read(0, unused).is_none());
+        assert!(h.approve_read(0).is_none());
+        assert!(!h.may_send(last) && retired.iter().all(|read| !h.may_send(*read)));
+    }
+    assert_eq!(h.slot_rev, rev, "the generation is not a public version");
+
+    // Only key reads of this slot are gone.
+    assert_eq!(h.read_generation[1], Some(0));
+    assert!(h.may_send(other_read), "other slot");
+    assert!(h.approve_read(1).is_some(), "other slot");
+    pair(&mut h, 0, 1, HOUR);
+    assert!(h.allow_external(0));
 }
 
 // 04 §1: 对成功提交的 offerId 和 leaf 保留本 epoch 内的已用记录，撤销或过期后不得再兑现。
