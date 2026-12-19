@@ -61,7 +61,14 @@ Windows x64 回环复跑 6 项全部通过。三种撤权顺序均阻断后续�
 
 三种撤权顺序下，撤权后的新尝试都取不到旧值。交接后撤权时请求已交给 TLS，假上游仍会收到并处理，这与 [27 §3](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#3-准入不是送达) 的「已交给传输」一致：撤权不能撤回已交接的副本，也不能把结果报成未发送。客户端拒绝握手时，接收端不会收到任何 HTTP 字节。TLS 1.3 的接收端可能先完成自己一侧的握手，之后才发现客户端已拒绝，所以同一种拒绝可以表现为握手失败、读取失败或流结束。表中是一次运行的观测，同一平台再次运行也可能不同。此前的记录把握手后的读取异常也写成握手失败，已按分开后的字段更正。夹具未记录异常的具体原因，接收方不应依赖某一种表现判断客户端拒绝的原因。
 
-记录取自 2026-12-09（北京时间），.NET SDK 10.0.404：Windows 一列为本机 Windows 11 x64，并与 CI `windows-latest` 一致；Linux 一列为 [PR #14 的 `ubuntu-latest` 运行](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360)。
+上表取自候选 `05a8b4672feedaf1a03fdfd112a020202992fa73` 在 2026-12-19（北京时间）的检查，两个平台各 6 项通过：
+
+| 列 | 运行环境 | .NET SDK | 日志 |
+|---|---|---|---|
+| Windows x64 | `windows-latest`（镜像 `windows-2025-vs2026` 20261213.340.1） | 10.0.405 | [Windows 日志](https://github.com/lalanbv/KeyFabric/actions/runs/50448629546/job/155661436010) |
+| Linux x64 | `ubuntu-latest`（镜像 `ubuntu-26.04` 20261214.36.1） | 10.0.405 | [Ubuntu 日志](https://github.com/lalanbv/KeyFabric/actions/runs/50448629546/job/155661435806) |
+
+同日在本机 Windows 11 x64（SDK 10.0.404）复跑，6 项的观测与 Windows 一列相同。2026-12-09 的旧记录（SDK 10.0.404，Linux 取自 [PR #14 的运行](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360)）只有前 5 个用例，且没有区分握手与读取，不能用来重建上表。
 
 ## KF-03 · 发送准入与重开
 
