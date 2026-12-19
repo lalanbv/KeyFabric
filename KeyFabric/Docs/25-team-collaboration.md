@@ -33,11 +33,11 @@
 ## 从开工到合并
 
 1. **开始前：** 检查依赖已满足、写范围未被占用，记录基线 SHA 和要测的门禁。分支可用 `<类型>/<Issue编号>-<主题>`；独立 checkout 或 worktree 各一个，测试使用各自临时目录、端点和合成输入。回归命令固定工具链、平台、fixture 版本；Windows 同测大小写敏感路径在 Git 中的表示，不提交仅大小写差异的文件名。
-2. **提审前：** 使用 [PR 模板](../../.github/pull_request_template.md) 披露安全、兼容和发布影响。普通变更至少一名非作者的对应模块批准；协议、授权/明文、准入/关停、真实发送、ABI、依赖信任链、CI 权限或发布变更至少两名不同的非作者批准，其中一名具有对应安全或发布审查资格，另一名审核受影响模块和回归。跨两侧的规约变更要记录 Nexus 与 Scout 各自确认。代班如成为作者，不能继续代签独立审核。
+2. **提审前：** 使用 [PR 模板](../../.github/pull_request_template.md) 披露安全、兼容和发布影响。普通变更至少一名非作者的对应模块批准；协议、授权/明文、准入/关停、真实发送、ABI、依赖信任链、CI 权限或发布变更至少两名不同的非作者批准，其中一名具有对应安全或发布审查资格，另一名审核受影响模块和回归。团队只有两人时，敏感变更改按[两人团队的合入条件](29-two-person-development-plan.md#两人团队的敏感改动)执行。跨两侧的规约变更要记录 Nexus 与 Scout 各自确认。代班如成为作者，不能继续代签独立审核。
 3. **合并到最新主线：** 默认用 squash 保持单 PR 可前向回退。`main` 需要 PR、有效批准、处理完阻塞意见、禁止强推/删分支与适用的必需检查；规则覆盖有管理员权限的人，diff 变化后原批准作废。管理员先用两个不兼容的测试 PR 演练。如果队列受支持，启用后必须在 `merge_group` 上报告同名必需检查；否则以「要求分支为最新 + 轮值集成者逐条合并」运行。并发 PR 即使都绿，也要验证与新 `main` 组合后的结果；基线或实质 diff 变了，重跑受影响检查并复审变动。
 4. **验收和关闭：** PR 合并不等于能力通过。验收者在合并的源 SHA 收集适用门禁、平台与负向用例、未覆盖项和回退证据。Issue 按验收结论关闭；仍不支持的功能保留独立未完成项。`main` 红了先暂停后续合并和软件发行，有责人员优先通过受审 PR 修复或前向 revert，不在镜像抢修或跳过检查。
 
-GitHub 配置依据：[分支保护](https://docs.github.com/articles/about-protected-branches) · [CODEOWNERS](https://docs.github.com/articles/about-code-owners) · [合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)。`CODEOWNERS` 仅填写确认有写权限的真实人员；同一模式列多人时任一 owner 的批准即可满足 GitHub 的 owner 要求，**不**自动满足敏感变更的双人审核。没有可信的差异化门禁前，由轮值合并者在当前 SHA 核对双签，不为敏感路径开放自动合并。队列不一定支持当前仓库类型和套餐；先验证再配置，不依赖它才能开工。
+GitHub 配置依据：[分支保护](https://docs.github.com/articles/about-protected-branches) · [CODEOWNERS](https://docs.github.com/articles/about-code-owners) · [合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)。`CODEOWNERS` 仅填写确认有写权限的真实人员；同一模式列多人时任一 owner 的批准即可满足 GitHub 的 owner 要求，**不**自动满足敏感变更的审核要求。没有可信的差异化门禁前，由轮值合并者在当前 SHA 核对所需批准，不为敏感路径开放自动合并。队列不一定支持当前仓库类型和套餐；先验证再配置，不依赖它才能开工。
 
 ### 检查与发布隔离
 
