@@ -2,7 +2,7 @@
 
 use super::*;
 use keynexus_host::wire::{WireConnection, WirePhase};
-use keynexus_types::NexusError;
+use keynexus_types::{NexusError, RuntimeLifecycleState};
 
 struct Fixture {
     host: LocalNexusRuntime,
