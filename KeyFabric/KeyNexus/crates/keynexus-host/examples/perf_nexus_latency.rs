@@ -484,7 +484,7 @@ impl LoadWitness {
 }
 
 struct LoadWorker {
-    ready: Receiver<()>,
+    ready: Receiver<Instant>,
     handle: thread::JoinHandle<Result<Option<LoadWitness>, LoadWorkerError>>,
 }
 
@@ -566,7 +566,7 @@ impl LoadWorkers {
                 if !operation() {
                     return Err(LoadWorkerError::WorkerFailed);
                 }
-                if ready_sender.send(()).is_err() {
+                if ready_sender.send(Instant::now()).is_err() {
                     return Ok(None);
                 }
                 drop(ready_sender);
@@ -598,17 +598,23 @@ impl LoadWorkers {
         Ok(())
     }
 
-    /// <summary>以一个共同截止时刻等待所有工作线程完成热身操作。</summary>
+    /// <summary>以一个共同截止时刻等待所有工作线程完成启动操作。</summary>
     fn wait_until_ready(&self, timeout: Duration) -> Result<(), LoadWorkerError> {
-        let deadline = Instant::now() + timeout;
+        self.wait_for_ready_by(Instant::now() + timeout)
+    }
+
+    /// <summary>按线程完成时刻而非主线程收信时刻核对截止，拒绝已排队的迟到通知。</summary>
+    fn wait_for_ready_by(&self, deadline: Instant) -> Result<(), LoadWorkerError> {
         for worker in &self.workers {
             let worker = worker.as_ref().ok_or(LoadWorkerError::WorkerFailed)?;
             match worker
                 .ready
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(()) => {}
-                Err(RecvTimeoutError::Timeout) => return Err(LoadWorkerError::StartupTimeout),
+                Ok(ready_at) if ready_at < deadline => {}
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {
+                    return Err(LoadWorkerError::StartupTimeout);
+                }
                 Err(RecvTimeoutError::Disconnected) => return Err(LoadWorkerError::WorkerFailed),
             }
         }
@@ -1661,6 +1667,32 @@ mod tests {
         assert!(matches!(readiness, Err(LoadWorkerError::StartupTimeout)));
         assert!(load.stop().is_ok());
         assert_eq!(Arc::strong_count(&owners), 1);
+    }
+
+    /// <summary>主线程跨过截止后才取走通知时，仍须区分及时与迟到的启动操作。</summary>
+    #[test]
+    fn queued_readiness_must_have_completed_before_deadline() {
+        let before = Instant::now();
+        let deadline = before + Duration::from_nanos(1);
+        let after = deadline + Duration::from_nanos(1);
+        for (second_ready, expected) in [(before, true), (deadline, false), (after, false)] {
+            let mut load = LoadWorkers::default();
+            for (slot, ready_at) in load.workers.iter_mut().zip([before, second_ready]) {
+                let (sender, ready) = sync_channel(1);
+                sender.send(ready_at).unwrap();
+                *slot = Some(super::LoadWorker {
+                    ready,
+                    handle: thread::spawn(|| Ok(None)),
+                });
+            }
+            let result = load.wait_for_ready_by(deadline);
+            if expected {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(LoadWorkerError::StartupTimeout)));
+            }
+            assert!(load.stop().is_ok());
+        }
     }
 
     /// <summary>已就绪线程在采样窗内被门控暂停时，预热操作不能冒充窗内见证。</summary>
