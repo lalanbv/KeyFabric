@@ -34,8 +34,8 @@ use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
     CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, OfferId, OperationKind,
     OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
-    ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress,
-    TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+    RuntimeLifecycleState, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility,
+    TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
 
 fn make_host_and_control(

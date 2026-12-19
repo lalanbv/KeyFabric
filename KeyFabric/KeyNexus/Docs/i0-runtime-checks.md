@@ -27,7 +27,7 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test pairing_boun
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_clock
 ```
 
-使用显式时间区间和确定的事件顺序覆盖截止前、恰到、超过、量化误差、运算溢出、grant 截止、最小有效租期和取样后失信。依赖控制的决定在时钟失信后拒绝。独立的本地准入与急停仍可用。
+使用显式时间区间和确定的事件顺序覆盖截止前、恰到、超过、量化误差、运算溢出、grant 截止、最小有效租期和取样后失信。依赖控制的决定在时钟失信后拒绝；显式闩锁、取样失败和期限算术失败都立即封闭当前控制期监听并进入 `Draining`，由既有 `stop` 流程在锁外完成排空和清理，超时后仍可重试。独立的本地准入与急停仍可用。
 
 ## RT-02 · HTTPS 准入与交接
 

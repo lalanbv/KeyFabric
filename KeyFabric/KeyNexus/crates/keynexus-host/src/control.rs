@@ -555,7 +555,7 @@ impl ControlRuntimeInner {
         let cursors = Mutex::new(CursorTable::new());
         drop(cursors.lock());
 
-        Ok(Arc::new(Self {
+        let inner = Arc::new(Self {
             host_run_id,
             control_runtime_id: ControlRuntimeId { instance_id, epoch },
             host_meta,
@@ -588,7 +588,15 @@ impl ControlRuntimeInner {
             coordinator,
             cursors,
             next_conn_id: AtomicU64::new(1),
-        }))
+        });
+        let weak_inner = Arc::downgrade(&inner);
+        let installed = inner.clock_guard.set_fault_handler(Arc::new(move || {
+            if let Some(inner) = weak_inner.upgrade() {
+                inner.request_stop();
+            }
+        }));
+        debug_assert!(installed);
+        Ok(inner)
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -852,7 +860,8 @@ impl ControlRuntime {
         })
     }
 
-    /// Permanently trips this control epoch's clock fault latch (RT-01 fault testing / clock watchdog).
+    /// Permanently trips this control epoch's clock fault latch and starts non-blocking drain
+    /// (RT-01 fault testing / clock watchdog). The caller uses [`Self::stop`] to finish cleanup.
     pub fn latch_clock_fault(&self) {
         self.inner.clock_guard.latch_fault();
     }
