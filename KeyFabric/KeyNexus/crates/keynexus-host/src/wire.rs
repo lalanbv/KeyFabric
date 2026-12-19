@@ -2899,7 +2899,10 @@ struct SecretDecodeStaging {
 }
 
 impl SecretDecodeStaging {
-    const fn new() -> Self {
+    /// <summary>仅在必须展开转义时建立暂存，测试计数按线程隔离。</summary>
+    fn new() -> Self {
+        #[cfg(test)]
+        secret_decode_tests::STAGING_COUNT.with(|count| count.set(count.get() + 1));
         Self {
             bytes: [0u8; MAX_API_KEY_LEN],
             len: 0,
@@ -3061,9 +3064,27 @@ impl<'a> JsonCursor<'a> {
         Err(WireErrorCode::BadRequest)
     }
 
+    /// <summary>无转义时直接借用帧内字节，校验后只写入目标缓冲。</summary>
     /// Decodes a JSON string directly into a zeroizable [`SecretBuffer`] (`0x21..=0x7e`, 1..=4096 B).
     fn read_secret_api_key(&mut self) -> Result<SecretBuffer, WireErrorCode> {
         self.expect_byte(b'"')?;
+        let remaining = &self.bytes[self.pos..];
+        let boundary = remaining
+            .iter()
+            .take(MAX_API_KEY_LEN + 1)
+            .position(|byte| matches!(byte, b'"' | b'\\'))
+            .ok_or(WireErrorCode::BadRequest)?;
+        if remaining[boundary] == b'\\' {
+            return self.read_escaped_api_key();
+        }
+        let input = SecretInput::from_bytes(&remaining[..boundary])
+            .map_err(|_| WireErrorCode::BadRequest)?;
+        self.pos += boundary + 1;
+        Ok(SecretBuffer::from_input(input))
+    }
+
+    /// <summary>游标仍在首字节，从头处理转义，按解码长度限额，任何返回都清理暂存。</summary>
+    fn read_escaped_api_key(&mut self) -> Result<SecretBuffer, WireErrorCode> {
         let mut staging = SecretDecodeStaging::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
@@ -3433,5 +3454,37 @@ fn b64url_val(b: u8) -> Result<u8, WireErrorCode> {
         b'-' => Ok(62),
         b'_' => Ok(63),
         _ => Err(WireErrorCode::BadRequest),
+    }
+}
+
+#[cfg(test)]
+mod secret_decode_tests {
+    use std::cell::Cell;
+
+    use super::{JsonCursor, MAX_API_KEY_LEN, WireErrorCode};
+
+    thread_local! {
+        pub(super) static STAGING_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// <summary>直接区分原帧借用与临时区解码，验证首个转义前后的数据和游标边界。</summary>
+    #[test]
+    fn only_escaped_keys_use_decode_staging() {
+        STAGING_COUNT.set(0);
+        let maximum = format!(r#""{}","#, "A".repeat(MAX_API_KEY_LEN));
+        let mut plain = JsonCursor::new(&maximum, 0);
+        assert_eq!(plain.read_secret_api_key().unwrap().len(), MAX_API_KEY_LEN);
+        assert_eq!(plain.peek(), Some(b','));
+        let mut invalid = JsonCursor::new(r#""bad value""#, 0);
+        assert!(matches!(
+            invalid.read_secret_api_key(),
+            Err(WireErrorCode::BadRequest)
+        ));
+        assert_eq!(STAGING_COUNT.get(), 0);
+
+        let mut escaped = JsonCursor::new(r#""a\u0042c","#, 0);
+        assert_eq!(escaped.read_secret_api_key().unwrap().len(), 3);
+        assert_eq!(escaped.peek(), Some(b','));
+        assert_eq!(STAGING_COUNT.get(), 1);
     }
 }
