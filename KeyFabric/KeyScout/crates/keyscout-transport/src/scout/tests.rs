@@ -689,7 +689,7 @@ fn stop_waits_for_the_reply_of_a_write_that_was_sent() {
 }
 
 /// All parts of a stop share one time limit, counted from its start. Here clearing the offers
-/// takes all of it, and then a running call, or a look at a session, is still not over.
+/// takes most of it, and then a running call, or a look at a session, does not end in the rest.
 #[test]
 fn stop_gives_no_part_its_own_time() {
     for looking in [false, true] {
@@ -735,9 +735,9 @@ fn stop_gives_no_part_its_own_time() {
             while !bench.scout.is_stopping() {
                 std::thread::yield_now();
             }
-            std::thread::sleep(limit);
+            std::thread::sleep(limit * 4 / 5);
             drop(offers);
-            let result = stop.recv_timeout(limit / 2);
+            let result = stop.recv_timeout(limit * 7 / 10);
             go_on.store(true, Ordering::SeqCst);
             assert_eq!(result, Ok(Err(ScoutError::StopTimedOut)), "{looking}");
         });
@@ -841,6 +841,52 @@ fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
         assert_eq!(session.shared().is_closed(), in_time);
         assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "nothing is left");
         assert!(session.shared().is_closed() && !session.shared().is_connected());
+    }
+}
+
+/// Somebody else has one of the shared locks when `stop` needs it: to copy an offer, to count
+/// a call, or to list the sessions. That wait is part of the limit as well.
+#[test]
+fn waiting_for_a_lock_counts_too() {
+    fn check<T>(name: &str, in_time: bool, shared: impl Fn(&Inner) -> &Mutex<T>) {
+        let bench = bench(|request| Act::Reply(error(request.id, ErrorCode::Busy)));
+        let session = bench.pair(3);
+        session.get_slot().unwrap_err();
+        let waiting = bench.scout.begin_pairing(trusted(4)).unwrap();
+        let inner = &bench.scout.inner;
+
+        let limit = StopLimit::after(if in_time { LONG } else { SOON });
+        std::thread::scope(|scope| {
+            let held = lock(shared(inner));
+            let stopping = scope.spawn(|| bench.scout.stop_within(&limit));
+            while !limit.waited.load(Ordering::SeqCst) {
+                assert!(limit.deadline.remaining().is_ok(), "{name}: not seen");
+                std::thread::yield_now();
+            }
+            assert!(bench.scout.is_stopping(), "{name}: at once");
+            if !in_time {
+                while let Ok(left) = limit.deadline.remaining() {
+                    std::thread::sleep(left);
+                }
+            }
+            drop(held);
+            let expected = if in_time {
+                Ok(())
+            } else {
+                Err(ScoutError::StopTimedOut)
+            };
+            assert_eq!(stopping.join().unwrap(), expected, "{name}");
+        });
+        assert_eq!(session.shared().is_closed(), in_time, "{name}");
+        assert_eq!(session.get_slot().err(), Some(ScoutError::Stopping));
+        assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "{name}: again");
+        assert!(session.shared().is_closed() && !session.shared().is_connected());
+        assert_eq!(waiting.public_offer().err(), Some(ScoutError::OfferGone));
+    }
+    for in_time in [true, false] {
+        check("offers", in_time, |inner| &inner.offers);
+        check("count", in_time, |inner| &inner.gate.running);
+        check("sessions", in_time, |inner| &inner.sessions);
     }
 }
 

@@ -15,7 +15,7 @@ mod tests;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 use keyscout_core::{
@@ -206,9 +206,9 @@ impl Gate {
         Ok(Running(Arc::clone(self)))
     }
 
-    /// Once this returns, every call either was counted before or will be refused.
+    /// Takes effect without waiting for the count. A call that still gets past it holds the
+    /// count until it is in, so `wait` sees it.
     fn stop(&self) {
-        let _running = lock(&self.running);
         self.stopping.store(true, Ordering::SeqCst);
     }
 
@@ -218,7 +218,9 @@ impl Gate {
 
     /// Whether the last call ended in time.
     fn wait(&self, limit: &StopLimit) -> bool {
-        let mut running = lock(&self.running);
+        let Some(mut running) = lock_within(&self.running, limit) else {
+            return false;
+        };
         while *running > 0 {
             let Some(left) = limit.left_to_wait() else {
                 return false;
@@ -274,6 +276,21 @@ fn wait_for(
         pause(left.min(LOOK_AGAIN));
     }
     limit.is_kept()
+}
+
+/// Waiting for a lock that somebody else holds counts as waiting too.
+fn lock_within<'a, T>(mutex: &'a Mutex<T>, limit: &StopLimit) -> Option<MutexGuard<'a, T>> {
+    let mut guard = None;
+    let take = || {
+        guard = match mutex.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        guard.is_some()
+    };
+    let in_time = wait_for(limit, take, std::thread::sleep);
+    guard.filter(|_| in_time)
 }
 
 struct Running(Arc<Gate>);
@@ -332,12 +349,11 @@ impl Inner {
         *floor = now;
         Some(now)
     }
+}
 
-    fn live_sessions(&self) -> Vec<Arc<Shared>> {
-        let mut sessions = lock(&self.sessions);
-        sessions.retain(|session| session.strong_count() > 0);
-        sessions.iter().filter_map(Weak::upgrade).collect()
-    }
+fn live(sessions: &mut Vec<Weak<Shared>>) -> Vec<Arc<Shared>> {
+    sessions.retain(|session| session.strong_count() > 0);
+    sessions.iter().filter_map(Weak::upgrade).collect()
 }
 
 /// Starts a [`Scout`].
@@ -458,7 +474,8 @@ impl Scout {
     pub fn tidy(&self) {
         let now = self.inner.now();
         lock(&self.inner.offers).sweep(now);
-        for session in self.inner.live_sessions() {
+        let sessions = live(&mut lock(&self.inner.sessions));
+        for session in sessions {
             session.tidy();
         }
     }
@@ -466,8 +483,9 @@ impl Scout {
     /// Refuses new calls, drops all offers, ends reads and key views, and waits for running
     /// calls. A connection that is being opened, a request the host is slow to take, and a
     /// write that was sent still take up to [`ScoutLimits::exchange_timeout`]. Then every
-    /// session is closed. `timeout` covers all of it, counted from the start of this call; if
-    /// nothing has to be waited for, zero is enough. Otherwise what ends only after `timeout`
+    /// session is closed. `timeout` covers all of it, also the wait for another thread that is
+    /// looking at the offers or a session, and counts from the start of this call; if nothing
+    /// has to be waited for, zero is enough. Otherwise what ends only after `timeout`
     /// is reported as a timeout, and the next call finds it done. After `Ok` no connection is
     /// open and no input is retained.
     ///
@@ -480,14 +498,21 @@ impl Scout {
     }
 
     fn stop_within(&self, limit: &StopLimit) -> Result<(), ScoutError> {
-        self.inner.gate.stop();
-        lock(&self.inner.offers).waiting.clear();
-        if !self.inner.gate.wait(limit) {
+        let inner = &self.inner;
+        inner.gate.stop();
+        lock_within(&inner.offers, limit)
+            .ok_or(ScoutError::StopTimedOut)?
+            .waiting
+            .clear();
+        if !inner.gate.wait(limit) {
             return Err(ScoutError::StopTimedOut);
         }
+        let sessions = lock_within(&inner.sessions, limit)
+            .map(|mut sessions| live(&mut sessions))
+            .ok_or(ScoutError::StopTimedOut)?;
         // `tidy` and the calls that only look at a session are not counted, and one of them may
         // have a session now. A closed session stays closed, so each is waited for once.
-        for session in self.inner.live_sessions() {
+        for session in sessions {
             if !wait_for(limit, || session.finish(), std::thread::sleep) {
                 return Err(ScoutError::StopTimedOut);
             }
