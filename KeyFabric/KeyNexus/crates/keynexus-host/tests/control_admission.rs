@@ -214,6 +214,182 @@ fn approve_and_bind(
     (grant_id, conn, offer)
 }
 
+/// <summary>只观察当前占用，不把历史峰值误作清理后剩余的登记。</summary>
+fn slot_handoff_counts(host: &LocalNexusRuntime, ctrl: &ControlRuntime) -> (usize, usize, usize) {
+    let marks = ctrl.resource_watermarks().unwrap();
+    (
+        host.active_registrations(),
+        marks.control_registrations,
+        marks.control_dispatch_attempts.in_use,
+    )
+}
+
+/// <summary>本地交接仅持有宿主登记。控制期可以退出，但整个宿主仍须等待调用者结束交接。</summary>
+#[test]
+fn guarded_local_slot_tracks_only_the_host_until_cleanup() {
+    let (host, ctrl, _clock, _profile, _managed, local) =
+        start_host_and_control(1_000, public_full_policy());
+    let synthetic = b"synthetic-local-handoff";
+    let admin = host.local_admin(local.slot_id).unwrap();
+    admin
+        .set_local(0, SecretInput::from_bytes(synthetic).unwrap())
+        .unwrap();
+    let admitter = host.request_admitter(local.slot_id).unwrap();
+    let destination = keynexus_core::VerifiedDestinationRef {
+        host_run_id: host.host_run_id(),
+        slot_id: local.slot_id,
+        binding_id: admitter.binding_id(),
+    };
+    let mut output = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    let (guard, _) = admitter
+        .admit_auth_guarded_into(destination, Some(1), &mut output)
+        .unwrap();
+    assert!(output.as_bytes() == synthetic);
+    assert_eq!(slot_handoff_counts(&host, &ctrl), (1, 0, 0));
+    host.stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(
+        host.stop(ShutdownDeadline::from_millis(0)),
+        Err(NexusError::ShutdownTimeout)
+    );
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Draining);
+    output.clear();
+    assert!(output.is_empty());
+    assert_eq!(slot_handoff_counts(&host, &ctrl), (1, 0, 0));
+    drop(guard);
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(slot_handoff_counts(&host, &ctrl), (0, 0, 0));
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Stopped);
+}
+
+/// <summary>租用值交接期间，停止可先封闭新准入，但旧控制期与宿主均不能提前报告排空。</summary>
+#[test]
+fn guarded_leased_slot_keeps_both_registrations_until_cleanup() {
+    for stop_host in [false, true] {
+        let (host, ctrl, clock, profile, managed, _local) =
+            start_host_and_control(1_000, public_full_policy());
+        let admin = host.local_admin(managed.slot_id).unwrap();
+        admin.allow_external(0).unwrap();
+        let (grant, connection, _offer) = approve_and_bind(
+            &ctrl,
+            &profile,
+            managed.slot_id,
+            21,
+            22,
+            GrantCapabilities {
+                inspect: true,
+                write: true,
+                ..GrantCapabilities::empty()
+            },
+            60_000,
+            true,
+        );
+        let synthetic = b"synthetic-leased-handoff";
+        let result = ctrl
+            .acquire(
+                connection,
+                &target_for(&ctrl, &profile, managed.slot_id),
+                grant,
+                1,
+                2,
+                AcquireMode::Unleased,
+                20_000,
+                SecretInput::from_bytes(synthetic).unwrap(),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            result,
+            OperationQueryResult::Complete {
+                seq: 1,
+                outcome: OperationOutcome::Acquire { rev: 3, .. }
+            }
+        ));
+        let admitter = host.request_admitter(managed.slot_id).unwrap();
+        let destination = keynexus_core::VerifiedDestinationRef {
+            host_run_id: host.host_run_id(),
+            slot_id: managed.slot_id,
+            binding_id: admitter.binding_id(),
+        };
+        let mut output = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        let mut retry = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        admitter.admit_auth_into(destination, &mut retry).unwrap();
+        assert!(retry.as_bytes() == synthetic);
+        assert!(matches!(
+            admitter.admit_auth_guarded_into(destination, Some(2), &mut retry),
+            Err(NexusError::Conflict)
+        ));
+        assert!(retry.is_empty());
+        assert_eq!(slot_handoff_counts(&host, &ctrl), (0, 0, 0));
+
+        let (guard, record) = admitter
+            .admit_auth_guarded_into(destination, Some(3), &mut output)
+            .unwrap();
+        assert_eq!(record.credential_rev, 3);
+        assert!(output.as_bytes() == synthetic);
+        assert_eq!(slot_handoff_counts(&host, &ctrl), (1, 1, 1));
+        let stop = |timeout| {
+            let deadline = ShutdownDeadline::from_millis(timeout);
+            if stop_host {
+                host.stop(deadline)
+            } else {
+                host.stop_control(deadline)
+            }
+        };
+        let restart = || {
+            host.start_control(ControlStartConfig {
+                clock: clock.clone(),
+                server_ca_der: vec![0x30, 0x82, 0x01, 0x06],
+                server_leaf_sha256: CertFingerprint::from_bytes([0xf2; 32]),
+                registry_label: None,
+            })
+        };
+        assert_eq!(stop(0), Err(NexusError::ShutdownTimeout));
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+        if !stop_host {
+            assert!(matches!(restart(), Err(NexusError::Busy)));
+        }
+        let expected = if stop_host {
+            NexusError::RuntimeStopping
+        } else {
+            NexusError::Unavailable
+        };
+        assert_eq!(
+            admitter
+                .admit_auth_guarded_into(destination, None, &mut retry)
+                .err(),
+            Some(expected)
+        );
+        assert!(retry.is_empty());
+        output.clear();
+        assert!(output.is_empty());
+        assert_eq!(stop(0), Err(NexusError::ShutdownTimeout));
+        assert_eq!(slot_handoff_counts(&host, &ctrl), (1, 1, 1));
+        drop(guard);
+        stop(500).unwrap();
+        assert_eq!(slot_handoff_counts(&host, &ctrl), (0, 0, 0));
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        if !stop_host {
+            assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+            let next = restart().unwrap();
+            assert_ne!(next.control_runtime_id(), ctrl.control_runtime_id());
+            next.mark_listener_ready(next.control_runtime_id()).unwrap();
+            assert_eq!(admin.snapshot().unwrap().state, SlotStateKind::Blocked);
+            assert_eq!(
+                admitter
+                    .admit_auth_guarded_into(destination, None, &mut retry)
+                    .err(),
+                Some(NexusError::NoCurrentValue)
+            );
+            assert!(retry.is_empty());
+            assert_eq!(slot_handoff_counts(&host, &next), (0, 0, 0));
+            host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        }
+        assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    }
+}
+
 #[test]
 fn multi_grant_cas_replace_masking_and_targeted_revocation() {
     let (runtime, ctrl, _clock, profile_id, managed, _local) =

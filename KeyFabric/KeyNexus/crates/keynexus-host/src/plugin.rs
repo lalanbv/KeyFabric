@@ -26,9 +26,10 @@ use crate::subscription::SubscriptionHub;
 /// [`RequestAdmitter::admit_auth_guarded_into`] until the caller completes outbound handoff and
 /// buffer cleanup (`rust-sdk.md` §KeyNexus 宿主与可选控制运行期 #5–#6, G16).
 pub struct AdmittedSlotGuard {
-    _host_reg: Registration,
+    // 结构体与元组均按声明顺序析构：先归还派发名额，再允许控制期排空，宿主登记最后释放。
     #[cfg(feature = "control")]
-    _control_reg: Option<(Registration, PoolLease)>,
+    _control: Option<(PoolLease, Registration)>,
+    _host_reg: Registration,
 }
 
 /// Bridges [`keynexus_core::AttemptAdmission`] cancellation state into [`CancellationProbe`] without
@@ -190,7 +191,7 @@ impl RequestAdmitter {
                         expected_credential_rev,
                         out,
                     )?;
-                    (rec, obs, Some((control_reg, control_lease)))
+                    (rec, obs, Some((control_lease, control_reg)))
                 }
                 Err(err) => return Err(err),
             };
@@ -199,9 +200,9 @@ impl RequestAdmitter {
             self.subscriptions.notify_change();
         }
         let guard = AdmittedSlotGuard {
-            _host_reg: registration,
             #[cfg(feature = "control")]
-            _control_reg: control_guard,
+            _control: control_guard,
+            _host_reg: registration,
         };
         #[cfg(not(feature = "control"))]
         let () = control_guard;
