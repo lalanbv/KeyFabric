@@ -170,6 +170,7 @@ mod tests {
     use keynexus_core::RuntimeGate;
     use keynexus_types::limits::MAX_CONVERSATIONS_PER_HOST;
     use keynexus_types::{ConversationId, NexusError};
+    use std::cell::Cell;
     use std::collections::BTreeMap;
 
     /// <summary>用首尾字节打散标识顺序，也覆盖首字节相同但完整标识不同的记录。</summary>
@@ -180,6 +181,71 @@ mod tests {
         bytes[14] = upper;
         bytes[15] = lower;
         ConversationId::from_bytes(bytes)
+    }
+
+    /// <summary>满额或停止拒绝时，候选在短许可外析构，原登记仍负责收尾。</summary>
+    #[test]
+    fn rejected_candidate_drops_after_permit_but_before_registration() {
+        type DropObservation = Cell<Option<(usize, usize)>>;
+
+        struct TrackedRecord<'scope> {
+            gate: &'scope RuntimeGate,
+            observation: &'scope DropObservation,
+        }
+
+        impl Drop for TrackedRecord<'_> {
+            fn drop(&mut self) {
+                self.observation.set(Some((
+                    self.gate.active_permits(),
+                    self.gate.active_registrations(),
+                )));
+            }
+        }
+
+        let gate = RuntimeGate::new(1);
+        let registration = gate.register().unwrap();
+        let published_drop = Cell::new(None);
+        let capacity_drop = Cell::new(None);
+        let stopping_drop = Cell::new(None);
+        let record = |observation| TrackedRecord {
+            gate: &gate,
+            observation,
+        };
+        let retained = conversation_id(1);
+        let at_capacity = conversation_id(2);
+        let during_stop = conversation_id(3);
+        let mut table = OrderedSlotTable::<_, _, 1>::new();
+
+        table
+            .prepare_insert(retained, record(&published_drop))
+            .commit(&registration)
+            .unwrap();
+        assert_eq!(published_drop.get(), None);
+        assert_eq!(
+            table
+                .prepare_insert(at_capacity, record(&capacity_drop))
+                .commit(&registration),
+            Err(NexusError::CapacityExhausted)
+        );
+        assert_eq!(capacity_drop.get(), Some((0, 1)));
+
+        gate.request_stop();
+        assert_eq!(
+            table
+                .prepare_insert(during_stop, record(&stopping_drop))
+                .commit(&registration),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(stopping_drop.get(), Some((0, 1)));
+        assert_eq!(table.len(), 1);
+        assert!(table.get(&at_capacity).is_none());
+        assert!(table.get(&during_stop).is_none());
+        assert_eq!(published_drop.get(), None);
+
+        drop(table.remove(&retained).unwrap());
+        assert_eq!(published_drop.get(), Some((0, 1)));
+        assert_eq!(table.len(), 0);
+        registration.finish();
     }
 
     /// <summary>逐步对照旧表，覆盖每个移除位置、放弃候选、重复键及固定槽多次复用。</summary>
