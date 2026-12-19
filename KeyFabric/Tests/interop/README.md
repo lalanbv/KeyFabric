@@ -1,6 +1,6 @@
 # 跨 SDK 向量对照
 
-用公共契约向量和 B 侧独立解码器核对 KeyNexus 与 KeyScout 的公开线协议接口，属于 KF-04 独立互操作对照、KF-11 的 Scout 侧验收和 KF-12 的收发帧部分。A 线检查页 [I7 线协议桥接](../../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 与 [I7 应答核对](../../KeyNexus/Docs/i7-subscription-policy-impact-and-wire-response-checks.md) 记录的“请求向量 197/197、配对单文档 108/108、真实线帧 20/20”是线下核对结果。本目录把这些核对，以及写入 MAC 的对照，放进 CI，每个 PR 都会复跑。
+用公共契约向量和 B 侧独立解码器核对 KeyNexus 与 KeyScout 的公开线协议接口，属于 KF-04 独立互操作对照、KF-11 的 Scout 侧验收，以及 KF-12 的收发帧与真实端点对照。A 线检查页 [I7 线协议桥接](../../KeyNexus/Docs/i7-wire-plugin-and-feature-checks.md) 与 [I7 应答核对](../../KeyNexus/Docs/i7-subscription-policy-impact-and-wire-response-checks.md) 记录的“请求向量 197/197、配对单文档 108/108、真实线帧 20/20”是线下核对结果。本目录把这些核对，以及写入 MAC 的对照，放进 CI，每个 PR 都会复跑。
 
 请求与配对材料的预期取自 `KeyFabric/Contracts/keyfabric/0/` 的向量文件。向量集不能为空，每条配对向量至少包含一份文档。应答帧由 `KeyFabric/Tests/contract` 的独立解码器按 `credential-responses-4` 判定，每步的预期种类由契约文字推出。两者都不从 KeyNexus 的输出反推。输出只打印向量或步骤名称，不打印帧、规范字节、MAC 或密钥。
 
@@ -13,6 +13,15 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 ```
 
 本目录依赖 `KeyFabric/KeyNexus/` 和 `KeyFabric/KeyScout/` 子树中的 crate，只在总仓运行，不随 SDK 镜像发布。
+
+## 两类对照
+
+| 类别 | 运行环境 | 实际执行 | 不执行 |
+|---|---|---|---|
+| 材料与会话对照：除 `scout_host_transport` 外的全部测试 | 任意平台，单进程。双方直接交换字节，或经内存字节流收发帧 | 编解码、规范字节、MAC、配对材料的关联检查、会话与恢复规则 | 系统端点、TLS 握手、证书核对、对端身份核验、登记目录扫描 |
+| 真实端点对照：`scout_host_transport` | 只在 Windows 与 Linux 上编译，其他平台运行 0 项 | 命名管道或 Unix socket、同用户核验、TLS 1.3 与双方证书核对、登记的发布与发现、控制期停止。前 6 个场景在单进程内，第 7 个场景跨两个进程 | 见“未覆盖” |
+
+前一类通过不能说明端点可用；后一类的结论只适用于实际运行过的平台。
 
 ## 覆盖
 
@@ -144,10 +153,11 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked -- --noca
 
 ## 未覆盖
 
-- **其余错误路径。** 控制运行期停止后的行为，以及 `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造），未覆盖。
+- **其余错误路径。** `GetKey` 的硬配额（外部并发 12 项，单线程脚本无法构造）未覆盖。控制期停止只在真实端点场景 6 中核对连接与资源的归还，应答脚本不核对停止后的逐项错误码。
 - **KeyNexus 侧捆绑规则。** KeyNexus 单文档对照只计数的 17 条捆绑向量，已由 KeyScout 配对对照判定；宿主导入流程对这些向量的判定未单独对照。
-- **取钥应答的实际传输。** 取钥测试把宿主的专用帧直接交回会话，收发帧测试经过内存字节流；TLS 写出和发送队列属于 KF-12 后续部分。
-- **配对的连接与证书。** 握手、证书生成与固定、登记目录扫描属于 KF-12，本目录只核对材料。
+- **取钥应答的传输边界。** 真实端点场景 2 经 TLS 交付一次取钥；取钥的 10 步细则仍在会话之间直接交换帧。宿主正在写回应答时停止控制期、写出中途断开，均未在真实端点上覆盖。
+- **身份与登录会话。** 真实端点只核对同一用户、同一登录会话内的连接。另一账户、另一登录会话、远程客户端和容器未覆盖。
+- **挂起与真实时钟。** 端点场景使用可控的合成时钟，不覆盖睡眠、休眠和平台时钟误差。
 - **原写与重发都到达宿主。** 宿主对每个 grant 只允许一条已绑定连接，单线程脚本无法让原写在查询之后才到达。同一输入只生效一次，由契约恢复测试 `Tests/contract/tests/recovery.rs` 覆盖。
 - **连接级行为。** 宿主侧的合包、连接时限、请求 `id` 单调等由 KeyNexus 自己的 `wire_protocol_dispatch` 测试覆盖，本目录不重复。
 
