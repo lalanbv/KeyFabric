@@ -10,6 +10,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(any(windows, target_os = "linux"))]
+mod child;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]
