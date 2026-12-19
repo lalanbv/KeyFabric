@@ -797,9 +797,18 @@ fn waiting_ends_at_the_deadline() {
     );
 }
 
+/// Whether the thread ends by itself, within a time that only bounds a failing test.
+fn ends<T>(thread: &std::thread::ScopedJoinHandle<'_, T>) -> bool {
+    let begun = Instant::now();
+    while !thread.is_finished() && begun.elapsed() < LONG {
+        std::thread::sleep(LOOK_AGAIN);
+    }
+    thread.is_finished()
+}
+
 /// The last call ends while `stop` waits for it, once before and once after the deadline. The
-/// count is held from before the deadline until the call has ended, so `stop` cannot look at
-/// it in between and only ever sees that nothing is running any more.
+/// count is held until the call has ended, so `stop` cannot look at it in between. It has to
+/// report the timeout without getting the count back.
 #[test]
 fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
     for in_time in [true, false] {
@@ -817,26 +826,21 @@ fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
                 assert!(!stopping.is_finished(), "the call is still running");
                 std::thread::yield_now();
             }
-            // It is set with the count locked, which only waiting gives free.
-            let mut running = lock(&gate.running);
+            let running = lock(&gate.running);
             assert_eq!(*running, 1);
             assert!(limit.is_kept(), "this machine is too slow to tell");
-            if !in_time {
-                while let Ok(left) = limit.deadline.remaining() {
-                    std::thread::sleep(left);
-                }
-            }
-            *running = 0;
-            std::mem::forget(call);
-            gate.changed.notify_all();
-            drop(running);
-
-            let expected = if in_time {
-                Ok(())
-            } else {
-                Err(ScoutError::StopTimedOut)
+            let end = |mut running: MutexGuard<'_, usize>| {
+                *running = 0;
+                std::mem::forget(call);
             };
-            assert_eq!(stopping.join().unwrap(), expected);
+            if in_time {
+                end(running);
+                assert_eq!(stopping.join().unwrap(), Ok(()));
+            } else {
+                assert!(ends(&stopping), "still waiting for the count");
+                end(running);
+                assert_eq!(stopping.join().unwrap(), Err(ScoutError::StopTimedOut));
+            }
         });
         assert_eq!(session.shared().is_closed(), in_time);
         assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "nothing is left");
@@ -864,18 +868,16 @@ fn waiting_for_a_lock_counts_too() {
                 std::thread::yield_now();
             }
             assert!(bench.scout.is_stopping(), "{name}: at once");
-            if !in_time {
-                while let Ok(left) = limit.deadline.remaining() {
-                    std::thread::sleep(left);
-                }
-            }
-            drop(held);
-            let expected = if in_time {
-                Ok(())
+            if in_time {
+                drop(held);
+                assert_eq!(stopping.join().unwrap(), Ok(()), "{name}");
             } else {
-                Err(ScoutError::StopTimedOut)
-            };
-            assert_eq!(stopping.join().unwrap(), expected, "{name}");
+                // Not even then does `stop` need the lock back.
+                assert!(ends(&stopping), "{name}: still waiting for the lock");
+                drop(held);
+                let result = stopping.join().unwrap();
+                assert_eq!(result, Err(ScoutError::StopTimedOut), "{name}");
+            }
         });
         assert_eq!(session.shared().is_closed(), in_time, "{name}");
         assert_eq!(session.get_slot().err(), Some(ScoutError::Stopping));

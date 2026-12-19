@@ -15,7 +15,7 @@ mod tests;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 use keyscout_core::{
@@ -188,11 +188,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// [`lock`], unless somebody else holds it now.
+fn lock_now<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Counts the running calls. After `stop` none can start.
 #[derive(Default)]
 struct Gate {
     running: Mutex<usize>,
-    changed: Condvar,
     stopping: AtomicBool,
 }
 
@@ -216,22 +224,11 @@ impl Gate {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Whether the last call ended in time.
+    /// Whether the last call ended in time. This asks again and again because a condition
+    /// variable only returns once it has the lock back, however long that takes.
     fn wait(&self, limit: &StopLimit) -> bool {
-        let Some(mut running) = lock_within(&self.running, limit) else {
-            return false;
-        };
-        while *running > 0 {
-            let Some(left) = limit.left_to_wait() else {
-                return false;
-            };
-            running = self
-                .changed
-                .wait_timeout(running, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        limit.is_kept()
+        let none_left = || lock_now(&self.running).is_some_and(|running| *running == 0);
+        wait_for(limit, none_left, std::thread::sleep)
     }
 }
 
@@ -282,11 +279,7 @@ fn wait_for(
 fn lock_within<'a, T>(mutex: &'a Mutex<T>, limit: &StopLimit) -> Option<MutexGuard<'a, T>> {
     let mut guard = None;
     let take = || {
-        guard = match mutex.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        };
+        guard = lock_now(mutex);
         guard.is_some()
     };
     let in_time = wait_for(limit, take, std::thread::sleep);
@@ -298,7 +291,6 @@ struct Running(Arc<Gate>);
 impl Drop for Running {
     fn drop(&mut self) {
         *lock(&self.0.running) -= 1;
-        self.0.changed.notify_all();
     }
 }
 
