@@ -1846,6 +1846,30 @@ mod tests {
         }
     }
 
+    /// <summary>同一轮缺见证不能遮蔽另一条线程的操作错误或异常退出。</summary>
+    #[test]
+    fn worker_failure_precedes_missing_witness_in_same_round() {
+        for panics in [false, true] {
+            let mut load = LoadWorkers::default();
+            for (index, slot) in load.workers.iter_mut().enumerate() {
+                let (_sender, ready) = sync_channel(1);
+                let handle = thread::spawn(move || match (index, panics) {
+                    (0, _) => Ok(None),
+                    (_, true) => panic!("synthetic worker failure"),
+                    (_, false) => Err(LoadWorkerError::WorkerFailed),
+                });
+                *slot = Some(super::LoadWorker { ready, handle });
+            }
+            let result = load.finish_sampling(Instant::now());
+            assert!(matches!(
+                (panics, result),
+                (false, Err(LoadWorkerError::WorkerFailed))
+                    | (true, Err(LoadWorkerError::WorkerPanicked))
+            ));
+            assert!(load.workers.iter().all(Option::is_none));
+        }
+    }
+
     /// <summary>实宿主过载场景不把平台调度影响误判为操作结果错误；有效轮必须包含完整样本。</summary>
     #[test]
     fn overloaded_benchmarks_validate_control_results_and_overlap() {
