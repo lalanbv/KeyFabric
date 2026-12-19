@@ -102,6 +102,7 @@ fn report_checked_rounds(
     name: &str,
     rounds: usize,
     quick: bool,
+    mut emit: impl FnMut(std::fmt::Arguments<'_>),
     mut run_round: impl FnMut() -> Result<LatencySummary, BenchmarkError>,
 ) -> Result<(), BenchmarkError> {
     let mut summaries = Vec::with_capacity(rounds);
@@ -115,9 +116,9 @@ fn report_checked_rounds(
                 if quick =>
             {
                 invalid = true;
-                println!(
+                emit(format_args!(
                     "| {name} | {index} | — | — | — | — | 冒烟无效：线程 {worker} 缺少窗内见证 |"
-                );
+                ));
             }
             Err(error) => {
                 eprintln!("{name} 第 {index} 轮无效：{error}");
@@ -126,20 +127,34 @@ fn report_checked_rounds(
         }
     }
     if invalid {
-        println!("| {name} | — | — | — | — | — | 无有效汇总 |");
+        emit(format_args!("| {name} | — | — | — | — | — | 无有效汇总 |"));
     } else {
-        print_rounds(name, &summaries);
+        emit_rounds(name, &summaries, emit);
     }
     Ok(())
 }
 
 /// <summary>独立打印每条路径的分轮分布；跨轮最大值不用于推算配对差值。</summary>
 fn print_rounds(name: &str, summaries: &[LatencySummary]) -> u64 {
+    emit_rounds(name, summaries, print_report_row)
+}
+
+/// <summary>打印一个已格式化的数据或诊断表格行。</summary>
+fn print_report_row(row: std::fmt::Arguments<'_>) {
+    println!("{row}");
+}
+
+/// <summary>共用分轮与最差值格式，使回归能检查实际发布的每一行。</summary>
+fn emit_rounds(
+    name: &str,
+    summaries: &[LatencySummary],
+    mut emit: impl FnMut(std::fmt::Arguments<'_>),
+) -> u64 {
     let mut worst_p99 = 0u64;
     let mut worst_max = 0u64;
     for (index, summary) in summaries.iter().enumerate() {
         if let Some(progress) = summary.load_progress {
-            println!(
+            emit(format_args!(
                 "| {name} 负载见证 | {} | — | — | — | — | 窗 {} ns；线程1 {}..{} ns；线程2 {}..{} ns |",
                 index + 1,
                 progress.window_ns,
@@ -147,11 +162,11 @@ fn print_rounds(name: &str, summaries: &[LatencySummary]) -> u64 {
                 progress.witness_offsets_ns[0].1,
                 progress.witness_offsets_ns[1].0,
                 progress.witness_offsets_ns[1].1,
-            );
+            ));
         }
         worst_p99 = worst_p99.max(summary.p99_ns);
         worst_max = worst_max.max(summary.max_ns);
-        println!(
+        emit(format_args!(
             "| {name} | {} | {} | {} | {} | {} | {} |",
             index + 1,
             summary.samples,
@@ -159,13 +174,13 @@ fn print_rounds(name: &str, summaries: &[LatencySummary]) -> u64 {
             fmt_us(summary.p95_ns),
             fmt_us(summary.p99_ns),
             fmt_us(summary.max_ns),
-        );
+        ));
     }
-    println!(
+    emit(format_args!(
         "| **{name}（各轮最差）** | 最差 | — | — | — | **{}** | {} |",
         fmt_us(worst_p99),
         fmt_us(worst_max),
-    );
+    ));
     worst_p99
 }
 
@@ -1537,6 +1552,7 @@ fn main() -> ExitCode {
         "宿主选择复核+准入（无控制）",
         rounds,
         quick,
+        print_report_row,
         || bench_host_selection_admission(ControlLoadMode::Disabled, host_warmup, host_samples),
     );
     if let Err(error) = report {
@@ -1547,6 +1563,7 @@ fn main() -> ExitCode {
         "宿主选择复核+准入（空闲控制）",
         rounds,
         quick,
+        print_report_row,
         || bench_host_selection_admission(ControlLoadMode::Idle, host_warmup, host_samples),
     );
     if let Err(error) = report {
@@ -1557,6 +1574,7 @@ fn main() -> ExitCode {
         "宿主选择复核+准入（G18 控制过载）",
         rounds,
         quick,
+        print_report_row,
         || bench_host_selection_admission(ControlLoadMode::Overloaded, host_warmup, host_samples),
     );
     if let Err(error) = report {
@@ -1567,6 +1585,7 @@ fn main() -> ExitCode {
         "G18 过载下本地急停 BlockAndDisarm",
         rounds,
         quick,
+        print_report_row,
         || bench_disarm_under_g18_overload(disarm_samples),
     );
     if let Err(error) = report {
@@ -1617,14 +1636,20 @@ mod tests {
     fn missing_witness_does_not_mask_later_worker_failure() {
         for quick in [false, true] {
             let mut rounds = 0;
-            let result = super::report_checked_rounds("test", 3, quick, || {
-                rounds += 1;
-                match rounds {
-                    1 => Ok(summarize(&mut [1])),
-                    2 => Err(LoadWorkerError::MissingWitness { worker: 1 }.into()),
-                    _ => Err(LoadWorkerError::WorkerFailed.into()),
-                }
-            });
+            let result = super::report_checked_rounds(
+                "test",
+                3,
+                quick,
+                |_| {},
+                || {
+                    rounds += 1;
+                    match rounds {
+                        1 => Ok(summarize(&mut [1])),
+                        2 => Err(LoadWorkerError::MissingWitness { worker: 1 }.into()),
+                        _ => Err(LoadWorkerError::WorkerFailed.into()),
+                    }
+                },
+            );
             if quick {
                 assert_eq!(rounds, 3);
                 assert!(matches!(
@@ -1642,6 +1667,76 @@ mod tests {
                     ))
                 ));
             }
+        }
+    }
+
+    /// <summary>部分有效不能发布分位数；完整有效时保留两线程见证和最差轮值。</summary>
+    #[test]
+    fn reports_percentiles_only_when_all_rounds_have_witnesses() {
+        let with_witness = |latency| {
+            let mut summary = summarize(&mut [latency]);
+            summary.load_progress = Some(super::LoadWindowProgress {
+                window_ns: 12,
+                witness_offsets_ns: [(1, 4), (5, 11)],
+            });
+            Ok(summary)
+        };
+        for quick in [false, true] {
+            let mut rows = Vec::new();
+            let mut results = [
+                with_witness(1_000),
+                Err(LoadWorkerError::MissingWitness { worker: 2 }.into()),
+                with_witness(3_000),
+            ]
+            .into_iter();
+            let result = super::report_checked_rounds(
+                "test",
+                3,
+                quick,
+                |row| rows.push(row.to_string()),
+                || results.next().unwrap(),
+            );
+            if quick {
+                assert!(result.is_ok());
+                assert!(results.next().is_none());
+                assert_eq!(
+                    rows,
+                    [
+                        "| test | 2 | — | — | — | — | 冒烟无效：线程 2 缺少窗内见证 |",
+                        "| test | — | — | — | — | — | 无有效汇总 |",
+                    ]
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(super::BenchmarkError::LoadWorker(
+                        LoadWorkerError::MissingWitness { worker: 2 }
+                    ))
+                ));
+                assert!(results.next().is_some());
+                assert!(rows.is_empty());
+            }
+
+            rows.clear();
+            let mut latencies = [1_000, 3_000].into_iter();
+            super::report_checked_rounds(
+                "test",
+                2,
+                quick,
+                |row| rows.push(row.to_string()),
+                || with_witness(latencies.next().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(
+                rows,
+                [
+                    "| test 负载见证 | 1 | — | — | — | — | 窗 12 ns；线程1 1..4 ns；线程2 5..11 ns |",
+                    "| test | 1 | 1 | 1.000 us | 1.000 us | 1.000 us | 1.000 us |",
+                    "| test 负载见证 | 2 | — | — | — | — | 窗 12 ns；线程1 1..4 ns；线程2 5..11 ns |",
+                    "| test | 2 | 1 | 3.000 us | 3.000 us | 3.000 us | 3.000 us |",
+                    "| **test（各轮最差）** | 最差 | — | — | — | **3.000 us** | 3.000 us |",
+                ]
+            );
         }
     }
 
