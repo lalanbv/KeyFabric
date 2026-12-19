@@ -200,6 +200,80 @@ class DocLinkTests(unittest.TestCase):
         self.assertIn("index.md:7 → #a-3（锚点不存在）", result.stdout)
         self.assertIn("2/3 links resolved", result.stdout)
 
+    def test_query_is_not_part_of_the_path(self):
+        """<summary>查询不影响同仓绝对链接、相对链接和镜像边界的判定，外部链接仍然忽略。</summary>"""
+        main = "https://github.com/lalanbv/KeyFabric/blob/main"
+        files = {
+            "sdk/guide.md": "# 标题\n",
+            "sdk/a?b.md" if os.name != "nt" else "sdk/a b.md": "# 甲\n",
+            "sdk/index.md": (
+                f"[同仓缺失]({main}/missing.md?plain=1#heading)\n"
+                f"[同仓有效]({main}/sdk/guide.md?plain=1#标题)\n"
+                "[相对有效](guide.md?plain=1#标题)\n"
+                "[相对锚点](guide.md?plain=1#缺失)\n"
+                "[本页](?plain=1#缺失)\n"
+                "[查询含斜杠](guide.md?from=../../x/..#标题)\n"
+                "[外部](https://example.com/missing.md?plain=1)\n"
+                "[别的分支](https://github.com/lalanbv/KeyFabric/blob/dev/missing.md?plain=1)\n"
+                f"[编码]({'a%3Fb.md' if os.name != 'nt' else 'a%20b.md'}?plain=1#甲)\n"
+                "[编码的缺失](guide.md%3Fplain=1)\n"
+            ),
+        }
+        for args in ((), ("--mirror", "sdk")):
+            with self.subTest(args=args):
+                result = self.check_docs(files, *args)
+                self.assertEqual(result.returncode, 1)
+                for line, reason in ((1, "目标不存在"), (4, "锚点不存在"), (5, "锚点不存在"), (10, "目标不存在")):
+                    self.assertRegex(result.stdout, rf"sdk/index\.md:{line} → .*（{reason}）")
+                self.assertIn("4/8 links resolved", result.stdout)
+
+    def test_mirror_boundary_ignores_the_query_only(self):
+        """<summary>越界又返回的路径仍被拒绝，查询里的路径段不计入层级。</summary>"""
+        result = self.check_docs({
+            "sdk/guide.md": "# 标题\n",
+            "sdk/docs/index.md": (
+                "[有效](../guide.md?x=/../../..#标题)\n"
+                "[越界又返回](../../sdk/guide.md?plain=1)\n"
+                "[查询不能补层级](../../shared.md?x=a/b/c)\n"
+            ),
+            "shared.md": "# 主库\n",
+        }, "--mirror", "sdk")
+        self.assertEqual(result.returncode, 1)
+        for line in (2, 3):
+            self.assertRegex(result.stdout, rf"sdk/docs/index\.md:{line} → .*在镜像中失效")
+        self.assertIn("1/3 links resolved", result.stdout)
+
+    def test_code_spans_pair_equal_backtick_runs(self):
+        """<summary>只有等长反引号包住的内容是代码，同一行的真实链接不能漏检。</summary>"""
+        code = (
+            "`[示例](sample.md)`",
+            "``[示例](sample.md)``",
+            "`` ` [示例](sample.md) ` ``",
+            "``` `` [示例](sample.md) ```",
+            "`\\` [正文](#标题) `[示例](sample.md)`",
+        )
+        real = (
+            "`[正文](missing.md)",
+            "``[正文](missing.md)`",
+            "`a` [正文](missing.md) `b`",
+            "``a`b`` [正文](missing.md) ``c``",
+            "``未闭合 `a` [正文](missing.md) `b`",
+            "\\`[正文](missing.md)\\`",
+            "[`名称`](missing.md)",
+            "[``a`b``](missing.md)",
+        )
+        # 每行单独识别，放在同一文件中检查。
+        result = self.check_docs({"index.md": "# 标题\n" + "\n".join(code) + "\n"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("1/1 links resolved", result.stdout)
+        result = self.check_docs({"index.md": "\n".join(real) + "\n"})
+        self.assertEqual(result.returncode, 1)
+        for number, text in enumerate(real, 1):
+            self.assertIn(f"index.md:{number} → missing.md", result.stdout, text)
+        self.assertIn(f"0/{len(real)} links resolved", result.stdout)
+        result = self.check_docs({"index.md": "[甲]`代码`(sample.md)\n"})
+        self.assertIn("0/0 links resolved", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

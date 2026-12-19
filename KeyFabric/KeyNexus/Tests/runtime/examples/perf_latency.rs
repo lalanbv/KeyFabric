@@ -25,7 +25,7 @@ struct Settings {
 const MAX_ROUND_SAMPLES: usize = 1_000_000;
 
 fn settings(args: &Args) -> Result<Settings, String> {
-    args.check_known(
+    args.check(
         &["--quick"],
         &[
             "--samples",
@@ -201,6 +201,43 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("时延轮次未完成，本次结果无效：{error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Settings, String> {
+        settings(&Args::new(args.iter().copied()))
+    }
+
+    #[test]
+    fn what_was_typed_is_what_is_measured() {
+        let s = parse(&["--quick"]).unwrap();
+        assert_eq!((s.samples, s.rounds, s.warmup), (2_000, 2, 200));
+        assert_eq!((s.threads, s.per_thread), (8, 500));
+        let s = parse(&["--rounds", "1", "--samples", "1000000", "--threads", "2"]).unwrap();
+        assert_eq!(
+            (s.samples, s.rounds, s.warmup),
+            (MAX_ROUND_SAMPLES, 1, 10_000)
+        );
+        assert_eq!((s.threads, s.per_thread), (2, 20_000));
+        let too_many = usize::MAX.to_string();
+        for args in [
+            &["--quick", "--threads", "2", "--threads", "0"][..],
+            &["--threads", "2", "--threads", "2"],
+            &["--quick", "--quick"],
+            &["--quick", "--per-thread"],
+            &["--threads", "0"],
+            &["--threads", &too_many],
+            &["--unknown"],
+            &["--ops", "1"],
+            &["--samples", "1000001"],
+            &["--threads", "8", "--per-thread", "125001"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
         }
     }
 }
