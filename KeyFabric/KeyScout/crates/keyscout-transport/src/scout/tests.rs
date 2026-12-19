@@ -819,8 +819,9 @@ fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
         assert!(session.shared().is_connected());
 
         let gate = &bench.scout.inner.gate;
-        // Ended by hand below: dropping it while the count is held would wait for itself.
-        std::mem::forget(gate.enter().unwrap());
+        // One call, counted and ended by hand: a `Running` could not be dropped below while the
+        // count is held.
+        *lock(&gate.running) = 1;
         let limit = StopLimit::after(if in_time { LONG } else { SOON });
         std::thread::scope(|scope| {
             let stopping = scope.spawn(|| bench.scout.stop_within(&limit));
@@ -864,7 +865,7 @@ fn waiting_for_a_lock_counts_too() {
             let held = lock(shared(inner));
             let stopping = scope.spawn(|| bench.scout.stop_within(&limit));
             while !limit.waited.load(Ordering::SeqCst) {
-                assert!(limit.deadline.remaining().is_ok(), "{name}: not seen");
+                assert!((limit.left)().is_some(), "{name}: not seen");
                 std::thread::yield_now();
             }
             assert!(bench.scout.is_stopping(), "{name}: at once");
@@ -889,6 +890,37 @@ fn waiting_for_a_lock_counts_too() {
         check("offers", in_time, |inner| &inner.offers);
         check("count", in_time, |inner| &inner.gate.running);
         check("sessions", in_time, |inner| &inner.sessions);
+    }
+}
+
+/// The time runs out while `stop` goes through the list, in which no session is left. Here it is
+/// up as soon as the list has been cleaned, so no real time is involved.
+#[test]
+fn an_empty_list_has_to_be_done_in_time_too() {
+    // Whether something had to be waited for, whether the time runs out, and the result.
+    for (waited, runs_out, result) in [
+        (true, true, Err(ScoutError::StopTimedOut)),
+        (true, false, Ok(())),
+        (false, true, Ok(())),
+    ] {
+        let bench = bench(|request| Act::Reply(error(request.id, ErrorCode::Busy)));
+        drop(bench.pair(3));
+        let inner = Arc::clone(&bench.scout.inner);
+        assert_eq!(lock(&inner.sessions).len(), 1, "listed until it is cleaned");
+
+        let listed = Arc::clone(&inner);
+        let limit = StopLimit {
+            left: Box::new(move || {
+                // While `stop` has the list, it has not been cleaned yet.
+                let cleaned = lock_now(&listed.sessions).is_some_and(|list| list.is_empty());
+                (!(cleaned && runs_out)).then_some(LONG)
+            }),
+            waited: AtomicBool::new(waited),
+        };
+        let stopped = bench.scout.stop_within(&limit);
+        assert_eq!(stopped, result, "{waited} {runs_out}");
+        assert!(lock(&inner.sessions).is_empty());
+        assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "nothing is left");
     }
 }
 

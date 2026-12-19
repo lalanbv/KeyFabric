@@ -236,14 +236,16 @@ impl Gate {
 /// waited for. After the first wait, whatever ends past the deadline is too late, in that part
 /// and in every later one.
 struct StopLimit {
-    deadline: Deadline,
+    /// What is left until the deadline, if anything.
+    left: Box<dyn Fn() -> Option<Duration> + Send + Sync>,
     waited: AtomicBool,
 }
 
 impl StopLimit {
     fn after(timeout: Duration) -> Self {
+        let deadline = Deadline::after(timeout);
         Self {
-            deadline: Deadline::after(timeout),
+            left: Box::new(move || deadline.remaining().ok()),
             waited: AtomicBool::new(false),
         }
     }
@@ -251,11 +253,11 @@ impl StopLimit {
     /// For a caller that has to wait now.
     fn left_to_wait(&self) -> Option<Duration> {
         self.waited.store(true, Ordering::SeqCst);
-        self.deadline.remaining().ok()
+        (self.left)()
     }
 
     fn is_kept(&self) -> bool {
-        !self.waited.load(Ordering::SeqCst) || self.deadline.remaining().is_ok()
+        !self.waited.load(Ordering::SeqCst) || (self.left)().is_some()
     }
 }
 
@@ -508,6 +510,10 @@ impl Scout {
             if !wait_for(limit, || session.finish(), std::thread::sleep) {
                 return Err(ScoutError::StopTimedOut);
             }
+        }
+        // Going through the list took time as well, also when no session was left in it.
+        if !limit.is_kept() {
+            return Err(ScoutError::StopTimedOut);
         }
         Ok(())
     }
