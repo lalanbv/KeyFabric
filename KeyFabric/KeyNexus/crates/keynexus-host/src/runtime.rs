@@ -6400,7 +6400,10 @@ mod setting_commit_tests {
     /// <summary>满表先报告目标核验错误；关闭清除待决提议，新对话不继承旧标识及提议。</summary>
     #[test]
     fn conversation_capacity_recycles_closed_entry_without_masking_target_validation() {
+        use crate::conversation::PendingSwitchDropProbe;
         use keynexus_types::limits::MAX_CONVERSATIONS_PER_HOST;
+        use std::sync::{TryLockError, mpsc};
+        use std::thread;
 
         let (runtime, first) = runtime_with_fixed_conversation();
         let initial = runtime.conversation_state(first).unwrap();
@@ -6447,7 +6450,34 @@ mod setting_commit_tests {
             runtime.conversation_state(closed).unwrap().pending_proposal,
             Some(proposal.clone())
         );
+        let (report, observation) = mpsc::channel();
+        let manager = Arc::downgrade(&runtime.conversations);
+        {
+            let mut conversations = runtime.conversations.inner.lock().unwrap();
+            let pending = conversations
+                .conversations
+                .get_mut(&closed)
+                .unwrap()
+                .pending_proposal
+                .as_mut()
+                .unwrap();
+            pending.drop_probe = Some(PendingSwitchDropProbe(Box::new(move || {
+                let held_during_drop = manager.upgrade().is_some_and(|manager| {
+                    thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                matches!(manager.inner.try_lock(), Err(TryLockError::WouldBlock))
+                            })
+                            .join()
+                            .unwrap()
+                    })
+                });
+                let _ = report.send(held_during_drop);
+            })));
+        }
         runtime.close_conversation(closed).unwrap();
+        assert_eq!(observation.try_recv(), Ok(true));
+        assert!(runtime.conversations.inner.try_lock().is_ok());
         assert_eq!(
             runtime.conversation_state(closed),
             Err(NexusError::NotFound)

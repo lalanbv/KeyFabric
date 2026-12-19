@@ -60,6 +60,19 @@ pub(crate) struct TurnRecipient {
 pub(crate) struct PendingSwitch {
     pub(crate) proposal: MigrationProposal,
     pub(crate) recipient: TurnRecipient,
+    #[cfg(test)]
+    pub(crate) drop_probe: Option<PendingSwitchDropProbe>,
+}
+
+/// <summary>仅在测试中于提议字段析构后观察原对话锁；不进入正式 SDK。</summary>
+#[cfg(test)]
+pub(crate) struct PendingSwitchDropProbe(pub(crate) Box<dyn Fn() + Send>);
+
+#[cfg(test)]
+impl Drop for PendingSwitchDropProbe {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// <summary>工具登记覆盖外部动作的整个生命周期。结算后只保留结果以拒绝重复回报。</summary>
@@ -501,6 +514,8 @@ impl ConversationManager {
         conv.pending_proposal.replace(PendingSwitch {
             proposal,
             recipient,
+            #[cfg(test)]
+            drop_probe: None,
         })
     }
 
