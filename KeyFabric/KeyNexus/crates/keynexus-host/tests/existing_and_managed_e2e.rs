@@ -385,6 +385,43 @@ fn fixture_request_rejects_oversized_and_incomplete_heads_before_body_reads() {
     }
 }
 
+/// <summary>以相同合法空正文为对照，逐项核对假上游不支持的字段。</summary>
+#[test]
+fn fixture_request_rejects_invalid_fields_with_otherwise_valid_framing() {
+    let request_with = |extra: &[u8]| {
+        let mut request =
+            b"POST /v1 HTTP/1.1\r\nContent-Length: 0\r\nAuthorization: Bearer synthetic-key\r\n"
+                .to_vec();
+        request.extend_from_slice(extra);
+        request.extend_from_slice(b"\r\n");
+        request
+    };
+    let accepted = request_with(b"X-Fixture: a\tb\r\n");
+    assert_eq!(
+        read_http_request(&mut accepted.as_slice()),
+        Some(RecordedRequest {
+            path: "/v1".to_string(),
+            authorization: Some("Bearer synthetic-key".to_string()),
+            body: String::new(),
+        })
+    );
+
+    let invalid: &[(&str, &[u8])] = &[
+        (
+            "unsupported transfer encoding",
+            b"Transfer-Encoding: gzip\r\n",
+        ),
+        ("duplicate authorization", b"authorization:\r\n"),
+        ("embedded NUL", b"X-Fixture: a\0b\r\n"),
+        ("bare carriage return", b"X-Fixture: a\rb\r\n"),
+        ("embedded DEL", b"X-Fixture: a\x7fb\r\n"),
+    ];
+    for &(reason, field) in invalid {
+        let request = request_with(field);
+        assert_eq!(read_http_request(&mut request.as_slice()), None, "{reason}");
+    }
+}
+
 #[test]
 fn fixture_request_rejects_truncated_bodies_and_read_failures() {
     struct PrefixThenError {
