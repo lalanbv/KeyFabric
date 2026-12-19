@@ -213,7 +213,20 @@ A 从候选用 `git archive` 导出干净源码，在 macOS 27.2.1 arm64 上按[
 | 独立 SDK 和宿主夹具 | 两套 Rust 从独立导出用 `cargo test --workspace --locked --offline` 及相应的 `--all-features`，各通过 Nexus 默认 288、全功能 470（手动 G18 量测不随普通测试运行），Scout 全功能 141；运行时 93、宿主独立核对 26、本地槽 9、Loom 5。RT-02 五个回环场景通过，本机正常握手协商 TLS 1.2。 |
 | 保留原源的观测 | [G1：b51d57a 的 TLC 有限状态复跑](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-7838379228)未在本轮重跑；相对该源，模型、契约与 B 独立夹具无变动。[G18 本机轮转](https://github.com/lalanbv/KeyFabric/issues/123)仍按 `d07ba56` 记录。[I1 双回环](https://github.com/lalanbv/KeyFabric/issues/125)的复验源为 `2c917f7`。不得把历史结果改记为在新 SHA 执行。 |
 
-接手方从工单登记的精确 SHA 干净复跑，分开报告源、平台、工具链、运行命令、实际观察和未覆盖项。工单换源时，先比对公共制品、被验证实现及夹具；注明未变的证据仍来自原运行源，对受影响检查重新取证。当前 A 的复跑不替代 B 的独立结论；[同槽到期判定](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7838271022)尚不一致。团队登记、平台时钟和双进程证据仍在 [#3](https://github.com/lalanbv/KeyFabric/issues/3)、[#5](https://github.com/lalanbv/KeyFabric/issues/5)、[#58](https://github.com/lalanbv/KeyFabric/issues/58) 按各自门禁收集。
+接手方从工单登记的精确 SHA 干净复跑，分开报告源、平台、工具链、运行命令、实际观察和未覆盖项。工单换源时，先比对公共制品、被验证实现及夹具；注明未变的证据仍来自原运行源，对受影响检查重新取证。A 的复跑不替代 B 的独立结论。上述交接源曾有[同槽到期判定分歧](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7838271022)，后续结果见下节。团队登记、平台时钟和双进程证据仍在 [#3](https://github.com/lalanbv/KeyFabric/issues/3)、[#5](https://github.com/lalanbv/KeyFabric/issues/5)、[#58](https://github.com/lalanbv/KeyFabric/issues/58) 按各自门禁收集。
+
+### `e5443ad` 同源证据补记
+
+A 从 `e5443ad17ebeccab2951b777f76194fc581ab14f` 分别导出整仓和两个 SDK。在 macOS arm64 用 Rust 1.100.1 和 1.85.0 锁定依赖离线复跑。对该提交的六份公共制品分别读取 Git 对象原始字节，计算的 SHA-256 与 [`f5a3856` 的摘要表](#公共制品与摘要)全部一致。这只确认制品字节未变，不推定 SDK 实现或运行时行为未变。
+
+| 范围 | 同源观察 | 仍需区分的证据 |
+|---|---|---|
+| G1 · 顺序与关停 | 两版 Rust 各通过公共契约 36 项、本地槽模型 9 项、独立关停模型 5 项。TLC 2.19 检查 345,864 个不同状态，最大深度 29，队列归零，无反例。 | 本次未重跑历史五项模型改动；不等于正式宿主门控的同源并发检查 [#149](https://github.com/lalanbv/KeyFabric/pull/149)。 [模型复跑记录](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-7869068963) |
+| G2 · 公共字节与互操作 | Rust、Python、C# 各通过请求 200 条；Rust 和 Python 各通过应答 367 条、配对 129 条。两版 Rust 跨 SDK 对照各通过 17 项。同一源的托管 Ubuntu 与 Windows 均通过公共向量与跨 SDK 对照步骤。 | 固定向量与合成流式对照不等于 Linux／Windows 正式端点的双进程验收 [#58](https://github.com/lalanbv/KeyFabric/issues/58)。 |
+| G4 · 宿主运行与资源 | 两版 Rust 的宿主运行时各通过 99 项。RT-02 六个回环场景在 macOS、托管 Ubuntu 和 Windows 的收件判定一致：仅交接后场景收到一条 120 字节合成请求并回 `204`。 | macOS 成功场景协商 TLS 1.2，托管环境为 TLS 1.3；不能把握手当作送件，也不替代实机挂起、正式宿主或资源长跑。 |
+| SDK 独立构建 | 两版 Rust 的 KeyNexus 全功能各通过 492 项、略过 5 项；KeyScout 全功能各通过 141 项。 [A 线复跑记录](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-7865471285) | 这不是两侧发行制品或发布批准。 |
+
+[同一主线提交的三项托管检查](https://github.com/lalanbv/KeyFabric/actions/runs/50470610309)均成功。此前的同槽到期分歧已在 `8ca39e1` 合入源上[完成跨侧验收](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7848627476)，不追认历史批准，也不替代 B 对最终冻结源、双方接口及平台缺口的确认。本节仅补记复跑证据，不改变冻结决定。
 
 ## 冻结决定与下一阶段
 
