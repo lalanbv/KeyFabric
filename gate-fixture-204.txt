@@ -1,2 +1,2 @@
 #204 synthetic branch protection exercise
-result=alpha
+result=left
