@@ -19,7 +19,7 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test control_pair
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test pairing_boundaries
 ```
 
-`pairing_boundaries` 是 B 侧的独立对照，依据 [27 §1 的决定点](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#登记配对和绑定的决定点)、[04 §7](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#7-初始上限与握手验收) 和 [配对候选](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md#关联与操作顺序)。两套夹具分别验证确认过期回收、有效确认不被新导入替换，以及原材料仅在相同目标、身份和当前授权下重取。B 侧另检查已用记录达到 2048 上限、两个连接池、首帧须为 `BindTarget`、停控后拒绝新决定，以及旧连接在新 epoch 不可复用。B 侧还按 [04 §3 宿主本地动作](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#宿主本地动作) 的 `ApproveGrant` 和 `RemoveGrant` 核对以下行为：成功批准和实际撤权各推进一次本 slot 的 `rev`；撤权清退本 slot 的待确认；未匹配的撤权不改变 `rev` 和确认；取消须指明精确的确认身份；迟到的批准或取消、同一提议重新导入，都不影响新的确认。批准被拒时，夹具分预检和最终提交两步核对：组织禁止、`pair` 关闭、能力不允许、缺少必需的绑定确认、提议或叶证书已用，均清退当前确认，条件恢复后也不复活；仅因容量不足或材料暂不可用，则保留确认和原截止，重试重新核对全部条件；同 slot 的授权到期时，在同次采样中合并结算并推进一次 `rev`，旧确认随之失效，须重新导入；两类原因同时成立时按清退处理。组织禁止时，夹具分开观察临时外写门控与各项批准：仅门控从开变关才推进 `rev`，待确认的配对、未消费的取钥批准和已消费未交接的读取都失效，重新允许后不恢复。组织策略在夹具中只是每个 slot 的一个开关，不代表真实的策略来源与下发。文字未指定错误码时，只断言行为，不冻结夹具内部错误码。
+`pairing_boundaries` 是 B 侧的独立对照，依据 [27 §1 的决定点](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#登记配对和绑定的决定点)、[04 §7](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#7-初始上限与握手验收) 和 [配对候选](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/Contracts/0/pairing.md#关联与操作顺序)。两套夹具分别验证确认过期回收、有效确认不被新导入替换，以及原材料仅在相同目标、身份和当前授权下重取。B 侧另检查已用记录达到 2048 上限、两个连接池、首帧须为 `BindTarget`、停控后拒绝新决定，以及旧连接在新 epoch 不可复用。B 侧还按 [04 §3 宿主本地动作](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md#宿主本地动作) 的 `ApproveGrant` 和 `RemoveGrant` 核对以下行为：成功批准和实际撤权各推进一次本 slot 的 `rev`；撤权清退本 slot 的待确认；未匹配的撤权不改变 `rev` 和确认；取消须指明精确的确认身份；迟到的批准或取消、同一提议重新导入，都不影响新的确认。批准被拒时，夹具分预检和最终提交两步核对：组织禁止、`pair` 关闭、能力不允许、缺少必需的绑定确认、提议或叶证书已用，均清退当前确认，条件恢复后也不复活；仅因容量不足或材料暂不可用，则保留确认和原截止，重试重新核对全部条件；同 slot 的授权到期时，在同次采样中合并结算并推进一次 `rev`，旧确认随之失效，须重新导入；两类原因同时成立时按清退处理。组织禁止时，夹具分开观察临时外写门控与各项批准：仅门控从开变关才推进 `rev`，待确认的配对、未消费的取钥批准和已消费未交接的读取都失效，重新允许后不恢复。内部取钥代际只在允许转为禁止时推进，重复禁止不推进；没有下一个代际时，该 slot 拒绝新的外部取钥且不回绕，其他操作和另一个 slot 不受影响。契约没有规定最后一个代际的数值，夹具不据此断言宿主。组织策略在夹具中只是每个 slot 的一个开关，不代表真实的策略来源与下发。文字未指定错误码时，只断言行为，不冻结夹具内部错误码。
 
 ## RT-01 · 可控时间
 
@@ -31,7 +31,7 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_cloc
 
 ## RT-02 · HTTPS 准入与交接
 
-客户端在回环地址上建立连接，按测试信任链和 TLS 主机名验证接收方，再在同一连接交接单次合成请求。人工屏障固定撤权与交接的先后顺序。接收方记录实际收到的请求。每个用例输出一行结果和接收端观测：TLS 结果、请求数、字节数、是否带认证头、是否回应答，不输出请求内容。
+客户端在回环地址上建立连接，按测试信任链和 TLS 主机名验证接收方，再在同一连接交接单次合成请求。人工屏障固定撤权与交接的先后顺序。接收方记录实际收到的请求。每个用例输出一行结果和接收端观测：TLS 结果、读取如何结束、请求数、字节数、是否带认证头、是否回应答，不输出请求内容。
 
 | 场景 | 客户端判定 | 接收端观测 |
 |---|---|---|
@@ -40,26 +40,35 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_cloc
 | TLS 写入完成后、接收方读取前撤权 | 已完成交接 | 放行读取后收到 1 条字节完全匹配的合成认证请求，返回 HTTP 204 |
 | 主机名不匹配 | TLS 握手失败 | 0 条 HTTP 请求 |
 | 信任链校验失败 | TLS 握手失败 | 0 条 HTTP 请求 |
+| 握手完成后客户端复位连接 | TLS 握手完成 | 记为读取失败，0 条 HTTP 请求 |
 
 回环夹具按固定长度收取合成请求。交接完成的场景中，接收端先返回 204，客户端核对完整响应后再关闭写端。接收端继续读取一个字节以确认流已结束，任何额外数据都使测试失败。该顺序兼容收到关闭通知后无法继续写入响应的 TLS 实现。未交接请求时客户端直接关闭写端，两端沿用同一场景的 15 秒截止时间。
 
-Windows x64 回环复跑 5 项全部通过。三种撤权顺序均阻断后续尝试取得旧值。交接前取消对应夹具明确控制的写入前屏障，部分写入和 I/O 超时后的交付结果仍可能未知。
+Windows x64 回环复跑 6 项全部通过。三种撤权顺序均阻断后续尝试取得旧值。交接前取消对应夹具明确控制的写入前屏障，部分写入和 I/O 超时后的交付结果仍可能未知。
 
 ### 接收端观测
 
-下表是假上游实际记到的内容。断言检查请求数、请求字节和成功交接后的完整响应。TLS 版本和握手失败时的异常类型随平台的 TLS 实现变化，只作记录。
+下表是假上游实际记到的内容。断言检查请求数、请求字节和成功交接后的完整响应。“握手”指接收端一侧是否完成，“读取”指握手后读取请求如何结束，两者分开记录。TLS 版本和失败时的异常类型随平台的 TLS 实现变化，只作记录。
 
 | 用例 | 准入与交接 | 接收端 · Windows x64（Schannel） | 接收端 · Linux x64（OpenSSL） |
 |---|---|---|---|
 | 准入前撤权 | 未准入，`Rejected` | TLS 1.3 完成；0 个请求，0 字节 | 同左 |
 | 交接前撤权 | 已准入，`CancelledBeforeTransport` | TLS 1.3 完成；0 个请求，0 字节 | 同左 |
 | 交接后撤权 | 已准入，`HandedToTransport` | TLS 1.3 完成；1 个请求，120 字节，带认证头，回 204 | 同左 |
-| 主机名不匹配 | 客户端拒绝握手 | 握手失败（`IOException`）；0 字节 | 握手失败（`AuthenticationException`）；0 字节 |
-| 根证书不受信任 | 客户端拒绝握手 | 握手失败（`IOException`）；0 字节 | 握手失败（`AuthenticationException`）；0 字节 |
+| 主机名不匹配 | 客户端拒绝握手 | TLS 1.3 完成，读取失败（`IOException`）；0 字节 | 握手失败（`AuthenticationException`）；0 字节 |
+| 根证书不受信任 | 客户端拒绝握手 | TLS 1.3 完成，读取失败（`IOException`）；0 字节 | TLS 1.3 完成，读到流结束；0 字节 |
+| 握手后复位 | 客户端完成握手后复位连接 | TLS 1.3 完成，读取失败（`IOException`）；0 字节 | 同左 |
 
-三种撤权顺序下，撤权后的新尝试都取不到旧值。交接后撤权时请求已交给 TLS，假上游仍会收到并处理，这与 [27 §3](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#3-准入不是送达) 的「已交给传输」一致：撤权不能撤回已交接的副本，也不能把结果报成未发送。客户端拒绝握手时，接收端不会收到任何 HTTP 字节。两个平台的差别只在接收端的失败形式：Linux 上报告为 `AuthenticationException`，Windows 上报告为 `IOException`。夹具未记录异常的具体原因，接收方不应依赖某一种失败形式判断客户端拒绝的原因。
+三种撤权顺序下，撤权后的新尝试都取不到旧值。交接后撤权时请求已交给 TLS，假上游仍会收到并处理，这与 [27 §3](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#3-准入不是送达) 的「已交给传输」一致：撤权不能撤回已交接的副本，也不能把结果报成未发送。客户端拒绝握手时，接收端不会收到任何 HTTP 字节。TLS 1.3 的接收端可能先完成自己一侧的握手，之后才发现客户端已拒绝，所以同一种拒绝可以表现为握手失败、读取失败或流结束。表中是一次运行的观测，同一平台再次运行也可能不同。此前的记录把握手后的读取异常也写成握手失败，已按分开后的字段更正。夹具未记录异常的具体原因，接收方不应依赖某一种表现判断客户端拒绝的原因。
 
-记录取自 2026-12-09（北京时间），.NET SDK 10.0.404：Windows 一列为本机 Windows 11 x64，并与 CI `windows-latest` 一致；Linux 一列为 [PR #14 的 `ubuntu-latest` 运行](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360)。
+上表取自候选 `05a8b4672feedaf1a03fdfd112a020202992fa73` 在 2026-12-19（北京时间）的检查，两个平台各 6 项通过：
+
+| 列 | 运行环境 | .NET SDK | 日志 |
+|---|---|---|---|
+| Windows x64 | `windows-latest`（镜像 `windows-2025-vs2026` 20261213.340.1） | 10.0.405 | [Windows 日志](https://github.com/lalanbv/KeyFabric/actions/runs/50448629546/job/155661436010) |
+| Linux x64 | `ubuntu-latest`（镜像 `ubuntu-26.04` 20261214.36.1） | 10.0.405 | [Ubuntu 日志](https://github.com/lalanbv/KeyFabric/actions/runs/50448629546/job/155661435806) |
+
+同日在本机 Windows 11 x64（SDK 10.0.404）复跑，6 项的观测与 Windows 一列相同。2026-12-09 的旧记录（SDK 10.0.404，Linux 取自 [PR #14 的运行](https://github.com/lalanbv/KeyFabric/actions/runs/48252605360)）只有前 5 个用例，且没有区分握手与读取，不能用来重建上表。
 
 ## KF-03 · 发送准入与重开
 
@@ -93,7 +102,7 @@ cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example 
 cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_latency
 ```
 
-两个示例在命令末尾加 `-- --quick` 可做冒烟运行。轮数、样本数、预热次数和线程数可用 `--rounds`、`--samples`、`--ops`、`--warmup`、`--threads`、`--per-thread` 调整。线程限定 1–64，时延单轮各线程合计最多 100 万个样本。所有线程完成预热后才计量；启动或准备失败时不进入量测，轮次失败不输出成功结论。输出为 Markdown 表格，不输出 Key 或缓冲内容。
+两个示例在命令末尾加 `-- --quick` 可做冒烟运行。轮数、样本数、预热次数和线程数可用 `--rounds`、`--samples`、`--ops`、`--warmup`、`--threads`、`--per-thread` 调整。每个参数只能给一次，重复（包括 `--quick`）、缺值、非正整数和未知参数都在量测开始前以非零状态退出。线程限定 1–64，时延单轮各线程合计最多 100 万个样本。所有线程完成预热后才计量；启动或准备失败时不进入量测，轮次失败不输出成功结论。输出为 Markdown 表格，不输出 Key 或缓冲内容。
 
 上述 I0 命令量测的是标定用的 `StandInSlot`。它取 slot 锁、读真实单调时钟、检查撤权、空值和到期，把 Key 拷入调用方缓冲，更新一次观测计数。它不是 KeyNexus，数字只反映支架和本机的开销，不能当作 `admit_auth_into` 的结果。
 
