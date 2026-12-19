@@ -102,7 +102,7 @@ cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example 
 cargo run --manifest-path Tests/runtime/Cargo.toml --locked --release --example perf_latency
 ```
 
-两个示例在命令末尾加 `-- --quick` 可做冒烟运行。轮数、样本数、预热次数和线程数可用 `--rounds`、`--samples`、`--ops`、`--warmup`、`--threads`、`--per-thread` 调整。线程限定 1–64，时延单轮各线程合计最多 100 万个样本。所有线程完成预热后才计量；启动或准备失败时不进入量测，轮次失败不输出成功结论。输出为 Markdown 表格，不输出 Key 或缓冲内容。
+两个示例在命令末尾加 `-- --quick` 可做冒烟运行。轮数、样本数、预热次数和线程数可用 `--rounds`、`--samples`、`--ops`、`--warmup`、`--threads`、`--per-thread` 调整。每个参数只能给一次，重复（包括 `--quick`）、缺值、非正整数和未知参数都在量测开始前以非零状态退出。线程限定 1–64，时延单轮各线程合计最多 100 万个样本。所有线程完成预热后才计量；启动或准备失败时不进入量测，轮次失败不输出成功结论。输出为 Markdown 表格，不输出 Key 或缓冲内容。
 
 上述 I0 命令量测的是标定用的 `StandInSlot`。它取 slot 锁、读真实单调时钟、检查撤权、空值和到期，把 Key 拷入调用方缓冲，更新一次观测计数。它不是 KeyNexus，数字只反映支架和本机的开销，不能当作 `admit_auth_into` 的结果。
 
