@@ -575,6 +575,7 @@ impl Sha256 {
     }
 }
 
+/// <summary>压缩完成后清理消息日程、复用派生字和工作寄存器的源码级副本。</summary>
 fn compress_block(state: &mut [u32; 8], block: &[u8]) {
     debug_assert_eq!(block.len(), 64);
     let mut w = [0u32; 64];
@@ -597,16 +598,16 @@ fn compress_block(state: &mut [u32; 8], block: &[u8]) {
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
+        let mut s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let mut ch = (e & f) ^ ((!e) & g);
+        let mut temp1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
             .wrapping_add(SHA256_K[i])
             .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
+        let mut s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let mut maj = (a & b) ^ (a & c) ^ (b & c);
+        let mut temp2 = s0.wrapping_add(maj);
 
         h = g;
         g = f;
@@ -616,6 +617,15 @@ fn compress_block(state: &mut [u32; 8], block: &[u8]) {
         c = b;
         b = a;
         a = temp1.wrapping_add(temp2);
+
+        if i == 63 {
+            s1.zeroize();
+            ch.zeroize();
+            temp1.zeroize();
+            s0.zeroize();
+            maj.zeroize();
+            temp2.zeroize();
+        }
     }
 
     state[0] = state[0].wrapping_add(a);
@@ -626,6 +636,14 @@ fn compress_block(state: &mut [u32; 8], block: &[u8]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+    a.zeroize();
+    b.zeroize();
+    c.zeroize();
+    d.zeroize();
+    e.zeroize();
+    f.zeroize();
+    g.zeroize();
+    h.zeroize();
     w.zeroize();
 }
 
