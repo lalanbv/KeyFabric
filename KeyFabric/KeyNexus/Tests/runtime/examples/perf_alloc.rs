@@ -24,7 +24,7 @@ struct Settings {
 }
 
 fn settings(args: &Args) -> Result<Settings, String> {
-    args.check_known(
+    args.check(
         &["--quick"],
         &["--ops", "--warmup", "--threads", "--per-thread"],
     )?;
@@ -157,5 +157,47 @@ fn main() -> ExitCode {
     } else {
         println!("结论：标定对象出现分配，先排查支架或标定对象。");
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Settings, String> {
+        settings(&Args::new(args.iter().copied()))
+    }
+
+    #[test]
+    fn what_was_typed_is_what_is_measured() {
+        let s = parse(&["--quick"]).unwrap();
+        assert_eq!(
+            (s.ops, s.warmup, s.threads, s.per_thread),
+            (1_000, 100, 8, 500)
+        );
+        let s = parse(&[
+            "--threads",
+            "2",
+            "--ops",
+            "7",
+            "--quick",
+            "--per-thread",
+            "9",
+        ])
+        .unwrap();
+        assert_eq!((s.ops, s.warmup, s.threads, s.per_thread), (7, 100, 2, 9));
+        let too_many = usize::MAX.to_string();
+        for args in [
+            &["--quick", "--threads", "2", "--threads", "0"][..],
+            &["--threads", "2", "--threads", "2"],
+            &["--quick", "--quick"],
+            &["--quick", "--per-thread"],
+            &["--threads", "0"],
+            &["--threads", &too_many],
+            &["--unknown"],
+            &["--samples", "1"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 }
