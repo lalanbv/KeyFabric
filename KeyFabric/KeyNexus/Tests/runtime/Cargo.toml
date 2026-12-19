@@ -4,3 +4,12 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
+
+# `cargo test` also runs the argument checks of the two measurement programs.
+[[example]]
+name = "perf_alloc"
+test = true
+
+[[example]]
+name = "perf_latency"
+test = true

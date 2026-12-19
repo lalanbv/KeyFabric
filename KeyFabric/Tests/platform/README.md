@@ -55,7 +55,7 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 | `endpoint.name` | `sock/<32 位小写十六进制>.sock`，路径长度小于 `sun_path` 容量。 | 04 §1 |
 | `sock.mode_0600` | bind 后 chmod 0600 并回读；另记录 bind 时由 umask 决定的权限。 | 05：候选 0600。 |
 | `squat.*` | 同一路径二次 bind、名称被普通文件占用、监听关闭后的残留 socket，宿主均不能直接 bind，也不删除未知文件。 | 05：端点占用和残留清理只对本实例。 |
-| `peer.cred_before_read`、`peer.roundtrip` | 同 UID 子进程连接后，读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与子进程一致。 | 05：`SO_PEERCRED`；PID 可复用，不作认证。 |
+| `peer.cred_before_read`、`peer.roundtrip` | 同 UID 子进程连接后，读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与子进程一致，不一致则不再收发。连接、收发和等待子进程退出共用 10 秒截止时间，失败则终止子进程并限时确认退出。 | 05：`SO_PEERCRED`；PID 可复用，不作认证。 |
 | `peer.other_uid_denied` | 有免密 sudo 时以 `nobody` 连接，须在 connect 时因 0700 目录被拒绝（EACCES）；否则为 `MANUAL`。 | 05：以用户为发现边界。 |
 | `sock.abstract` | 记录 abstract socket 不对应文件、不受目录权限约束。 | 05：禁止 abstract socket。 |
 
