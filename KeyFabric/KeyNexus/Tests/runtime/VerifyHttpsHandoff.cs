@@ -7,7 +7,8 @@ using System.Security.Cryptography.X509Certificates;
 
 // A bounded loopback fixture for RT-02. The scope and attempt are test doubles.
 // Each line reports the case result and what the loopback receiver observed
-// (TLS outcome, request and byte counts, header presence); never request bytes.
+// (TLS outcome, how reading ended, request and byte counts, header presence);
+// never request bytes.
 using RSA rootKey = RSA.Create(2048);
 using RSA leafKey = RSA.Create(2048);
 DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -44,6 +45,8 @@ string wrongTarget = await RejectHandshake(root, leaf, "wrong target", trustRoot
 Console.WriteLine($"RT-02 WrongTarget: passed ({wrongTarget})");
 string untrustedRoot = await RejectHandshake(root, leaf, "untrusted root", trustRoot: false);
 Console.WriteLine($"RT-02 UntrustedRoot: passed ({untrustedRoot})");
+string reset = await ResetAfterHandshake(root, leaf);
+Console.WriteLine($"RT-02 ResetAfterHandshake: passed ({reset})");
 
 static X509Certificate2 ImportServerCertificate(byte[] pfx)
 {
@@ -197,46 +200,54 @@ static async Task<int> ReadMessage(SslStream stream, Memory<byte> destination, C
     return total;
 }
 
-/// <summary>核对合成请求并在关闭握手前应答，随后检查流结束以排除重复派发。</summary>
+/// <summary>
+/// 核对合成请求并在关闭握手前应答，随后检查流结束以排除重复派发。握手结果与读取结果分开记录：
+/// 握手完成后的连接异常不算握手失败。
+/// </summary>
 static async Task<Received> Observe(
     TcpListener listener, X509Certificate2 leaf, Task allowRead, CancellationToken stop,
-    bool rejectingHandshake = false)
+    bool expectingNoRequest = false, TaskCompletionSource? handshakeDone = null)
 {
     using TcpClient peer = await listener.AcceptTcpClientAsync(stop);
     using var stream = new SslStream(peer.GetStream());
     // The extra byte distinguishes a single request from duplicate dispatch.
     byte[] received = new byte[TestScope.SampleRequest.Length + 1];
     int length = 0;
+    string? tls = null;
     try
     {
         await stream.AuthenticateAsServerAsync(
             new SslServerAuthenticationOptions { ServerCertificate = leaf }, stop);
-        string tls = stream.SslProtocol.ToString();
+        tls = stream.SslProtocol.ToString();
+        handshakeDone?.TrySetResult();
         await allowRead.WaitAsync(stop);
 
-        // 拒绝握手时只读一个字节。即使随后连接异常，也不能把部分请求误报成无请求。
-        int expectedBytes = rejectingHandshake ? 1 : TestScope.SampleRequest.Length;
+        // 预期没有请求时只读一个字节。即使随后连接异常，也不能把部分请求误报成无请求。
+        int expectedBytes = expectingNoRequest ? 1 : TestScope.SampleRequest.Length;
         length = await ReadMessage(stream, received.AsMemory(0, expectedBytes), stop);
         if (length == 0)
         {
-            return new Received(Observation.NoRequest, tls, 0, Authorization: false, Responded: false);
+            return new Received(Observation.NoRequest, tls, "end", 0, Authorization: false, Responded: false);
         }
-        Check(!rejectingHandshake && received.AsSpan(0, length).SequenceEqual(TestScope.SampleRequest),
+        Check(!expectingNoRequest && received.AsSpan(0, length).SequenceEqual(TestScope.SampleRequest),
             "Unexpected request bytes at loopback upstream");
         bool authorization = received.AsSpan(0, length).IndexOf("\r\nAuthorization: "u8) >= 0;
         await stream.WriteAsync(TestScope.SampleResponse.ToArray(), stop);
         // 客户端收到 204 后才关闭写端。额外一个字节即可证明发生了多余派发。
         int extra = await stream.ReadAsync(received.AsMemory(length, 1), stop);
         Check(extra == 0, "Unexpected trailing request bytes at loopback upstream");
-        return new Received(Observation.OneAuthenticatedRequest, tls, length, authorization, Responded: true);
+        return new Received(Observation.OneAuthenticatedRequest, tls, "end", length, authorization, Responded: true);
     }
     catch (Exception exception) when (
-        rejectingHandshake && length == 0 && !stop.IsCancellationRequested &&
+        expectingNoRequest && length == 0 && !stop.IsCancellationRequested &&
         exception is AuthenticationException or IOException or SocketException)
     {
-        // TLS implementations can report the client's certificate rejection as an alert or EOF.
+        // TLS implementations can report the client's certificate rejection as an alert or EOF,
+        // and in TLS 1.3 only after the server has completed its side of the handshake.
+        string failure = $"failed({exception.GetType().Name})";
         return new Received(
-            Observation.NoRequest, $"failed({exception.GetType().Name})", 0, Authorization: false, Responded: false);
+            Observation.NoRequest, tls ?? failure, tls is null ? "none" : failure, 0,
+            Authorization: false, Responded: false);
     }
     finally
     {
@@ -272,7 +283,7 @@ static async Task<string> RejectHandshake(
     using var listener = new TcpListener(IPAddress.Loopback, 0);
     listener.Start();
     var allowRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    Task<Received> upstream = Observe(listener, leaf, allowRead.Task, stop, rejectingHandshake: true);
+    Task<Received> upstream = Observe(listener, leaf, allowRead.Task, stop, expectingNoRequest: true);
 
     try
     {
@@ -313,8 +324,56 @@ static async Task<string> RejectHandshake(
     }
 }
 
+/// <summary>双方握手完成后由客户端复位连接，核对接收端记为读取失败，而不是握手失败。</summary>
+static async Task<string> ResetAfterHandshake(X509Certificate2 root, X509Certificate2 leaf)
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    CancellationToken stop = deadline.Token;
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var allowRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var handshakeDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    Task<Received> upstream = Observe(
+        listener, leaf, allowRead.Task, stop, expectingNoRequest: true, handshakeDone);
+
+    try
+    {
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var client = new TcpClient(AddressFamily.InterNetwork);
+        await client.ConnectAsync(IPAddress.Loopback, port, stop);
+        using var transport = new SslStream(client.GetStream());
+        await AuthenticateClient(transport, "localhost", root, stop);
+        // 接收端失败时不会发出完成信号，先结束的任务会带出它的异常。
+        await await Task.WhenAny(handshakeDone.Task, upstream).WaitAsync(stop);
+
+        // 零延迟关闭发送 RST，不发送 TLS 关闭通知。
+        client.Client.LingerState = new LingerOption(true, 0);
+        client.Client.Close();
+        allowRead.SetResult();
+        Received observed = await upstream.WaitAsync(stop);
+        Check(observed.Kind == Observation.NoRequest, "Loopback upstream received HTTP before the reset");
+        Check(observed.Tls == nameof(SslProtocols.Tls12) || observed.Tls == nameof(SslProtocols.Tls13),
+            "A completed handshake was reported as failed");
+        Check(observed.Reading.StartsWith("failed(", StringComparison.Ordinal),
+            "The reset was not reported as a failed read");
+        return $"client-tls=completed, then reset; {Describe(observed)}";
+    }
+    finally
+    {
+        allowRead.TrySetResult();
+        await deadline.CancelAsync();
+        try
+        {
+            await upstream;
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+        }
+    }
+}
+
 static string Describe(Received r) =>
-    $"receiver: tls={r.Tls}, requests={(r.Kind == Observation.OneAuthenticatedRequest ? 1 : 0)}, " +
+    $"receiver: tls={r.Tls}, reading={r.Reading}, requests={(r.Kind == Observation.OneAuthenticatedRequest ? 1 : 0)}, " +
     $"bytes={r.Bytes}, authorization={(r.Authorization ? "present" : "absent")}, " +
     $"response={(r.Responded ? "204" : "none")}";
 
@@ -346,8 +405,10 @@ enum Observation
     OneAuthenticatedRequest,
 }
 
-// What the loopback receiver saw: counts and TLS outcome only, never the bytes.
-sealed record Received(Observation Kind, string Tls, int Bytes, bool Authorization, bool Responded);
+// What the loopback receiver saw: counts and outcomes only, never the bytes. Tls is the version
+// once the server has completed the handshake. Reading is "none" if it has not, "end" after a
+// regular end of the stream, and otherwise how it failed.
+sealed record Received(Observation Kind, string Tls, string Reading, int Bytes, bool Authorization, bool Responded);
 
 sealed class TestScope : IDisposable
 {
