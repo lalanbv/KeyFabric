@@ -161,6 +161,7 @@ impl MonotonicClock for ManualClock {
 pub struct ControlClockGuard {
     clock: Arc<dyn MonotonicClock>,
     faulted: AtomicBool,
+    handler_notified: AtomicBool,
     fault_handler: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -172,6 +173,7 @@ impl ControlClockGuard {
         Ok(Self {
             clock,
             faulted: AtomicBool::new(false),
+            handler_notified: AtomicBool::new(false),
             fault_handler: OnceLock::new(),
         })
     }
@@ -220,9 +222,7 @@ impl ControlClockGuard {
     /// Permanently latches the control clock fault bit for this control epoch.
     pub fn latch_fault(&self) {
         if !self.faulted.swap(true, Ordering::AcqRel) {
-            if let Some(handler) = self.fault_handler.get() {
-                handler();
-            }
+            self.notify_fault_handler();
         }
     }
 
@@ -235,9 +235,18 @@ impl ControlClockGuard {
             return false;
         }
         if self.faulted.load(Ordering::Acquire) {
-            handler();
+            self.notify_fault_handler();
         }
         true
+    }
+
+    fn notify_fault_handler(&self) {
+        let Some(handler) = self.fault_handler.get() else {
+            return;
+        };
+        if !self.handler_notified.swap(true, Ordering::AcqRel) {
+            handler();
+        }
     }
 
     /// Returns true once this control epoch's clock fault latch has been tripped.
@@ -306,5 +315,20 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(guard.is_faulted());
+    }
+
+    #[test]
+    fn clock_guard_notifies_a_late_fault_handler_once() {
+        let guard = ControlClockGuard::verify_and_new(ManualClock::new(100)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        guard.latch_fault();
+        let callback_calls = Arc::clone(&calls);
+
+        assert!(guard.set_fault_handler(Arc::new(move || {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+        })));
+        guard.latch_fault();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
