@@ -16,9 +16,10 @@ use std::ffi::OsString;
 use std::hint::black_box;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use keynexus_core::{
     AuthBuffer, BoundedPool, ManualClock, RuntimeGate, SecretInput, SlotCore,
@@ -35,12 +36,24 @@ use keynexus_types::limits::{
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
     CanonicalDestination, CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, HostRunId,
-    IntegrationLevel, OfferId, OperationKind, PairingOffer, ProfileId, ProviderBinding, ProviderId,
-    ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft, RouteGroupDef,
-    RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode, RoutePolicyKind,
-    ShutdownDeadline, SlotAccessPolicy, SlotId, SlotSpec, SlotVisibility, TargetAddress,
-    TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+    IntegrationLevel, NexusError, OfferId, OperationKind, PairingOffer, ProfileId, ProviderBinding,
+    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
+    RouteGroupDef, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
+    RoutePolicyKind, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotSpec, SlotStateKind,
+    SlotVisibility, TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
+
+const LOAD_WORKER_LIMIT: usize = 2;
+const LOAD_START_TIMEOUT: Duration = Duration::from_secs(5);
+const LOAD_WARMING: u8 = 0;
+const LOAD_SAMPLING: u8 = 1;
+const LOAD_STOPPED: u8 = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct LoadWindowProgress {
+    window_ns: u128,
+    witness_offsets_ns: [(u128, u128); LOAD_WORKER_LIMIT],
+}
 
 #[derive(Clone, Copy, Debug)]
 struct LatencySummary {
@@ -49,6 +62,7 @@ struct LatencySummary {
     p95_ns: u64,
     p99_ns: u64,
     max_ns: u64,
+    load_progress: Option<LoadWindowProgress>,
 }
 
 fn summarize(samples: &mut [u64]) -> LatencySummary {
@@ -65,6 +79,7 @@ fn summarize(samples: &mut [u64]) -> LatencySummary {
         p95_ns: samples[idx(95, 100)],
         p99_ns: samples[idx(99, 100)],
         max_ns: samples[n - 1],
+        load_progress: None,
     }
 }
 
@@ -82,11 +97,58 @@ fn report_rounds(name: &str, rounds: usize, mut run_round: impl FnMut() -> Laten
     print_rounds(name, &summaries)
 }
 
+/// <summary>整场所有轮次均有效才报告分位数；快速冒烟可跳过缺少负载见证的场景。</summary>
+fn report_checked_rounds(
+    name: &str,
+    rounds: usize,
+    quick: bool,
+    mut run_round: impl FnMut() -> Result<LatencySummary, BenchmarkError>,
+) -> Result<(), BenchmarkError> {
+    let mut summaries = Vec::with_capacity(rounds);
+    let mut invalid = false;
+    for index in 1..=rounds {
+        match run_round() {
+            Ok(summary) => {
+                summaries.push(summary);
+            }
+            Err(BenchmarkError::LoadWorker(LoadWorkerError::MissingWitness { worker }))
+                if quick =>
+            {
+                invalid = true;
+                println!(
+                    "| {name} | {index} | — | — | — | — | 冒烟无效：线程 {worker} 缺少窗内见证 |"
+                );
+            }
+            Err(error) => {
+                eprintln!("{name} 第 {index} 轮无效：{error}");
+                return Err(error);
+            }
+        }
+    }
+    if invalid {
+        println!("| {name} | — | — | — | — | — | 无有效汇总 |");
+    } else {
+        print_rounds(name, &summaries);
+    }
+    Ok(())
+}
+
 /// <summary>独立打印每条路径的分轮分布；跨轮最大值不用于推算配对差值。</summary>
 fn print_rounds(name: &str, summaries: &[LatencySummary]) -> u64 {
     let mut worst_p99 = 0u64;
     let mut worst_max = 0u64;
     for (index, summary) in summaries.iter().enumerate() {
+        if let Some(progress) = summary.load_progress {
+            println!(
+                "| {name} 负载见证 | {} | — | — | — | — | 窗 {} ns；线程1 {}..{} ns；线程2 {}..{} ns |",
+                index + 1,
+                progress.window_ns,
+                progress.witness_offsets_ns[0].0,
+                progress.witness_offsets_ns[0].1,
+                progress.witness_offsets_ns[1].0,
+                progress.witness_offsets_ns[1].1,
+            );
+        }
         worst_p99 = worst_p99.max(summary.p99_ns);
         worst_max = worst_max.max(summary.max_ns);
         println!(
@@ -397,39 +459,284 @@ enum ControlLoadMode {
     Overloaded,
 }
 
-/// <summary>过载线程与当前量测同寿命，创建中断或主线程异常也必须停止并回收。</summary>
-#[derive(Default)]
+#[derive(Debug)]
+enum LoadWorkerError {
+    SpawnFailed(std::io::ErrorKind),
+    StartupTimeout,
+    WorkerFailed,
+    WorkerPanicked,
+    MissingWitness { worker: usize },
+}
+
+#[derive(Clone, Copy)]
+struct LoadWitness {
+    started: Instant,
+    finished: Instant,
+}
+
+impl LoadWitness {
+    /// <summary>只接受操作的起止时刻都严格位于采样区间中的见证。</summary>
+    fn is_within(self, window_start: Instant, window_finish: Instant) -> bool {
+        window_start <= self.started
+            && self.started <= self.finished
+            && self.finished < window_finish
+    }
+}
+
+struct LoadWorker {
+    ready: Receiver<()>,
+    handle: thread::JoinHandle<Result<Option<LoadWitness>, LoadWorkerError>>,
+}
+
+/// <summary>过载测量只观察两个固定工作线程的启动及结果，不在操作循环中分配。</summary>
 struct LoadWorkers {
-    stop: Arc<AtomicBool>,
-    handles: Vec<thread::JoinHandle<()>>,
+    phase: Arc<AtomicU8>,
+    workers: [Option<LoadWorker>; LOAD_WORKER_LIMIT],
+}
+
+impl Default for LoadWorkers {
+    fn default() -> Self {
+        Self {
+            phase: Arc::new(AtomicU8::new(LOAD_WARMING)),
+            workers: std::array::from_fn(|_| None),
+        }
+    }
 }
 
 impl LoadWorkers {
-    /// <summary>每次负载操作前检查本轮停止标记，操作不持有量测协调锁。</summary>
-    fn spawn(&mut self, mut operation: impl FnMut() + Send + 'static) {
-        let stop = Arc::clone(&self.stop);
-        self.handles.push(thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                operation();
-            }
-        }));
+    /// <summary>启动两条相同负载的线程，实际操作成功后才允许主线程预热或采样。</summary>
+    fn start(
+        &mut self,
+        operation: impl FnMut() -> bool + Clone + Send + 'static,
+    ) -> Result<(), LoadWorkerError> {
+        for _ in 0..LOAD_WORKER_LIMIT {
+            self.spawn(operation.clone())?;
+        }
+        self.wait_until_ready(LOAD_START_TIMEOUT)
     }
 
-    /// <summary>先通知全部线程，再逐个回收；保留第一个错误而不短路后续等待。</summary>
-    fn stop(&mut self) -> thread::Result<()> {
-        self.stop.store(true, Ordering::Relaxed);
-        let mut result = Ok(());
-        for handle in self.handles.drain(..) {
-            result = result.and(handle.join());
+    /// <summary>每线程先正确完成一次实际操作才报告就绪，采样期额外记录一项操作的时戳。</summary>
+    fn spawn(
+        &mut self,
+        operation: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(), LoadWorkerError> {
+        self.spawn_inner(|| {}, || {}, operation)
+    }
+
+    /// <summary>受控测试延迟线程的首项操作，验证启动超时后线程仍可回收。</summary>
+    #[cfg(test)]
+    fn spawn_after_startup(
+        &mut self,
+        before_ready: impl FnOnce() + Send + 'static,
+        operation: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(), LoadWorkerError> {
+        self.spawn_inner(before_ready, || {}, operation)
+    }
+
+    /// <summary>受控测试可暂停就绪线程，验证空采样窗不能被启动或预热操作冒充。</summary>
+    #[cfg(test)]
+    fn spawn_with_gates(
+        &mut self,
+        before_ready: impl FnOnce() + Send + 'static,
+        after_ready: impl FnOnce() + Send + 'static,
+        operation: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(), LoadWorkerError> {
+        self.spawn_inner(before_ready, after_ready, operation)
+    }
+
+    fn spawn_inner(
+        &mut self,
+        before_ready: impl FnOnce() + Send + 'static,
+        after_ready: impl FnOnce() + Send + 'static,
+        mut operation: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(), LoadWorkerError> {
+        let worker_index = self
+            .workers
+            .iter()
+            .position(Option::is_none)
+            .ok_or(LoadWorkerError::WorkerFailed)?;
+        let phase = Arc::clone(&self.phase);
+        let (ready_sender, ready) = sync_channel(1);
+        let handle = thread::Builder::new()
+            .spawn(move || {
+                before_ready();
+                if phase.load(Ordering::Acquire) == LOAD_STOPPED {
+                    return Ok(None);
+                }
+                if !operation() {
+                    return Err(LoadWorkerError::WorkerFailed);
+                }
+                if ready_sender.send(()).is_err() {
+                    return Ok(None);
+                }
+                drop(ready_sender);
+                after_ready();
+                let mut witness = None;
+                loop {
+                    match phase.load(Ordering::Acquire) {
+                        LOAD_STOPPED => return Ok(witness),
+                        LOAD_SAMPLING if witness.is_none() => {
+                            let started = Instant::now();
+                            if !operation() {
+                                return Err(LoadWorkerError::WorkerFailed);
+                            }
+                            witness = Some(LoadWitness {
+                                started,
+                                finished: Instant::now(),
+                            });
+                        }
+                        _ => {
+                            if !operation() {
+                                return Err(LoadWorkerError::WorkerFailed);
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|error| LoadWorkerError::SpawnFailed(error.kind()))?;
+        self.workers[worker_index] = Some(LoadWorker { ready, handle });
+        Ok(())
+    }
+
+    /// <summary>以一个共同截止时刻等待所有工作线程完成热身操作。</summary>
+    fn wait_until_ready(&self, timeout: Duration) -> Result<(), LoadWorkerError> {
+        let deadline = Instant::now() + timeout;
+        for worker in &self.workers {
+            let worker = worker.as_ref().ok_or(LoadWorkerError::WorkerFailed)?;
+            match worker
+                .ready
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => return Err(LoadWorkerError::StartupTimeout),
+                Err(RecvTimeoutError::Disconnected) => return Err(LoadWorkerError::WorkerFailed),
+            }
         }
-        result
+        Ok(())
+    }
+
+    /// <summary>先记录窗口起点再发布采样阶段，线程观察阶段后才会启动见证操作。</summary>
+    fn begin_sampling(&self) -> Instant {
+        let started = Instant::now();
+        self.phase.store(LOAD_SAMPLING, Ordering::Release);
+        started
+    }
+
+    /// <summary>先关闭采样窗口再逐个 join，并验证每线程的完整操作严格位于窗口内。</summary>
+    fn finish_sampling(&mut self, started: Instant) -> Result<LoadWindowProgress, LoadWorkerError> {
+        let finished = self.close_sampling();
+        self.join(Some((started, finished)))
+    }
+
+    fn close_sampling(&self) -> Instant {
+        let finished = Instant::now();
+        self.phase.store(LOAD_STOPPED, Ordering::Release);
+        finished
+    }
+
+    /// <summary>非采样与展开路径也先通知停止，再等待全部工作线程退出。</summary>
+    fn stop(&mut self) -> Result<(), LoadWorkerError> {
+        self.phase.store(LOAD_STOPPED, Ordering::Release);
+        self.join(None).map(|_| ())
+    }
+
+    fn join(
+        &mut self,
+        window: Option<(Instant, Instant)>,
+    ) -> Result<LoadWindowProgress, LoadWorkerError> {
+        let mut progress = LoadWindowProgress {
+            window_ns: window.map_or(0, |(started, finished)| {
+                finished.duration_since(started).as_nanos()
+            }),
+            witness_offsets_ns: [(0, 0); LOAD_WORKER_LIMIT],
+        };
+        let mut worker_error = None;
+        let mut panicked = false;
+        let mut missing_witness = None;
+        for (index, worker) in self.workers.iter_mut().enumerate() {
+            if let Some(worker) = worker.take() {
+                match worker.handle.join() {
+                    Ok(Ok(witness)) => {
+                        if let Some((started, finished)) = window {
+                            match witness.filter(|item| item.is_within(started, finished)) {
+                                Some(witness) => {
+                                    progress.witness_offsets_ns[index] = (
+                                        witness.started.duration_since(started).as_nanos(),
+                                        witness.finished.duration_since(started).as_nanos(),
+                                    );
+                                }
+                                None => {
+                                    missing_witness.get_or_insert(index + 1);
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        worker_error.get_or_insert(error);
+                    }
+                    Err(_) => panicked = true,
+                }
+            } else if window.is_some() {
+                missing_witness.get_or_insert(index + 1);
+            }
+        }
+        if panicked {
+            return Err(LoadWorkerError::WorkerPanicked);
+        }
+        if let Some(error) = worker_error {
+            return Err(error);
+        }
+        if let Some(worker) = missing_witness {
+            return Err(LoadWorkerError::MissingWitness { worker });
+        }
+        Ok(progress)
     }
 }
 
 impl Drop for LoadWorkers {
-    /// <summary>展开路径同样等到线程退出，不以负载错误覆盖原异常。</summary>
+    /// <summary>展开路径同样通知停止并等待全部工作线程返回。</summary>
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[derive(Debug)]
+enum BenchmarkError {
+    LoadWorker(LoadWorkerError),
+    ControlOperation,
+}
+
+impl From<LoadWorkerError> for BenchmarkError {
+    fn from(error: LoadWorkerError) -> Self {
+        Self::LoadWorker(error)
+    }
+}
+
+impl std::fmt::Display for LoadWorkerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SpawnFailed(error) => write!(formatter, "worker spawn failed: {error}"),
+            Self::StartupTimeout => formatter.write_str("worker startup timed out"),
+            Self::WorkerFailed => formatter.write_str("worker operation returned an error"),
+            Self::WorkerPanicked => formatter.write_str("a load worker panicked"),
+            Self::MissingWitness { worker } => {
+                write!(
+                    formatter,
+                    "worker {worker} had no complete operation inside the sample window"
+                )
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for BenchmarkError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoadWorker(error) => write!(formatter, "load worker failed: {error}"),
+            Self::ControlOperation => {
+                formatter.write_str("control operation returned an unexpected result")
+            }
+        }
     }
 }
 
@@ -437,7 +744,7 @@ fn bench_host_selection_admission(
     mode: ControlLoadMode,
     warmup: usize,
     samples: usize,
-) -> LatencySummary {
+) -> Result<LatencySummary, BenchmarkError> {
     let key = synthetic_key(256);
     let mut builder = NexusBuilder::new(ApplicationId::new("host-lat").unwrap());
     let p = builder
@@ -506,9 +813,10 @@ fn bench_host_selection_admission(
         )
         .unwrap();
 
-    let mut prebinds = Vec::new();
+    let mut connections = Vec::new();
     let mut ctrl_opt = None;
     let mut load = LoadWorkers::default();
+    let mut startup = Ok(());
 
     if !matches!(mode, ControlLoadMode::Disabled) {
         let clock = ManualClock::new(10_000);
@@ -565,70 +873,90 @@ fn bench_host_selection_admission(
                 mat.approval.grant_id,
             )
             .unwrap();
+            connections.push(conn);
             for _ in 0..MAX_PREBIND_CONNECTIONS {
-                prebinds.push(ctrl.accept_connection().unwrap());
+                connections.push(ctrl.accept_connection().unwrap());
             }
-            for _ in 0..2 {
-                let control = ctrl.clone();
-                let target = target.clone();
-                let gid = mat.approval.grant_id;
-                load.spawn(move || {
-                    let _ = control.accept_connection();
-                    let _ = control.get_slot(conn, &target, gid);
-                });
-            }
+            let control = ctrl.clone();
+            let gid = mat.approval.grant_id;
+            startup = load.start(move || {
+                let pool_full = match control.accept_connection() {
+                    Err(NexusError::ConnectionClosed) => true,
+                    Ok(connection) => {
+                        control.disconnect(connection);
+                        false
+                    }
+                    Err(_) => false,
+                };
+                pool_full
+                    && control
+                        .get_slot(conn, &target, gid)
+                        .is_ok_and(|snapshot| snapshot.slot_id == target.slot_id)
+            });
         }
         ctrl_opt = Some(ctrl);
     }
 
-    let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
-    for _ in 0..warmup {
-        let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
-        let vconn = VerifiedConnection::verify(
-            &attempt,
-            b_local.destination.clone(),
-            "local.lat.test",
-            true,
-        )
-        .unwrap();
-        let adm = runtime
-            .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
+    let sample_result = (|| {
+        startup?;
+        let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        for _ in 0..warmup {
+            let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
+            let vconn = VerifiedConnection::verify(
+                &attempt,
+                b_local.destination.clone(),
+                "local.lat.test",
+                true,
+            )
             .unwrap();
-        black_box(out.as_bytes());
-        black_box(adm);
-        out.clear();
-    }
-    let mut buf = Vec::with_capacity(samples);
-    for _ in 0..samples {
-        let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
-        let vconn = VerifiedConnection::verify(
-            &attempt,
-            b_local.destination.clone(),
-            "local.lat.test",
-            true,
-        )
-        .unwrap();
-        let start = Instant::now();
-        let adm = runtime
-            .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
+            let adm = runtime
+                .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
+                .unwrap();
+            black_box(out.as_bytes());
+            black_box(adm);
+            out.clear();
+        }
+        let mut buf = Vec::with_capacity(samples);
+        let sample_window_start =
+            matches!(mode, ControlLoadMode::Overloaded).then(|| load.begin_sampling());
+        for _ in 0..samples {
+            let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
+            let vconn = VerifiedConnection::verify(
+                &attempt,
+                b_local.destination.clone(),
+                "local.lat.test",
+                true,
+            )
             .unwrap();
-        black_box(out.as_bytes());
-        black_box(adm);
-        out.clear();
-        buf.push(elapsed_ns(start));
-    }
+            let start = Instant::now();
+            let adm = runtime
+                .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
+                .unwrap();
+            black_box(out.as_bytes());
+            black_box(adm);
+            out.clear();
+            buf.push(elapsed_ns(start));
+        }
+        let load_progress = sample_window_start
+            .map(|started| load.finish_sampling(started))
+            .transpose()?;
+        let mut summary = summarize(&mut buf);
+        summary.load_progress = load_progress;
+        Ok(summary)
+    })();
 
-    load.stop().unwrap();
+    let stop_result = load.stop();
     if let Some(ctrl) = ctrl_opt {
-        for c in prebinds {
-            ctrl.disconnect(c);
+        for connection in connections {
+            ctrl.disconnect(connection);
         }
     }
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
-    summarize(&mut buf)
+    stop_result?;
+    sample_result
 }
 
-fn bench_disarm_under_g18_overload(samples: usize) -> LatencySummary {
+fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, BenchmarkError> {
     let key = synthetic_key(256);
     let mut builder = NexusBuilder::new(ApplicationId::new("disarm-lat").unwrap());
     let p = builder
@@ -674,32 +1002,53 @@ fn bench_disarm_under_g18_overload(samples: usize) -> LatencySummary {
         prebinds.push(ctrl.accept_connection().unwrap());
     }
     let mut load = LoadWorkers::default();
-    for _ in 0..2 {
+    let sample_result = (|| {
         let control = ctrl.clone();
-        load.spawn(move || {
-            let _ = control.accept_connection();
-        });
-    }
+        load.start(move || match control.accept_connection() {
+            Err(NexusError::ConnectionClosed) => true,
+            Ok(connection) => {
+                control.disconnect(connection);
+                false
+            }
+            Err(_) => false,
+        })?;
 
-    let admin = runtime.local_admin(reg.slot_id).unwrap();
-    let mut buf = Vec::with_capacity(samples);
-    for _ in 0..samples {
-        let rev = admin.snapshot().unwrap().rev;
-        admin
-            .set_local(rev, SecretInput::from_bytes(&key).unwrap())
-            .unwrap();
-        let start = Instant::now();
-        let new_rev = admin.block_and_disarm().unwrap();
-        black_box(new_rev);
-        buf.push(elapsed_ns(start));
-    }
+        let admin = runtime.local_admin(reg.slot_id).unwrap();
+        let mut buf = Vec::with_capacity(samples);
+        let sample_window_start = load.begin_sampling();
+        for _ in 0..samples {
+            let rev = admin.snapshot().unwrap().rev;
+            admin
+                .set_local(rev, SecretInput::from_bytes(&key).unwrap())
+                .unwrap();
+            let armed_rev = admin.snapshot().unwrap().rev;
+            let start = Instant::now();
+            let disarm_result = admin.block_and_disarm();
+            let sample_ns = elapsed_ns(start);
+            let disarmed_rev = disarm_result.map_err(|_| BenchmarkError::ControlOperation)?;
+            let snapshot = admin.snapshot().unwrap();
+            if disarmed_rev <= armed_rev
+                || snapshot.rev != disarmed_rev
+                || snapshot.state != SlotStateKind::Blocked
+            {
+                return Err(BenchmarkError::ControlOperation);
+            }
+            black_box(disarmed_rev);
+            buf.push(sample_ns);
+        }
+        let load_progress = load.finish_sampling(sample_window_start)?;
+        let mut summary = summarize(&mut buf);
+        summary.load_progress = Some(load_progress);
+        Ok(summary)
+    })();
 
-    load.stop().unwrap();
-    for c in prebinds {
-        ctrl.disconnect(c);
+    let stop_result = load.stop();
+    for connection in prebinds {
+        ctrl.disconnect(connection);
     }
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
-    summarize(&mut buf)
+    stop_result?;
+    sample_result
 }
 
 /// <summary>将同一宿主的直连选择与路由固定到同一叶子，逐对交换计时顺序。</summary>
@@ -1178,22 +1527,46 @@ fn main() -> ExitCode {
     });
     let host_samples = if quick { 500 } else { 5_000 };
     let host_warmup = if quick { 50 } else { 500 };
-    let _ = report_rounds("宿主选择复核+准入（无控制）", rounds, || {
-        bench_host_selection_admission(ControlLoadMode::Disabled, host_warmup, host_samples)
-    });
-    let _ = report_rounds(
+    let report = report_checked_rounds(
+        "宿主选择复核+准入（无控制）",
+        rounds,
+        quick,
+        || bench_host_selection_admission(ControlLoadMode::Disabled, host_warmup, host_samples),
+    );
+    if let Err(error) = report {
+        eprintln!("量测轮次无效：{error}");
+        return ExitCode::FAILURE;
+    }
+    let report = report_checked_rounds(
         "宿主选择复核+准入（空闲控制）",
         rounds,
+        quick,
         || bench_host_selection_admission(ControlLoadMode::Idle, host_warmup, host_samples),
     );
-    let _ = report_rounds(
+    if let Err(error) = report {
+        eprintln!("量测轮次无效：{error}");
+        return ExitCode::FAILURE;
+    }
+    let report = report_checked_rounds(
         "宿主选择复核+准入（G18 控制过载）",
         rounds,
+        quick,
         || bench_host_selection_admission(ControlLoadMode::Overloaded, host_warmup, host_samples),
     );
-    let _ = report_rounds("G18 过载下本地急停 BlockAndDisarm", rounds, || {
-        bench_disarm_under_g18_overload(disarm_samples)
-    });
+    if let Err(error) = report {
+        eprintln!("量测轮次无效：{error}");
+        return ExitCode::FAILURE;
+    }
+    let report = report_checked_rounds(
+        "G18 过载下本地急停 BlockAndDisarm",
+        rounds,
+        quick,
+        || bench_disarm_under_g18_overload(disarm_samples),
+    );
+    if let Err(error) = report {
+        eprintln!("量测轮次无效：{error}");
+        return ExitCode::FAILURE;
+    }
     let one_member = report_route_rounds(1, rounds, host_warmup, host_samples);
     let full_group = report_route_rounds(
         MAX_MEMBERS_PER_ROUTE_GROUP,
@@ -1223,10 +1596,225 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchmarkMode, CONTENTION_CASES, CONTENTION_ORDERS, OsString,
-        bench_slot_8_thread_contention_phases, max_paired_p99_delta, parse_mode, summarize,
+        BenchmarkMode, CONTENTION_CASES, CONTENTION_ORDERS, LOAD_WORKER_LIMIT, LoadWorkerError,
+        LoadWorkers, OsString, bench_slot_8_thread_contention_phases, max_paired_p99_delta,
+        parse_mode, summarize,
     };
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::sync_channel;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// <summary>快速冒烟只能忽略缺见证，不能忽略后续真实操作失败；全量模式拒绝缺见证。</summary>
+    #[test]
+    fn missing_witness_does_not_mask_later_worker_failure() {
+        for quick in [false, true] {
+            let mut rounds = 0;
+            let result = super::report_checked_rounds("test", 3, quick, || {
+                rounds += 1;
+                match rounds {
+                    1 => Ok(summarize(&mut [1])),
+                    2 => Err(LoadWorkerError::MissingWitness { worker: 1 }.into()),
+                    _ => Err(LoadWorkerError::WorkerFailed.into()),
+                }
+            });
+            if quick {
+                assert_eq!(rounds, 3);
+                assert!(matches!(
+                    result,
+                    Err(super::BenchmarkError::LoadWorker(
+                        LoadWorkerError::WorkerFailed
+                    ))
+                ));
+            } else {
+                assert_eq!(rounds, 2);
+                assert!(matches!(
+                    result,
+                    Err(super::BenchmarkError::LoadWorker(
+                        LoadWorkerError::MissingWitness { .. }
+                    ))
+                ));
+            }
+        }
+    }
+
+    /// <summary>限时就绪失败后仍回收延迟启动的线程及其资源。</summary>
+    #[test]
+    fn delayed_start_fails_and_joins_worker() {
+        let owners = Arc::new(());
+        let owner = Arc::clone(&owners);
+        let mut load = LoadWorkers::default();
+        let (release, gate) = sync_channel::<()>(1);
+        load.spawn_after_startup(
+            move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            },
+            move || {
+                std::hint::black_box(&owner);
+                true
+            },
+        )
+        .unwrap();
+        let readiness = load.wait_until_ready(Duration::ZERO);
+        drop(release);
+        assert!(matches!(readiness, Err(LoadWorkerError::StartupTimeout)));
+        assert!(load.stop().is_ok());
+        assert_eq!(Arc::strong_count(&owners), 1);
+    }
+
+    /// <summary>已就绪线程在采样窗内被门控暂停时，预热操作不能冒充窗内见证。</summary>
+    #[test]
+    fn ready_worker_without_complete_window_operation_is_rejected() {
+        let mut load = LoadWorkers::default();
+        let mut gates = Vec::with_capacity(LOAD_WORKER_LIMIT);
+        for _ in 0..LOAD_WORKER_LIMIT {
+            let (release, gate) = sync_channel::<()>(1);
+            gates.push(release);
+            load.spawn_with_gates(
+                || {},
+                move || {
+                    let _ = gate.recv();
+                },
+                || true,
+            )
+            .unwrap();
+        }
+        load.wait_until_ready(Duration::from_secs(1)).unwrap();
+        let started = load.begin_sampling();
+        let finished = load.close_sampling();
+        drop(gates);
+        assert!(matches!(
+            load.join(Some((started, finished))),
+            Err(LoadWorkerError::MissingWitness { worker: 1 })
+        ));
+    }
+
+    /// <summary>两个固定工作线程均在窗口内完成正确操作时接受并报告各自见证。</summary>
+    #[test]
+    fn successful_worker_operations_are_witnessed_inside_window() {
+        let mut load = LoadWorkers::default();
+        let mut gates = Vec::with_capacity(LOAD_WORKER_LIMIT);
+        let mut operation_counts = Vec::with_capacity(LOAD_WORKER_LIMIT);
+        for _ in 0..LOAD_WORKER_LIMIT {
+            let (release, gate) = sync_channel::<()>(1);
+            gates.push(release);
+            let operation_count = Arc::new(AtomicUsize::new(0));
+            let worker_count = Arc::clone(&operation_count);
+            operation_counts.push(operation_count);
+            load.spawn_with_gates(
+                || {},
+                move || {
+                    let _ = gate.recv();
+                },
+                move || {
+                    worker_count.fetch_add(1, Ordering::Relaxed);
+                    true
+                },
+            )
+            .unwrap();
+        }
+        load.wait_until_ready(Duration::from_secs(1)).unwrap();
+        let started = load.begin_sampling();
+        drop(gates);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while operation_counts
+            .iter()
+            .any(|count| count.load(Ordering::Relaxed) < 3)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "workers did not complete sample operations"
+            );
+            thread::yield_now();
+        }
+        let progress = load.finish_sampling(started).unwrap();
+        for (begin, end) in progress.witness_offsets_ns {
+            assert!(begin <= end && end < progress.window_ns);
+        }
+    }
+
+    /// <summary>操作虽在采样窗内开始但在关窗后结束时，不能作为完整负载见证。</summary>
+    #[test]
+    fn operation_finishing_after_window_is_rejected() {
+        let mut load = LoadWorkers::default();
+        let (release_worker, worker_gate) = sync_channel::<()>(1);
+        let (release_operation, operation_gate) = sync_channel::<()>(1);
+        let (started_sender, started_receiver) = sync_channel(1);
+        let mut first = true;
+        load.spawn_with_gates(
+            || {},
+            move || {
+                let _ = worker_gate.recv();
+            },
+            move || {
+                if first {
+                    first = false;
+                    return true;
+                }
+                started_sender.send(()).unwrap();
+                let _ = operation_gate.recv();
+                true
+            },
+        )
+        .unwrap();
+        load.spawn(|| true).unwrap();
+        load.wait_until_ready(Duration::from_secs(1)).unwrap();
+        let started = load.begin_sampling();
+        drop(release_worker);
+        started_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        let finished = load.close_sampling();
+        drop(release_operation);
+        assert!(matches!(
+            load.join(Some((started, finished))),
+            Err(LoadWorkerError::MissingWitness { worker: 1 })
+        ));
+    }
+
+    /// <summary>实宿主过载场景不把平台调度影响误判为操作结果错误；有效轮必须包含完整样本。</summary>
+    #[test]
+    fn overloaded_benchmarks_validate_control_results_and_overlap() {
+        let admission =
+            super::bench_host_selection_admission(super::ControlLoadMode::Overloaded, 0, 500);
+        let disarm = super::bench_disarm_under_g18_overload(500);
+        for result in [admission, disarm] {
+            match result {
+                Ok(summary) => {
+                    assert_eq!(summary.samples, 500);
+                    let progress = summary.load_progress.unwrap();
+                    for (begin, end) in progress.witness_offsets_ns {
+                        assert!(begin <= end && end < progress.window_ns);
+                    }
+                }
+                Err(super::BenchmarkError::LoadWorker(LoadWorkerError::MissingWitness {
+                    ..
+                })) => {}
+                Err(error) => panic!("unexpected benchmark error: {error}"),
+            }
+        }
+    }
+
+    /// <summary>负载操作结果错误后仍回收所有线程并释放其持有资源。</summary>
+    #[test]
+    fn failed_operation_joins_every_worker_before_reporting_error() {
+        let owners = Arc::new(());
+        let owner = Arc::clone(&owners);
+        let mut load = LoadWorkers::default();
+        load.spawn(|| false).unwrap();
+        load.spawn(move || {
+            std::hint::black_box(&owner);
+            true
+        })
+        .unwrap();
+        assert!(matches!(
+            load.wait_until_ready(Duration::from_secs(1)),
+            Err(LoadWorkerError::WorkerFailed)
+        ));
+        assert!(load.stop().is_err());
+        assert_eq!(Arc::strong_count(&owners), 1);
+    }
 
     /// <summary>主量测展开时，即使没有执行显式停止，也必须等所有负载归还持有的资源。</summary>
     #[test]
@@ -1238,7 +1826,9 @@ mod tests {
                 let owner = Arc::clone(&owners);
                 load.spawn(move || {
                     std::hint::black_box(&owner);
-                });
+                    true
+                })
+                .unwrap();
             }
             panic!("measurement");
         });
@@ -1252,16 +1842,20 @@ mod tests {
         let mut load = super::LoadWorkers::default();
         let owners = Arc::new(());
         let owner = Arc::clone(&owners);
-        let (started, ready) = std::sync::mpsc::sync_channel(0);
         load.spawn(move || {
-            started.send(()).unwrap();
             panic!("overload");
-        });
+        })
+        .unwrap();
         load.spawn(move || {
             std::hint::black_box(&owner);
-        });
-        ready.recv().unwrap();
-        assert!(load.stop().is_err());
+            true
+        })
+        .unwrap();
+        assert!(matches!(
+            load.wait_until_ready(Duration::from_secs(1)),
+            Err(LoadWorkerError::WorkerFailed)
+        ));
+        assert!(matches!(load.stop(), Err(LoadWorkerError::WorkerPanicked)));
         assert_eq!(Arc::strong_count(&owners), 1);
         assert!(load.stop().is_ok());
     }
