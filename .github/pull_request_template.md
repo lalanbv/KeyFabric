@@ -16,6 +16,7 @@
 
 - 双方风险分级及依据 / 实际写入者 / 适用政策与授权记录：
 - 固定候选、适用的独立审查与汇总报告链接 / 仅同步主线时的沿用依据：
+- 项目批准与 GitHub 审查结果 / 若逐件授权，填写本 PR 与当前头的授权链接、两侧原件、风险责任和有效期：
 - [执行单](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/ai-review-runbook.md)中的未决事项 / 合入后验收人：
 
 ## 合并前
