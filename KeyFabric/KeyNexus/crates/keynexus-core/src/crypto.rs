@@ -618,14 +618,12 @@ fn compress_block(state: &mut [u32; 8], block: &[u8]) {
         b = a;
         a = temp1.wrapping_add(temp2);
 
-        if i == 63 {
-            s1.zeroize();
-            ch.zeroize();
-            temp1.zeroize();
-            s0.zeroize();
-            maj.zeroize();
-            temp2.zeroize();
-        }
+        s1.zeroize();
+        ch.zeroize();
+        temp1.zeroize();
+        s0.zeroize();
+        maj.zeroize();
+        temp2.zeroize();
     }
 
     state[0] = state[0].wrapping_add(a);
