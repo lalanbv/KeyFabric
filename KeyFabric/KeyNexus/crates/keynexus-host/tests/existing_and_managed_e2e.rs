@@ -40,6 +40,8 @@ use zeroize::Zeroizing;
 const FIXTURE_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const FIXTURE_REQUEST_HEAD_LIMIT: usize = MAX_API_KEY_LEN + 1024;
 const FIXTURE_REQUEST_BODY_LIMIT: usize = 16 * 1024;
+const FIXTURE_RESPONSE_HEAD_LIMIT: u64 = 512;
+const FIXTURE_RESPONSE_BODY: &[u8; 15] = br#"{"status":"ok"}"#;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RecordedRequest {
@@ -445,6 +447,66 @@ fn connect_to_upstream(addr: SocketAddr) -> Result<TcpStream, NexusError> {
     Ok(tcp)
 }
 
+/// <summary>仅验证夹具的固定长度成功应答；读满声明的正文即完成，不等待 TLS EOF。</summary>
+fn read_fixture_response(stream: impl Read) -> Result<(), NexusError> {
+    let mut reader = BufReader::new(stream).take(FIXTURE_RESPONSE_HEAD_LIMIT);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|_| NexusError::Unavailable)?;
+    if line != "HTTP/1.1 200 OK\r\n" {
+        return Err(NexusError::Unavailable);
+    }
+
+    let mut length = None;
+    loop {
+        line.clear();
+        reader
+            .read_line(&mut line)
+            .map_err(|_| NexusError::Unavailable)?;
+        let header = line.strip_suffix("\r\n").ok_or(NexusError::Unavailable)?;
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header.split_once(':').ok_or(NexusError::Unavailable)?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            || value
+                .bytes()
+                .any(|byte| byte.is_ascii_control() && byte != b'\t')
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            return Err(NexusError::Unavailable);
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let value = value.trim_matches([' ', '\t']);
+            if length.is_some() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(NexusError::Unavailable);
+            }
+            length = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| NexusError::Unavailable)?,
+            );
+        }
+    }
+
+    if length != Some(FIXTURE_RESPONSE_BODY.len()) {
+        return Err(NexusError::Unavailable);
+    }
+    let mut body = [0; FIXTURE_RESPONSE_BODY.len()];
+    reader
+        .into_inner()
+        .read_exact(&mut body)
+        .map_err(|_| NexusError::Unavailable)?;
+    if &body != FIXTURE_RESPONSE_BODY {
+        return Err(NexusError::Unavailable);
+    }
+    Ok(())
+}
+
 fn send_http_post_tls(
     addr: SocketAddr,
     ca_der: &CertificateDer<'static>,
@@ -472,12 +534,7 @@ fn send_http_post_tls(
         .write_all(raw.as_bytes())
         .map_err(|_| NexusError::Unavailable)?;
     stream.flush().map_err(|_| NexusError::Unavailable)?;
-    let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
-    if !resp.starts_with("HTTP/1.1 200") {
-        return Err(NexusError::Unavailable);
-    }
-    Ok(())
+    read_fixture_response(&mut stream)
 }
 
 /// <summary>在未注入取消的回环中，返回实际送达请求所使用的凭证版本。</summary>
@@ -569,12 +626,66 @@ fn send_nexus_attempt_at_handoff(
         return Err(NexusError::Unavailable);
     }
     attempt.release_control_resources();
-    let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
-    if !resp.starts_with("HTTP/1.1 200") {
-        return Err(NexusError::Unavailable);
-    }
+    read_fixture_response(&mut stream)?;
     Ok(Some(admitted.admission.credential_rev))
+}
+
+#[test]
+fn fixture_response_rejects_prefixes_and_invalid_framing() {
+    let invalid: &[&[u8]] = &[
+        b"HTTP/1.1 2000 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n",
+        b"HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\ncontent-length: 15\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nTransfer-Encoding: chunked\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nTransfer-Encoding : chunked\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nX-Fixture: a\0b\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nX-Fixture: a\rb\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nX-Fixture: a\x7fb\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"no\"}",
+    ];
+    for (index, response) in invalid.iter().enumerate() {
+        assert_eq!(
+            read_fixture_response(*response),
+            Err(NexusError::Unavailable),
+            "invalid fixture response {index}"
+        );
+    }
+}
+
+#[test]
+fn fixture_response_limits_headers_without_discarding_buffered_body() {
+    let head_start = "HTTP/1.1 200 OK\r\nX-Filler: ";
+    let head_end = "\r\nContent-Length: 15\r\n\r\n";
+    let limit = FIXTURE_RESPONSE_HEAD_LIMIT as usize;
+    for (head_len, expected) in [(limit, Ok(())), (limit + 1, Err(NexusError::Unavailable))] {
+        let padding = "x".repeat(head_len - head_start.len() - head_end.len());
+        let mut response = format!("{head_start}{padding}{head_end}").into_bytes();
+        response.extend_from_slice(FIXTURE_RESPONSE_BODY);
+        assert_eq!(read_fixture_response(response.as_slice()), expected);
+    }
+}
+
+#[test]
+fn fixture_response_reads_declared_body_without_waiting_for_eof() {
+    struct ReadTimeout;
+
+    impl Read for ReadTimeout {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    let headers = b"HTTP/1.1 200 OK\r\nX-Fixture: a\tb\r\nContent-Length: 15\r\n\r\n";
+    let complete = headers
+        .as_slice()
+        .chain(FIXTURE_RESPONSE_BODY.as_slice())
+        .chain(ReadTimeout);
+    assert_eq!(read_fixture_response(complete), Ok(()));
+    let partial = headers.as_slice().chain(b"{".as_slice()).chain(ReadTimeout);
+    assert_eq!(read_fixture_response(partial), Err(NexusError::Unavailable));
 }
 
 #[test]

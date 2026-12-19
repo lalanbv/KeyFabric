@@ -12,9 +12,10 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::child;
 use crate::linux;
 use crate::lower_hex;
 use crate::report::Report;
@@ -22,7 +23,7 @@ use crate::scratch::ScratchDir;
 
 const PING: &[u8; 8] = b"kf06ping";
 const PONG: &[u8; 8] = b"kf06pong";
-const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+const PEER_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn random_hex<const N: usize>() -> io::Result<String> {
     let mut bytes = [0_u8; N];
@@ -186,21 +187,43 @@ pub fn run_rundir(r: &mut Report) {
     scratch.finish(r, "rundir.cleanup");
 }
 
-fn accept_with_timeout(listener: &UnixListener) -> io::Result<UnixStream> {
+fn time_left(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    Ok(left)
+}
+
+fn accept_until(listener: &UnixListener, deadline: Instant) -> io::Result<UnixStream> {
     listener.set_nonblocking(true)?;
-    let start = Instant::now();
     loop {
         match listener.accept() {
             Ok((s, _)) => {
                 s.set_nonblocking(false)?;
                 return Ok(s);
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock && start.elapsed() < ACCEPT_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(10));
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(time_left(deadline)?.min(Duration::from_millis(10)));
             }
             Err(e) => return Err(e),
         }
     }
+}
+
+/// 截止覆盖整段数据，对方逐字节发送不能延长。
+fn read_until(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        stream.set_read_timeout(Some(time_left(deadline)?))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => filled += n,
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub fn run_sock(r: &mut Report) {
@@ -318,41 +341,115 @@ fn peer_same_uid(r: &mut Report, listener: &UnixListener, path: &Path) {
         Ok(e) => e,
         Err(e) => return r.fail("peer.spawn", format!("{e}")),
     };
-    let mut child = match Command::new(exe)
+    match Command::new(exe)
         .arg("sock-client")
         .arg(path)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     {
-        Ok(c) => c,
-        Err(e) => return r.fail("peer.spawn", format!("{e}")),
-    };
-    let child_pid = child.id();
-    match accept_with_timeout(listener) {
-        Ok(mut stream) => {
-            // 读首帧之前就核对：Linux 在 connect 时记录凭据。
-            match linux::peer_cred(&stream) {
-                Ok(c) => r.check(
-                    "peer.cred_before_read",
-                    u32::try_from(c.pid) == Ok(child_pid) && c.uid == linux::uid() && c.gid == linux::gid(),
-                    format!(
-                        "读首帧前 SO_PEERCRED：pid {}（子进程 {child_pid}）、uid {}、gid {}。凭据取自 connect 时刻，PID 可被复用，不作认证",
-                        c.pid, c.uid, c.gid
-                    ),
-                ),
-                Err(e) => r.fail("peer.cred_before_read", format!("{e}")),
-            }
-            let _ = stream.set_read_timeout(Some(ACCEPT_TIMEOUT));
-            let mut buf = [0_u8; 8];
-            let ok = stream.read_exact(&mut buf).is_ok()
-                && &buf == PING
-                && stream.write_all(PONG).is_ok();
-            r.check("peer.roundtrip", ok, "同 UID 子进程完成一次合成 ping/pong");
+        Ok(child) => {
+            // 失败已写入报告。
+            let _ = serve_child(r, listener, child, Instant::now() + PEER_TIMEOUT);
         }
-        Err(e) => r.fail("peer.accept", format!("{e}")),
+        Err(e) => r.fail("peer.spawn", format!("{e}")),
     }
-    let _ = child.wait();
+}
+
+/// 一次往返依次经过的阶段。到达某一阶段表示之前的阶段都已成功。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Accept,
+    Credential,
+    Read,
+    Write,
+    Exit,
+}
+
+impl Stage {
+    fn failed(self, error: impl Into<io::Error>) -> PeerFailure {
+        PeerFailure {
+            stage: self,
+            error: error.into(),
+        }
+    }
+}
+
+/// 失败的阶段与原错误。
+#[derive(Debug)]
+struct PeerFailure {
+    stage: Stage,
+    error: io::Error,
+}
+
+impl PeerFailure {
+    fn report(&self, r: &mut Report) {
+        let (id, what) = match self.stage {
+            Stage::Accept => ("peer.accept", "接受连接"),
+            Stage::Credential => ("peer.cred_before_read", "核对对端凭据"),
+            Stage::Read => ("peer.roundtrip", "读取合成 ping"),
+            Stage::Write => ("peer.roundtrip", "写回合成 pong"),
+            Stage::Exit => ("peer.roundtrip", "等待客户端正常退出"),
+        };
+        r.fail(id, format!("{what}失败：{}", self.error));
+    }
+}
+
+/// 接受 `child` 的连接并完成一次 ping/pong。连接、核对、收发和等待退出共用一个截止；
+/// 失败时只报告原因，再终止并回收子进程。
+fn serve_child(
+    r: &mut Report,
+    listener: &UnixListener,
+    mut child: Child,
+    deadline: Instant,
+) -> Result<(), PeerFailure> {
+    let result = exchange_with(r, listener, child.id(), deadline).and_then(|()| {
+        let status = child::wait(&mut child, deadline).map_err(|e| Stage::Exit.failed(e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Stage::Exit.failed(io::Error::other(format!("客户端退出 {status}"))))
+        }
+    });
+    match &result {
+        Ok(()) => r.pass(
+            "peer.roundtrip",
+            "同 UID 子进程完成一次合成 ping/pong 并退出",
+        ),
+        Err(failure) => {
+            failure.report(r);
+            child::stop(&mut child, r);
+        }
+    }
+    result
+}
+
+fn exchange_with(
+    r: &mut Report,
+    listener: &UnixListener,
+    child_pid: u32,
+    deadline: Instant,
+) -> Result<(), PeerFailure> {
+    let mut stream = accept_until(listener, deadline).map_err(|e| Stage::Accept.failed(e))?;
+    // 读首帧之前就核对：Linux 在 connect 时记录凭据。
+    let c = linux::peer_cred(&stream).map_err(|e| Stage::Credential.failed(e))?;
+    let detail = format!(
+        "读首帧前 SO_PEERCRED：pid {}（子进程 {child_pid}）、uid {}、gid {}。凭据取自 connect 时刻，PID 可被复用，不作认证",
+        c.pid, c.uid, c.gid
+    );
+    if u32::try_from(c.pid) != Ok(child_pid) || c.uid != linux::uid() || c.gid != linux::gid() {
+        return Err(Stage::Credential.failed(io::Error::other(detail)));
+    }
+    r.pass("peer.cred_before_read", detail);
+    let mut buf = [0_u8; 8];
+    read_until(&mut stream, &mut buf, deadline).map_err(|e| Stage::Read.failed(e))?;
+    if &buf != PING {
+        return Err(Stage::Read.failed(ErrorKind::InvalidData));
+    }
+    time_left(deadline)
+        .and_then(|left| stream.set_write_timeout(Some(left)))
+        .and_then(|()| stream.write_all(PONG))
+        .map_err(|e| Stage::Write.failed(e))
 }
 
 /// 有免密 sudo 时以 nobody 身份运行客户端，确认其他 UID 被 0700 目录挡在 connect 之前。
@@ -433,14 +530,15 @@ fn stage_peer_client(source: &Path, destination: &Path) -> io::Result<()> {
 pub fn client(path: &str) -> i32 {
     match UnixStream::connect(path) {
         Ok(mut s) => {
-            let _ = s.set_read_timeout(Some(ACCEPT_TIMEOUT));
+            let _ = s.set_read_timeout(Some(PEER_TIMEOUT));
             let mut buf = [0_u8; 8];
             if s.write_all(PING).is_ok() && s.read_exact(&mut buf).is_ok() && &buf == PONG {
                 println!("pong");
+                0
             } else {
                 println!("connected");
+                2
             }
-            0
         }
         Err(e) => {
             println!(
@@ -474,5 +572,81 @@ mod tests {
         let error = bind_checked::<()>(path, |_| panic!("must not bind an overlong socket path"))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    const MODE: &str = "KF06_TEST_CLIENT";
+    const SOCKET: &str = "KF06_TEST_SOCKET";
+
+    #[test]
+    #[ignore = "every_outcome_of_the_peer_ends_and_leaves_no_child 的子进程"]
+    fn peer_client() {
+        let (Ok(mode), Ok(path)) = (std::env::var(MODE), std::env::var(SOCKET)) else {
+            return;
+        };
+        let _open = match &*mode {
+            "answers" => return assert_eq!(client(&path), 0),
+            // 收妥回复，但不退出。
+            "lingers" => {
+                assert_eq!(client(&path), 0);
+                None
+            }
+            "silent" => Some(UnixStream::connect(&path).unwrap()),
+            "partial" => {
+                let mut stream = UnixStream::connect(&path).unwrap();
+                stream.write_all(&PING[..3]).unwrap();
+                Some(stream)
+            }
+            _ => None,
+        };
+        // 远长于测试的期限；由父进程终止。
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn every_outcome_of_the_peer_ends_and_leaves_no_child() {
+        let base = std::env::temp_dir().join(format!("kf06-{}", random_hex::<8>().unwrap()));
+        let scratch = ScratchDir::create(base).unwrap();
+        // 超时的阶段说明之前各段都已成功：读取超时表示已接受连接且凭据正确，
+        // 退出超时表示往返已完成。
+        for (mode, limit, timed_out) in [
+            ("absent", Duration::from_secs(1), Some(Stage::Accept)),
+            ("silent", Duration::from_secs(2), Some(Stage::Read)),
+            ("partial", Duration::from_secs(2), Some(Stage::Read)),
+            ("lingers", Duration::from_secs(2), Some(Stage::Exit)),
+            ("answers", PEER_TIMEOUT, None),
+        ] {
+            let path = scratch.path().join(format!("{mode}.sock"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "unix::tests::peer_client", "--ignored"])
+                .env(MODE, mode)
+                .env(SOCKET, &path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let mut report = Report::default();
+            let start = Instant::now();
+            let result = serve_child(&mut report, &listener, child, start + limit);
+            let took = start.elapsed();
+            assert!(took < limit + Duration::from_secs(3), "{mode}: {took:?}");
+            assert_eq!(took >= limit, timed_out.is_some(), "{mode}: {took:?}");
+            assert_eq!(
+                result.map_err(|failure| (failure.stage, failure.error.kind())),
+                timed_out.map_or(Ok(()), |stage| Err((stage, ErrorKind::TimedOut))),
+                "{mode}"
+            );
+            assert_eq!(
+                report.failures(),
+                usize::from(timed_out.is_some()),
+                "{mode}"
+            );
+            // 未回收的子进程在这里仍会以僵尸状态出现。
+            assert!(!Path::new(&format!("/proc/{pid}")).exists(), "{mode}");
+        }
+        let mut report = Report::default();
+        scratch.finish(&mut report, "test.cleanup");
+        assert_eq!(report.failures(), 0);
     }
 }
