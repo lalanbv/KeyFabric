@@ -1773,6 +1773,47 @@ mod tests {
         ));
     }
 
+    /// <summary>第一条线程的有效见证不能替代第二条，且失败后仍回收两个线程。</summary>
+    #[test]
+    fn sampling_requires_a_complete_witness_per_worker() {
+        let base = Instant::now();
+        let tick = |offset| base + Duration::from_nanos(offset);
+        let witness = |start, finish| super::LoadWitness {
+            started: tick(start),
+            finished: tick(finish),
+        };
+        for (second, expected) in [
+            (Some(witness(10, 19)), true),
+            (None, false),
+            (Some(witness(8, 9)), false),
+            (Some(witness(9, 11)), false),
+            (Some(witness(11, 20)), false),
+            (Some(witness(19, 21)), false),
+            (Some(witness(21, 22)), false),
+        ] {
+            let mut load = LoadWorkers::default();
+            for (slot, observed) in load.workers.iter_mut().zip([Some(witness(11, 18)), second]) {
+                let (_sender, ready) = sync_channel(1);
+                *slot = Some(super::LoadWorker {
+                    ready,
+                    handle: thread::spawn(move || Ok(observed)),
+                });
+            }
+            let progress = load.join(Some((tick(10), tick(20))));
+            if expected {
+                let progress = progress.unwrap();
+                assert_eq!(progress.window_ns, 10);
+                assert_eq!(progress.witness_offsets_ns, [(1, 8), (0, 9)]);
+            } else {
+                assert!(matches!(
+                    progress,
+                    Err(LoadWorkerError::MissingWitness { worker: 2 })
+                ));
+            }
+            assert!(load.workers.iter().all(Option::is_none));
+        }
+    }
+
     /// <summary>实宿主过载场景不把平台调度影响误判为操作结果错误；有效轮必须包含完整样本。</summary>
     #[test]
     fn overloaded_benchmarks_validate_control_results_and_overlap() {
