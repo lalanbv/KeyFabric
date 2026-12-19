@@ -86,7 +86,8 @@ impl TlsAcceptor {
     }
 
     /// Checks the client's OS identity, then its certificate. `timeout` covers both; take it
-    /// from `WireConnection::remaining_ms`, so that the host's own limit applies.
+    /// from `WireConnection::remaining_ms`, so that the host's own limit applies. A host that
+    /// stops meanwhile waits for it; [`TlsAcceptor::serve`] gives up earlier.
     ///
     /// Reserve the host's `WireConnection` first. When that fails, or this does, drop the
     /// client without an answer.
@@ -98,10 +99,17 @@ impl TlsAcceptor {
         client: Incoming,
         timeout: Duration,
     ) -> Result<SecureConnection, AcceptError> {
-        let deadline = Deadline::after(timeout);
-        let stream = client.verify(timeout)?;
+        self.accept_by(client, &Deadline::after(timeout))
+    }
+
+    pub(crate) fn accept_by(
+        &self,
+        client: Incoming,
+        deadline: &Deadline,
+    ) -> Result<SecureConnection, AcceptError> {
+        let stream = client.verify(deadline)?;
         let config = Arc::clone(&self.config);
-        let (stream, peer) = TlsStream::accept(stream, config, self.runtime, &deadline)?;
+        let (stream, peer) = TlsStream::accept(stream, config, self.runtime, deadline)?;
         Ok(SecureConnection { stream, peer })
     }
 }

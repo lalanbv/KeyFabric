@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -21,6 +21,7 @@ use rustls::{ClientConfig, ClientConnection, HandshakeKind, SupportedProtocolVer
 
 use super::*;
 use crate::identity::server_name;
+use crate::stream::ASK_AGAIN;
 
 const LONG: Duration = Duration::from_secs(20);
 const RUNTIME: ControlRuntimeId = ControlRuntimeId {
@@ -483,7 +484,7 @@ fn a_silent_or_trickling_client_cannot_extend_the_handshake() {
             let mut next = [0x16, 3, 1, 0x3f, 0, 1]
                 .into_iter()
                 .chain(std::iter::repeat(0));
-            while stopped.recv_timeout(Duration::from_millis(5)).is_err() {
+            while stopped.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
                 if trickle {
                     let _ = peer.write_all(&[next.next().unwrap()]);
                 }
@@ -500,6 +501,46 @@ fn a_silent_or_trickling_client_cannot_extend_the_handshake() {
         .err();
         assert_eq!(error, Some(HandshakeError::TimedOut));
         assert!(start.elapsed() >= limit / 2 && start.elapsed() < LONG / 2);
+        stop.send(()).unwrap();
+        thread.join().unwrap();
+    }
+}
+
+/// A stopping host does not sit out the handshake of a client that says nothing, or little.
+#[test]
+fn a_handshake_the_host_no_longer_wants_ends_early() {
+    let (host, client) = (host(), Controller::new(plain, plain));
+    for trickle in [false, true] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let (stop, stopped) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let mut next = [0x16, 3, 1, 0x3f, 0, 1]
+                .into_iter()
+                .chain(std::iter::repeat(0));
+            while stopped.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
+                if trickle {
+                    let _ = peer.write_all(&[next.next().unwrap()]);
+                }
+            }
+        });
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            (asked.get() < 3).then_some(LONG)
+        };
+        let start = Instant::now();
+        let error = TlsStream::accept(
+            socket,
+            config(&host, client.paired()).unwrap(),
+            RUNTIME,
+            &Deadline::asking(LONG, &ask),
+        )
+        .err();
+        assert_eq!(error, Some(HandshakeError::TimedOut));
+        assert_eq!(asked.get(), 3);
+        assert!(start.elapsed() >= ASK_AGAIN * 3 && start.elapsed() < LONG / 2);
         stop.send(()).unwrap();
         thread.join().unwrap();
     }

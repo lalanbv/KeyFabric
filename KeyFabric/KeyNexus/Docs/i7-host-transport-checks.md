@@ -8,10 +8,23 @@
 
 ```rust
 let run = RunDirectory::open()?;                          // 建立并核对本用户的运行目录
-let identity = ServerIdentity::generate(&instance_id)?;   // 每个控制期一份
-let acceptor = TlsAcceptor::new(runtime_id, &identity, client_roots)?;
-let mut listener = Listener::bind(&run, &instance_id)?;
-control.mark_listener_ready(runtime_id)?;
+let (control, identity) = host.start_control_with_identity(|id| {
+    // 每个控制期一份，名称含宿主预留的实例 ID
+    let identity = ServerIdentity::generate(&id.instance_id).map_err(|_| NexusError::Unavailable)?;
+    let config = ControlStartConfig {
+        clock,
+        server_ca_der: identity.ca_der().to_vec(),
+        server_leaf_sha256: identity.leaf_sha256(),
+        registry_label: None,
+    };
+    Ok((config, identity))
+})?;
+let id = control.control_runtime_id();
+let source = control.clone();
+let client_roots = Arc::new(move |leaf: &CertFingerprint| source.client_ca_der(leaf)); // 每次握手都查询
+let acceptor = TlsAcceptor::new(id, &identity, client_roots)?;
+let mut listener = Listener::bind(&run, &id.instance_id)?;
+control.mark_listener_ready(id)?;
 let published = control.discovery_candidate().map(|c| run.publish(&c)).transpose()?;
 
 while serving() {
@@ -24,12 +37,7 @@ while serving() {
 }
 ```
 
-**目前还不能直接接到 `start_control` 上**，有两处宿主接口待补，见 [#58](https://github.com/lalanbv/KeyFabric/issues/58)：
-
-- 叶证书的名称含实例 ID，而 `ControlStartConfig` 要求先给证书、后生成实例 ID。
-- 批准后没有接口能按叶证书指纹取回控制方的根证书，即上面的 `client_roots`。
-
-跨 SDK 对照在测试中绕开了这两处，其余部分使用真实的 `ControlRuntime`。
+两处宿主接口的约定见 [宿主身份与握手信任根](i2-control-checks.md#kf-12-宿主身份与握手信任根)。标记就绪之前的任何一步失败，都要关闭已建立的端点并停止该控制期。
 
 ## 行为
 
@@ -43,7 +51,7 @@ while serving() {
 - **对端身份。** 在处理客户端的任何数据之前核对。Linux 用 `SO_PEERCRED`。Windows 须先读到一个字节，系统才给出客户端令牌；核对用户与登录会话后，这个字节原样交给 TLS。核对在单独的线程中进行，万一恢复身份失败，不影响其他工作。客户端不允许被识别时拒绝。
 - **TLS。** 只用 TLS 1.3，ALPN 须为 `keyfabric/0`，不发会话票据，不接受 0-RTT。客户端证书须是已配对的叶证书，再以它自己的根核对签名链、有效期与客户端用途，并证明持有私钥。被拒的客户端只会看到连接结束。
 - **证书。** 每个控制期新建根证书、叶证书和私钥，根私钥签完即弃，叶私钥没有导出接口。有效期为创建前 1 天至创建后 365 天；控制期更长时须重启控制。
-- **一条连接。** `serve` 先向宿主预留名额，再读取任何数据。空闲时每 100 毫秒询问一次宿主，所以停机不会被空闲连接拖住。未轮到时保留原帧，1 毫秒后再试。取钥应答在发送前一刻才经宿主复核取得，发送后清零。
+- **一条连接。** `serve` 先向宿主预留名额，再读取任何数据。握手期间与空闲时每 100 毫秒询问一次宿主，已经等过的时间计入这 100 毫秒；握手的期限随宿主给出的剩余时间缩短，不会延长。所以停机不会被空闲、不发数据或缓慢发送的连接拖住。对方不读取应答时，正在发送的那一帧仍可能占用到宿主给出的 2 秒期限。未轮到时保留原帧，1 毫秒后再试。取钥应答在发送前一刻才经宿主复核取得，发送后清零。
 - **清零。** 收发缓冲用过即清零。rustls 0.23 会把每条解密后的记录另存一份到自己的堆缓冲，释放时不清零，也没有接口可清理，因此 `Acquire` 与 `Rotate` 中的 Key 可能在已释放的内存中留下残留。
 
 `unsafe` 只出现在 `endpoint/windows.rs`、`endpoint/linux.rs` 和 Windows 测试中，每处都写明安全条件。crate 的其余部分仍禁止。
@@ -62,7 +70,7 @@ cargo test --manifest-path Cargo.toml --locked -p keynexus-transport --features 
 cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked --test scout_host_transport -- --nocapture
 ```
 
-对照包含宿主在另一个进程中运行、被强制结束和正常停机。它会在本用户真实的运行目录中短暂发布一份合成登记，结束时撤下，并删除由它新建的空目录。构建需要 C 编译器，因为依赖 `ring`。
+对照使用上述真实接口，不改动配对材料，也不另存信任根。它包含宿主在另一个进程中运行、被强制结束和正常停机，撤权后以同一身份重连，以及在连接处于不同阶段时停止控制期。它会在本用户真实的运行目录中短暂发布一份合成登记，结束时撤下，并删除由它新建的空目录。构建需要 C 编译器，因为依赖 `ring`。
 
 ## 未验证
 

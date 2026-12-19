@@ -7,19 +7,19 @@ use std::sync::Arc;
 
 use keynexus_core::{ManualClock, MonotonicClock};
 use keynexus_host::{
-    BindingDisclosureSpec, ControlRuntime, ControlStartConfig, LocalSettingSpec, ModelSpec,
-    NexusBuilder,
+    BindingDisclosureSpec, ControlRuntime, ControlStartConfig, LocalNexusRuntime, LocalSettingSpec,
+    ModelSpec, NexusBuilder,
 };
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
-    CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, OfferId, OperationKind,
-    OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
-    SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress, TlsBoundary,
-    VerifiedPeerIdentity, VersionLabel,
+    CertFingerprint, ControlRuntimeId, DisplayLabel, EndpointId, GrantCapabilities, GrantId,
+    OfferId, OperationKind, OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId,
+    ProviderModelId, SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress,
+    TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
 
 pub struct Host {
-    pub runtime: keynexus_host::LocalNexusRuntime,
+    pub runtime: LocalNexusRuntime,
     pub control: ControlRuntime,
     pub clock: Arc<ManualClock>,
     pub profile_id: ProfileId,
@@ -29,7 +29,42 @@ pub struct Host {
     pub rev_after_allow: u64,
 }
 
+/// 证书只是占位字节，不经过 TLS 的对照使用。监听已标记就绪。
 pub fn start_host() -> Host {
+    let (host, ()) = prepare_host(|_| {
+        let leaf = CertFingerprint::from_bytes([0x51; 32]);
+        (vec![0x30, 0x82, 0x01, 0x0a], leaf, ())
+    });
+    let id = host.control.control_runtime_id();
+    host.control.mark_listener_ready(id).unwrap();
+    host
+}
+
+/// 在已有宿主上开启一个新的控制期。`identity` 按预留的实例给出根证书、叶证书指纹和
+/// 调用方自己保留的材料。监听就绪由调用方标记。
+pub fn open_control<T>(
+    runtime: &LocalNexusRuntime,
+    clock: &Arc<ManualClock>,
+    identity: impl FnOnce(ControlRuntimeId) -> (Vec<u8>, CertFingerprint, T),
+) -> (ControlRuntime, T) {
+    runtime
+        .start_control_with_identity(|id| {
+            let (server_ca_der, server_leaf_sha256, kept) = identity(id);
+            let config = ControlStartConfig {
+                clock: Arc::clone(clock) as Arc<dyn MonotonicClock>,
+                server_ca_der,
+                server_leaf_sha256,
+                registry_label: Some(DisplayLabel::new("Interop Host").unwrap()),
+            };
+            Ok((config, kept))
+        })
+        .unwrap()
+}
+
+/// 注册合成配置并开启第一个控制期，见 [`open_control`]。
+pub fn prepare_host<T>(
+    identity: impl FnOnce(ControlRuntimeId) -> (Vec<u8>, CertFingerprint, T),
+) -> (Host, T) {
     let profile_id = ProfileId::new("interop.main").unwrap();
     let mut builder = NexusBuilder::new(ApplicationId::new("interop-host").unwrap())
         .display_name(DisplayLabel::new("Interop Host").unwrap())
@@ -76,23 +111,15 @@ pub fn start_host() -> Host {
     let runtime = started.runtime;
     let slot_id = started.registered_settings[0].slot_id;
     let clock = ManualClock::new(10_000);
-    let control = runtime
-        .start_control(ControlStartConfig {
-            clock: Arc::clone(&clock) as Arc<dyn MonotonicClock>,
-            server_ca_der: vec![0x30, 0x82, 0x01, 0x0a],
-            server_leaf_sha256: CertFingerprint::from_bytes([0x51; 32]),
-            registry_label: Some(DisplayLabel::new("Interop Host").unwrap()),
-        })
-        .unwrap();
+    let (control, kept) = open_control(&runtime, &clock, identity);
     let id = control.control_runtime_id();
-    control.mark_listener_ready(id).unwrap();
     let target = TargetAddress {
         instance_id: id.instance_id,
         epoch: id.epoch,
         profile_id: profile_id.clone(),
         slot_id,
     };
-    Host {
+    let host = Host {
         runtime,
         control,
         clock,
@@ -100,7 +127,8 @@ pub fn start_host() -> Host {
         slot_id,
         target,
         rev_after_allow: 0,
-    }
+    };
+    (host, kept)
 }
 
 /// 按配对流程批准一个全能力 grant，返回 grant 与对应的已验证对端身份。

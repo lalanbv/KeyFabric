@@ -260,14 +260,20 @@ fn only_an_identified_client_of_this_user_and_session_gets_through() {
     let silent = connect(&base, &id).unwrap();
     let start = Instant::now();
     let incoming = listener.accept(LONG).unwrap();
-    assert_eq!(incoming.verify(SHORT).err(), Some(EndpointError::TimedOut));
+    assert_eq!(
+        incoming.verify(&Deadline::after(SHORT)).err(),
+        Some(EndpointError::TimedOut)
+    );
     assert!(start.elapsed() >= SHORT / 2);
     drop(silent);
 
     let mut anonymous = connect_with(&id, SECURITY_ANONYMOUS).unwrap();
     anonymous.write_all(b"x").unwrap();
     let incoming = listener.accept(LONG).unwrap();
-    assert_eq!(incoming.verify(LONG).err(), Some(EndpointError::WrongPeer));
+    assert_eq!(
+        incoming.verify(&Deadline::after(LONG)).err(),
+        Some(EndpointError::WrongPeer)
+    );
 
     let other = |sid: &[u8]| {
         let mut sid = sid.to_vec();
@@ -289,7 +295,10 @@ fn only_an_identified_client_of_this_user_and_session_gets_through() {
         client.write_all(b"x").unwrap();
         let mut incoming = listener.accept(LONG).unwrap();
         incoming.0.me = expected;
-        assert_eq!(incoming.verify(LONG).err(), Some(EndpointError::WrongPeer));
+        assert_eq!(
+            incoming.verify(&Deadline::after(LONG)).err(),
+            Some(EndpointError::WrongPeer)
+        );
         // Refusing closes the connection.
         assert!(!matches!(client.read(&mut [0]), Ok(1..)));
     }
@@ -303,7 +312,13 @@ fn verifying_leaves_this_thread_as_it_was() {
     let mut listener = Listener::bind(&base.run(), &id).unwrap();
     let mut client = connect(&base, &id).unwrap();
     client.write_all(b"x").unwrap();
-    drop(listener.accept(LONG).unwrap().verify(LONG).unwrap());
+    drop(
+        listener
+            .accept(LONG)
+            .unwrap()
+            .verify(&Deadline::after(LONG))
+            .unwrap(),
+    );
     // An identification-level token could not create anything.
     std::fs::write(base.join("after"), "").unwrap();
 }
