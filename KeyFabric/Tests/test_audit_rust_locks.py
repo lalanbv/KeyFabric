@@ -67,6 +67,8 @@ class RustSecLockAuditTests(unittest.TestCase):
         def run_fixture(command, **options):
             """<summary>模拟 cargo-audit 退出，Git 命令仍读取真实对象。</summary>"""
             if command[0] != "cargo-audit":
+                self.assertEqual(options["env"]["GIT_NO_LAZY_FETCH"], "1")
+                self.assertEqual(options["env"]["GIT_ALLOW_PROTOCOL"], "")
                 return run(command, **options)
             self.assertNotEqual(Path(options["cwd"]).resolve(), self.root)
             self.assertEqual(options["env"]["CARGO_HOME"], options["cwd"])
@@ -91,7 +93,8 @@ class RustSecLockAuditTests(unittest.TestCase):
         self.assertEqual(len(set(snapshots)), 1)
         self.assertIn(source, report.getvalue())
         self.assertIn(snapshot, report.getvalue())
-        self.assertIn("子 项目/Cargo.lock", report.getvalue())
+        self.assertIn(ascii("子 项目/Cargo.lock"), report.getvalue())
+        report.getvalue().encode("ascii")
         self.assertIn("2 total, 1 passed, 1 nonzero, 0 rejected", report.getvalue())
 
     def test_no_committed_lockfiles_is_not_a_pass(self):
@@ -138,6 +141,28 @@ class RustSecLockAuditTests(unittest.TestCase):
         report = io.StringIO()
         with redirect_stdout(report), self.assertRaisesRegex(ValueError, "缺少受支持的 RustSec 公告布局"):
             audit_locks(self.root, self.database)
+        self.assertNotIn("RustSec lockfiles:", report.getvalue())
+
+    def test_missing_local_advisory_blob_is_not_a_pass(self):
+        """<summary>公告对象在本地不可用时停止，不调用审计器。</summary>"""
+        (self.root / "Cargo.lock").write_bytes(b"fixture")
+        self.commit(self.root)
+        run = subprocess.run
+
+        def run_fixture(command, **options):
+            """<summary>在无传输的 Git 子进程中模拟本地对象缺失。</summary>"""
+            self.assertEqual(command[0], "git")
+            if command[-2:] == ["cat-file", "--batch"]:
+                self.assertEqual(options["env"]["GIT_NO_LAZY_FETCH"], "1")
+                self.assertEqual(options["env"]["GIT_ALLOW_PROTOCOL"], "")
+                first = options["input"].splitlines()[0]
+                return subprocess.CompletedProcess(command, 0, stdout=first + b" missing\n")
+            return run(command, **options)
+
+        report = io.StringIO()
+        with patch("audit_rust_locks.subprocess.run", side_effect=run_fixture), redirect_stdout(report):
+            with self.assertRaisesRegex(ValueError, "公告库无法读取 Git blob"):
+                audit_locks(self.root, self.database)
         self.assertNotIn("RustSec lockfiles:", report.getvalue())
 
 

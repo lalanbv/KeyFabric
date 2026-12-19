@@ -14,6 +14,7 @@ def git_output(root: Path, *arguments: str, input_bytes=None) -> bytes:
     return subprocess.run(
         ["git", "--no-replace-objects", "-C", str(root), *arguments],
         check=True, input=input_bytes, stdout=subprocess.PIPE,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
     ).stdout
 
 
@@ -96,7 +97,7 @@ def audit_locks(root: Path, database: Path) -> int:
         options = {"cwd": isolated, "env": {**os.environ, "CARGO_HOME": isolated}}
         subprocess.run(["cargo-audit", "audit", "--version"], check=True, **options)
         for mode, object_id, name in locks:
-            print(f"\nCargo.lock: {name!r}", flush=True)
+            print(f"\nCargo.lock: {name!a}", flush=True)
             if mode not in (b"100644", b"100755"):
                 print("拒绝审计非普通 Git 文件", flush=True)
                 rejected += 1
