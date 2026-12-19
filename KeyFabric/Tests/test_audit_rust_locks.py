@@ -25,7 +25,12 @@ class RustSecLockAuditTests(unittest.TestCase):
         for directory in (self.root, self.database):
             directory.mkdir()
             self.git(directory, "init", "-q")
-        (self.database / "README").write_text("snapshot", encoding="utf-8")
+        self.crate_advisory = Path("crates/fixture/RUSTSEC-0000-0000.md")
+        self.rust_advisory = Path("rust/fixture/RUSTSEC-0000-0001.md")
+        for relative in (self.crate_advisory, self.rust_advisory):
+            advisory = self.database / relative
+            advisory.parent.mkdir(parents=True)
+            advisory.write_bytes(b"snapshot\n")
         self.commit(self.database)
 
     def git(self, root: Path, *arguments: str):
@@ -56,6 +61,7 @@ class RustSecLockAuditTests(unittest.TestCase):
         (self.root / "other").mkdir()
         (self.root / "other" / "Cargo.lock").write_bytes(b"fixture-untracked")
         inputs = []
+        snapshots = []
         run = subprocess.run
 
         def run_fixture(command, **options):
@@ -69,6 +75,12 @@ class RustSecLockAuditTests(unittest.TestCase):
             self.assertEqual(command[-2:], ["--file", "-"])
             self.assertIn("--no-fetch", command)
             self.assertNotIn("--ignore", command)
+            advisory_files = Path(command[command.index("--db") + 1])
+            self.assertNotEqual(advisory_files, self.database)
+            self.assertEqual(advisory_files.parent, Path(options["cwd"]))
+            for relative in (self.crate_advisory, self.rust_advisory):
+                self.assertEqual((advisory_files / relative).read_bytes(), b"snapshot\n")
+            snapshots.append(advisory_files)
             inputs.append(options["input"])
             return subprocess.CompletedProcess(command, int(options["input"] == b"fixture-vulnerable"))
 
@@ -76,6 +88,7 @@ class RustSecLockAuditTests(unittest.TestCase):
         with patch("audit_rust_locks.subprocess.run", side_effect=run_fixture), redirect_stdout(report):
             self.assertEqual(audit_locks(self.root, self.database), 1)
         self.assertEqual(inputs, [b"fixture-vulnerable", b"fixture-clean"])
+        self.assertEqual(len(set(snapshots)), 1)
         self.assertIn(source, report.getvalue())
         self.assertIn(snapshot, report.getvalue())
         self.assertIn("子 项目/Cargo.lock", report.getvalue())
@@ -115,6 +128,17 @@ class RustSecLockAuditTests(unittest.TestCase):
         (self.database / "untracked.md").write_text("not in snapshot", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "干净的 Git 快照"):
             audit_locks(self.root, self.database)
+
+    def test_missing_advisory_layout_is_not_a_pass(self):
+        """<summary>缺少公告布局时在调用审计器之前失败。</summary>"""
+        (self.root / "Cargo.lock").write_bytes(b"fixture")
+        self.commit(self.root)
+        self.git(self.database, "rm", self.crate_advisory.as_posix())
+        self.commit_index(self.database)
+        report = io.StringIO()
+        with redirect_stdout(report), self.assertRaisesRegex(ValueError, "缺少受支持的 RustSec 公告布局"):
+            audit_locks(self.root, self.database)
+        self.assertNotIn("RustSec lockfiles:", report.getvalue())
 
 
 if __name__ == "__main__":

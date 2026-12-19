@@ -1,6 +1,7 @@
 """<summary>用指定的 RustSec 公告库快照审计当前 Git 提交中的全部 Cargo.lock。</summary>"""
 
 import argparse
+import io
 import os
 import subprocess
 import sys
@@ -8,9 +9,12 @@ import tempfile
 from pathlib import Path
 
 
-def git_output(root: Path, *arguments: str) -> bytes:
+def git_output(root: Path, *arguments: str, input_bytes=None) -> bytes:
     """<summary>读取 Git 元数据和对象，保留原始字节以免转义路径或改变锁文件内容。</summary>"""
-    return subprocess.run(["git", "-C", str(root), *arguments], check=True, stdout=subprocess.PIPE).stdout
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(root), *arguments],
+        check=True, input=input_bytes, stdout=subprocess.PIPE,
+    ).stdout
 
 
 def database_snapshot(database: Path) -> tuple[str, str]:
@@ -22,6 +26,48 @@ def database_snapshot(database: Path) -> tuple[str, str]:
         raise ValueError("公告库必须是干净的 Git 快照（含未跟踪及忽略项）")
     commit, date = git_output(database, "show", "-s", "--format=%H%n%cI", "HEAD").decode("ascii").splitlines()
     return commit, date
+
+
+def materialize_database(database: Path, commit: str, destination: Path) -> None:
+    """<summary>直接从固定 Git 树重建公告库，不依赖检出范围、转换规则或本地文件内容。</summary>"""
+    entries = git_output(database, "ls-tree", "--full-tree", "-rtz", commit)
+    destination.mkdir()
+    files = []
+    have_crate_advisory = False
+    for entry in entries.rstrip(b"\0").split(b"\0"):
+        if not entry:
+            continue
+        header, _, name = entry.partition(b"\t")
+        mode, _, object_id = header.split()
+        parts = os.fsdecode(name).split("/")
+        if any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts):
+            raise ValueError(f"公告库包含不支持的路径：{name!r}")
+        target = destination.joinpath(*parts)
+        if mode == b"040000":
+            target.mkdir()
+        elif mode in (b"100644", b"100755"):
+            files.append((object_id, target))
+            if len(parts) == 3 and parts[0] == "crates" and parts[-1].startswith("RUSTSEC-") and target.suffix == ".md":
+                have_crate_advisory = True
+        else:
+            raise ValueError(f"公告库包含不支持的 Git 文件：{name!r}")
+    if not have_crate_advisory or not (destination / "rust").is_dir():
+        raise ValueError("公告库缺少受支持的 RustSec 公告布局")
+
+    requests = b"".join(object_id + b"\n" for object_id, _ in files)
+    blobs = io.BytesIO(git_output(database, "cat-file", "--batch", input_bytes=requests))
+    for object_id, target in files:
+        header = blobs.readline().split()
+        if len(header) != 3 or header[:2] != [object_id, b"blob"]:
+            raise ValueError(f"公告库无法读取 Git blob：{object_id!r}")
+        size = int(header[2])
+        contents = blobs.read(size)
+        if len(contents) != size or blobs.read(1) != b"\n":
+            raise ValueError(f"公告库 Git blob 数据不完整：{object_id!r}")
+        with target.open("xb") as output:
+            output.write(contents)
+    if blobs.read(1):
+        raise ValueError("公告库返回了多余的 Git blob 数据")
 
 
 def audit_locks(root: Path, database: Path) -> int:
@@ -45,6 +91,8 @@ def audit_locks(root: Path, database: Path) -> int:
     failed = 0
     rejected = 0
     with tempfile.TemporaryDirectory(prefix="keyfabric-rustsec-") as isolated:
+        advisory_files = Path(isolated) / "advisories"
+        materialize_database(database, snapshot[0], advisory_files)
         options = {"cwd": isolated, "env": {**os.environ, "CARGO_HOME": isolated}}
         subprocess.run(["cargo-audit", "audit", "--version"], check=True, **options)
         for mode, object_id, name in locks:
@@ -55,7 +103,7 @@ def audit_locks(root: Path, database: Path) -> int:
                 continue
             contents = git_output(root, "cat-file", "blob", object_id)
             result = subprocess.run(
-                ["cargo-audit", "audit", "--db", str(database), "--no-fetch", "--no-yanked", "--color", "never",
+                ["cargo-audit", "audit", "--db", str(advisory_files), "--no-fetch", "--no-yanked", "--color", "never",
                  "--file", "-"],
                 input=contents,
                 **options,
