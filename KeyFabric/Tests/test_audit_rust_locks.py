@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
-from audit_rust_locks import audit_locks
+from audit_rust_locks import REQUIRED_LOCKFILES, audit_locks
 
 
 class RustSecLockAuditTests(unittest.TestCase):
@@ -88,7 +88,7 @@ class RustSecLockAuditTests(unittest.TestCase):
 
         report = io.StringIO()
         with patch("audit_rust_locks.subprocess.run", side_effect=run_fixture), redirect_stdout(report):
-            self.assertEqual(audit_locks(self.root, self.database), 1)
+            self.assertEqual(audit_locks(self.root, self.database, required_lockfiles=("Cargo.lock",)), 1)
         self.assertEqual(inputs, [b"fixture-vulnerable", b"fixture-clean"])
         self.assertEqual(len(set(snapshots)), 1)
         self.assertIn(source, report.getvalue())
@@ -103,6 +103,24 @@ class RustSecLockAuditTests(unittest.TestCase):
         self.commit(self.root)
         with self.assertRaisesRegex(ValueError, "未找到任何 Cargo.lock"):
             audit_locks(self.root, self.database)
+
+    def test_missing_required_lockfile_is_not_a_pass(self):
+        """<summary>必需锁文件仅在工作区存在时，不能由其他已提交的锁文件顶替。</summary>"""
+        missing = "KeyFabric/KeyScout/Cargo.lock"
+        self.assertIn(missing, REQUIRED_LOCKFILES)
+        for relative in REQUIRED_LOCKFILES:
+            if relative != missing:
+                lockfile = self.root / relative
+                lockfile.parent.mkdir(parents=True, exist_ok=True)
+                lockfile.write_bytes(b"fixture")
+        self.commit(self.root)
+        (self.root / missing).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / missing).write_bytes(b"uncommitted")
+        report = io.StringIO()
+        with redirect_stdout(report), self.assertRaisesRegex(ValueError, "缺少必需的 Cargo.lock") as result:
+            audit_locks(self.root, self.database)
+        self.assertIn(missing, str(result.exception))
+        self.assertNotIn("RustSec lockfiles:", report.getvalue())
 
     def test_symlink_lockfile_is_rejected(self):
         """<summary>拒绝 Git 符号链接，不跟随工作区文件或把链接目标交给审计器。</summary>"""
@@ -121,7 +139,7 @@ class RustSecLockAuditTests(unittest.TestCase):
 
         report = io.StringIO()
         with patch("audit_rust_locks.subprocess.run", side_effect=run_fixture), redirect_stdout(report):
-            self.assertEqual(audit_locks(self.root, self.database), 1)
+            self.assertEqual(audit_locks(self.root, self.database, required_lockfiles=("Cargo.lock",)), 1)
         self.assertIn("1 total, 0 passed, 0 nonzero, 1 rejected", report.getvalue())
 
     def test_untracked_advisories_invalidate_database_snapshot(self):
@@ -140,7 +158,7 @@ class RustSecLockAuditTests(unittest.TestCase):
         self.commit_index(self.database)
         report = io.StringIO()
         with redirect_stdout(report), self.assertRaisesRegex(ValueError, "缺少受支持的 RustSec 公告布局"):
-            audit_locks(self.root, self.database)
+            audit_locks(self.root, self.database, required_lockfiles=("Cargo.lock",))
         self.assertNotIn("RustSec lockfiles:", report.getvalue())
 
     def test_missing_local_advisory_blob_is_not_a_pass(self):
@@ -162,7 +180,7 @@ class RustSecLockAuditTests(unittest.TestCase):
         report = io.StringIO()
         with patch("audit_rust_locks.subprocess.run", side_effect=run_fixture), redirect_stdout(report):
             with self.assertRaisesRegex(ValueError, "公告库无法读取 Git blob"):
-                audit_locks(self.root, self.database)
+                audit_locks(self.root, self.database, required_lockfiles=("Cargo.lock",))
         self.assertNotIn("RustSec lockfiles:", report.getvalue())
 
 

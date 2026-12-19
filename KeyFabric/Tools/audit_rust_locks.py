@@ -9,6 +9,19 @@ import tempfile
 from pathlib import Path
 
 
+REQUIRED_LOCKFILES = (
+    "KeyFabric/KeyNexus/Cargo.lock",
+    "KeyFabric/KeyNexus/Tests/runtime/Cargo.lock",
+    "KeyFabric/KeyNexus/Tests/sdk-check/Cargo.lock",
+    "KeyFabric/KeyScout/Cargo.lock",
+    "KeyFabric/Tests/contract/Cargo.lock",
+    "KeyFabric/Tests/interop/Cargo.lock",
+    "KeyFabric/Tests/model/local-slot/Cargo.lock",
+    "KeyFabric/Tests/model/loom/Cargo.lock",
+    "KeyFabric/Tests/platform/Cargo.lock",
+)
+
+
 def git_output(root: Path, *arguments: str, input_bytes=None) -> bytes:
     """<summary>读取 Git 元数据和对象，保留原始字节以免转义路径或改变锁文件内容。</summary>"""
     return subprocess.run(
@@ -71,7 +84,7 @@ def materialize_database(database: Path, commit: str, destination: Path) -> None
         raise ValueError("公告库返回了多余的 Git blob 数据")
 
 
-def audit_locks(root: Path, database: Path) -> int:
+def audit_locks(root: Path, database: Path, *, required_lockfiles=REQUIRED_LOCKFILES) -> int:
     """<summary>扫描固定提交中的普通锁文件，汇总所有结果；缺失范围或任何拒绝、失败均返回非零。</summary>
 
     <remarks>按 Git blob 取内容，不读取暂存区或工作区，也不跟随锁文件符号链接。</remarks>
@@ -87,6 +100,10 @@ def audit_locks(root: Path, database: Path) -> int:
             locks.append((mode, object_id.decode("ascii"), os.fsdecode(name)))
     if not locks:
         raise ValueError(f"源提交 {source} 未找到任何 Cargo.lock")
+    missing = set(required_lockfiles).difference(name for _, _, name in locks)
+    if missing:
+        paths = ", ".join(ascii(name) for name in sorted(missing))
+        raise ValueError(f"源提交 {source} 缺少必需的 Cargo.lock：{paths}")
 
     print(f"Source: {source}\nRustSec database: {snapshot[0]} ({snapshot[1]})", flush=True)
     failed = 0
