@@ -809,6 +809,34 @@ fn waiting_needs_no_lock() {
     drop(threads);
 }
 
+/// A stop with no work left does not wait on the list while releasing its state guards.
+#[test]
+fn stopping_idle_scout_does_not_wait_for_notification_list() {
+    let bench = bench(|_| Act::Lost);
+    let threads = bench.scout.inner.gate.progress.hold();
+    let (started, start) = mpsc::channel();
+    let (stopped, stop) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let scout = &bench.scout;
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            stopped.send(scout.stop(Duration::ZERO)).unwrap();
+        });
+        let start_result = start.recv_timeout(LONG);
+        let before_release = stop.recv_timeout(SOON);
+        drop(threads);
+        start_result.unwrap();
+        if before_release == Err(mpsc::RecvTimeoutError::Timeout) {
+            assert_eq!(stop.recv_timeout(LONG), Ok(Ok(())), "stop after release");
+        }
+        assert_eq!(
+            before_release,
+            Ok(Ok(())),
+            "stop while notification lock is held"
+        );
+    });
+}
+
 /// The time left is shorter than any useful polling step, and is not slept through: what ends
 /// meanwhile wakes the stop. The thing that is waited for ends while `stop` is parked, at 100 of
 /// 900 microseconds on a clock set by hand, or at 901, or not at all.
