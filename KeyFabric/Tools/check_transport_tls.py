@@ -20,7 +20,7 @@ def dependency_tree(package: str, target: str, control: bool, dev: bool) -> str:
         "cargo", "tree", "--manifest-path", "Cargo.toml", "--locked", "--offline",
         "--color", "never", "--target", target, "-p", package,
         "--edges", "normal,build,dev" if dev else "normal,build",
-        "--prefix", "none", "--format", "{p}|{f}",
+        "--prefix", "depth", "--format", "|{p}|{f}",
     ]
     if control:
         command.extend(["--features", "control"])
@@ -32,16 +32,28 @@ def dependency_tree(package: str, target: str, control: bool, dev: bool) -> str:
 
 
 def validate(tree: str, package: str, target: str, control: bool, dev: bool) -> str:
-    """<summary>先确认根包和解析完整性，逐包检查每份特性，不把多份依赖合并成一次成功。</summary>"""
+    """<summary>确认根包、依赖深度和解析完整性；逐份检查特性并区分直接与传递依赖。</summary>"""
     rows = {}
+    direct = set()
+    previous_depth = 0
     for line in tree.splitlines():
-        description, separator, features = line.removesuffix(" (*)").rpartition("|")
+        raw_depth, marker, record = line.removesuffix(" (*)").partition("|")
+        description, separator, features = record.rpartition("|")
         match = re.fullmatch(r"([\w-]+) v\d+\.\d+\.\d+[\w.+-]*(?: \(.+\))?", description)
-        if not separator or not match:
+        if not marker or not separator or not match or not re.fullmatch(r"[0-9]+", raw_depth):
             return "invalid Cargo tree"
+        try:
+            depth = int(raw_depth)
+        except ValueError:
+            return "invalid Cargo tree"
+        if not (1 <= depth <= previous_depth + 1 if rows else depth == 0):
+            return "invalid Cargo tree depth"
+        previous_depth = depth
         name = match.group(1)
         if not rows and name != package:
             return "wrong root package"
+        if depth == 1:
+            direct.add(name)
         enabled = frozenset(features.split(",")) if features else frozenset()
         rows.setdefault(name, set()).add((description, enabled))
 
@@ -60,7 +72,11 @@ def validate(tree: str, package: str, target: str, control: bool, dev: bool) -> 
     if control and "control" not in next(iter(rows[delegate]))[1]:
         return "missing host control feature"
     if target == NON_ENDPOINT and not dev:
-        return "unexpected TLS dependency" if {"rustls", "rcgen", "ring"} & rows.keys() else ""
+        if {"rustls", "rcgen", "ring"} & rows.keys():
+            return "unexpected TLS dependency"
+        if package == NEXUS and "zeroize" in direct:
+            return "unexpected direct zeroize dependency"
+        return ""
 
     required = {
         "rustls": {"ring", "std", "tls12"} if dev else {"ring", "std"},

@@ -9,12 +9,12 @@ from unittest.mock import patch
 import check_transport_tls as checker
 
 
-DEFAULT = "keynexus-transport v0.0.0 (/synthetic folder/app)|default\n"
-HOST = DEFAULT.replace("|default", "|control,default") + "keynexus-host v0.0.0|control\n"
-SCOUT = "keyscout-transport v0.0.0|\nkeyscout-core v0.0.0|\n"
+DEFAULT = "0|keynexus-transport v0.0.0 (/synthetic folder/app)|default\n"
+HOST = DEFAULT.replace("|default", "|control,default") + "1|keynexus-host v0.0.0|control\n"
+SCOUT = "0|keyscout-transport v0.0.0|\n1|keyscout-core v0.0.0|\n"
 TLS = (
-    "rustls v0.23.48|ring,std\nrcgen v0.13.2|crypto,ring,zeroize\n"
-    "ring v0.17.14|alloc,default\nzeroize v1.9.2|alloc,default\n"
+    "1|rustls v0.23.48|ring,std\n1|rcgen v0.13.2|crypto,ring,zeroize\n"
+    "1|ring v0.17.14|alloc,default\n1|zeroize v1.9.2|alloc,default\n"
 )
 DEV = TLS.replace("ring,std", "ring,std,tls12")
 
@@ -27,7 +27,7 @@ class TransportChecks(unittest.TestCase):
         for target in checker.ENDPOINTS:
             for package, root, control in [(checker.NEXUS, HOST, True), (checker.SCOUT, SCOUT, False)]:
                 for dev, dependencies in [(True, DEV), (False, TLS)]:
-                    tree = root + dependencies + "ring v0.17.14|alloc,default (*)\n"
+                    tree = root + dependencies + "1|ring v0.17.14|alloc,default (*)\n"
                     self.assertEqual(checker.validate(tree, package, target, control, dev), "")
                     self.assertTrue(checker.validate(tree, package, target, control, not dev))
 
@@ -48,27 +48,44 @@ class TransportChecks(unittest.TestCase):
             HOST.replace("|control\n", "|\n") + TLS,
             HOST + TLS.replace("crypto,ring,zeroize", "crypto,ring"),
             HOST + TLS.replace("ring,std", "ring,std,default"),
-            HOST + TLS + "rustls v0.23.49|ring,std\n",
-            HOST + TLS + "rustls v0.23.48|ring,std,tls12\n",
+            HOST + TLS + "1|rustls v0.23.49|ring,std\n",
+            HOST + TLS + "1|rustls v0.23.48|ring,std,tls12\n",
+            HOST + TLS + DEFAULT,
+            HOST + TLS + "3|zeroize v1.9.2|alloc,default\n",
         ]:
             self.assertTrue(checker.validate(tree, checker.NEXUS, checker.ENDPOINTS[0], True, False))
 
+    def test_non_endpoint_nexus_preserves_only_transitive_zeroize(self):
+        """<summary>宿主仍需传递的 zeroize，但非端点传输包不得直接引入。</summary>"""
+        tree = (
+            "0|keynexus-transport v0.0.0|control,default\n"
+            "1|keynexus-host v0.0.0|control\n"
+            "2|zeroize v1.9.2|alloc,default\n"
+        )
+        target = checker.NON_ENDPOINT
+        self.assertEqual(checker.validate(tree, checker.NEXUS, target, True, False), "")
+        direct = tree + "1|zeroize v1.9.2|alloc,default (*)\n"
+        self.assertEqual(
+            checker.validate(direct, checker.NEXUS, target, True, False),
+            "unexpected direct zeroize dependency",
+        )
+
     def test_time_parsing_is_rejected_in_every_resolved_copy(self):
         """<summary>传输图允许不带解析的 time；任一版本或特性组合启用解析时拒绝。</summary>"""
-        without_parsing = "time v0.3.45|alloc,std\n"
+        without_parsing = "1|time v0.3.45|alloc,std\n"
         for package, root, control in [(checker.NEXUS, HOST, True), (checker.SCOUT, SCOUT, False)]:
             for dev, dependencies in [(False, TLS), (True, DEV)]:
                 tree = root + dependencies + without_parsing
                 target = checker.ENDPOINTS[0]
                 self.assertEqual(checker.validate(tree, package, target, control, dev), "")
-                for extra in ("time v0.3.45|alloc,parsing,std\n", "time v0.3.46|parsing\n"):
+                for extra in ("1|time v0.3.45|alloc,parsing,std\n", "1|time v0.3.46|parsing\n"):
                     self.assertEqual(
                         checker.validate(tree + extra, package, target, control, dev),
                         "unexpected time parsing feature",
                     )
         self.assertEqual(
             checker.validate(
-                SCOUT + "time v0.3.45|parsing\n", checker.SCOUT, checker.NON_ENDPOINT, False, False,
+                SCOUT + "1|time v0.3.45|parsing\n", checker.SCOUT, checker.NON_ENDPOINT, False, False,
             ),
             "unexpected time parsing feature",
         )
