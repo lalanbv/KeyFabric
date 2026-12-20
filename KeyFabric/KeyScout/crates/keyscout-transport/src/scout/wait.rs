@@ -11,31 +11,57 @@ use crate::exchange::Deadline;
 
 /// Wakes the threads that wait in [`StopLimit::wait_for`].
 #[derive(Default)]
-pub(super) struct Progress(Mutex<Vec<Weak<Thread>>>);
+pub(super) struct Progress(Mutex<Arc<Waiters>>);
+
+type Waiters = Vec<Weak<Thread>>;
 
 impl Progress {
     /// To be called after the change. A waiting thread looks again once it is listed, so it
-    /// either sees the change or is woken here.
+    /// either sees the change or is woken. Every holder of the list wakes current waiters
+    /// after unlocking, including when this notification cannot acquire it.
     pub(super) fn notify(&self) {
-        lock(&self.0).retain(|thread| thread.upgrade().inspect(|t| t.unpark()).is_some());
+        drop(self.try_access());
     }
 
     #[cfg(test)]
     pub(super) fn hold(&self) -> impl Drop + '_ {
-        lock(&self.0)
+        self.try_access().expect("test holds the waiter list")
     }
 
     /// Lists this thread until the result is dropped, which takes no lock. `None` if somebody
     /// else has the list right now.
     fn listen(&self) -> Option<Arc<Thread>> {
-        let mut threads = match self.0.try_lock() {
+        let mut access = self.try_access()?;
+        let threads = Arc::make_mut(access.0.as_deref_mut().expect("editing the waiter list"));
+        threads.retain(|thread| thread.strong_count() > 0);
+        let thread = Arc::new(std::thread::current());
+        threads.push(Arc::downgrade(&thread));
+        Some(thread)
+    }
+
+    /// Acquires the waiter list without waiting, with responsibility for waking on release.
+    fn try_access(&self) -> Option<WakeOnRelease<'_>> {
+        let threads = match self.0.try_lock() {
             Ok(threads) => threads,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        let thread = Arc::new(std::thread::current());
-        threads.push(Arc::downgrade(&thread));
-        Some(thread)
+        Some(WakeOnRelease(Some(threads)))
+    }
+}
+
+struct WakeOnRelease<'a>(Option<MutexGuard<'a, Arc<Waiters>>>);
+
+impl Drop for WakeOnRelease<'_> {
+    fn drop(&mut self) {
+        // No new waiter can register while this is held. A notifier that finds us holding
+        // the lock can leave: the snapshot is woken only after the lock is free.
+        let threads = self.0.take().expect("holding the waiter list");
+        let snapshot = Arc::clone(&threads);
+        drop(threads);
+        for thread in snapshot.iter().filter_map(Weak::upgrade) {
+            thread.unpark();
+        }
     }
 }
 
@@ -167,5 +193,49 @@ impl<T> Drop for Held<'_, T> {
         // Given back first, then told.
         self.guard = None;
         self.progress.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_list_holder_wakes_waiters_when_a_notifier_cannot_take_it() {
+        let progress = &Progress::default();
+        let finished = &AtomicBool::new(false);
+        let entered = AtomicBool::new(false);
+        let timeout = Duration::from_secs(2);
+        std::thread::scope(|scope| {
+            let (about_to_park, parked) = mpsc::channel();
+            let (done, result) = mpsc::channel();
+            scope.spawn(move || {
+                let limit = StopLimit {
+                    park: Box::new(move |left| {
+                        if !entered.swap(true, Ordering::SeqCst) {
+                            std::thread::park_timeout(Duration::ZERO);
+                            about_to_park.send(()).unwrap();
+                        }
+                        std::thread::park_timeout(left);
+                    }),
+                    ..StopLimit::after(timeout * 3)
+                };
+                done.send(limit.wait_for(progress, || finished.load(Ordering::SeqCst)))
+                    .unwrap();
+            });
+            parked.recv_timeout(timeout).unwrap();
+            let editor = progress.hold();
+            finished.store(true, Ordering::SeqCst);
+            let (notified, notification) = mpsc::channel();
+            scope.spawn(move || {
+                progress.notify();
+                notified.send(()).unwrap();
+            });
+            let before_release = notification.recv_timeout(timeout);
+            drop(editor);
+            assert_eq!(before_release, Ok(()), "notifier while the list is held");
+            assert_eq!(result.recv_timeout(timeout), Ok(true));
+        });
     }
 }
