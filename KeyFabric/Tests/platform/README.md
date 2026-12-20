@@ -90,15 +90,15 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 
 ### 以网络时间为参照的挂起记录
 
-2026-12-19 至 20（北京时间），Windows 11 x64 build 26300.10248，CPUID hypervisor 位为 1，S3 与 S4 各一次。与上文 build 26200 的记录不是同一环境。挂起前后各用 `w32tm /stripchart` 向 `ntp.aliyun.com` 和 `time.windows.com` 取最多 5 个偏差样本，比较中位数。
+2026-12-19 至 20（北京时间），Windows 11 x64 build 26300.10248，CPUID hypervisor 位为 1，S3 与 S4 各一次。与上文 build 26200 的记录不是同一环境。挂起前后各用 `w32tm /stripchart` 向 `ntp.aliyun.com` 和 `time.windows.com` 取最多 5 个偏差样本，比较中位数。见 [S3 原始表与 S4 中位数复核](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7870199685)。
 
-| 挂起 | 墙钟与 `QueryInterruptTimePrecise` 的差值 | 两者之差 | 网络时间相对本机的偏差变化 | 候选时钟 | QPC |
+| 挂起 | 墙钟与 `QueryInterruptTimePrecise` 各自的前后经过量 | 两者之差 | 网络时间相对本机的偏差变化 | 候选时钟 | QPC |
 |---|---|---|---|---|---|
 | S4（`TargetState=5`） | 90616.9 ms | 0.0 ms | +5.214 s、+5.207 s | 少计约 5.2 s | 少计约 2.1 s |
 | S3（`TargetState=4`） | 89865.2 ms | 0.0 ms | +0.499 s、+0.500 s | 少计约 0.5 s | 少计约 0.4 s |
 
-- **`compare` 的偏差为 0 不能证明候选时钟准确。** 墙钟与 interrupt time 在恢复时同步前移，会一起出错。误差须用独立参照衡量。
-- 系统日志（Kernel-General 1）显示，恢复时系统时间取自主板时钟，两次都落在整秒加 0.5 s；S4 进入挂起时主板时钟比系统时间慢 5.016 s。据此推断，误差来自主板时钟的偏差和约 ±0.5 s 的取整，时钟分辨率推不出它的上界。
+- **`compare` 的偏差为 0 不能证明候选时钟准确。** 在这两次观测中，墙钟与 interrupt time 的前后经过量一致，但相对网络时间的偏差都发生变化。不能以墙钟与候选时钟相符作为独立证据。
+- 系统日志（Kernel-General 1）显示，恢复时系统时间取自主板时钟，两次恢复时间戳都落在整秒加 0.5 s；S4 进入挂起时主板时钟比系统时间慢 5.016 s。主板时钟偏差及可能的取整是这批记录支持的解释之一；这些样本不足以确认取整规则、量化取整误差或建立上界。
 - 两次挂起都能从 `interrupt − unbiased` 的增加看出（78.9 s、73.1 s）。这只是观察结果，没有收到通知或差值没有增加，都不能证明没有挂起。
 - 单台设备、每种状态各一次，测试时没有记录网络往返时延，不构成误差界。
 
