@@ -12,10 +12,11 @@ mod batch;
 mod session;
 #[cfg(test)]
 mod tests;
+mod wait;
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use keyscout_core::{
@@ -29,11 +30,12 @@ pub use batch::{
 };
 pub use session::{KeyCancel, Recovered, ScoutSession, WriteReport};
 
-use crate::exchange::{Deadline, ExchangeError, TimedStream};
+use crate::exchange::{ExchangeError, TimedStream};
 use crate::identity::ClientIdentity;
 use crate::local::{self, Discovery, LocalError};
 use crate::open::{self, OpenError};
 use session::{Shared, Signals};
+use wait::{Progress, StopLimit, Watched};
 
 /// Most offers one runtime may wait on.
 pub const MAX_PENDING_OFFERS: usize = 32;
@@ -74,9 +76,6 @@ impl ScoutLimits {
             && (least..=MAX_EXCHANGE_TIMEOUT).contains(&self.exchange_timeout)
     }
 }
-
-/// Between two looks at a session that someone else has for a moment.
-const LOOK_AGAIN: Duration = Duration::from_millis(1);
 
 /// Why a call did nothing more. Carries no material, key or endpoint name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,34 +187,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// [`lock`], unless somebody else holds it now.
-fn lock_now<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    match mutex.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
-}
-
 /// Counts the running calls. After `stop` none can start.
 #[derive(Default)]
 struct Gate {
-    running: Mutex<usize>,
+    running: AtomicUsize,
     stopping: AtomicBool,
+    /// Told whenever something ends that a stop may be waiting for.
+    progress: Arc<Progress>,
 }
 
 impl Gate {
+    /// Counts first and looks afterwards, and `stop` does it the other way round: a call that
+    /// still gets past it is seen by `wait`.
     fn enter(self: &Arc<Self>) -> Result<Running, ScoutError> {
-        let mut running = lock(&self.running);
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let running = Running(Arc::clone(self));
         if self.is_stopping() {
             return Err(ScoutError::Stopping);
         }
-        *running += 1;
-        Ok(Running(Arc::clone(self)))
+        Ok(running)
     }
 
-    /// Takes effect without waiting for the count. A call that still gets past it holds the
-    /// count until it is in, so `wait` sees it.
     fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
     }
@@ -224,75 +216,19 @@ impl Gate {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Whether the last call ended in time. This asks again and again because a condition
-    /// variable only returns once it has the lock back, however long that takes.
+    /// Whether the last call ended in time.
     fn wait(&self, limit: &StopLimit) -> bool {
-        let none_left = || lock_now(&self.running).is_some_and(|running| *running == 0);
-        wait_for(limit, none_left, std::thread::sleep)
+        limit.wait_for(&self.progress, || self.running.load(Ordering::SeqCst) == 0)
     }
-}
-
-/// The time limit all parts of a stop share. It does not matter as long as nothing had to be
-/// waited for. After the first wait, whatever ends past the deadline is too late, in that part
-/// and in every later one.
-struct StopLimit {
-    /// What is left until the deadline, if anything.
-    left: Box<dyn Fn() -> Option<Duration> + Send + Sync>,
-    waited: AtomicBool,
-}
-
-impl StopLimit {
-    fn after(timeout: Duration) -> Self {
-        let deadline = Deadline::after(timeout);
-        Self {
-            left: Box::new(move || deadline.remaining().ok()),
-            waited: AtomicBool::new(false),
-        }
-    }
-
-    /// For a caller that has to wait now.
-    fn left_to_wait(&self) -> Option<Duration> {
-        self.waited.store(true, Ordering::SeqCst);
-        (self.left)()
-    }
-
-    fn is_kept(&self) -> bool {
-        !self.waited.load(Ordering::SeqCst) || (self.left)().is_some()
-    }
-}
-
-/// Asks `done` until it holds or the time is up, with `pause` in between. Returns whether it
-/// held in time.
-fn wait_for(
-    limit: &StopLimit,
-    mut done: impl FnMut() -> bool,
-    mut pause: impl FnMut(Duration),
-) -> bool {
-    while !done() {
-        let Some(left) = limit.left_to_wait() else {
-            return false;
-        };
-        pause(left.min(LOOK_AGAIN));
-    }
-    limit.is_kept()
-}
-
-/// Waiting for a lock that somebody else holds counts as waiting too.
-fn lock_within<'a, T>(mutex: &'a Mutex<T>, limit: &StopLimit) -> Option<MutexGuard<'a, T>> {
-    let mut guard = None;
-    let take = || {
-        guard = lock_now(mutex);
-        guard.is_some()
-    };
-    let in_time = wait_for(limit, take, std::thread::sleep);
-    guard.filter(|_| in_time)
 }
 
 struct Running(Arc<Gate>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        *lock(&self.0.running) -= 1;
+        if self.0.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.progress.notify();
+        }
     }
 }
 
@@ -332,8 +268,8 @@ struct Inner {
     /// Highest reading seen; a lower one is not trusted.
     clock_floor: Mutex<u64>,
     connect: Arc<Connect>,
-    offers: Mutex<Offers>,
-    sessions: Mutex<Vec<Weak<Shared>>>,
+    offers: Watched<Offers>,
+    sessions: Watched<Vec<Weak<Shared>>>,
 }
 
 impl Inner {
@@ -386,15 +322,16 @@ impl ScoutBuilder {
         if !self.limits.valid() {
             return Err(ScoutError::InvalidLimits);
         }
+        let gate = Arc::<Gate>::default();
         Ok(Scout {
             inner: Arc::new(Inner {
                 limits: self.limits,
-                gate: Arc::default(),
+                offers: Watched::new(Offers::default(), &gate.progress),
+                sessions: Watched::new(Vec::new(), &gate.progress),
+                gate,
                 clock: self.clock,
                 clock_floor: Mutex::new(0),
                 connect,
-                offers: Mutex::default(),
-                sessions: Mutex::default(),
             }),
         })
     }
@@ -434,7 +371,7 @@ impl Scout {
         let ttl = u64::try_from(inner.limits.offer_ttl.as_millis()).unwrap_or(u64::MAX);
         let now = inner.now();
 
-        let mut offers = lock(&inner.offers);
+        let mut offers = inner.offers.lock();
         // `stop` clears the offers once this can no longer pass.
         if inner.gate.is_stopping() {
             return Err(ScoutError::Stopping);
@@ -467,8 +404,8 @@ impl Scout {
     /// a write whose recovery window has closed, and connections the host is about to close.
     pub fn tidy(&self) {
         let now = self.inner.now();
-        lock(&self.inner.offers).sweep(now);
-        let sessions = live(&mut lock(&self.inner.sessions));
+        self.inner.offers.lock().sweep(now);
+        let sessions = live(&mut self.inner.sessions.lock());
         for session in sessions {
             session.tidy();
         }
@@ -494,20 +431,24 @@ impl Scout {
     fn stop_within(&self, limit: &StopLimit) -> Result<(), ScoutError> {
         let inner = &self.inner;
         inner.gate.stop();
-        lock_within(&inner.offers, limit)
+        inner
+            .offers
+            .lock_within(limit)
             .ok_or(ScoutError::StopTimedOut)?
             .waiting
             .clear();
         if !inner.gate.wait(limit) {
             return Err(ScoutError::StopTimedOut);
         }
-        let sessions = lock_within(&inner.sessions, limit)
+        let sessions = inner
+            .sessions
+            .lock_within(limit)
             .map(|mut sessions| live(&mut sessions))
             .ok_or(ScoutError::StopTimedOut)?;
         // `tidy` and the calls that only look at a session are not counted, and one of them may
         // have a session now. A closed session stays closed, so each is waited for once.
         for session in sessions {
-            if !wait_for(limit, || session.finish(), std::thread::sleep) {
+            if !limit.wait_for(&inner.gate.progress, || session.finish()) {
                 return Err(ScoutError::StopTimedOut);
             }
         }
@@ -543,7 +484,7 @@ impl Pairing {
     /// [`ScoutError::OfferGone`].
     pub fn public_offer(&self) -> Result<Vec<u8>, ScoutError> {
         let now = self.inner.now();
-        let mut offers = lock(&self.inner.offers);
+        let mut offers = self.inner.offers.lock();
         offers.sweep(now);
         let at = offers.position(self.id)?;
         Ok(offers.waiting[at].offer.encode())
@@ -564,10 +505,10 @@ impl Pairing {
         let inner = &self.inner;
         let _running = inner.gate.enter()?;
         let now = inner.now();
-        let mut offers = lock(&inner.offers);
+        let mut offers = inner.offers.lock();
         offers.sweep(now);
         let at = offers.position(self.id)?;
-        let mut sessions = lock(&inner.sessions);
+        let mut sessions = inner.sessions.lock();
         sessions.retain(|session| session.strong_count() > 0);
         if sessions.len() >= inner.limits.sessions {
             return Err(ScoutError::TooManySessions);
@@ -589,7 +530,9 @@ impl Pairing {
 
 impl Drop for Pairing {
     fn drop(&mut self) {
-        lock(&self.inner.offers)
+        self.inner
+            .offers
+            .lock()
             .waiting
             .retain(|offer| offer.id != self.id);
     }

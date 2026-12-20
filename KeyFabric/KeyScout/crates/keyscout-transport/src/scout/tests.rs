@@ -18,6 +18,7 @@ use support::{bound, conflict, error, frame, not_seen, outcome_expired, release,
 
 const LONG: Duration = Duration::from_secs(10);
 const SOON: Duration = Duration::from_secs(2);
+const A_MOMENT: Duration = Duration::from_millis(1);
 
 /// Set by hand, counted, and able to fail or panic.
 #[derive(Default)]
@@ -287,7 +288,7 @@ impl Bench {
     }
 
     fn waiting_offers(&self) -> usize {
-        lock(&self.scout.inner.offers).waiting.len()
+        self.scout.inner.offers.lock().waiting.len()
     }
 }
 
@@ -713,7 +714,7 @@ fn stop_gives_no_part_its_own_time() {
                 Box::new(move || {
                     entered.send(()).unwrap();
                     while !flag.load(Ordering::SeqCst) {
-                        std::thread::sleep(LOOK_AGAIN);
+                        std::thread::sleep(A_MOMENT);
                     }
                 }),
             ));
@@ -727,7 +728,7 @@ fn stop_gives_no_part_its_own_time() {
                 }
             });
             enter.recv_timeout(LONG).unwrap();
-            let offers = lock(&bench.scout.inner.offers);
+            let offers = bench.scout.inner.offers.lock();
             let limit = Duration::from_secs(1);
             let (stopped, stop) = mpsc::channel();
             let scout = bench.scout.clone();
@@ -746,70 +747,162 @@ fn stop_gives_no_part_its_own_time() {
     }
 }
 
+/// A time limit on a clock set by hand, in microseconds. `park` gets what is left.
+fn limit_by_hand(
+    limit: u64,
+    now: &Arc<AtomicU64>,
+    park: impl Fn(Duration) + Send + Sync + 'static,
+) -> StopLimit {
+    let now = Arc::clone(now);
+    StopLimit {
+        left: Box::new(move || {
+            let left = limit.checked_sub(now.load(Ordering::SeqCst))?;
+            (left > 0).then(|| Duration::from_micros(left))
+        }),
+        park: Box::new(park),
+        waited: AtomicBool::new(false),
+    }
+}
+
 #[test]
 fn waiting_ends_at_the_deadline() {
-    let no_time = StopLimit::after(Duration::ZERO);
-    let no_pause = |_| panic!("there is nothing to wait for");
-    assert!(wait_for(&no_time, || true, no_pause));
-    assert!(!wait_for(&no_time, || false, no_pause));
+    let (now, progress) = (Arc::new(AtomicU64::new(0)), Arc::<Progress>::default());
+    let no_time = limit_by_hand(0, &now, |_| panic!("there is nothing to wait for"));
+    assert!(no_time.wait_for(&progress, || true));
+    assert!(!no_time.wait_for(&progress, || false));
     // Something had to be waited for, so being done at once no longer makes up for the time.
-    assert!(!wait_for(&no_time, || true, no_pause));
-    assert!(lock_within(&Mutex::new(()), &no_time).is_none());
+    assert!(!no_time.wait_for(&progress, || true));
+    assert!(Watched::new((), &progress).lock_within(&no_time).is_none());
 
-    // Done before the deadline.
-    let mut asked = 0;
-    let third = || {
-        asked += 1;
-        asked == 3
-    };
-    assert!(wait_for(&StopLimit::after(LONG), third, |pause| {
-        assert!(!pause.is_zero() && pause <= LOOK_AGAIN);
-    }));
-    assert_eq!(asked, 3);
+    // It may be woken for nothing, and goes on with what is left.
+    let (clock, pauses) = (Arc::clone(&now), Arc::new(Mutex::new(Vec::new())));
+    let seen = Arc::clone(&pauses);
+    let limit = limit_by_hand(900, &now, move |left| {
+        lock(&seen).push(left.as_micros());
+        clock.fetch_add(300, Ordering::SeqCst);
+    });
+    assert!(limit.wait_for(&progress, || now.load(Ordering::SeqCst) == 600));
+    assert_eq!(*lock(&pauses), [900, 600]);
 
-    // Done only after it, during the pause or while asking.
-    let limit = Duration::from_millis(50);
-    for pausing in [true, false] {
-        let mut asked = 0;
-        let second = || {
-            asked += 1;
-            if asked == 2 && !pausing {
-                std::thread::sleep(limit);
-            }
-            asked == 2
-        };
-        assert!(!wait_for(&StopLimit::after(limit), second, |_| {
-            if pausing {
-                std::thread::sleep(limit);
-            }
-        }));
-        assert_eq!(asked, 2, "{pausing}");
+    // Not in time: still not done, or done only at the deadline or while asking.
+    for done_at in [u64::MAX, 900] {
+        now.store(0, Ordering::SeqCst);
+        limit.waited.store(false, Ordering::SeqCst);
+        assert!(!limit.wait_for(&progress, || now.load(Ordering::SeqCst) >= done_at));
+        assert_eq!(now.load(Ordering::SeqCst), 900);
     }
+    now.store(0, Ordering::SeqCst);
+    assert!(!limit.wait_for(&progress, || now.swap(900, Ordering::SeqCst) == 900));
+}
 
-    // The pause is cut to what is left.
-    let short = LOOK_AGAIN / 2;
-    wait_for(
-        &StopLimit::after(short),
-        || false,
-        |pause| {
-            assert!(pause <= short);
-            std::thread::sleep(pause);
-        },
-    );
+/// Nobody can hold up a wait by keeping the list of waiting threads.
+#[test]
+fn waiting_needs_no_lock() {
+    let progress = Progress::default();
+    let threads = progress.hold();
+    let limit = StopLimit::after(Duration::from_millis(20));
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| limit.wait_for(&progress, || false));
+        assert!(ends(&waiting), "still waiting for the list");
+        assert!(!waiting.join().unwrap());
+    });
+    drop(threads);
+}
+
+/// The time left is shorter than any useful polling step, and is not slept through: what ends
+/// meanwhile wakes the stop. The thing that is waited for ends while `stop` is parked, at 100 of
+/// 900 microseconds on a clock set by hand, or at 901, or not at all.
+#[test]
+fn a_stop_is_woken_by_what_it_waits_for() {
+    fn check(name: &str, hold: impl Fn(&Scout, &ScoutSession, &mut dyn FnMut()) + Sync) {
+        for ends_at in [Some(100), Some(901), None] {
+            let bench = bench(|request| Act::Reply(error(request.id, ErrorCode::Busy)));
+            let session = bench.pair(3);
+            session.get_slot().unwrap_err();
+
+            let now = Arc::new(AtomicU64::new(0));
+            let ((parked, park), clock) = (mpsc::channel(), Arc::clone(&now));
+            let ended = Arc::new(AtomicBool::new(false));
+            let has_ended = Arc::clone(&ended);
+            let limit = limit_by_hand(900, &now, move |left| {
+                let passed = Duration::from_micros(clock.load(Ordering::SeqCst));
+                assert_eq!(left, Duration::from_micros(900) - passed);
+                let begun = Instant::now();
+                if ends_at == Some(100) {
+                    let _ = parked.send(());
+                    std::thread::park_timeout(LONG);
+                    if begun.elapsed() < LONG {
+                        // A thread may also wake up for nothing.
+                        if has_ended.load(Ordering::SeqCst) {
+                            clock.store(100, Ordering::SeqCst);
+                        }
+                        return;
+                    }
+                }
+                // Nothing woke it, so it has slept for all that was left.
+                clock.store(900, Ordering::SeqCst);
+            });
+            let (held, holding) = mpsc::channel();
+            let (leave, left) = mpsc::channel::<()>();
+            std::thread::scope(|scope| {
+                let (hold, scout, session) = (&hold, &bench.scout, &session);
+                let ended = &ended;
+                scope.spawn(move || {
+                    hold(scout, session, &mut || {
+                        held.send(()).unwrap();
+                        if ends_at == Some(100) {
+                            park.recv_timeout(LONG).unwrap();
+                            ended.store(true, Ordering::SeqCst);
+                        } else {
+                            left.recv_timeout(LONG).unwrap();
+                        }
+                    });
+                });
+                holding.recv_timeout(LONG).unwrap();
+                // A new thread, so that no earlier wake-up is left to stand in for the one in question.
+                let stopping = scope.spawn(|| scout.stop_within(&limit));
+                let stopped = stopping.join().unwrap();
+                if ends_at == Some(100) {
+                    assert_eq!(stopped, Ok(()), "{name}");
+                    assert!(session.shared().is_closed(), "{name}");
+                } else {
+                    assert_eq!(stopped, Err(ScoutError::StopTimedOut), "{name}");
+                    if ends_at.is_none() {
+                        // Still busy, so asking again gives the same answer.
+                        assert_eq!(scout.stop(Duration::ZERO), stopped, "{name}");
+                    }
+                    leave.send(()).unwrap();
+                }
+            });
+            assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "{name}: again");
+            assert!(session.shared().is_closed() && !session.shared().is_connected());
+        }
+    }
+    check("call", |scout, _, wait| {
+        let _running = scout.inner.gate.enter().unwrap();
+        wait();
+    });
+    check("offers", |scout, _, wait| {
+        let _offers = scout.inner.offers.lock();
+        wait();
+    });
+    check("sessions", |scout, _, wait| {
+        let _sessions = scout.inner.sessions.lock();
+        wait();
+    });
+    check("session", |_, session, wait| session.shared().hold(wait));
 }
 
 /// Whether the thread ends by itself, within a time that only bounds a failing test.
 fn ends<T>(thread: &std::thread::ScopedJoinHandle<'_, T>) -> bool {
     let begun = Instant::now();
     while !thread.is_finished() && begun.elapsed() < LONG {
-        std::thread::sleep(LOOK_AGAIN);
+        std::thread::sleep(A_MOMENT);
     }
     thread.is_finished()
 }
 
-/// The last call ends while `stop` waits for it, once before and once after the deadline. The
-/// count is held until the call has ended, so `stop` cannot look at it in between. It has to
-/// report the timeout without getting the count back.
+/// The last call ends while `stop` waits for it, once before and once after the deadline.
 #[test]
 fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
     for in_time in [true, false] {
@@ -819,9 +912,7 @@ fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
         assert!(session.shared().is_connected());
 
         let gate = &bench.scout.inner.gate;
-        // One call, counted and ended by hand: a `Running` could not be dropped below while the
-        // count is held.
-        *lock(&gate.running) = 1;
+        let running = gate.enter().unwrap();
         let limit = StopLimit::after(if in_time { LONG } else { SOON });
         std::thread::scope(|scope| {
             let stopping = scope.spawn(|| bench.scout.stop_within(&limit));
@@ -829,16 +920,12 @@ fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
                 assert!(!stopping.is_finished(), "the call is still running");
                 std::thread::yield_now();
             }
-            let mut running = lock(&gate.running);
-            assert_eq!(*running, 1);
             assert!(limit.is_kept(), "this machine is too slow to tell");
             if in_time {
-                *running = 0;
                 drop(running);
                 assert_eq!(stopping.join().unwrap(), Ok(()));
             } else {
-                assert!(ends(&stopping), "still waiting for the count");
-                *running = 0;
+                assert!(ends(&stopping), "still waiting for the call");
                 drop(running);
                 assert_eq!(stopping.join().unwrap(), Err(ScoutError::StopTimedOut));
             }
@@ -849,11 +936,11 @@ fn a_call_that_ends_after_the_deadline_is_not_a_stop_in_time() {
     }
 }
 
-/// Somebody else has one of the shared locks when `stop` needs it: to copy an offer, to count
-/// a call, or to list the sessions. That wait is part of the limit as well.
+/// Somebody else has one of the shared locks when `stop` needs it: to copy an offer, or to list
+/// the sessions. That wait is part of the limit as well.
 #[test]
 fn waiting_for_a_lock_counts_too() {
-    fn check<T>(name: &str, in_time: bool, shared: impl Fn(&Inner) -> &Mutex<T>) {
+    fn check<T>(name: &str, in_time: bool, shared: impl Fn(&Inner) -> &Watched<T>) {
         let bench = bench(|request| Act::Reply(error(request.id, ErrorCode::Busy)));
         let session = bench.pair(3);
         session.get_slot().unwrap_err();
@@ -862,7 +949,7 @@ fn waiting_for_a_lock_counts_too() {
 
         let limit = StopLimit::after(if in_time { LONG } else { SOON });
         std::thread::scope(|scope| {
-            let held = lock(shared(inner));
+            let held = shared(inner).lock();
             let stopping = scope.spawn(|| bench.scout.stop_within(&limit));
             while !limit.waited.load(Ordering::SeqCst) {
                 assert!((limit.left)().is_some(), "{name}: not seen");
@@ -888,7 +975,6 @@ fn waiting_for_a_lock_counts_too() {
     }
     for in_time in [true, false] {
         check("offers", in_time, |inner| &inner.offers);
-        check("count", in_time, |inner| &inner.gate.running);
         check("sessions", in_time, |inner| &inner.sessions);
     }
 }
@@ -906,20 +992,22 @@ fn an_empty_list_has_to_be_done_in_time_too() {
         let bench = bench(|request| Act::Reply(error(request.id, ErrorCode::Busy)));
         drop(bench.pair(3));
         let inner = Arc::clone(&bench.scout.inner);
-        assert_eq!(lock(&inner.sessions).len(), 1, "listed until it is cleaned");
+        assert_eq!(inner.sessions.lock().len(), 1, "listed until it is cleaned");
 
         let listed = Arc::clone(&inner);
         let limit = StopLimit {
             left: Box::new(move || {
                 // While `stop` has the list, it has not been cleaned yet.
-                let cleaned = lock_now(&listed.sessions).is_some_and(|list| list.is_empty());
+                let list = listed.sessions.try_lock();
+                let cleaned = list.is_some_and(|(list, _)| list.is_empty());
                 (!(cleaned && runs_out)).then_some(LONG)
             }),
+            park: Box::new(|_| panic!("there is nothing to wait for")),
             waited: AtomicBool::new(waited),
         };
         let stopped = bench.scout.stop_within(&limit);
         assert_eq!(stopped, result, "{waited} {runs_out}");
-        assert!(lock(&inner.sessions).is_empty());
+        assert!(inner.sessions.lock().is_empty());
         assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "nothing is left");
     }
 }

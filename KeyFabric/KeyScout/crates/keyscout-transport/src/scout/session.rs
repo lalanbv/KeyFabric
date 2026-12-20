@@ -2,8 +2,8 @@
 
 use core::num::NonZeroU32;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use keyscout_core::{
@@ -13,7 +13,8 @@ use keyscout_core::{
 };
 use keyscout_types::{CredentialRev, ErrorCode, Seq, Target};
 
-use super::{AnyStream, Connect, Gate, ScoutError, lock};
+use super::wait::{Held, Watched};
+use super::{AnyStream, Connect, Gate, ScoutError};
 use crate::exchange::{FrameConnection, TimedStream};
 use crate::identity::ClientIdentity;
 
@@ -198,7 +199,7 @@ pub(super) struct Shared {
     signals: Arc<Signals>,
     connect: Arc<Connect>,
     timeout: Duration,
-    state: Mutex<State>,
+    state: Watched<State>,
 }
 
 impl Shared {
@@ -210,6 +211,7 @@ impl Shared {
         timeout: Duration,
         signals: Arc<Signals>,
     ) -> Self {
+        let progress = Arc::clone(&signals.gate.progress);
         Self {
             target: grant.target,
             capabilities: grant.capabilities,
@@ -217,13 +219,16 @@ impl Shared {
             signals,
             connect,
             timeout,
-            state: Mutex::new(State {
-                session: TargetSession::new(grant.target, clock),
-                grant,
-                identity,
-                out: FrameBuffer::new(),
-                link: None,
-            }),
+            state: Watched::new(
+                State {
+                    session: TargetSession::new(grant.target, clock),
+                    grant,
+                    identity,
+                    out: FrameBuffer::new(),
+                    link: None,
+                },
+                &progress,
+            ),
         }
     }
 
@@ -234,7 +239,7 @@ impl Shared {
     /// Makes the open connection look this old.
     #[cfg(test)]
     pub(super) fn age(&self, idle: Duration, age: Duration) {
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         let link = state.link.as_mut().expect("connected");
         let now = Instant::now();
         link.used = now.checked_sub(idle).expect("uptime");
@@ -243,27 +248,31 @@ impl Shared {
 
     #[cfg(test)]
     pub(super) fn is_connected(&self) -> bool {
-        lock(&self.state).link.is_some()
+        self.state.lock().link.is_some()
     }
 
     #[cfg(test)]
     pub(super) fn is_closed(&self) -> bool {
-        lock(&self.state).session.is_closed()
+        self.state.lock().session.is_closed()
     }
 
-    fn try_state(&self) -> Result<MutexGuard<'_, State>, ScoutError> {
-        match self.state.try_lock() {
-            Ok(state) => Ok(state),
-            Err(TryLockError::WouldBlock) => Err(ScoutError::Busy),
-            Err(TryLockError::Poisoned(poisoned)) => {
-                // A call panicked, perhaps between a request and its reply.
-                self.state.clear_poison();
-                let mut state = poisoned.into_inner();
-                state.out.clear();
-                state.hang_up();
-                Ok(state)
-            }
+    /// Has the state during `wait`, like a call that only looks at the session.
+    #[cfg(test)]
+    pub(super) fn hold(&self, wait: &mut dyn FnMut()) {
+        let _ = self.with_state(|_| {
+            wait();
+            Ok(())
+        });
+    }
+
+    fn try_state(&self) -> Result<Held<'_, State>, ScoutError> {
+        let (mut state, panicked) = self.state.try_lock().ok_or(ScoutError::Busy)?;
+        if panicked {
+            // Perhaps between a request and its reply.
+            state.out.clear();
+            state.hang_up();
         }
+        Ok(state)
     }
 
     /// Takes the state for `f`. Whoever takes it also closes the session afterwards if that
@@ -616,7 +625,7 @@ impl Drop for ScoutSession {
     fn drop(&mut self) {
         self.shared.signals.closing.store(true, Ordering::SeqCst);
         // At most `tidy` or `stop` has the state now, and only for a moment.
-        lock(&self.shared.state).close();
+        self.shared.state.lock().close();
     }
 }
 

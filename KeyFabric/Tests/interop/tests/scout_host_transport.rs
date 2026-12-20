@@ -649,17 +649,26 @@ fn a_host_process_comes_and_goes() {
 fn everything() {
     let _cleanup = Cleanup::new();
     let run = RunDirectory::open().unwrap();
-    registration_comes_and_goes(&run);
-    two_controllers_work_side_by_side(&run);
-    everyone_gets_a_turn(&run);
-    nobody_else_gets_in(&run);
-    the_host_ends_what_it_no_longer_allows(&run);
-    stopping_midway_gives_everything_back(&run);
-    one_runtime_manages_three_settings(&run);
+    let scenes: [fn(&RunDirectory); 7] = [
+        registration_comes_and_goes,
+        two_controllers_work_side_by_side,
+        everyone_gets_a_turn,
+        nobody_else_gets_in,
+        the_host_ends_what_it_no_longer_allows,
+        stopping_midway_gives_everything_back,
+        one_runtime_manages_three_settings,
+    ];
+    for scene in scenes {
+        scene(&run);
+    }
     a_scene_that_fails_midway_still_ends(&run);
     drop(run);
     a_host_process_comes_and_goes();
-    println!("KeyScout over the real endpoint vs KeyNexus control runtime: 8/8 scenes");
+    println!(
+        "KeyScout over the real endpoint vs KeyNexus control runtime: \
+         {} scenes in one process, 1 with the host in another process",
+        scenes.len()
+    );
 }
 
 fn registration_comes_and_goes(run: &RunDirectory) {
