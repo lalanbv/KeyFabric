@@ -598,7 +598,7 @@ fn a_host_process_comes_and_goes() {
     assert!(matches!(scout.acquire(rev), Outcome::Acquired { .. }));
     let rev = scout.slot().rev;
 
-    // 崩溃时还有一笔写入没有应答：结果未知，不会自行重发。
+    // 确认宿主已退出后，在既有连接上尝试写入失败；控制方保守记录为结果未知。
     first.child.kill().unwrap();
     first.child.wait().unwrap();
     let conn = scout.conn();
