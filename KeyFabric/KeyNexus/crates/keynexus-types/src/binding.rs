@@ -385,6 +385,7 @@ pub enum IpAddressClass {
 
 /// Classifies an [`IpAddr`], unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`) so mapped
 /// private/loopback/link-local addresses cannot bypass egress IP policies.
+/// Classification uses address prefixes, not live allocation or routing information.
 #[must_use]
 pub fn classify_ip_addr(ip: IpAddr) -> IpAddressClass {
     match ip {
@@ -514,7 +515,13 @@ fn classify_ipv6(v6: Ipv6Addr) -> IpAddressClass {
     {
         return IpAddressClass::ReservedOrDocumentation;
     }
-    IpAddressClass::GlobalPublic
+    // IANA's ordinary IPv6 unicast allocations start with binary 001 (RFC 9812).
+    // Keep the explicit translation and local-scope classifications above this fallback.
+    if (s[0] & 0xe000) == 0x2000 {
+        IpAddressClass::GlobalPublic
+    } else {
+        IpAddressClass::ReservedOrDocumentation
+    }
 }
 
 /// Host-approved outbound network & TLS termination policy (`16-provider-catalog.md` §认证绑定).
@@ -946,6 +953,38 @@ mod tests {
             ..EgressNetworkPolicy::public_direct()
         };
         assert_eq!(bad_direct.validate(), Err(NexusError::InvalidPolicy));
+    }
+
+    /// Reserved IPv6 space never qualifies through the ordinary public fallback.
+    #[test]
+    fn public_ipv6_egress_checks_unicast_space_after_explicit_address_classes() {
+        let strict = EgressNetworkPolicy::public_direct();
+        for address in [
+            Ipv6Addr::from((1u128 << 125) - 1),
+            Ipv6Addr::from(2u128 << 125),
+            Ipv6Addr::new(0xfe7f, 0, 0, 0, 0, 0, 0, 1),
+        ] {
+            let ip = IpAddr::V6(address);
+            assert_eq!(
+                classify_ip_addr(ip),
+                IpAddressClass::ReservedOrDocumentation
+            );
+            assert_eq!(
+                strict.validate_resolved_ip(ip),
+                Err(NexusError::DestinationMismatch)
+            );
+        }
+
+        for address in [
+            Ipv6Addr::new(0x2001, 0x0200, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0x2c00, 0, 0, 0, 0, 0, 0, 1),
+            Ipv4Addr::new(93, 184, 216, 34).to_ipv6_mapped(),
+            Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x5db8, 0xd822),
+        ] {
+            let ip = IpAddr::V6(address);
+            assert_eq!(classify_ip_addr(ip), IpAddressClass::GlobalPublic);
+            assert_eq!(strict.validate_resolved_ip(ip), Ok(()));
+        }
     }
 
     #[test]
