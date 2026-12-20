@@ -331,11 +331,7 @@ fn check_access(
         }
     }
 
-    let trusted = |sid: &[u8]| {
-        [&me.user[..], &me.logon[..], SYSTEM, ADMINISTRATORS]
-            .iter()
-            .any(|&known| known == sid)
-    };
+    let trusted = |sid: &[u8]| [&me.user[..], &me.logon[..], SYSTEM, ADMINISTRATORS].contains(&sid);
     let mut descriptor = Descriptor(null_mut());
     let mut owner: PSID = null_mut();
     let mut dacl: *mut ACL = null_mut();
