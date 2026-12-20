@@ -40,6 +40,8 @@ python3 -B KeyFabric/Tools/check_transport_tls.py --include-non-endpoint
 
 默认对 Windows x64 MSVC、Linux x64 GNU 分别检查五项：宿主传输默认无依赖；开启 `control` 的宿主传输及控制器传输各检查正式图和含开发依赖图。正式 `rustls` 只启用 `ring,std`，含开发依赖时另需 `tls12` 用于拒绝旧协议的测试。`rcgen` 要求 `crypto,ring,zeroize`。扩展命令再检查 macOS arm64：两侧非端点正式图不引入 `rustls`、`ring` 和 `rcgen`，开发图保留测试能力。不要把默认十项通过记作十五项通过。
 
+扩展矩阵通过的前提是被测提交同时包含[宿主](https://github.com/lalanbv/KeyFabric/issues/167)和[控制器](https://github.com/lalanbv/KeyFabric/issues/166)的非端点依赖隔离。缺少任一侧时，将该侧的正式图失败如实登记；候选试合的十五项通过不代替实际合入源复验。
+
 任一所查依赖图中的 `time` 启用 `parsing` 均判失败，包括同名包解析出多个版本或特性组合的情况。该限制用于防止传输图无意引入未审查的时间解析功能，不是 RustSec 豁免，也不表示锁文件中的受影响版本已经修补。
 
 命令失败、缺项或特性不符均以非零状态退出。核对的是指定传输包的依赖解析，不代表最终应用的特性合并、原生运行、第三方内存清理、签名或发行验收。还要单独查验两端真实握手、对端身份、停机和清理证据。 [同源核对示例](https://github.com/lalanbv/KeyFabric/issues/190)
