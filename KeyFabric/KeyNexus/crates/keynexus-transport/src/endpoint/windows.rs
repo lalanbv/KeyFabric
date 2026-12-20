@@ -25,7 +25,7 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GetLengthSid, GetSecurityDescriptorLength, GetTokenInformation,
+    ACL, DACL_SECURITY_INFORMATION, GetLengthSid, GetSecurityDescriptorLength, GetTokenInformation,
     IsValidSid, OWNER_SECURITY_INFORMATION, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
     SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
     TokenGroups, TokenUser,
@@ -179,9 +179,9 @@ fn check_access(
     others_may: u32,
 ) -> Result<(), EndpointError> {
     let trusted = |sid: &[u8]| {
-        [&me.user[..], &me.logon, SYSTEM, ADMINISTRATORS]
+        [&me.user[..], &me.logon[..], SYSTEM, ADMINISTRATORS]
             .iter()
-            .any(|known| known.as_slice() == sid)
+            .any(|&known| known == sid)
     };
     let mut descriptor = Descriptor(null_mut());
     let mut owner: PSID = null_mut();
