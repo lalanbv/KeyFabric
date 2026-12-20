@@ -21,9 +21,9 @@ use windows_sys::Win32::Security::Authorization::{
     GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
-    GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid, OWNER_SECURITY_INFORMATION, PSID,
-    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
+    DACL_SECURITY_INFORMATION, GetLengthSid, GetSecurityDescriptorLength, GetTokenInformation,
+    IsValidSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
+    TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -43,12 +43,11 @@ use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath}
 use windows_sys::core::BOOL;
 
 use super::{Discovery, LocalError, scan};
+use crate::acl::{bounded_sid, dacl_is_private, descriptor_tail};
 use crate::endpoint::pipe_name;
 use crate::exchange::{Deadline, TimedStream};
 
 const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
-const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
 /// S-1-5-18 (SYSTEM) and S-1-5-32-544 (Administrators). Both can take over anything this
 /// user owns, so an entry for them exposes nothing more.
@@ -332,10 +331,10 @@ fn check_access(
         }
     }
 
-    let trusted = |sid: &Sid| {
+    let trusted = |sid: &[u8]| {
         [&me.user[..], &me.logon, SYSTEM, ADMINISTRATORS]
             .iter()
-            .any(|known| known == sid)
+            .any(|known| known.as_slice() == sid)
     };
     let mut descriptor = Descriptor(null_mut());
     let mut owner: PSID = null_mut();
@@ -356,42 +355,36 @@ fn check_access(
     if rc != 0 {
         return Err(LocalError::Failed);
     }
-    // SAFETY: `owner` points into the descriptor, which outlives this call.
-    if !trusted(&unsafe { copy_sid(owner)? }) || dacl.is_null() {
+    if descriptor.0.is_null() {
+        return Err(LocalError::Failed);
+    }
+    let descriptor_len = unsafe { GetSecurityDescriptorLength(descriptor.0) };
+    if descriptor_len == 0 {
+        return Err(LocalError::Failed);
+    }
+    // SAFETY: GetSecurityInfo returns a live self-relative descriptor of this exact byte length.
+    let descriptor_bytes = unsafe {
+        std::slice::from_raw_parts(
+            descriptor.0.cast::<u8>().cast_const(),
+            descriptor_len as usize,
+        )
+    };
+    let owner_sid = descriptor_tail(descriptor_bytes, owner.cast_const()).and_then(bounded_sid);
+    let Some(owner_sid) = owner_sid else {
+        return Err(LocalError::Failed);
+    };
+    if !trusted(owner_sid) || dacl.is_null() {
         return Err(LocalError::NotPrivate);
     }
-    // SAFETY: a non-null DACL of a valid descriptor.
-    let count = unsafe { (*dacl).AceCount };
-    for index in 0..u32::from(count) {
-        let mut ace = null_mut();
-        // SAFETY: `index` is below the entry count.
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-            return Err(LocalError::Failed);
-        }
-        // SAFETY: every entry starts with ACE_HEADER.
-        let header = unsafe { *ace.cast::<ACE_HEADER>() };
-        // Inherit-only entries grant nothing here; whatever inherits them is checked itself.
-        if header.AceType == ACCESS_DENIED_ACE_TYPE
-            || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
-        {
-            continue;
-        }
-        if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
-            return Err(LocalError::NotPrivate);
-        }
-        let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
-        // SAFETY: the type says this is an ACCESS_ALLOWED_ACE, whose SID begins at SidStart.
-        let (mask, sid) = unsafe {
-            (
-                (*ace).Mask,
-                copy_sid((&raw const (*ace).SidStart).cast_mut().cast())?,
-            )
-        };
-        if mask & !others_may != 0 && !trusted(&sid) {
-            return Err(LocalError::NotPrivate);
-        }
+    let Some(dacl_bytes) = descriptor_tail(descriptor_bytes, dacl.cast::<c_void>().cast_const())
+    else {
+        return Err(LocalError::Failed);
+    };
+    match dacl_is_private(dacl_bytes, others_may, trusted) {
+        Some(true) => Ok(()),
+        Some(false) => Err(LocalError::NotPrivate),
+        None => Err(LocalError::Failed),
     }
-    Ok(())
 }
 
 pub(crate) struct Stream {

@@ -24,6 +24,8 @@ fn on_verified_peer(
 // The TLS layer has no platform code; without an endpoint to use it on, only tests need it.
 #[cfg(all(feature = "control", any(windows, target_os = "linux")))]
 mod accept;
+#[cfg(any(all(windows, feature = "control"), test))]
+mod acl;
 #[cfg(all(feature = "control", any(windows, target_os = "linux", test)))]
 mod der;
 #[cfg(all(feature = "control", any(windows, target_os = "linux")))]
