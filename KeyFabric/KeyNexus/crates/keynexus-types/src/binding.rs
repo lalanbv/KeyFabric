@@ -495,10 +495,12 @@ fn classify_ipv6(v6: Ipv6Addr) -> IpAddressClass {
         return IpAddressClass::UniqueLocalIpv6;
     }
     // NAT64 local-use 64:ff9b:1::/48 (RFC 8215), Teredo 2001::/32, benchmarking 2001:2::/48,
-    // ORCHID/ORCHIDv2 2001:10::/28 & 2001:20::/28, documentation 2001:db8::/32,
+    // IETF Protocol Assignments 2001::/23 (RFC 2928), ORCHID/ORCHIDv2
+    // 2001:10::/28 & 2001:20::/28, documentation 2001:db8::/32,
     // RFC 9637 documentation 3fff::/20, RFC 9602 segment-routing SIDs 5f00::/16,
     // deprecated site-local fec0::/10, discard 100::/64, and RFC 9780 dummy prefix 100:0:0:1::/64.
     if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+        || (s[0] == 0x2001 && (s[1] & 0xfe00) == 0)
         || (s[0] == 0x2001 && s[1] == 0)
         || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
@@ -894,6 +896,11 @@ mod tests {
         for blocked in [
             IpAddr::V4(Ipv4Addr::new(192, 88, 99, 1)),
             IpAddr::V4(Ipv4Addr::new(192, 88, 99, 254)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0001, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(
+                0x2001, 0x01ff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+            )),
             IpAddr::V6(Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 1)),
             IpAddr::V6(Ipv6Addr::new(
                 0x3fff, 0x0fff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
@@ -915,6 +922,16 @@ mod tests {
                 Err(NexusError::DestinationMismatch)
             );
         }
+        let just_outside_ietf_assignments =
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0200, 0, 0, 0, 0, 0, 1));
+        assert_eq!(
+            classify_ip_addr(just_outside_ietf_assignments),
+            IpAddressClass::GlobalPublic
+        );
+        assert_eq!(
+            strict.validate_resolved_ip(just_outside_ietf_assignments),
+            Ok(())
+        );
 
         let bad_proxy = EgressNetworkPolicy {
             tls_boundary: TlsBoundary::ProxyTunnel,
