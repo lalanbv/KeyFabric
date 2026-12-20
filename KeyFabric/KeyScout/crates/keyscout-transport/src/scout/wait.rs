@@ -1,7 +1,7 @@
 //! How a stop waits: woken by whatever ends, and never longer than its time limit.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::thread::Thread;
 use std::time::Duration;
@@ -11,8 +11,14 @@ use crate::exchange::Deadline;
 
 /// Wakes the threads that wait in [`StopLimit::wait_for`].
 #[derive(Default)]
-pub(super) struct Progress(Mutex<Arc<Waiters>>);
+pub(super) struct Progress {
+    waiters: Mutex<Arc<Waiters>>,
+    active: AtomicUsize,
+}
 
+/// Maximum number of parked stop callers per runtime. Extra callers recheck within their
+/// existing deadline without consuming a registration or treating saturation as completion.
+const MAX_STOP_WAITERS: usize = 16;
 type Waiters = Vec<Weak<Thread>>;
 
 impl Progress {
@@ -28,20 +34,32 @@ impl Progress {
         self.try_access().expect("test holds the waiter list")
     }
 
-    /// Lists this thread until the result is dropped, which takes no lock. `None` if somebody
-    /// else has the list right now.
-    fn listen(&self) -> Option<Arc<Thread>> {
+    /// Lists this thread until the result is dropped, which never waits for the list. `None`
+    /// if somebody else has the list right now or all registrations are occupied.
+    fn listen(&self) -> Option<Registration<'_>> {
+        if self.active.load(Ordering::SeqCst) >= MAX_STOP_WAITERS {
+            return None;
+        }
         let mut access = self.try_access()?;
-        let threads = Arc::make_mut(access.0.as_deref_mut().expect("editing the waiter list"));
-        threads.retain(|thread| thread.strong_count() > 0);
+        access.remove_retired();
+        let threads = access.waiters();
+        if threads.len() >= MAX_STOP_WAITERS
+            || self.active.load(Ordering::SeqCst) >= MAX_STOP_WAITERS
+        {
+            return None;
+        }
         let thread = Arc::new(std::thread::current());
-        threads.push(Arc::downgrade(&thread));
-        Some(thread)
+        Arc::make_mut(threads).push(Arc::downgrade(&thread));
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Some(Registration {
+            progress: self,
+            thread: Some(thread),
+        })
     }
 
     /// Acquires the waiter list without waiting, with responsibility for waking on release.
     fn try_access(&self) -> Option<WakeOnRelease<'_>> {
-        let threads = match self.0.try_lock() {
+        let threads = match self.waiters.try_lock() {
             Ok(threads) => threads,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
@@ -50,12 +68,42 @@ impl Progress {
     }
 }
 
+/// Owns a live registration. Dropping it invalidates the weak entry before any cleanup attempt.
+struct Registration<'a> {
+    progress: &'a Progress,
+    thread: Option<Arc<Thread>>,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.thread = None;
+        self.progress.active.fetch_sub(1, Ordering::SeqCst);
+        drop(self.progress.try_access());
+    }
+}
+
 struct WakeOnRelease<'a>(Option<MutexGuard<'a, Arc<Waiters>>>);
+
+impl WakeOnRelease<'_> {
+    fn waiters(&mut self) -> &mut Arc<Waiters> {
+        self.0.as_deref_mut().expect("holding the waiter list")
+    }
+
+    /// Drops retired entries without copying the snapshot when nothing has retired. A retire
+    /// racing with this sweep is still reclaimable by the next access and counts toward the cap.
+    fn remove_retired(&mut self) {
+        let threads = self.waiters();
+        if threads.iter().any(|thread| thread.strong_count() == 0) {
+            Arc::make_mut(threads).retain(|thread| thread.strong_count() > 0);
+        }
+    }
+}
 
 impl Drop for WakeOnRelease<'_> {
     fn drop(&mut self) {
         // No new waiter can register while this is held. A notifier that finds us holding
         // the lock can leave: the snapshot is woken only after the lock is free.
+        self.remove_retired();
         let threads = self.0.take().expect("holding the waiter list");
         let snapshot = Arc::clone(&threads);
         drop(threads);
@@ -200,6 +248,94 @@ impl<T> Drop for Held<'_, T> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// A timeout releases its registration even when nothing else reports progress.
+    #[test]
+    fn repeated_timeouts_retire_waiters_without_an_external_notification() {
+        let progress = Progress::default();
+        let expired = Arc::new(AtomicBool::new(false));
+        for _attempt in 0..64 {
+            expired.store(false, Ordering::SeqCst);
+            let (check, advance) = (Arc::clone(&expired), Arc::clone(&expired));
+            let limit = StopLimit {
+                left: Box::new(move || {
+                    (!check.load(Ordering::SeqCst)).then_some(Duration::from_micros(900))
+                }),
+                park: Box::new(move |_| advance.store(true, Ordering::SeqCst)),
+                waited: AtomicBool::new(false),
+            };
+            assert!(!limit.wait_for(&progress, || false));
+            assert!(expired.load(Ordering::SeqCst));
+            assert!(
+                lock(&progress.waiters).is_empty(),
+                "retained retired waiter"
+            );
+        }
+    }
+
+    /// A full list does not falsely complete a stop or park an unregistered caller.
+    #[test]
+    fn saturation_preserves_the_deadline_and_allows_new_registrations_after_retirement() {
+        let progress = Progress::default();
+        let mut occupied: Vec<_> = (0..MAX_STOP_WAITERS)
+            .map(|_| progress.listen().expect("space for a registration"))
+            .collect();
+        let deadline_reads = Arc::new(AtomicUsize::new(0));
+        let readings = Arc::clone(&deadline_reads);
+        let limit = StopLimit {
+            left: Box::new(move || {
+                (readings.fetch_add(1, Ordering::SeqCst) < 3).then_some(Duration::from_micros(900))
+            }),
+            park: Box::new(|_| panic!("an unregistered caller cannot park")),
+            waited: AtomicBool::new(false),
+        };
+        assert!(progress.listen().is_none());
+        assert!(!limit.wait_for(&progress, || false));
+        assert_eq!(deadline_reads.load(Ordering::SeqCst), 4);
+        assert!(limit.waited.load(Ordering::SeqCst));
+        assert_eq!(lock(&progress.waiters).len(), MAX_STOP_WAITERS);
+        drop(occupied.pop());
+        assert!(progress.listen().is_some());
+        drop(occupied);
+        assert!(lock(&progress.waiters).is_empty());
+    }
+
+    /// Contending retirements finish before the owner releases and reclaims their entries.
+    #[test]
+    fn more_than_one_waiter_can_retire_while_the_list_is_held() {
+        let progress = &Progress::default();
+        let timeout = Duration::from_secs(2);
+        std::thread::scope(|scope| {
+            let mut waiting = Vec::new();
+            for _caller in 0..2 {
+                let (registered, ready) = mpsc::channel();
+                let (release, leave) = mpsc::channel();
+                let (released, finished) = mpsc::channel();
+                scope.spawn(move || {
+                    let registration = progress.listen().expect("space for a registration");
+                    registered.send(()).unwrap();
+                    if leave.recv_timeout(timeout * 3).is_ok() {
+                        drop(registration);
+                        released.send(()).unwrap();
+                    }
+                });
+                ready.recv_timeout(timeout).unwrap();
+                waiting.push((release, finished));
+            }
+            assert_eq!(lock(&progress.waiters).len(), 2);
+            let holder = progress.hold();
+            for (release, _) in &waiting {
+                release.send(()).unwrap();
+            }
+            let retired: Vec<_> = waiting
+                .iter()
+                .map(|(_, finished)| finished.recv_timeout(timeout))
+                .collect();
+            drop(holder);
+            assert_eq!(retired, [Ok(()), Ok(())]);
+            assert!(lock(&progress.waiters).is_empty());
+        });
+    }
 
     #[test]
     fn a_list_holder_wakes_waiters_when_a_notifier_cannot_take_it() {
