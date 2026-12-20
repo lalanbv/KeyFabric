@@ -23,11 +23,16 @@ REQUIRED_LOCKFILES = (
 
 
 def git_output(root: Path, *arguments: str, input_bytes=None) -> bytes:
-    """<summary>读取 Git 元数据和对象，保留原始字节以免转义路径或改变锁文件内容。</summary>"""
+    """<summary>读取 Git 元数据和对象，保留原始字节以免转义路径或改变锁文件内容。</summary>
+
+    <remarks>隔离调用者的 Git 环境，避免 hook 等场景的仓库设置覆盖明确指定的目录。</remarks>
+    """
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     return subprocess.run(
         ["git", "--no-replace-objects", "-C", str(root), *arguments],
         check=True, input=input_bytes, stdout=subprocess.PIPE,
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        env=env,
     ).stdout
 
 

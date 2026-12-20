@@ -1,6 +1,7 @@
 """<summary>用本地 Git 夹具验证离线审计的范围、证据和失败传播。</summary>"""
 
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
-from audit_rust_locks import REQUIRED_LOCKFILES, audit_locks
+from audit_rust_locks import REQUIRED_LOCKFILES, audit_locks, database_snapshot
 
 
 class RustSecLockAuditTests(unittest.TestCase):
@@ -149,6 +150,18 @@ class RustSecLockAuditTests(unittest.TestCase):
         (self.database / "untracked.md").write_text("not in snapshot", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "干净的 Git 快照"):
             audit_locks(self.root, self.database)
+
+    def test_database_snapshot_ignores_git_hook_environment(self):
+        """<summary>从 Git hook 调用时仍以指定目录定位公告库，而不是沿用源仓库。</summary>"""
+        (self.root / "Cargo.lock").write_bytes(b"fixture")
+        self.commit(self.root)
+        expected = self.git(self.database, "show", "-s", "--format=%H%n%cI", "HEAD").decode("ascii").splitlines()
+        with patch.dict(os.environ, {
+            "GIT_DIR": str(self.root / ".git"),
+            "GIT_WORK_TREE": str(self.root),
+            "GIT_INDEX_FILE": str(self.root / ".git" / "index"),
+        }):
+            self.assertEqual(database_snapshot(self.database), tuple(expected))
 
     def test_missing_advisory_layout_is_not_a_pass(self):
         """<summary>缺少公告布局时在调用审计器之前失败。</summary>"""
