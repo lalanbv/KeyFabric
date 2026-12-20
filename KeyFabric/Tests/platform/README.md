@@ -38,7 +38,7 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 | `pipe.create`、`dacl.readback` | 首实例、拒绝远程、受保护 DACL 仅授予登录 SID。 | 05：显式 DACL、登录 SID、`PIPE_REJECT_REMOTE_CLIENTS`。 |
 | `squat.*` | 同名二次创建、名称被他人抢先占用时，宿主创建均失败。 | 05：端点占用只对本实例。 |
 | `dacl.default` | 记录不指定安全描述符时的默认 DACL。 | 说明显式 DACL 的必要性。 |
-| `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端读取后核对 PID、会话、用户 SID 和登录 SID，核对失败不返回探测数据。连接、读取和等待子进程共用 5 秒截止时间，失败则终止子进程并限时确认退出。 | 05：核验对端令牌，客户端不请求通用写权限。 |
+| `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端读取后核对 PID、会话、用户 SID 和登录 SID，核对失败不返回探测数据。连接、读取和等待子进程共用 5 秒截止时间，截止前看到子进程正常退出才算往返成功；失败则终止子进程并限时确认退出。 | 05：核验对端令牌，客户端不请求通用写权限。 |
 | `dacl.other_logon_denied` | 去掉登录 SID 的同用户令牌打开被拒绝，近似另一登录会话。 | 05：登录 SID 边界。 |
 | `rundir.*` | 在 `%TEMP%` 下建立同构的 `KeyFabric\run\<logon-sid>`，受保护 DACL 仅授予当前用户，回读后删除。 | 05：Local AppData 运行目录。 |
 
@@ -55,7 +55,7 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 | `endpoint.name` | `sock/<32 位小写十六进制>.sock`，路径长度小于 `sun_path` 容量。 | 04 §1 |
 | `sock.mode_0600` | bind 后 chmod 0600 并回读；另记录 bind 时由 umask 决定的权限。 | 05：候选 0600。 |
 | `squat.*` | 同一路径二次 bind、名称被普通文件占用、监听关闭后的残留 socket，宿主均不能直接 bind，也不删除未知文件。 | 05：端点占用和残留清理只对本实例。 |
-| `peer.cred_before_read`、`peer.roundtrip` | 同 UID 子进程连接后，读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与子进程一致，不一致则不再收发。连接、收发和等待子进程退出共用 10 秒截止时间，失败则终止子进程并限时确认退出。 | 05：`SO_PEERCRED`；PID 可复用，不作认证。 |
+| `peer.cred_before_read`、`peer.roundtrip` | 同 UID 子进程连接后，读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与子进程一致，不一致则不再收发。连接、收发和等待子进程退出共用 10 秒截止时间，截止前看到子进程正常退出才算往返成功；失败则终止子进程并限时确认退出。 | 05：`SO_PEERCRED`；PID 可复用，不作认证。 |
 | `peer.other_uid_denied` | 有免密 sudo 时以 `nobody` 连接，须在 connect 时因 0700 目录被拒绝（EACCES）；否则为 `MANUAL`。 | 05：以用户为发现边界。 |
 | `sock.abstract` | 记录 abstract socket 不对应文件、不受目录权限约束。 | 05：禁止 abstract socket。 |
 
