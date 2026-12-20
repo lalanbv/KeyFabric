@@ -50,6 +50,8 @@ def validate(tree: str, package: str, target: str, control: bool, dev: bool) -> 
     _, root_features = next(iter(rows[package]))
     if ("control" in root_features) != control:
         return "unexpected control feature"
+    if any("parsing" in enabled for _, enabled in rows.get("time", ())):
+        return "unexpected time parsing feature"
     if package == NEXUS and not control:
         return "unexpected default dependency" if len(rows) != 1 else ""
     delegate = "keynexus-host" if package == NEXUS else "keyscout-core"

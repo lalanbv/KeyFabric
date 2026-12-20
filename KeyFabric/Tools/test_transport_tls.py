@@ -53,6 +53,26 @@ class TransportChecks(unittest.TestCase):
         ]:
             self.assertTrue(checker.validate(tree, checker.NEXUS, checker.ENDPOINTS[0], True, False))
 
+    def test_time_parsing_is_rejected_in_every_resolved_copy(self):
+        """<summary>传输图允许不带解析的 time；任一版本或特性组合启用解析时拒绝。</summary>"""
+        without_parsing = "time v0.3.45|alloc,std\n"
+        for package, root, control in [(checker.NEXUS, HOST, True), (checker.SCOUT, SCOUT, False)]:
+            for dev, dependencies in [(False, TLS), (True, DEV)]:
+                tree = root + dependencies + without_parsing
+                target = checker.ENDPOINTS[0]
+                self.assertEqual(checker.validate(tree, package, target, control, dev), "")
+                for extra in ("time v0.3.45|alloc,parsing,std\n", "time v0.3.46|parsing\n"):
+                    self.assertEqual(
+                        checker.validate(tree + extra, package, target, control, dev),
+                        "unexpected time parsing feature",
+                    )
+        self.assertEqual(
+            checker.validate(
+                SCOUT + "time v0.3.45|parsing\n", checker.SCOUT, checker.NON_ENDPOINT, False, False,
+            ),
+            "unexpected time parsing feature",
+        )
+
     def test_failed_cargo_does_not_disclose_diagnostics_or_skip_cases(self):
         """<summary>解析失败、超时和不可用均使整轮失败，诊断不携带命令原文。</summary>"""
         for failure in [
