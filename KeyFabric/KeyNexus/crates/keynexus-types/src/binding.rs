@@ -420,11 +420,13 @@ fn classify_ipv4(v4: Ipv4Addr) -> IpAddressClass {
         return IpAddressClass::Multicast;
     }
     // Broadcast, documentation (TEST-NET-1/2/3), IETF protocol assignments (192.0.0.0/24),
-    // benchmarking (198.18.0.0/15), and reserved (240.0.0.0/4).
+    // benchmarking (198.18.0.0/15), deprecated 6to4 relay anycast (RFC 7526),
+    // and reserved (240.0.0.0/4).
     if v4.is_broadcast()
         || v4.is_documentation()
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
         || o[0] >= 240
     {
         return IpAddressClass::ReservedOrDocumentation;
@@ -494,15 +496,19 @@ fn classify_ipv6(v6: Ipv6Addr) -> IpAddressClass {
     }
     // NAT64 local-use 64:ff9b:1::/48 (RFC 8215), Teredo 2001::/32, benchmarking 2001:2::/48,
     // ORCHID/ORCHIDv2 2001:10::/28 & 2001:20::/28, documentation 2001:db8::/32,
-    // deprecated site-local fec0::/10, and discard 100::/64.
+    // RFC 9637 documentation 3fff::/20, RFC 9602 segment-routing SIDs 5f00::/16,
+    // deprecated site-local fec0::/10, discard 100::/64, and RFC 9780 dummy prefix 100:0:0:1::/64.
     if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
         || (s[0] == 0x2001 && s[1] == 0)
         || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
         || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+        || s[0] == 0x5f00
         || (s[0] & 0xffc0) == 0xfec0
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 1)
     {
         return IpAddressClass::ReservedOrDocumentation;
     }
@@ -880,6 +886,33 @@ mod tests {
                 strict.validate_resolved_ip(ip),
                 Err(NexusError::DestinationMismatch),
                 "strict policy should reject {blocked}"
+            );
+        }
+
+        // IANA special-purpose ranges that are not globally reachable must not be
+        // classified as global public destinations.
+        for blocked in [
+            IpAddr::V4(Ipv4Addr::new(192, 88, 99, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 88, 99, 254)),
+            IpAddr::V6(Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(
+                0x3fff, 0x0fff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+            )),
+            IpAddr::V6(Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x5f00, 0xffff, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x0100, 0, 0, 1, 0, 0, 0, 0)),
+            IpAddr::V6(Ipv6Addr::new(
+                0x0100, 0, 0, 1, 0xffff, 0xffff, 0xffff, 0xffff,
+            )),
+        ] {
+            assert_eq!(
+                classify_ip_addr(blocked),
+                IpAddressClass::ReservedOrDocumentation,
+                "special-purpose range should not be global"
+            );
+            assert_eq!(
+                strict.validate_resolved_ip(blocked),
+                Err(NexusError::DestinationMismatch)
             );
         }
 
