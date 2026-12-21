@@ -515,8 +515,8 @@ fn classify_ipv6(v6: Ipv6Addr) -> IpAddressClass {
     {
         return IpAddressClass::ReservedOrDocumentation;
     }
-    // IANA's ordinary IPv6 unicast allocations start with binary 001 (RFC 9812).
-    // Keep the explicit translation and local-scope classifications above this fallback.
+    // IANA's current global-unicast allocation is the /3 block in its IPv6 Address Space registry.
+    // Reject unallocated space while keeping explicit translation and local-scope classes above.
     if (s[0] & 0xe000) == 0x2000 {
         IpAddressClass::GlobalPublic
     } else {
