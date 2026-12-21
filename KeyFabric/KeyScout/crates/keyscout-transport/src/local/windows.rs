@@ -315,8 +315,8 @@ fn server_identity(pipe: &OwnedHandle) -> Result<Identity, LocalError> {
 }
 
 /// Checks the object's owner and access list. Anyone but this user, its logon session, SYSTEM
-/// and Administrators may have at most the rights in `others_may`. An entry of an unknown kind,
-/// or no access list at all, counts as open.
+/// and Administrators may have at most the rights in `others_may`. An applicable entry of
+/// an unknown kind, or no access list at all, counts as open.
 fn check_access(
     object: &impl AsRawHandle,
     kind: SE_OBJECT_TYPE,
@@ -331,7 +331,8 @@ fn check_access(
         }
     }
 
-    let trusted = |sid: &[u8]| [&me.user[..], &me.logon[..], SYSTEM, ADMINISTRATORS].contains(&sid);
+    let trusted_sids: [&[u8]; 4] = [&me.user, &me.logon, SYSTEM, ADMINISTRATORS];
+    let trusted = |sid: &[u8]| trusted_sids.contains(&sid);
     let mut descriptor = Descriptor(null_mut());
     let mut owner: PSID = null_mut();
     let mut dacl: *mut ACL = null_mut();

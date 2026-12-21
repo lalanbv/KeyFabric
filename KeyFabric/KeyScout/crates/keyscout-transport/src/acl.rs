@@ -4,7 +4,7 @@ use core::ffi::c_void;
 
 const ACL_HEADER_BYTES: usize = 8;
 const ACE_HEADER_BYTES: usize = 4;
-const ACCESS_ALLOWED_ACE_FIXED_BYTES: usize = 8;
+const ACE_SID_OFFSET: usize = 8;
 const SID_MIN_BYTES: usize = 8;
 const SID_REVISION: u8 = 1;
 const MAX_SID_SUBAUTHORITIES: u8 = 15;
@@ -40,9 +40,9 @@ pub(crate) fn descriptor_tail(descriptor: &[u8], component: *const c_void) -> Op
 /// Checks a bounded DACL against `others_may` and the trusted-SID predicate.
 ///
 /// Returns `Some(true)` when every applicable allowed ACE is either trusted or grants no
-/// rights outside `others_may`. Returns `Some(false)` for an unsupported ACE type or an
-/// untrusted allowed ACE with excess rights. Malformed or truncated ACL data returns `None`
-/// so callers can fail closed without trusting unchecked lengths.
+/// rights outside `others_may`. Returns `Some(false)` for an unsupported applicable ACE type
+/// or an untrusted allowed ACE with excess rights. Invalid ACL or ACE lengths and malformed
+/// SIDs in allowed or denied ACEs return `None` so callers can fail closed.
 pub(crate) fn dacl_is_private(
     acl: &[u8],
     others_may: u32,
@@ -52,39 +52,34 @@ pub(crate) fn dacl_is_private(
         return None;
     }
     let acl_size = usize::from(u16::from_le_bytes([acl[2], acl[3]]));
-    if acl_size < ACL_HEADER_BYTES || acl_size > acl.len() {
-        return None;
-    }
     let ace_count = usize::from(u16::from_le_bytes([acl[4], acl[5]]));
-    let acl = &acl[..acl_size];
-    let mut offset = ACL_HEADER_BYTES;
-    let mut parsed = 0usize;
-    while parsed < ace_count {
-        let header = acl.get(offset..offset.checked_add(ACE_HEADER_BYTES)?)?;
+    let mut entries = acl.get(ACL_HEADER_BYTES..acl_size)?;
+    for _ in 0..ace_count {
+        let header = entries.get(..ACE_HEADER_BYTES)?;
         let ace_type = header[0];
-        let ace_flags = header[1];
+        let inherit_only = header[1] & INHERIT_ONLY_ACE != 0;
         let ace_size = usize::from(u16::from_le_bytes([header[2], header[3]]));
-        if ace_size < ACE_HEADER_BYTES {
+        // Windows requires each ACE size to be a multiple of the DWORD alignment.
+        if ace_size < ACE_HEADER_BYTES || ace_size % 4 != 0 {
             return None;
         }
-        let end = offset.checked_add(ace_size)?;
-        let ace = acl.get(offset..end)?;
-        offset = end;
-        parsed += 1;
-        // Denied and inherit-only entries do not grant rights on this object.
-        if ace_type == ACCESS_DENIED_ACE_TYPE || (ace_flags & INHERIT_ONLY_ACE) != 0 {
-            continue;
-        }
-        if ace_type != ACCESS_ALLOWED_ACE_TYPE {
+        let (ace, remaining) = entries.split_at_checked(ace_size)?;
+        entries = remaining;
+        if !matches!(ace_type, ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE) {
+            if inherit_only {
+                continue;
+            }
             return Some(false);
         }
-        let mask_bytes: [u8; 4] = ace
-            .get(4..ACCESS_ALLOWED_ACE_FIXED_BYTES)?
-            .try_into()
-            .ok()?;
+        let mask_bytes: [u8; 4] = ace.get(ACE_HEADER_BYTES..ACE_SID_OFFSET)?.try_into().ok()?;
         let mask = u32::from_le_bytes(mask_bytes);
-        let sid = bounded_sid(ace.get(ACCESS_ALLOWED_ACE_FIXED_BYTES..)?)?;
-        if mask & !others_may != 0 && !trusted(sid) {
+        let sid = bounded_sid(ace.get(ACE_SID_OFFSET..)?)?;
+        // Denied and inherit-only entries do not grant rights on this object.
+        if ace_type == ACCESS_ALLOWED_ACE_TYPE
+            && !inherit_only
+            && mask & !others_may != 0
+            && !trusted(sid)
+        {
             return Some(false);
         }
     }
@@ -93,7 +88,10 @@ pub(crate) fn dacl_is_private(
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded_sid, dacl_is_private, descriptor_tail};
+    use super::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, INHERIT_ONLY_ACE, bounded_sid,
+        dacl_is_private, descriptor_tail,
+    };
 
     const TRUSTED_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
     const OTHER_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0];
@@ -183,6 +181,23 @@ mod tests {
         let mut bad_sid = good;
         bad_sid[16] = 2;
         assert_eq!(dacl_is_private(&bad_sid, 0x2, trusted), None);
+    }
+
+    #[test]
+    fn dacl_validates_ace_alignment_and_sids_even_without_access_grants() {
+        let mut unaligned = ace(0, 0, 0x2, OTHER_SID);
+        unaligned.push(0);
+        let unaligned_size = u16::try_from(unaligned.len()).unwrap();
+        unaligned[2..4].copy_from_slice(&unaligned_size.to_le_bytes());
+        assert_eq!(dacl_is_private(&acl(&[unaligned]), 0x2, trusted), None);
+
+        for (ace_type, flags) in [
+            (ACCESS_DENIED_ACE_TYPE, 0),
+            (ACCESS_ALLOWED_ACE_TYPE, INHERIT_ONLY_ACE),
+        ] {
+            let truncated = ace(ace_type, flags, 0x2, &OTHER_SID[..8]);
+            assert_eq!(dacl_is_private(&acl(&[truncated]), 0x2, trusted), None);
+        }
     }
 
     #[test]
