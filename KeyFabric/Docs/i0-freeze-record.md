@@ -228,6 +228,14 @@ A 从 `e5443ad17ebeccab2951b777f76194fc581ab14f` 分别导出整仓和两个 SDK
 
 [同一主线提交的三项托管检查](https://github.com/lalanbv/KeyFabric/actions/runs/50470610309)均成功。此前的同槽到期分歧已在 `8ca39e1` 合入源上[完成跨侧验收](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7848627476)，不追认历史批准，也不替代 B 对最终冻结源、双方接口及平台缺口的确认。本节仅补记复跑证据，不改变冻结决定。
 
+### `09a2830` 主线平台检查补记
+
+与 `e5443ad` 相比，主线 `09a28307676238d94407dbca8b534cca7fe883f6` 只改动平台探针的说明与子进程代码。两侧 SDK、公共契约、互操作夹具、模型及检查工作流的 Git 树未变；六份公共制品的原始字节摘要仍与 [`f5a3856` 的摘要表](#公共制品与摘要)一致。上节的 macOS 离线复跑仍归属 `e5443ad`，不是此次主线的本机实测。
+
+[主线推送检查 50671391681](https://github.com/lalanbv/KeyFabric/actions/runs/50671391681) 的 Ubuntu、Windows 和 Rust 1.85 三个作业均通过，检出日志均确认上述完整提交。两个稳定版作业的公共向量、跨 SDK 对照和各自平台探针步骤均通过。`peer.roundtrip` 在 Ubuntu 完成同 UID 子进程合成往返并退出，在 Windows 完成 8 字节往返且客户端退出码为 0。
+
+这些结果只补充合入源的托管检查与合成探针证据。不改变 [#5 实机时钟裁定](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7871033301)，不代替 [#58 双平台正式双进程验收](https://github.com/lalanbv/KeyFabric/issues/58) 或 B 对最终冻结源的独立确认。
+
 ## 冻结决定与下一阶段
 
 **待冻结。** B 需在干净环境复跑最终集成候选的准确 SHA，完成 KF-01 至 KF-06 的适用记录。团队需确认 Nexus 与 Scout 双侧接口，取得适用的独立审批，并按平台范围补齐 Linux 实机挂起与可信时钟误差界。冻结决定须在最终合入源 SHA 上复跑适用门禁，确认合同版本与制品摘要后记录。生产性能基线在实现阶段取证。 [合并与验收规则](25-team-collaboration.md#从开工到合并)
