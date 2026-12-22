@@ -214,21 +214,30 @@ impl Requests {
     fn start(mut scout: Scout) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        let (first, ready) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
             let (start, mut answered) = (Instant::now(), 0);
             while !stopped.load(Ordering::SeqCst) && start.elapsed() < LIMIT {
                 match scout.read_slot() {
-                    Ok(Reply::Slot(_)) => answered += 1,
+                    Ok(Reply::Slot(_)) => {
+                        answered += 1;
+                        if answered == 1 {
+                            let _ = first.send(());
+                        }
+                    }
                     Ok(Reply::Refused(_)) | Err(ExchangeError::Lost) => break,
                     other => panic!("停机时不应得到 {other:?}"),
                 }
             }
             answered
         });
-        Self {
+        // 先交给清理守卫，再等待首个成功应答。超时或断线也要回收工作线程。
+        let requests = Self {
             stop,
             thread: Some(thread),
-        }
+        };
+        ready.recv_timeout(LIMIT).expect("连续请求没有收到首次应答");
+        requests
     }
 
     /// 等请求自己结束，返回得到应答的次数。
@@ -631,7 +640,7 @@ fn a_host_process_comes_and_goes() {
     // 撤权：旧连接的下一次请求被拒，同一身份重连止于握手。重新配对后可用。
     writeln!(second.input, "revoke").unwrap();
     assert_eq!(next_words(&mut second.output), ["revoked"]);
-    refused_after_revocation(&mut fresh);
+    refused_after_revocation(&mut fresh, || {});
     let mut fresh = second.pair();
     assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
 
@@ -852,7 +861,10 @@ fn the_host_ends_what_it_no_longer_allows(run: &RunDirectory) {
         .local_admin(served.host.slot_id)
         .unwrap();
     admin.remove_grant(grant).unwrap();
-    refused_after_revocation(revoked);
+    refused_after_revocation(revoked, || {
+        // 等旧连接的结束记录落定，第二条才一定对应本次重连。
+        let _ = served.last_end(1);
+    });
     assert_eq!(
         served.last_end(2),
         Err(ServeError::Accept(AcceptError::ClientNotVerified)),
@@ -880,12 +892,14 @@ fn the_host_ends_what_it_no_longer_allows(run: &RunDirectory) {
 }
 
 /// 撤权后，已有连接的下一次请求被拒，同一身份也不能再连上。
-fn refused_after_revocation(scout: &mut Scout) {
+/// <summary>单进程用例在重连前等旧连接完成登记，跨进程用例只核对客户端结果。</summary>
+fn refused_after_revocation(scout: &mut Scout, before_reconnect: impl FnOnce()) {
     match scout.read_slot() {
         Ok(Reply::Refused(ErrorCode::Forbidden)) | Err(ExchangeError::Lost) => {}
         other => panic!("撤权后不应得到 {other:?}"),
     }
     scout.hang_up();
+    before_reconnect();
     assert_eq!(scout.bind().err(), Some(ExchangeError::Lost));
 }
 
@@ -917,7 +931,8 @@ fn touch(id: &Id16) -> std::os::unix::net::UnixStream {
     std::os::unix::net::UnixStream::connect(std::ffi::OsString::from_vec(path)).unwrap()
 }
 
-/// 停止控制期时，连接正处在各个阶段：未开始握手、握手中途、握手后未绑定、绑定后空闲、正在请求。
+/// 停止前分别建立静默、只发握手头、握手后未绑定、绑定后空闲及连续请求的连接。
+/// 只确认客户端写出记录头且至少一次请求成功，宿主读取进度和停止瞬间是否有在途请求未观测。
 /// 名额、登记和授权全部归还；旧身份不再有效；同一宿主随即可以开启新的控制期。
 fn stopping_midway_gives_everything_back(run: &RunDirectory) {
     let mut served = Served::start(run);
