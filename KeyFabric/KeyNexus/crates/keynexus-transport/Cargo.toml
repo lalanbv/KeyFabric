@@ -23,6 +23,8 @@ control = [
 [dependencies]
 keynexus-host = { path = "../keynexus-host", optional = true, default-features = false }
 keynexus-types = { workspace = true, optional = true }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 rcgen = { version = "0.13.2", optional = true, default-features = false, features = ["crypto", "ring", "zeroize"] }
 ring = { version = "0.17.14", optional = true, default-features = false }
 rustls = { version = "0.23.48", optional = true, default-features = false, features = ["ring", "std"] }
@@ -45,5 +47,8 @@ windows-sys = { version = "0.61.2", optional = true, default-features = false, f
 ] }
 
 [dev-dependencies]
+rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "ring", "zeroize"] }
+ring = { version = "0.17.14", default-features = false }
 # The tests offer TLS 1.2 to show that it is refused.
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+zeroize = { version = "1.8.1", default-features = false }
