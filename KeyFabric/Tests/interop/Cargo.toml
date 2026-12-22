@@ -2,7 +2,7 @@
 name = "keyfabric-interop-check"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 
 # 跨 SDK 对照：用公共契约向量和 B 侧独立解码器核对 KeyNexus 与 KeyScout 的公开线协议接口。

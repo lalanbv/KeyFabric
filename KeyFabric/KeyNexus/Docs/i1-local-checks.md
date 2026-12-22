@@ -1,6 +1,6 @@
 # I1 · KeyNexus 本地切片复跑（KF-08 / KF-09）
 
-本文档记录 A 线 I1 本地闭环实现切片（KF-08 `keynexus-types` + `keynexus-core` 与 KF-09 `keynexus-host`）的复跑命令和覆盖边界。下列命令在主仓库的 `KeyFabric/KeyNexus/` 目录和独立 KeyNexus 镜像根目录均可直接执行，要求 Rust 1.85+。
+本文档记录 A 线 I1 本地闭环实现切片（KF-08 `keynexus-types` + `keynexus-core` 与 KF-09 `keynexus-host`）的复跑命令和覆盖边界。下列命令在主仓库的 `KeyFabric/KeyNexus/` 目录和独立 KeyNexus 镜像根目录均可直接执行，要求 Rust 1.88+。
 
 > 本切片仅覆盖无 KeyScout、无控制监听、纯本地内存模式的宿主闭环，**不表示 M0/I0 已正式冻结、I2 双进程控制已完成，或生产 SDK 已达发布门禁**。
 
@@ -38,7 +38,7 @@ cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release --te
 
 ## G1 与 G17：双槽本地操作属性
 
-从本 SDK 根目录运行，最低工具链用 `+1.85.0` 替换 `+stable`：
+从本 SDK 根目录运行，最低工具链用 `+1.88.0` 替换 `+stable`：
 
 ```sh
 cargo +stable test --manifest-path Cargo.toml --locked -p keynexus-core --lib local_properties
@@ -57,7 +57,7 @@ cargo +stable test --manifest-path Cargo.toml --locked -p keynexus-core --lib lo
 
 ## G1 与 G16：双门控的有限顺序对照
 
-从本 SDK 根目录运行。最低工具链用 `+1.85.0` 替换 `+stable`。去掉 `ordered_shutdown` 可同时复跑双等待者、超时后重试、回调重入和分池并发等用例。
+从本 SDK 根目录运行。最低工具链用 `+1.88.0` 替换 `+stable`。去掉 `ordered_shutdown` 可同时复跑双等待者、超时后重试、回调重入和分池并发等用例。
 
 ```sh
 cargo +stable test --manifest-path Cargo.toml --locked -p keynexus-core --test shutdown_gate ordered_shutdown
@@ -77,7 +77,7 @@ cargo +stable test --manifest-path Cargo.toml --locked -p keynexus-core --test s
 
 ## G16：满登记时的停止、封闭和排空
 
-从本 SDK 根目录运行。第一条跑普通回归，第二条单独执行手动量测，确认输出 **1 项通过、45 行分布**。最低工具链用 `+1.85.0` 替换 `+stable`。
+从本 SDK 根目录运行。第一条跑普通回归，第二条单独执行手动量测，确认输出 **1 项通过、45 行分布**。最低工具链用 `+1.88.0` 替换 `+stable`。
 
 ```sh
 cargo +stable test --manifest-path Cargo.toml --locked -p keynexus-core --test shutdown_gate

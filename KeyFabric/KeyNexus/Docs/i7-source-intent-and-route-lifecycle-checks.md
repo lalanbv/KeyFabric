@@ -68,8 +68,8 @@ cargo test --manifest-path Cargo.toml --locked --workspace
 # 启用 control 特性（含 ApproveGrant 审计与活跃 grant 影响摘要验证）
 cargo test --manifest-path Cargo.toml --locked --all-features --test durable_audit_policy
 cargo test --manifest-path Cargo.toml --locked --workspace --all-features
-cargo +1.85.0 test --manifest-path Cargo.toml --locked --workspace
-cargo +1.85.0 test --manifest-path Cargo.toml --locked --workspace --all-features
+cargo +1.88.0 test --manifest-path Cargo.toml --locked --workspace
+cargo +1.88.0 test --manifest-path Cargo.toml --locked --workspace --all-features
 cargo test --manifest-path Cargo.toml --locked --workspace --release --all-features \
   --test durable_source_switch --test existing_and_managed_e2e --test routing_projection \
   --test persistence_cleanup --test local_persistence --test persistence_projection_route_turn_hardening \

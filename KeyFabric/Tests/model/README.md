@@ -50,7 +50,7 @@ java -XX:+UseParallelGC -cp <JAR> tlc2.TLC -workers 2 -metadir <状态目录> -c
 
 冻结候选增加两组可独立复跑的 Rust 夹具，对应 KF-08 的 F01、F03 和 G1、G16、G17。 [工作项与验收追踪](../../Docs/28-requirements-delivery-breakdown.md#4-冻结与可分派切片)
 
-从仓库根目录本机复跑，需 Rust 1.85 或更新版本。运行以下完整矩阵前，为默认和 `1.85.0` 工具链安装 `rustfmt` 与 `clippy`。远端 `msrv (Rust 1.85)` 作业运行锁定测试，不运行 1.85 格式或 Clippy 检查。Loom 夹具使用锁定的 `loom 0.7.2`。
+从仓库根目录本机复跑，需 Rust 1.85 或更新版本。运行以下完整矩阵前，为默认和 `1.85.0` 工具链安装 `rustfmt` 与 `clippy`。远端 `msrv (Rust 1.88)` 作业中的独立工具步骤以 Rust 1.85 运行锁定测试，不运行 1.85 格式或 Clippy 检查。Loom 夹具使用锁定的 `loom 0.7.2`。
 
 ```powershell
 $local = 'KeyFabric/Tests/model/local-slot/Cargo.toml'

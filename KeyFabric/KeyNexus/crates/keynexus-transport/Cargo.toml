@@ -3,7 +3,8 @@ name = "keynexus-transport"
 description = "Optional KeyNexus transport boundary for the host-owned keyfabric/0 connection lifecycle."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The certificate dependency uses time 0.3.55 on supported endpoints and in tests.
+rust-version = "1.88"
 publish.workspace = true
 
 [features]

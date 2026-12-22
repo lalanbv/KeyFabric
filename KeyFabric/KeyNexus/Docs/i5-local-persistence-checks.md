@@ -143,8 +143,8 @@ cargo test --manifest-path Cargo.toml --locked --all-features --test local_persi
   --test persistence_projection_route_turn_hardening --test durable_source_intent_and_route_receipts -- --test-threads=1
 cargo test --manifest-path Cargo.toml --locked --workspace
 cargo test --manifest-path Cargo.toml --locked --workspace --all-features
-cargo +1.85.0 test --manifest-path Cargo.toml --locked --workspace
-cargo +1.85.0 test --manifest-path Cargo.toml --locked --workspace --all-features
+cargo +1.88.0 test --manifest-path Cargo.toml --locked --workspace
+cargo +1.88.0 test --manifest-path Cargo.toml --locked --workspace --all-features
 cargo test --manifest-path Cargo.toml --locked --workspace --release --all-features \
   --test persistence_cleanup --test local_persistence --test persistence_projection_route_turn_hardening \
   --test durable_source_intent_and_route_receipts --test runtime_barriers_g16_g17 \

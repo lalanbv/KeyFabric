@@ -11,6 +11,8 @@
 //! only be given a stream that has passed the same checks.
 
 // The TLS layer has no platform code; without an endpoint to use it on, only tests need it.
+#[cfg(any(windows, test))]
+mod acl;
 #[cfg(any(windows, target_os = "linux", test))]
 mod der;
 mod endpoint;
