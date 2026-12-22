@@ -49,6 +49,17 @@ cargo run --locked --release --all-features --example perf_nexus_latency -- --qu
 
 两项检查都针对上述事件集合的 `Debug` 输出，匹配完整标记文本和以该标记开头的 Rust 默认十进制字节列表。`audit_marker_detects_both_renderings_with_and_without_rotation_suffix` 用相同及不同标记、带后缀及无后缀的输入校验判据。标记断言不输出被测内容。这不是对部分片段、其他编码、外部归档文件或生产日志的检查。[复验记录 #137](https://github.com/lalanbv/KeyFabric/issues/137)
 
+## 秘密类型的编译期约束
+
+从本 SDK 根目录执行。默认构建检查借用输入、持有缓冲、认证和查看缓冲（默认容量及 8 字节）与控制期校验密钥；开启 `control` 后再检查写入命令、取钥准备、收发缓冲、请求、派发动作和连接。使用现有工作区测试入口，不需要新依赖。
+
+```sh
+cargo test --manifest-path Cargo.toml --locked -p keynexus-host --test secret_type_contract
+cargo test --manifest-path Cargo.toml --locked -p keynexus-host --features control --test secret_type_contract
+```
+
+[类型约束回归](../crates/keynexus-host/tests/secret_type_contract.rs)逐类型、逐特性核对 `Clone`、`Debug`、`Display`。如果新增任一实现，测试目标在编译时会出现标记推导歧义；即使是脱敏格式化也要先复核设计。通过后还会核对持有者存在析构逻辑。`needs_drop` 不能证明实际擦除或释放顺序，仍需配合缓冲清零和交付回归。这里不检查第三方序列化、主动取出的原始切片、所有自定义容量或系统内存副本。
+
 ## 边界说明
 
 - 本页交付全部位于 A 线写域（`KeyFabric/KeyNexus/crates/{keynexus-types,keynexus-core,keynexus-host}` 与 `KeyFabric/KeyNexus/Docs/`），不引入外部依赖，不修改 B 线 `KeyScout`、传输/平台层或跨组件契约夹具；`admit_prepared_auth_record_into` 与 `admit_route_attempt_record_into` 热路径继续保持 Release 零堆分配。

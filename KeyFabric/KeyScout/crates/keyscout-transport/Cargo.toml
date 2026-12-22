@@ -9,10 +9,13 @@ publish.workspace = true
 [dependencies]
 keyscout-core.workspace = true
 keyscout-types.workspace = true
+zeroize.workspace = true
+
+# Only these platforms have an endpoint that TLS could run on.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 rcgen.workspace = true
 ring.workspace = true
 rustls.workspace = true
-zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
@@ -31,5 +34,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# The TLS tests run everywhere.
+rcgen.workspace = true
+ring.workspace = true
 # The tests offer TLS 1.2 to show that it is refused.
 rustls = { workspace = true, features = ["tls12"] }

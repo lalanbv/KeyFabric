@@ -30,6 +30,22 @@
 
 原实现用工作区版本填充回合尝试，工作区改选后同轮续试曾把对话版本 0 报成 1。现在回合步骤与续试的 `selection_rev()`（选择版本）取自开轮绑定，最终准入按所属对话复核。工作区独立派发仍使用工作区版本。选择快照只指明用户选择，不能固定旧投影或充当发送许可。
 
+### 对话登记的容量与分配
+
+每个宿主在构造时为 64 个对话预留记录槽和有序索引。创建前在对话锁与配置锁内准备记录和索引位置，取得宿主短许可后最多移动 63 个索引项并发布一条记录，不扩容、不逐项分配。停止先关闭许可时，即使表已满也返回 `RuntimeStopping`；未发布记录在归还许可后、原运行登记结束前清理。查找按完整对话标识二分定位。关闭时在解锁前清理记录、迁移提议和票据，之后才允许其他调用复用容量；槽号不是对外身份。
+
+从独立的 `KeyNexus` checkout 复跑，Rust 1.85.0 或更新版本：
+
+```bash
+cargo test --manifest-path Cargo.toml --locked --release -p keynexus-host --test conversation_registration_alloc
+cargo test --manifest-path Cargo.toml --locked --release -p keynexus-host --all-features --test conversation_registration_alloc
+cargo test --manifest-path Cargo.toml --locked --release -p keynexus-host --lib compare_conversation_table_layouts -- --ignored --nocapture --test-threads=1
+```
+
+分配探针分开记录 `alloc`、`alloc_zeroed`、`realloc`，并用各一次的正对照校准。计数限候选准备后的整个提交调用和已配置宿主的三个创建场景（显式固定、跟随路由组、从工作区快照固定），覆盖空表、满额拒绝及复用。不包括宿主初始化、关闭、其他线程或操作系统分配；不作全进程零分配承诺。
+
+固定槽把内存成本提前到宿主启动。[正式构建的布局核对](https://github.com/lalanbv/KeyFabric/issues/170#issuecomment-7869362936)在 macOS arm64 的两个 Rust 版本上均得到每宿主 2,592 B 内联表和 64,000 B 记录区，对照旧空表的 24 B；不含分配器开销、其他宿主字段或实际驻留内存。容器量测比较逆序登记、密集查找及关闭后复用，不设耗时断言；它在测试构建中运行，包含仅供测试的提议析构观测字段，同机的固定槽布局为 67,616 B，不能用于估算正式构建。[正式 API 的单线程量测](https://github.com/lalanbv/KeyFabric/issues/170#issuecomment-7869188254)另行保留建立、查询、关闭及拒绝的结果，不将纳秒级差异或本机分配探针作为目标平台性能或 G19 放行证据。
+
 ## 迁移与确认的有效范围
 
 宿主为回合、工具动作和提议分配带运行期前缀的单调序号，耗尽后拒绝继续签发。调用者仍须核对所属对话和回合。提议的公开字段保持原样，宿主另存设置、模型、操作、绑定、槽、凭证版本、派发版本、使用权身份及适用的路由组、版本和成员身份。

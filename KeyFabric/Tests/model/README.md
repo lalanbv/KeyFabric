@@ -50,7 +50,7 @@ java -XX:+UseParallelGC -cp <JAR> tlc2.TLC -workers 2 -metadir <状态目录> -c
 
 冻结候选增加两组可独立复跑的 Rust 夹具，对应 KF-08 的 F01、F03 和 G1、G16、G17。 [工作项与验收追踪](../../Docs/28-requirements-delivery-breakdown.md#4-冻结与可分派切片)
 
-从仓库根目录运行，需 Rust 1.85 或更新版本。Loom 夹具使用锁定的 `loom 0.7.2`。
+从仓库根目录本机复跑，需 Rust 1.85 或更新版本。运行以下完整矩阵前，为默认和 `1.85.0` 工具链安装 `rustfmt` 与 `clippy`。远端 `msrv (Rust 1.85)` 作业运行锁定测试，不运行 1.85 格式或 Clippy 检查。Loom 夹具使用锁定的 `loom 0.7.2`。
 
 ```powershell
 $local = 'KeyFabric/Tests/model/local-slot/Cargo.toml'
@@ -72,4 +72,22 @@ foreach ($manifest in $local, $loom) {
 
 2026-12-09（北京时间），Windows x64 build 19045，Rust 1.100.1 和 1.85.0 各通过 9 项本地状态和 5 项 Loom 检查，以及格式和 Clippy 检查。临时副本中，跳过空槽清除的版本推进或允许旧许可未归还就封闭，均触发预期断言。双运行期负向副本中，遗漏宿主许可归还或在控制许可拒绝时仍提交，也分别触发预期断言。双等待者用例的两份变体分别只唤醒一个等待者或在等待锁外通知，Loom 均报告关停死锁。Windows 上可用 `-- --nocapture` 读取死锁诊断。
 
-本地状态夹具使用合成值和确定的 slot 锁内事件，假定外围政策、登记、选择和连接已核对。Loom 覆盖单运行期登记/许可、两个并行停止等待者，以及宿主与控制两个独立门控的短许可排序；不建模生产锁、时钟、回调、I/O，也未穷举生产清理线程。双等待者用例将抢占边界限制为两次以保持本地复跑可控，保留了通知丢失的关键交错。实际 KeyNexus 开发时需把同一判据应用于宿主入口，另测生产线程、多等待者、清理与固定容量，以及已初始化 release 路径的成功和失败分配。 [Rust 线性化点](../../Docs/12-rust-sdk.md#线性化点) · [逐池预算](../../Docs/Contracts/0/runtime-budgets.md) · [性能预算](../../Docs/07-validation.md#性能预算待实测)
+本地状态夹具使用合成值和确定的 slot 锁内事件，假定外围政策、登记、选择和连接已核对。独立 Loom 模型 `stop_gate.rs` 覆盖单运行期登记/许可、两个并行停止等待者，以及宿主与控制两个独立门控的短许可排序；不建模生产锁、时钟、回调、I/O，也未穷举生产清理线程。双等待者用例将抢占边界限制为两次以保持本地复跑可控，保留了通知丢失的关键交错。实际 KeyNexus 开发时需把同一判据应用于宿主入口，另测生产线程、多等待者、清理与固定容量，以及已初始化 release 路径的成功和失败分配。 [Rust 线性化点](../../Docs/12-rust-sdk.md#线性化点) · [逐池预算](../../Docs/Contracts/0/runtime-budgets.md) · [性能预算](../../Docs/07-validation.md#性能预算待实测)
+
+## G1 · 同源宿主门控
+
+[同源测试](loom/tests/runtime_gate.rs)直接编译 [KeyNexus 门控](../../KeyNexus/crates/keynexus-core/src/gate.rs)，使用同次检出的 `keynexus-types`。项目级对照须在主库运行；独立 SDK 只用标准库同步类型，不引入 Loom 或测试开关。上面的全量命令同时运行原 5 项独立模型和以下 4 项同源测试。单独核对时从仓库根目录运行：
+
+```sh
+cargo test --manifest-path KeyFabric/Tests/model/loom/Cargo.toml --locked --test runtime_gate
+cargo test --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked -p keynexus-core --test shutdown_gate
+```
+
+| 同源场景 | 必须成立的结果 |
+|---|---|
+| 本地登记已持有，控制登记与停止竞争 | 两组都不能在停止后取得新许可；未提交的分组预留最终归还。 |
+| 两组竞争同一份总登记额度 | 只有一方成功，另一方因满额失败，释放后失败方可重新登记。 |
+| 已有短许可，停止后等待封闭和排空 | 许可归还前不能封闭；等待者确认封闭且尚未排空后，才释放最后登记，防止排空通知掩盖封闭通知缺失。 |
+| 控制停止与双许可竞争 | 成功时两个门控均持有许可；失败须立即归还宿主许可，独立本地决定仍可用。 |
+
+每项含主线程共两个线程，从初始调度探索至多两次抢占；同源夹具不继承 Loom 的时长、排列数或断点文件设置。Loom 0.7.2 调度状态字、分组计数、等待锁和条件变量；门控编号、`Arc` 引用计数、线程局部回调栈和 `Instant` 仍用标准库。Loom 的条件变量不模拟超时唤醒，等待用例只检查正常通知，真实超时由第二条原生测试命令另验。该范围不涵盖同源多等待者、全宿主调用、属性测试、平台调度或时延，不作为 I0 冻结或发行放行。

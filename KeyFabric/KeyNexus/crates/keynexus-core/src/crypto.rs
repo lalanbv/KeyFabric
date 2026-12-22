@@ -3,7 +3,7 @@ use keynexus_types::{
     AcquireMode, DisplayLabel, GrantId, LeaseId, NexusError, SettingChange, SettingId,
     TargetAddress,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::SecretInput;
 
@@ -60,7 +60,7 @@ impl EpochMacKey {
         hmac_sha256(&self.bytes, data)
     }
 
-    /// Computes the canonical `Acquire` write MAC outside the slot lock using a zeroized staging buffer.
+    /// Computes the canonical `Acquire` write MAC outside the slot lock using zeroized streaming state.
     #[allow(clippy::too_many_arguments)]
     pub fn mac_acquire(
         &self,
@@ -84,7 +84,7 @@ impl EpochMacKey {
         )
     }
 
-    /// Computes the canonical `Rotate` write MAC outside the slot lock using a zeroized staging buffer.
+    /// Computes the canonical `Rotate` write MAC outside the slot lock using zeroized streaming state.
     pub fn mac_rotate(
         &self,
         target: &TargetAddress,
@@ -105,7 +105,7 @@ impl EpochMacKey {
         )
     }
 
-    /// Computes the canonical `Renew` write MAC outside the slot lock using a zeroized staging buffer.
+    /// Computes the canonical `Renew` write MAC outside the slot lock using zeroized streaming state.
     pub fn mac_renew(
         &self,
         target: &TargetAddress,
@@ -118,7 +118,7 @@ impl EpochMacKey {
         mac_renew_with_key(&self.bytes, target, grant_id, seq, if_rev, lease_id, ttl_ms)
     }
 
-    /// Computes the canonical `Release` write MAC outside the slot lock using a zeroized staging buffer.
+    /// Computes the canonical `Release` write MAC outside the slot lock using zeroized streaming state.
     pub fn mac_release(
         &self,
         target: &TargetAddress,
@@ -202,12 +202,12 @@ fn mac_acquire_with_key(
     ttl_ms: u32,
     api_key: &SecretInput<'_>,
 ) -> Result<[u8; 32], NexusError> {
-    let mut buf = ZeroizedStaging::new();
+    let mut buf = CanonicalWriteMac::new(key);
     buf.write_header(target, grant_id, seq, WriteMethodKind::Acquire, if_rev)?;
     buf.push_byte(mode.canonical_tag())?;
     buf.push_slice(&ttl_ms.to_be_bytes())?;
     buf.push_sized(api_key.as_bytes())?;
-    Ok(hmac_sha256(key, buf.as_slice()))
+    Ok(buf.finalize())
 }
 
 fn mac_rotate_with_key(
@@ -219,11 +219,11 @@ fn mac_rotate_with_key(
     lease_id: LeaseId,
     api_key: &SecretInput<'_>,
 ) -> Result<[u8; 32], NexusError> {
-    let mut buf = ZeroizedStaging::new();
+    let mut buf = CanonicalWriteMac::new(key);
     buf.write_header(target, grant_id, seq, WriteMethodKind::Rotate, if_rev)?;
     buf.push_slice(lease_id.as_bytes())?;
     buf.push_sized(api_key.as_bytes())?;
-    Ok(hmac_sha256(key, buf.as_slice()))
+    Ok(buf.finalize())
 }
 
 fn mac_renew_with_key(
@@ -235,11 +235,11 @@ fn mac_renew_with_key(
     lease_id: LeaseId,
     ttl_ms: u32,
 ) -> Result<[u8; 32], NexusError> {
-    let mut buf = ZeroizedStaging::new();
+    let mut buf = CanonicalWriteMac::new(key);
     buf.write_header(target, grant_id, seq, WriteMethodKind::Renew, if_rev)?;
     buf.push_slice(lease_id.as_bytes())?;
     buf.push_slice(&ttl_ms.to_be_bytes())?;
-    Ok(hmac_sha256(key, buf.as_slice()))
+    Ok(buf.finalize())
 }
 
 fn mac_release_with_key(
@@ -250,10 +250,10 @@ fn mac_release_with_key(
     if_rev: u64,
     lease_id: LeaseId,
 ) -> Result<[u8; 32], NexusError> {
-    let mut buf = ZeroizedStaging::new();
+    let mut buf = CanonicalWriteMac::new(key);
     buf.write_header(target, grant_id, seq, WriteMethodKind::Release, if_rev)?;
     buf.push_slice(lease_id.as_bytes())?;
-    Ok(hmac_sha256(key, buf.as_slice()))
+    Ok(buf.finalize())
 }
 
 fn mac_create_setting_with_key(
@@ -264,7 +264,7 @@ fn mac_create_setting_with_key(
     if_rev: u64,
     label: &DisplayLabel,
 ) -> Result<[u8; 32], NexusError> {
-    let mut buf = ZeroizedStaging::new();
+    let mut buf = CanonicalWriteMac::new(key);
     buf.write_header(
         target,
         grant_id,
@@ -273,7 +273,7 @@ fn mac_create_setting_with_key(
         if_rev,
     )?;
     buf.push_sized(label.as_str().as_bytes())?;
-    Ok(hmac_sha256(key, buf.as_slice()))
+    Ok(buf.finalize())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,12 +287,12 @@ fn mac_copy_setting_with_key(
     if_setting_rev: u64,
     label: &DisplayLabel,
 ) -> Result<[u8; 32], NexusError> {
-    let mut buf = ZeroizedStaging::new();
+    let mut buf = CanonicalWriteMac::new(key);
     buf.write_header(target, grant_id, seq, WriteMethodKind::CopySetting, if_rev)?;
     buf.push_slice(setting_id.as_bytes())?;
     buf.push_slice(&if_setting_rev.to_be_bytes())?;
     buf.push_sized(label.as_str().as_bytes())?;
-    Ok(hmac_sha256(key, buf.as_slice()))
+    Ok(buf.finalize())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -307,7 +307,7 @@ fn mac_update_own_setting_with_key(
     change: &SettingChange,
 ) -> Result<[u8; 32], NexusError> {
     change.validate()?;
-    let mut buf = ZeroizedStaging::new();
+    let mut buf = CanonicalWriteMac::new(key);
     buf.write_header(
         target,
         grant_id,
@@ -353,7 +353,7 @@ fn mac_update_own_setting_with_key(
             buf.push_slice(model_entry_id.as_bytes())?;
         }
     }
-    Ok(hmac_sha256(key, buf.as_slice()))
+    Ok(buf.finalize())
 }
 
 impl Drop for EpochMacKey {
@@ -362,32 +362,32 @@ impl Drop for EpochMacKey {
     }
 }
 
-struct ZeroizedStaging {
-    data: Box<[u8; MAX_CANONICAL_MAC_INPUT_BYTES]>,
+/// <summary>按合同字段顺序累计规范字节，不在堆上另存整份含密钥的请求。</summary>
+struct CanonicalWriteMac {
+    mac: HmacSha256,
     len: usize,
 }
 
-impl ZeroizedStaging {
-    fn new() -> Self {
+impl CanonicalWriteMac {
+    /// <summary>每份写入使用独立状态，提前返回也由内部摘要状态负责清零。</summary>
+    fn new(key: &[u8]) -> Self {
         Self {
-            data: Box::new([0u8; MAX_CANONICAL_MAC_INPUT_BYTES]),
+            mac: HmacSha256::new(key),
             len: 0,
         }
     }
 
-    fn as_slice(&self) -> &[u8] {
-        &self.data[..self.len]
+    /// <summary>仅在完整编码成功后消费本次写入状态。</summary>
+    fn finalize(self) -> [u8; 32] {
+        self.mac.finalize()
     }
 
+    /// <summary>方法、模式等单字节标记也占用同一份字节预算。</summary>
     fn push_byte(&mut self, byte: u8) -> Result<(), NexusError> {
-        if self.len >= MAX_CANONICAL_MAC_INPUT_BYTES {
-            return Err(NexusError::LimitExceeded);
-        }
-        self.data[self.len] = byte;
-        self.len += 1;
-        Ok(())
+        self.push_slice(&[byte])
     }
 
+    /// <summary>先核对累计上限，再借用当前片段；重复分段不会重置计数。</summary>
     fn push_slice(&mut self, slice: &[u8]) -> Result<(), NexusError> {
         let end = self
             .len
@@ -396,11 +396,12 @@ impl ZeroizedStaging {
         if end > MAX_CANONICAL_MAC_INPUT_BYTES {
             return Err(NexusError::LimitExceeded);
         }
-        self.data[self.len..end].copy_from_slice(slice);
+        self.mac.update(slice);
         self.len = end;
         Ok(())
     }
 
+    /// <summary>保留原有两字节大端长度前缀，按字节数而非字符数编码。</summary>
     fn push_sized(&mut self, slice: &[u8]) -> Result<(), NexusError> {
         let len_u16 = u16::try_from(slice.len()).map_err(|_| NexusError::LimitExceeded)?;
         self.push_slice(&len_u16.to_be_bytes())?;
@@ -424,15 +425,6 @@ impl ZeroizedStaging {
         self.push_slice(&seq.to_be_bytes())?;
         self.push_byte(method.tag())?;
         self.push_slice(&if_rev.to_be_bytes())
-    }
-}
-
-impl Drop for ZeroizedStaging {
-    fn drop(&mut self) {
-        if self.len > 0 {
-            self.data[..self.len].zeroize();
-            self.len = 0;
-        }
     }
 }
 
@@ -583,6 +575,7 @@ impl Sha256 {
     }
 }
 
+/// <summary>压缩完成后清理消息日程、复用派生字和工作寄存器的源码级副本。</summary>
 fn compress_block(state: &mut [u32; 8], block: &[u8]) {
     debug_assert_eq!(block.len(), 64);
     let mut w = [0u32; 64];
@@ -605,16 +598,16 @@ fn compress_block(state: &mut [u32; 8], block: &[u8]) {
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
+        let mut s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let mut ch = (e & f) ^ ((!e) & g);
+        let mut temp1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
             .wrapping_add(SHA256_K[i])
             .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
+        let mut s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let mut maj = (a & b) ^ (a & c) ^ (b & c);
+        let mut temp2 = s0.wrapping_add(maj);
 
         h = g;
         g = f;
@@ -624,6 +617,13 @@ fn compress_block(state: &mut [u32; 8], block: &[u8]) {
         c = b;
         b = a;
         a = temp1.wrapping_add(temp2);
+
+        s1.zeroize();
+        ch.zeroize();
+        temp1.zeroize();
+        s0.zeroize();
+        maj.zeroize();
+        temp2.zeroize();
     }
 
     state[0] = state[0].wrapping_add(a);
@@ -634,6 +634,14 @@ fn compress_block(state: &mut [u32; 8], block: &[u8]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+    a.zeroize();
+    b.zeroize();
+    c.zeroize();
+    d.zeroize();
+    e.zeroize();
+    f.zeroize();
+    g.zeroize();
+    h.zeroize();
     w.zeroize();
 }
 
@@ -657,37 +665,52 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 /// Computes HMAC-SHA-256 (RFC 4231) with automatic zeroization of key pads and inner digest.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let mut hashed = sha256(key);
-        key_block[..32].copy_from_slice(&hashed);
-        hashed.zeroize();
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
+    let mut mac = HmacSha256::new(key);
+    mac.update(data);
+    mac.finalize()
+}
+
+/// <summary>连续输入和规范字段共用同一实现。两份摘要状态沿用 Sha256 的析构清理。</summary>
+struct HmacSha256 {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl HmacSha256 {
+    /// <summary>初始化内外层后立即释放并清零临时密钥块与填充块，不随请求保存。</summary>
+    fn new(key: &[u8]) -> Self {
+        let mut key_block = Zeroizing::new([0u8; 64]);
+        if key.len() > 64 {
+            let hashed = Zeroizing::new(sha256(key));
+            key_block[..32].copy_from_slice(&hashed[..]);
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+
+        let mut ipad = Zeroizing::new([0x36u8; 64]);
+        let mut opad = Zeroizing::new([0x5cu8; 64]);
+        for index in 0..64 {
+            ipad[index] ^= key_block[index];
+            opad[index] ^= key_block[index];
+        }
+        let mut inner = Sha256::new();
+        inner.update(&ipad[..]);
+        let mut outer = Sha256::new();
+        outer.update(&opad[..]);
+        Self { inner, outer }
     }
 
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
+    /// <summary>分段边界不引入任何协议字节。</summary>
+    fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
     }
 
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(data);
-    let mut inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    let out = outer.finalize();
-
-    key_block.zeroize();
-    ipad.zeroize();
-    opad.zeroize();
-    inner_hash.zeroize();
-    out
+    /// <summary>只返回最终结果，内部摘要退出作用域时清零。</summary>
+    fn finalize(mut self) -> [u8; 32] {
+        let inner_hash = Zeroizing::new(self.inner.finalize());
+        self.outer.update(&inner_hash[..]);
+        self.outer.finalize()
+    }
 }
 
 #[cfg(test)]
@@ -706,6 +729,79 @@ mod tests {
             out[i] = (hi << 4) | lo;
         }
         out
+    }
+
+    /// <summary>直接用 FIPS 180-4 已知答案覆盖 SHA-256 空消息、短消息、填充边界与完整数据块路径。</summary>
+    #[test]
+    fn sha256_matches_fips_180_4_known_answer_vectors() {
+        assert_eq!(
+            sha256(b""),
+            hex_32("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(
+            sha256(b"abc"),
+            hex_32("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(
+            sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            hex_32("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        );
+        assert_eq!(
+            sha256(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            hex_32("cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
+        );
+    }
+
+    /// <summary>分段位置和空片段不改变校验结果；只报告合成用例，不打印摘要。</summary>
+    #[test]
+    fn canonical_mac_fragments_match_contiguous_input() {
+        let data: Vec<u8> = (0..=130).collect();
+        for key in [&[0x45; 32][..], &[0x46; 64], &[0x47; 65]] {
+            let expected = hmac_sha256(key, &data);
+            for split in 0..=data.len() {
+                let mut input = CanonicalWriteMac::new(key);
+                input.push_slice(&data[..split]).unwrap();
+                input.push_slice(&[]).unwrap();
+                input.push_slice(&data[split..]).unwrap();
+                assert!(input.finalize() == expected, "fragment boundary {split}");
+            }
+            let mut single_bytes = CanonicalWriteMac::new(key);
+            for &byte in &data {
+                single_bytes.push_byte(byte).unwrap();
+            }
+            assert!(single_bytes.finalize() == expected);
+        }
+    }
+
+    /// <summary>完整预算包含长度前缀，分段不能越过上限，超长字段不能截断长度。</summary>
+    #[test]
+    fn canonical_mac_preserves_the_total_and_field_limits() {
+        let key = [0x48; 32];
+        let mut data = vec![0x51; MAX_CANONICAL_MAC_INPUT_BYTES];
+        let size = u16::try_from(data.len() - 2).unwrap();
+        data[..2].copy_from_slice(&size.to_be_bytes());
+        let mut exact = CanonicalWriteMac::new(&key);
+        exact.push_sized(&data[2..]).unwrap();
+        assert!(exact.finalize() == hmac_sha256(&key, &data));
+
+        let mut full = CanonicalWriteMac::new(&key);
+        full.push_slice(&data[..1]).unwrap();
+        full.push_slice(&data[1..]).unwrap();
+        assert_eq!(full.push_byte(1), Err(NexusError::LimitExceeded));
+        let mut overflow = CanonicalWriteMac::new(&key);
+        assert_eq!(
+            overflow.push_sized(&data[1..]),
+            Err(NexusError::LimitExceeded)
+        );
+        let mut oversized = CanonicalWriteMac::new(&key);
+        let too_long = vec![0; usize::from(u16::MAX) + 1];
+        assert_eq!(
+            oversized.push_sized(&too_long),
+            Err(NexusError::LimitExceeded)
+        );
+        assert_eq!(oversized.len, 0);
     }
 
     #[test]

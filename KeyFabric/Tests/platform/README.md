@@ -38,7 +38,7 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 | `pipe.create`、`dacl.readback` | 首实例、拒绝远程、受保护 DACL 仅授予登录 SID。 | 05：显式 DACL、登录 SID、`PIPE_REJECT_REMOTE_CLIENTS`。 |
 | `squat.*` | 同名二次创建、名称被他人抢先占用时，宿主创建均失败。 | 05：端点占用只对本实例。 |
 | `dacl.default` | 记录不指定安全描述符时的默认 DACL。 | 说明显式 DACL 的必要性。 |
-| `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端读取后核对 PID、会话、用户 SID 和登录 SID，核对失败不返回探测数据。连接、读取和等待子进程共用 5 秒截止时间，失败则终止子进程并限时确认退出。 | 05：核验对端令牌，客户端不请求通用写权限。 |
+| `peer.*` | 跨进程客户端以 `GENERIC_READ \| FILE_WRITE_DATA` 打开；服务端读取后核对 PID、会话、用户 SID 和登录 SID，核对失败不返回探测数据。连接、读取和等待子进程共用 5 秒截止时间，截止前看到子进程正常退出才算往返成功；失败则终止子进程并限时确认退出。 | 05：核验对端令牌，客户端不请求通用写权限。 |
 | `dacl.other_logon_denied` | 去掉登录 SID 的同用户令牌打开被拒绝，近似另一登录会话。 | 05：登录 SID 边界。 |
 | `rundir.*` | 在 `%TEMP%` 下建立同构的 `KeyFabric\run\<logon-sid>`，受保护 DACL 仅授予当前用户，回读后删除。 | 05：Local AppData 运行目录。 |
 
@@ -55,7 +55,7 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 | `endpoint.name` | `sock/<32 位小写十六进制>.sock`，路径长度小于 `sun_path` 容量。 | 04 §1 |
 | `sock.mode_0600` | bind 后 chmod 0600 并回读；另记录 bind 时由 umask 决定的权限。 | 05：候选 0600。 |
 | `squat.*` | 同一路径二次 bind、名称被普通文件占用、监听关闭后的残留 socket，宿主均不能直接 bind，也不删除未知文件。 | 05：端点占用和残留清理只对本实例。 |
-| `peer.cred_before_read`、`peer.roundtrip` | 同 UID 子进程连接后，读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与子进程一致，不一致则不再收发。连接、收发和等待子进程退出共用 10 秒截止时间，失败则终止子进程并限时确认退出。 | 05：`SO_PEERCRED`；PID 可复用，不作认证。 |
+| `peer.cred_before_read`、`peer.roundtrip` | 同 UID 子进程连接后，读首帧前 `SO_PEERCRED` 的 PID、UID、GID 与子进程一致，不一致则不再收发。连接、收发和等待子进程退出共用 10 秒截止时间，截止前看到子进程正常退出才算往返成功；失败则终止子进程并限时确认退出。 | 05：`SO_PEERCRED`；PID 可复用，不作认证。 |
 | `peer.other_uid_denied` | 有免密 sudo 时以 `nobody` 连接，须在 connect 时因 0700 目录被拒绝（EACCES）；否则为 `MANUAL`。 | 05：以用户为发现边界。 |
 | `sock.abstract` | 记录 abstract socket 不对应文件、不受目录权限约束。 | 05：禁止 abstract socket。 |
 
@@ -86,7 +86,21 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 
 日志时长从开始准备挂起计起，探针估计值只含 CPU 实际挂起的时间，因此略短。另以开机以来的累计值交叉核对：`interrupt − unbiased` 为 173365.3 s，同期系统日志中两次 S3 睡眠时长之和为 173377.4 s。
 
-结论：本机 `QueryInterruptTimePrecise` 在 S3 和 S4 后均与墙钟一致，`QueryUnbiasedInterruptTimePrecise` 不计挂起，与 27 §2 的候选和排除一致。QPC 在 S4 恢复后多计约 2.8 s，不宜作为 lease 时钟。单台设备、每种状态各一次的样本不构成可信误差界。
+结论：本机 `QueryInterruptTimePrecise` 在 S3 和 S4 后均与墙钟一致（墙钟不是独立参照，见[下节](#以网络时间为参照的挂起记录)），`QueryUnbiasedInterruptTimePrecise` 不计挂起，与 27 §2 的候选和排除一致。QPC 在 S4 恢复后多计约 2.8 s，不宜作为 lease 时钟。单台设备、每种状态各一次的样本不构成可信误差界。
+
+### 以网络时间为参照的挂起记录
+
+2026-12-19 至 20（北京时间），Windows 11 x64 build 26300.10248，CPUID hypervisor 位为 1，S3 与 S4 各一次。与上文 build 26200 的记录不是同一环境。挂起前后各用 `w32tm /stripchart` 向 `ntp.aliyun.com` 和 `time.windows.com` 取最多 5 个偏差样本，比较中位数。见 [S3 原始表与 S4 中位数复核](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7870199685)。
+
+| 挂起 | 墙钟与 `QueryInterruptTimePrecise` 各自的前后经过量 | 两者之差 | 网络时间相对本机的偏差变化 | 候选时钟 | QPC |
+|---|---|---|---|---|---|
+| S4（`TargetState=5`） | 90616.9 ms | 0.0 ms | +5.214 s、+5.207 s | 少计约 5.2 s | 少计约 2.1 s |
+| S3（`TargetState=4`） | 89865.2 ms | 0.0 ms | +0.499 s、+0.500 s | 少计约 0.5 s | 少计约 0.4 s |
+
+- **`compare` 的偏差为 0 不能证明候选时钟准确。** 在这两次观测中，墙钟与 interrupt time 的前后经过量一致，但相对网络时间的偏差都发生变化。不能以墙钟与候选时钟相符作为独立证据。
+- 系统日志（Kernel-General 1）显示，恢复时系统时间取自主板时钟，两次恢复时间戳都落在整秒加 0.5 s；S4 进入挂起时主板时钟比系统时间慢 5.016 s。主板时钟偏差及可能的取整是这批记录支持的解释之一；这些样本不足以确认取整规则、量化取整误差或建立上界。
+- 两次挂起都能从 `interrupt − unbiased` 的增加看出（78.9 s、73.1 s）。这只是观察结果，没有收到通知或差值没有增加，都不能证明没有挂起。
+- 单台设备、每种状态各一次，测试时没有记录网络往返时延，不构成误差界。
 
 ### 「睡眠」不一定挂起
 
