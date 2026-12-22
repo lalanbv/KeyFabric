@@ -756,14 +756,14 @@ fn limit_by_hand(
     park: impl Fn(Duration) + Send + Sync + 'static,
 ) -> StopLimit {
     let now = Arc::clone(now);
-    StopLimit {
-        left: Box::new(move || {
+    StopLimit::scripted(
+        move || {
             let left = limit.checked_sub(now.load(Ordering::SeqCst))?;
             (left > 0).then(|| Duration::from_micros(left))
-        }),
-        park: Box::new(park),
-        waited: AtomicBool::new(false),
-    }
+        },
+        park,
+        false,
+    )
 }
 
 #[test]
@@ -982,7 +982,7 @@ fn waiting_for_a_lock_counts_too() {
             let held = shared(inner).lock();
             let stopping = scope.spawn(|| bench.scout.stop_within(&limit));
             while !limit.waited.load(Ordering::SeqCst) {
-                assert!((limit.left)().is_some(), "{name}: not seen");
+                assert!(limit.remaining().is_some(), "{name}: not seen");
                 std::thread::yield_now();
             }
             assert!(bench.scout.is_stopping(), "{name}: at once");
@@ -1009,6 +1009,25 @@ fn waiting_for_a_lock_counts_too() {
     }
 }
 
+/// <summary>满载时清除失效项、重新填满并重复停止，不漏掉末项或替补会话。</summary>
+#[test]
+fn full_session_snapshot_survives_retirement_and_repeated_stop() {
+    let bench = bench(|_| panic!("no network calls during cleanup"));
+    let mut sessions: Vec<_> = (1..=MAX_SESSIONS)
+        .map(|slot| bench.pair(u8::try_from(slot).unwrap()))
+        .collect();
+    bench.scout.tidy();
+    assert_eq!(bench.scout.inner.sessions.lock().len(), MAX_SESSIONS);
+    drop(sessions.remove(0));
+    bench.scout.tidy();
+    assert_eq!(bench.scout.inner.sessions.lock().len(), MAX_SESSIONS - 1);
+    sessions.push(bench.pair(1));
+    assert!(sessions.iter().all(|s| !s.shared().is_closed()));
+    assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()));
+    assert!(sessions.iter().all(|s| s.shared().is_closed()));
+    assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()));
+}
+
 /// The time runs out while `stop` goes through the list, in which no session is left. Here it is
 /// up as soon as the list has been cleaned, so no real time is involved.
 #[test]
@@ -1025,16 +1044,16 @@ fn an_empty_list_has_to_be_done_in_time_too() {
         assert_eq!(inner.sessions.lock().len(), 1, "listed until it is cleaned");
 
         let listed = Arc::clone(&inner);
-        let limit = StopLimit {
-            left: Box::new(move || {
+        let limit = StopLimit::scripted(
+            move || {
                 // While `stop` has the list, it has not been cleaned yet.
                 let list = listed.sessions.try_lock();
                 let cleaned = list.is_some_and(|(list, _)| list.is_empty());
                 (!(cleaned && runs_out)).then_some(LONG)
-            }),
-            park: Box::new(|_| panic!("there is nothing to wait for")),
-            waited: AtomicBool::new(waited),
-        };
+            },
+            |_| panic!("there is nothing to wait for"),
+            waited,
+        );
         let stopped = bench.scout.stop_within(&limit);
         assert_eq!(stopped, result, "{waited} {runs_out}");
         assert!(inner.sessions.lock().is_empty());

@@ -117,31 +117,69 @@ impl Drop for WakeOnRelease<'_> {
 /// waited for. After the first wait, whatever ends past the deadline is too late, in that part
 /// and in every later one.
 pub(super) struct StopLimit {
+    deadline: Deadline,
     /// What is left until the deadline, if anything.
-    pub(super) left: Box<dyn Fn() -> Option<Duration> + Send + Sync>,
+    #[cfg(test)]
+    left: Option<Box<dyn Fn() -> Option<Duration> + Send + Sync>>,
     /// Waits at most this long, but returns when the thread is unparked.
-    pub(super) park: Box<dyn Fn(Duration) + Send + Sync>,
+    #[cfg(test)]
+    park: Option<Box<dyn Fn(Duration) + Send + Sync>>,
     pub(super) waited: AtomicBool,
 }
 
 impl StopLimit {
     pub(super) fn after(timeout: Duration) -> Self {
-        let deadline = Deadline::after(timeout);
         Self {
-            left: Box::new(move || deadline.remaining().ok()),
-            park: Box::new(std::thread::park_timeout),
+            deadline: Deadline::after(timeout),
+            #[cfg(test)]
+            left: None,
+            #[cfg(test)]
+            park: None,
             waited: AtomicBool::new(false),
         }
+    }
+
+    /// <summary>仅在测试中替换时钟和等待动作，控制争用与超时的先后顺序。</summary>
+    #[cfg(test)]
+    pub(super) fn scripted(
+        left: impl Fn() -> Option<Duration> + Send + Sync + 'static,
+        park: impl Fn(Duration) + Send + Sync + 'static,
+        waited: bool,
+    ) -> Self {
+        Self {
+            deadline: Deadline::after(Duration::ZERO),
+            left: Some(Box::new(left)),
+            park: Some(Box::new(park)),
+            waited: AtomicBool::new(waited),
+        }
+    }
+
+    /// <summary>按同一起点计算剩余时间，不为每次停止分配时钟闭包。</summary>
+    pub(super) fn remaining(&self) -> Option<Duration> {
+        #[cfg(test)]
+        if let Some(left) = &self.left {
+            return left();
+        }
+        self.deadline.remaining().ok()
+    }
+
+    /// <summary>挂起当前等待者，收到唤醒后由调用方重新判断完成条件。</summary>
+    fn park_for(&self, left: Duration) {
+        #[cfg(test)]
+        if let Some(park) = &self.park {
+            return park(left);
+        }
+        std::thread::park_timeout(left);
     }
 
     /// For a caller that has to wait now.
     fn left_to_wait(&self) -> Option<Duration> {
         self.waited.store(true, Ordering::SeqCst);
-        (self.left)()
+        self.remaining()
     }
 
     pub(super) fn is_kept(&self) -> bool {
-        !self.waited.load(Ordering::SeqCst) || (self.left)().is_some()
+        !self.waited.load(Ordering::SeqCst) || self.remaining().is_some()
     }
 
     /// Asks `done` now and after every progress until it holds or the time is up. Returns
@@ -155,7 +193,7 @@ impl StopLimit {
                 return false;
             };
             if listed.is_some() {
-                (self.park)(left);
+                self.park_for(left);
             } else {
                 // Ask once more before the first pause: it may have ended before the listing.
                 listed = progress.listen();
@@ -257,13 +295,11 @@ mod tests {
         for _attempt in 0..64 {
             expired.store(false, Ordering::SeqCst);
             let (check, advance) = (Arc::clone(&expired), Arc::clone(&expired));
-            let limit = StopLimit {
-                left: Box::new(move || {
-                    (!check.load(Ordering::SeqCst)).then_some(Duration::from_micros(900))
-                }),
-                park: Box::new(move |_| advance.store(true, Ordering::SeqCst)),
-                waited: AtomicBool::new(false),
-            };
+            let limit = StopLimit::scripted(
+                move || (!check.load(Ordering::SeqCst)).then_some(Duration::from_micros(900)),
+                move |_| advance.store(true, Ordering::SeqCst),
+                false,
+            );
             assert!(!limit.wait_for(&progress, || false));
             assert!(expired.load(Ordering::SeqCst));
             assert!(
@@ -282,13 +318,13 @@ mod tests {
             .collect();
         let deadline_reads = Arc::new(AtomicUsize::new(0));
         let readings = Arc::clone(&deadline_reads);
-        let limit = StopLimit {
-            left: Box::new(move || {
+        let limit = StopLimit::scripted(
+            move || {
                 (readings.fetch_add(1, Ordering::SeqCst) < 3).then_some(Duration::from_micros(900))
-            }),
-            park: Box::new(|_| panic!("an unregistered caller cannot park")),
-            waited: AtomicBool::new(false),
-        };
+            },
+            |_| panic!("an unregistered caller cannot park"),
+            false,
+        );
         assert!(progress.listen().is_none());
         assert!(!limit.wait_for(&progress, || false));
         assert_eq!(deadline_reads.load(Ordering::SeqCst), 4);
@@ -348,13 +384,13 @@ mod tests {
             let (done, result) = mpsc::channel();
             scope.spawn(move || {
                 let limit = StopLimit {
-                    park: Box::new(move |left| {
+                    park: Some(Box::new(move |left| {
                         if !entered.swap(true, Ordering::SeqCst) {
                             std::thread::park_timeout(Duration::ZERO);
                             about_to_park.send(()).unwrap();
                         }
                         std::thread::park_timeout(left);
-                    }),
+                    })),
                     ..StopLimit::after(timeout * 3)
                 };
                 done.send(limit.wait_for(progress, || finished.load(Ordering::SeqCst)))

@@ -281,9 +281,20 @@ impl Inner {
     }
 }
 
-fn live(sessions: &mut Vec<Weak<Shared>>) -> Vec<Arc<Shared>> {
-    sessions.retain(|session| session.strong_count() > 0);
-    sessions.iter().filter_map(Weak::upgrade).collect()
+/// <summary>一次扫描移除已失效的弱引用，保留存活会话供解锁后逐一处理。</summary>
+fn live(sessions: &mut Vec<Weak<Shared>>) -> [Option<Arc<Shared>>; MAX_SESSIONS] {
+    // 配对完成时已在同一把锁下限制会话总数。固定容量避免清理和停止时临时扩容。
+    let mut snapshot = [const { None }; MAX_SESSIONS];
+    let mut used = 0;
+    sessions.retain(|weak| {
+        let Some(session) = weak.upgrade() else {
+            return false;
+        };
+        snapshot[used] = Some(session);
+        used += 1;
+        true
+    });
+    snapshot
 }
 
 /// Starts a [`Scout`].
@@ -405,7 +416,7 @@ impl Scout {
     pub fn tidy(&self) {
         self.inner.offers.lock().sweep(self.inner.now());
         let sessions = live(&mut self.inner.sessions.lock());
-        for session in sessions {
+        for session in sessions.into_iter().flatten() {
             session.tidy();
         }
     }
@@ -446,7 +457,7 @@ impl Scout {
             .ok_or(ScoutError::StopTimedOut)?;
         // `tidy` and the calls that only look at a session are not counted, and one of them may
         // have a session now. A closed session stays closed, so each is waited for once.
-        for session in sessions {
+        for session in sessions.into_iter().flatten() {
             if !limit.wait_for(&inner.gate.progress, || session.finish()) {
                 return Err(ScoutError::StopTimedOut);
             }
