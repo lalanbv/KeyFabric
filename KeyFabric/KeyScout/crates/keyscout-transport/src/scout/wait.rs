@@ -1,8 +1,8 @@
 //! How a stop waits: woken by whatever ends, and never longer than its time limit.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::Thread;
 use std::time::Duration;
 
@@ -10,18 +10,37 @@ use super::lock;
 use crate::exchange::Deadline;
 
 /// Wakes the threads that wait in [`StopLimit::wait_for`].
-#[derive(Default)]
 pub(super) struct Progress {
-    waiters: Mutex<Arc<Waiters>>,
-    active: AtomicUsize,
+    waiters: Mutex<Waiters>,
+    // 仅持表锁的一方可置位。等待者退出时只清自己的位，无须再次等待表锁。
+    active: AtomicU16,
 }
 
 /// Maximum number of parked stop callers per runtime. Extra callers recheck within their
 /// existing deadline without consuming a registration or treating saturation as completion.
-const MAX_STOP_WAITERS: usize = 16;
-type Waiters = Vec<Weak<Thread>>;
+const MAX_STOP_WAITERS: usize = u16::BITS as usize;
+
+/// <summary>每个运行期共享一张固定表。present 记录已存的句柄，active 记录尚未退出的调用。</summary>
+#[derive(Default)]
+struct Waiters {
+    threads: [Option<Thread>; MAX_STOP_WAITERS],
+    present: u16,
+}
+
+impl Default for Progress {
+    /// <summary>在建立运行期时初始化等待表及延迟创建的系统锁，首次登记不承担初始化成本。</summary>
+    fn default() -> Self {
+        let waiters = Mutex::new(Waiters::default());
+        drop(waiters.try_lock());
+        Self {
+            waiters,
+            active: AtomicU16::new(0),
+        }
+    }
+}
 
 impl Progress {
+    /// <summary>报告进展，表锁被占用时由持锁方接手唤醒。</summary>
     /// To be called after the change. A waiting thread looks again once it is listed, so it
     /// either sees the change or is woken. Every holder of the list wakes current waiters
     /// after unlocking, including when this notification cannot acquire it.
@@ -34,29 +53,34 @@ impl Progress {
         self.try_access().expect("test holds the waiter list")
     }
 
+    /// <summary>在固定表中登记当前线程，满员或争用时交给原有截止循环重试。</summary>
     /// Lists this thread until the result is dropped, which never waits for the list. `None`
     /// if somebody else has the list right now or all registrations are occupied.
     fn listen(&self) -> Option<Registration<'_>> {
-        if self.active.load(Ordering::SeqCst) >= MAX_STOP_WAITERS {
+        if self.active.load(Ordering::SeqCst) == u16::MAX {
             return None;
         }
         let mut access = self.try_access()?;
-        access.remove_retired();
-        let threads = access.waiters();
-        if threads.len() >= MAX_STOP_WAITERS
-            || self.active.load(Ordering::SeqCst) >= MAX_STOP_WAITERS
-        {
+        let active = self.active.load(Ordering::SeqCst);
+        if active == u16::MAX {
             return None;
         }
-        let thread = Arc::new(std::thread::current());
-        Arc::make_mut(threads).push(Arc::downgrade(&thread));
-        self.active.fetch_add(1, Ordering::SeqCst);
+
+        // 选槽与发布由同一把锁串行化。旧登记清位后不再访问槽，可直接替换尚未回收的句柄。
+        let index = active.trailing_ones() as usize;
+        let bit = 1_u16 << index;
+        let slots = access.waiters();
+        slots.threads[index] = Some(std::thread::current());
+        slots.present |= bit;
+        // 其他槽可能并发退出，不能把选槽时读到的整张位图写回。
+        self.active.fetch_or(bit, Ordering::SeqCst);
         Some(Registration {
             progress: self,
-            thread: Some(thread),
+            bit,
         })
     }
 
+    /// <summary>非阻塞地取得等待表，退出访问时统一处理回收和通知。</summary>
     /// Acquires the waiter list without waiting, with responsibility for waking on release.
     fn try_access(&self) -> Option<WakeOnRelease<'_>> {
         let threads = match self.waiters.try_lock() {
@@ -64,50 +88,64 @@ impl Progress {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        Some(WakeOnRelease(Some(threads)))
+        Some(WakeOnRelease {
+            guard: Some(threads),
+            active: &self.active,
+        })
     }
 }
 
-/// Owns a live registration. Dropping it invalidates the weak entry before any cleanup attempt.
+/// Owns a live registration. Dropping it invalidates the slot before any cleanup attempt.
 struct Registration<'a> {
     progress: &'a Progress,
-    thread: Option<Arc<Thread>>,
+    bit: u16,
 }
 
 impl Drop for Registration<'_> {
+    /// <summary>先交还名额。后续清理只读当前位图，不能误删复用同一槽的新登记。</summary>
     fn drop(&mut self) {
-        self.thread = None;
-        self.progress.active.fetch_sub(1, Ordering::SeqCst);
+        self.progress.active.fetch_and(!self.bit, Ordering::SeqCst);
         drop(self.progress.try_access());
     }
 }
 
-struct WakeOnRelease<'a>(Option<MutexGuard<'a, Arc<Waiters>>>);
+struct WakeOnRelease<'a> {
+    guard: Option<MutexGuard<'a, Waiters>>,
+    active: &'a AtomicU16,
+}
 
 impl WakeOnRelease<'_> {
-    fn waiters(&mut self) -> &mut Arc<Waiters> {
-        self.0.as_deref_mut().expect("holding the waiter list")
-    }
-
-    /// Drops retired entries without copying the snapshot when nothing has retired. A retire
-    /// racing with this sweep is still reclaimable by the next access and counts toward the cap.
-    fn remove_retired(&mut self) {
-        let threads = self.waiters();
-        if threads.iter().any(|thread| thread.strong_count() == 0) {
-            Arc::make_mut(threads).retain(|thread| thread.strong_count() > 0);
-        }
+    /// <summary>只在持锁时读写线程句柄。</summary>
+    fn waiters(&mut self) -> &mut Waiters {
+        self.guard.as_deref_mut().expect("holding the waiter list")
     }
 }
 
 impl Drop for WakeOnRelease<'_> {
+    /// <summary>在锁内清理已退出的登记并取得固定快照，在释放锁之后唤醒线程。</summary>
     fn drop(&mut self) {
         // No new waiter can register while this is held. A notifier that finds us holding
         // the lock can leave: the snapshot is woken only after the lock is free.
-        self.remove_retired();
-        let threads = self.0.take().expect("holding the waiter list");
-        let snapshot = Arc::clone(&threads);
-        drop(threads);
-        for thread in snapshot.iter().filter_map(Weak::upgrade) {
+        let mut slots = self.guard.take().expect("holding the waiter list");
+        if slots.present == 0 {
+            return;
+        }
+
+        // A retire racing with this sweep is still reclaimable by the next access.
+        let active = self.active.load(Ordering::SeqCst);
+        let mut retired = slots.present & !active;
+        while retired != 0 {
+            slots.threads[retired.trailing_zeros() as usize] = None;
+            retired &= retired - 1;
+        }
+        slots.present = active;
+        if active == 0 {
+            return;
+        }
+
+        let snapshot = slots.threads.clone();
+        drop(slots);
+        for thread in snapshot.iter().flatten() {
             thread.unpark();
         }
     }
@@ -285,7 +323,64 @@ impl<T> Drop for Held<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    /// <summary>同时核对登记名额和实际保留的线程句柄，不能只验证逻辑计数。</summary>
+    fn retained(progress: &Progress) -> usize {
+        let slots = lock(&progress.waiters);
+        let stored = slots
+            .threads
+            .iter()
+            .enumerate()
+            .fold(0_u16, |bits, (index, thread)| {
+                bits | (u16::from(thread.is_some()) << index)
+            });
+        assert_eq!(stored, slots.present);
+        assert_eq!(stored, progress.active.load(Ordering::SeqCst));
+        stored.count_ones() as usize
+    }
+
+    /// <summary>仅腾出一个非首槽时复用原位，其他存活登记不受影响。</summary>
+    #[test]
+    fn a_hole_in_a_full_list_is_reusable_without_moving_other_waiters() {
+        let progress = Progress::default();
+        let mut entries: [_; MAX_STOP_WAITERS] = std::array::from_fn(|_| progress.listen());
+        assert_eq!(retained(&progress), MAX_STOP_WAITERS);
+        let index = MAX_STOP_WAITERS - 2;
+        let holder = progress.hold();
+        drop(entries[index].take());
+        assert_eq!(progress.active.load(Ordering::SeqCst), !(1_u16 << index));
+        assert!(progress.listen().is_none());
+        drop(holder);
+        assert_eq!(retained(&progress), MAX_STOP_WAITERS - 1);
+        let replacement = progress.listen().expect("reuse a free slot");
+        assert_eq!(replacement.bit, 1_u16 << index);
+        drop(entries);
+        assert_eq!(retained(&progress), 1);
+        drop(replacement);
+        assert_eq!(retained(&progress), 0);
+    }
+
+    /// <summary>同一线程在等待期间展开异常，登记也应立即归还，可再次用满全部名额。</summary>
+    #[test]
+    fn unwinding_a_wait_releases_its_registration() {
+        let progress = Progress::default();
+        let limit = StopLimit::scripted(
+            || Some(Duration::from_millis(1)),
+            |_| panic!("interrupted wait"),
+            false,
+        );
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            limit.wait_for(&progress, || false)
+        }));
+        assert!(interrupted.is_err());
+        assert_eq!(retained(&progress), 0);
+        let entries: [_; MAX_STOP_WAITERS] = std::array::from_fn(|_| progress.listen());
+        assert_eq!(retained(&progress), MAX_STOP_WAITERS);
+        drop(entries);
+        assert_eq!(retained(&progress), 0);
+    }
 
     /// A timeout releases its registration even when nothing else reports progress.
     #[test]
@@ -302,10 +397,7 @@ mod tests {
             );
             assert!(!limit.wait_for(&progress, || false));
             assert!(expired.load(Ordering::SeqCst));
-            assert!(
-                lock(&progress.waiters).is_empty(),
-                "retained retired waiter"
-            );
+            assert_eq!(retained(&progress), 0, "retained retired waiter");
         }
     }
 
@@ -329,11 +421,11 @@ mod tests {
         assert!(!limit.wait_for(&progress, || false));
         assert_eq!(deadline_reads.load(Ordering::SeqCst), 4);
         assert!(limit.waited.load(Ordering::SeqCst));
-        assert_eq!(lock(&progress.waiters).len(), MAX_STOP_WAITERS);
+        assert_eq!(retained(&progress), MAX_STOP_WAITERS);
         drop(occupied.pop());
         assert!(progress.listen().is_some());
         drop(occupied);
-        assert!(lock(&progress.waiters).is_empty());
+        assert_eq!(retained(&progress), 0);
     }
 
     /// Contending retirements finish before the owner releases and reclaims their entries.
@@ -358,7 +450,7 @@ mod tests {
                 ready.recv_timeout(timeout).unwrap();
                 waiting.push((release, finished));
             }
-            assert_eq!(lock(&progress.waiters).len(), 2);
+            assert_eq!(retained(progress), 2);
             let holder = progress.hold();
             for (release, _) in &waiting {
                 release.send(()).unwrap();
@@ -369,7 +461,7 @@ mod tests {
                 .collect();
             drop(holder);
             assert_eq!(retired, [Ok(()), Ok(())]);
-            assert!(lock(&progress.waiters).is_empty());
+            assert_eq!(retained(progress), 0);
         });
     }
 
