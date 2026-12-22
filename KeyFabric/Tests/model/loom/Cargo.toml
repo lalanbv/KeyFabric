@@ -7,4 +7,5 @@ publish = false
 description = "Finite Loom checks for the I0 host shutdown contract"
 
 [dev-dependencies]
+keynexus-types = { path = "../../../KeyNexus/crates/keynexus-types" }
 loom = "=0.7.2"

@@ -11,6 +11,11 @@ pub mod clock;
 pub mod control;
 pub mod crypto;
 pub mod gate;
+/// <summary>宿主门控固定使用标准库；独立调度夹具在自己的编译单元提供同名同步类型。</summary>
+mod gate_sync {
+    pub(super) use std::sync::atomic::{AtomicU64, AtomicUsize};
+    pub(super) use std::sync::{Condvar, Mutex};
+}
 pub mod pool;
 pub mod secret;
 pub mod slot;
