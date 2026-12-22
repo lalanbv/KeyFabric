@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[path = "wire_protocol_dispatch/connection.rs"]
 mod connection;
 
-use keynexus_core::{ManualClock, SecretInput};
+use keynexus_core::{ManualClock, RevealBuffer, SecretInput};
 use keynexus_host::{
     BindingDisclosureSpec, ControlFairScheduler, ControlRuntime, ControlStartConfig,
     FrameReadAccumulator, LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder,
@@ -28,12 +28,12 @@ use keynexus_host::{
 };
 use keynexus_types::limits::{
     CONTROL_BOUND_IDLE_TIMEOUT_MS, CONTROL_BOUND_MAX_LIFETIME_MS, CONTROL_PREBIND_TIMEOUT_MS,
-    MAX_FRAME_BODY_BYTES, OPERATION_RETENTION_MS,
+    MAX_API_KEY_LEN, MAX_FRAME_BODY_BYTES, OPERATION_RETENTION_MS,
 };
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
-    CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, OfferId, OperationKind,
-    OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
+    CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, LeaseId, OfferId,
+    OperationKind, OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
     ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress,
     TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
@@ -370,6 +370,102 @@ fn five_pairing_materials_codec_and_private_directed_target() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
+/// <summary>两种写入都按解码后的字节数限长，拒绝无效值而不回显原帧。</summary>
+#[test]
+fn wire_secret_decode_validates_both_write_methods_at_the_same_boundaries() {
+    let (runtime, _control, _clock, _profile, _slot, target) =
+        make_host_and_control(SlotAccessPolicy::private());
+    let grant = GrantId::from_bytes([0x31; 16]);
+    let lease = LeaseId::from_bytes([0x32; 16]).to_base64url();
+    let maximum = "A".repeat(MAX_API_KEY_LEN);
+    let escaped_maximum = format!(r#"{}\u0041"#, &maximum[1..]);
+    for (method, fields) in [
+        ("Acquire", r#""mode":"unleased","ttlMs":60000"#.to_owned()),
+        ("Rotate", format!(r#""leaseId":"{lease}""#)),
+    ] {
+        let decode = |encoded: &str| {
+            let params = format!(r#"{{"seq":"1","apiKey":"{encoded}","ifRev":"2",{fields}}}"#);
+            decode_wire_request_frame(&build_request_frame(1, method, &target, grant, &params))
+        };
+        for valid in ["!", "~", r#"\u0041"#, &maximum, &escaped_maximum] {
+            assert!(decode(valid).is_ok(), "{method}: valid synthetic input");
+        }
+        for invalid in [
+            "",
+            "A B",
+            "A\x7f",
+            "非",
+            r#"\u0020"#,
+            r#"\u00ff"#,
+            r#"A\x41"#,
+            r#"A\u004"#,
+            &format!("{maximum}A"),
+            &format!(r#"{maximum}\u0041"#),
+            &format!("{escaped_maximum}A"),
+        ] {
+            assert!(
+                matches!(decode(invalid), Err(WireErrorCode::BadRequest)),
+                "{method}: expected BAD_REQUEST"
+            );
+        }
+    }
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>同一合成值分别以原文和转义形式经正式写入入口交付，逐次核对实际内容。</summary>
+#[test]
+fn wire_secret_decode_preserves_plain_and_escaped_values_through_dispatch() {
+    let policy = SlotAccessPolicy {
+        visibility: SlotVisibility::Public,
+        pair: true,
+        inspect: true,
+        write_credential: true,
+        preview_config: true,
+        write_config: true,
+        ..SlotAccessPolicy::private()
+    };
+    let (runtime, control, _clock, profile, slot, target) = make_host_and_control(policy);
+    let (grant, peer, _material) =
+        approve_full_grant(&control, &profile, slot, 0x41, 0x42, 0x43, false);
+    let admin = runtime.local_admin(slot).unwrap();
+    assert_eq!(admin.allow_external(1).unwrap(), 2);
+    let connection = control.accept_connection().unwrap();
+    control
+        .bind_target(connection, Some(peer), target.clone(), grant)
+        .unwrap();
+    let mut reveal = RevealBuffer::<MAX_API_KEY_LEN>::new();
+    let mut lease = String::new();
+    for (seq, encoded) in [(1, "A/!~"), (2, r#"\u0041\/!~"#), (3, "B/!~")] {
+        let (method, fields) = if seq == 1 {
+            ("Acquire", r#""mode":"unleased","ttlMs":60000"#.to_owned())
+        } else {
+            ("Rotate", format!(r#""leaseId":"{lease}""#))
+        };
+        let rev = seq + 1;
+        let params = format!(r#"{{"seq":"{seq}","ifRev":"{rev}",{fields},"apiKey":"{encoded}"}}"#);
+        let frame = build_request_frame(seq + 1, method, &target, grant, &params);
+        let WireDispatchAction::SendFrame(response) =
+            control.dispatch_wire_frame(connection, Some(peer), &frame)
+        else {
+            panic!("{method}: missing receipt");
+        };
+        let body = unwrap_frame_body(&response);
+        assert!(body.contains(r#""status":"complete""#));
+        assert!(!body.contains("apiKey"));
+        if seq == 1 {
+            lease = extract_json_string_field(body, "leaseId").to_owned();
+        }
+        admin.get_key_into(rev + 1, &mut reveal).unwrap();
+        let expected = if seq == 3 { b"B/!~" } else { b"A/!~" };
+        assert!(
+            reveal.as_bytes() == expected,
+            "{method}: synthetic value mismatch"
+        );
+        reveal.clear();
+    }
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
 #[test]
 fn all_14_wire_methods_get_key_double_fence_and_sentinel_non_leakage() {
     let public_policy = SlotAccessPolicy {
@@ -489,9 +585,10 @@ fn all_14_wire_methods_get_key_double_fence_and_sentinel_non_leakage() {
         .unwrap();
     assert_eq!(frame_len, secret_wire_buf.len());
     let gk_body = unwrap_frame_body(secret_wire_buf.as_bytes());
-    assert_eq!(
-        gk_body,
-        r#"{"id":"6","result":{"credentialRev":"4","apiKey":"sk-wire-sentinel-B-\"esc\"\\end"}}"#
+    assert!(
+        gk_body
+            == r#"{"id":"6","result":{"credentialRev":"4","apiKey":"sk-wire-sentinel-B-\"esc\"\\end"}}"#,
+        "GetKey: synthetic response mismatch"
     );
     secret_wire_buf.clear();
     assert!(secret_wire_buf.is_empty());

@@ -2,7 +2,7 @@
 
 use super::*;
 use keynexus_host::wire::{WireConnection, WirePhase};
-use keynexus_types::NexusError;
+use keynexus_types::{NexusError, RuntimeLifecycleState};
 
 struct Fixture {
     host: LocalNexusRuntime,
@@ -714,6 +714,10 @@ fn lifecycle_clock_fault_closes_and_latches() {
     let mut connection = fixture.bound();
     fixture.clock.set_faulted(true);
     assert_eq!(connection.receive(&[0]), Err(NexusError::ClockFault));
+    assert_eq!(
+        fixture.control.lifecycle_state(),
+        RuntimeLifecycleState::Draining
+    );
     fixture.clock.set_faulted(false);
     assert_eq!(connection.remaining_ms(), Err(NexusError::ConnectionClosed));
     drop(connection);
@@ -722,6 +726,40 @@ fn lifecycle_clock_fault_closes_and_latches() {
         Err(NexusError::ClockFault)
     ));
     fixture.assert_drained();
+    fixture
+        .control
+        .stop(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(
+        fixture.control.lifecycle_state(),
+        RuntimeLifecycleState::Stopped
+    );
+}
+
+/// <summary>显式时钟失信与取样失信使用同一非阻塞退场入口。</summary>
+#[test]
+fn explicit_clock_fault_starts_control_drain() {
+    let fixture = Fixture::new();
+
+    fixture.control.latch_clock_fault();
+
+    assert!(fixture.control.is_clock_faulted());
+    assert_eq!(
+        fixture.control.lifecycle_state(),
+        RuntimeLifecycleState::Draining
+    );
+    assert!(matches!(
+        fixture.control.accept_wire_connection(),
+        Err(NexusError::ClockFault)
+    ));
+    fixture
+        .control
+        .stop(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(
+        fixture.control.lifecycle_state(),
+        RuntimeLifecycleState::Stopped
+    );
 }
 
 /// <summary>逻辑回收后保留物理名额。旧连接的迟到关闭不能断开新连接。</summary>

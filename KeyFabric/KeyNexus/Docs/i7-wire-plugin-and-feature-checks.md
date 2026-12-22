@@ -28,7 +28,7 @@
 
 `keynexus-transport` 已加入独立工作区。默认构建没有宿主依赖。显式开启 `control`（控制功能）后，它重导出宿主的 `ControlRuntime`、`WireConnection`、`WirePhase`、收帧缓冲与应答动作，以及 `VerifiedPeerIdentity` 等对端类型和 `NexusError` 错误类型。A 维护宿主的分帧与时限判定。B 负责监听、平台身份核验、TLS 1.3、ALPN `keyfabric/0` 和实际读写。系统端点与 TLS 已有实现，双进程对照使用手动时钟，尚不构成平台验收。
 
-仅为传输 crate 开启 `control` 时，才启用对 `rustls`、`ring` 和 `rcgen` 的正常依赖。配置只选择 `ring` 作为加密后端，不启用 TLS 1.2 或 PEM；`rcgen` 启用私钥清零。`libc` 和 `windows-sys` 的直接依赖分别限定在 Linux 和 Windows。默认传输构建仍无运行依赖，独立使用 `keynexus-host` 不受影响。平台 API 特性随真实调用按需启用，不安全代码只限平台端点文件。监听、身份核验与 TLS 的实现和未验证范围见 [宿主端点与控制 TLS](i7-host-transport-checks.md)。
+正式构建仅在 Linux 或 Windows 为传输 crate 开启 `control` 时引入 `rustls`、`ring`、`rcgen` 和 `zeroize` 的直接依赖。配置只选择 `ring` 作为加密后端，不启用 TLS 1.2 或 PEM；`rcgen` 启用私钥清零。`libc` 和 `windows-sys` 的直接依赖分别限定在 Linux 和 Windows。其他平台开启 `control` 仍可使用重导出的宿主控制入口，合成 TLS 测试通过开发依赖运行，不代表支持相应平台端点。默认传输构建仍无运行依赖，独立使用 `keynexus-host` 不受影响。平台 API 特性随真实调用按需启用，不安全代码只限平台端点文件。监听、身份核验与 TLS 的实现和未验证范围见 [宿主端点与控制 TLS](i7-host-transport-checks.md)。
 
 ### 一条连接的调用顺序
 
@@ -59,11 +59,14 @@
 
 ### 三十九项连接回归
 
-从 `KeyFabric/KeyNexus` 运行以下命令。默认依赖树应仅有传输模块自身。开启控制后，依赖只在当前 SDK 及其锁定依赖中解析。
+从 `KeyFabric/KeyNexus` 运行以下命令。默认依赖树应仅有传输模块自身。开启控制后，依赖只在当前 SDK 及其锁定依赖中解析；以 `--target` 对比正式依赖时，macOS 不应有传输的 TLS 直接依赖，Linux 和 Windows 应保留各自的端点依赖。
 
 ```bash
 cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport -e normal
 cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport --features control -e normal
+cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport --features control -e normal --depth 1 --target aarch64-apple-darwin
+cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport --features control -e normal --depth 1 --target x86_64-unknown-linux-gnu
+cargo tree --manifest-path Cargo.toml --locked -p keynexus-transport --features control -e normal --depth 1 --target x86_64-pc-windows-msvc
 cargo test --manifest-path Cargo.toml --locked -p keynexus-transport --features control --doc
 cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection:: -- --test-threads=1
 cargo test --manifest-path Cargo.toml --locked --all-features --test wire_protocol_dispatch connection::rotation -- --test-threads=1

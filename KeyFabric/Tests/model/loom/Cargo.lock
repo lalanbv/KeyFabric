@@ -52,8 +52,13 @@ dependencies = [
 name = "keyfabric-loom-check"
 version = "0.0.0"
 dependencies = [
+ "keynexus-types",
  "loom",
 ]
+
+[[package]]
+name = "keynexus-types"
+version = "0.0.0"
 
 [[package]]
 name = "lazy_static"

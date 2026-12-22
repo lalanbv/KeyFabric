@@ -6,15 +6,15 @@ use std::thread;
 
 use keynexus_core::{
     AuthBuffer, BoundedPool, ConfirmationMatch, ControlAdmissionContext, ControlClockGuard,
-    ExternalWriteCommand, ManualClock, PreparedGrantApproval, RuntimeGate, SecretBuffer,
-    SecretInput, SlotCore, VerifiedDestinationRef,
+    EpochMacKey, ExternalWriteCommand, ManualClock, PreparedGrantApproval, RuntimeGate,
+    SecretBuffer, SecretInput, SlotCore, VerifiedDestinationRef,
 };
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_LOCAL_WRITE_PREPARATIONS};
 use keynexus_types::{
     AcquireMode, ApprovedGrantMaterial, AuthMode, BindingId, CertFingerprint, ConfirmationTicketId,
     ControlRuntimeId, EndpointId, EpochId, GrantCapabilities, GrantId, HostRunId, InstanceId,
     LeaseId, NexusError, OfferId, PairingApproval, ProfileId, ProviderId, SlotAccessPolicy, SlotId,
-    SlotSpec, SlotVisibility, VerifiedPeerIdentity,
+    SlotSpec, SlotVisibility, TargetAddress, VerifiedPeerIdentity,
 };
 
 struct CountingAlloc;
@@ -100,6 +100,35 @@ fn synthetic_key(len: usize) -> Vec<u8> {
         .cycle()
         .take(len)
         .collect()
+}
+
+/// <summary>只计已构造输入的规范写入校验，不计解码、参数构造、传输或整个控制请求。</summary>
+#[test]
+fn credential_write_mac_needs_no_heap_staging() {
+    let epoch = EpochMacKey::from_bytes([0x41; 32]);
+    let target = TargetAddress {
+        instance_id: InstanceId::from_bytes([0x42; 16]),
+        epoch: EpochId::from_bytes([0x43; 16]),
+        profile_id: ProfileId::new("allocation-test").unwrap(),
+        slot_id: SlotId::from_bytes([0x44; 16]),
+    };
+    let grant = GrantId::from_bytes([0x45; 16]);
+    let lease = LeaseId::from_bytes([0x46; 16]);
+    let measured = [1, 256, MAX_API_KEY_LEN].map(|length| {
+        let bytes = synthetic_key(length);
+        let input = SecretInput::from_bytes(&bytes).unwrap();
+        let (acquired, acquire_counts) = count_window(|| {
+            epoch.mac_acquire(&target, grant, 1, 0, AcquireMode::Unleased, 1000, &input)
+        });
+        let (rotated, rotate_counts) =
+            count_window(|| epoch.mac_rotate(&target, grant, 2, 1, lease, &input));
+        assert!(black_box(acquired).is_ok() && black_box(rotated).is_ok());
+        (acquire_counts, rotate_counts)
+    });
+    assert_eq!(
+        measured,
+        [(AllocCounts::default(), AllocCounts::default()); 3]
+    );
 }
 
 fn make_slot(gate: &Arc<RuntimeGate>) -> SlotCore {

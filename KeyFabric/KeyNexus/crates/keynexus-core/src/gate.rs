@@ -1,9 +1,11 @@
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64 as GateIdCounter, Ordering};
 use std::time::Instant;
 
 use keynexus_types::{NexusError, RuntimeLifecycleState, ShutdownDeadline};
+
+use super::gate_sync::{AtomicU64, AtomicUsize, Condvar, Mutex};
 
 const STOP_REQUESTED: u64 = 1;
 const SEALED: u64 = 1 << 1;
@@ -13,7 +15,7 @@ const COUNT_MASK: u64 = (1 << 31) - 1;
 const REG_ONE: u64 = 1 << REG_SHIFT;
 const PERMIT_ONE: u64 = 1 << PERMIT_SHIFT;
 
-static NEXT_GATE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_GATE_ID: GateIdCounter = GateIdCounter::new(1);
 
 thread_local! {
     static ACTIVE_CALLBACK_GATES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };

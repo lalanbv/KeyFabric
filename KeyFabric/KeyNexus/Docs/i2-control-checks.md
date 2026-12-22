@@ -22,6 +22,20 @@ cargo test --locked --workspace --all-features
 cargo test --locked --release -p keynexus-core --test zero_alloc_admission
 ```
 
+## G4：规范写入与明文副本
+
+七种写入按原字段顺序把规范字节分段交给同一 HMAC-SHA-256 实现，不再把整份规范输入拼入堆暂存。分段不改变字段、字节序、长度前缀和累计 8192 字节上限。`Acquire` 和 `Rotate` 只在计算时借用已校验的 Key；摘要状态、密钥填充块和中间摘要仍需清零。MAC 用于写入幂等核对，不是传输或存储加密，不写入日志。
+
+从本 SDK 根目录复跑：
+
+```bash
+cargo test --manifest-path Cargo.toml --locked -p keynexus-core --lib crypto::tests
+cargo test --manifest-path Cargo.toml --locked --release -p keynexus-core --test zero_alloc_admission credential_write_mac_needs_no_heap_staging
+cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked --test crypto_reference
+```
+
+第一组对照固定预期、连续与分段输入、总限额和字段长度；第二组在输入准备完成后，逐次统计同线程 1、256、4096 字节合成值的两种写入校验，要求 `alloc`、`alloc_zeroed` 和 `realloc` 均为零。第三组使用独立参照复验公开计算接口。计数不覆盖参数构造、设置操作集合排序、解码、整次提交或 TLS，也不证明机器上没有其他副本。
+
 ## 宿主复跑与联调证据
 
 - 宿主受理用确定性 `ManualClock` 与合成身份验证。优化模式的分配计数针对已初始化的核心准入和资源登记。 [本机协议](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/04-protocol.md) · [多控制方接管](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/10-multi-control.md)
