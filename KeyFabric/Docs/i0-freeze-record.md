@@ -23,7 +23,7 @@
 | Wire schema 与方法表 | 八个凭证方法、六个设置方法、五类登记与配对材料。已明确帧界、字段与投影、精确目标、权限、受理点、拒绝优先级与扩展策略。合成分帧验证拆包、合包、截断以及读取正文之前的超限拒绝。 [协议](04-protocol.md) · [配对候选](Contracts/0/pairing.md) | 当前候选双方确认。平台身份按 KF-06 取证，实际双进程帧、TLS 和 ALPN 按 KF-12 验收。 |
 | 字节与未知结果 | 七种写操作固定规范编码和 HMAC。混合写夹具验证共享序号和结果池、原请求关联、两种到达顺序、写阻断和重配后解除条件。 `GetKey` 夹具验证单次批准与交付边界。 [请求](Contracts/0/README.md) · [应答](Contracts/0/credential-responses.md) · [恢复](Contracts/0/write-recovery.md) · [取钥](Contracts/0/get-key.md) | B 对当前候选作独立对照，真实断线和迟到回复在 I2 核对。 |
 | 生命周期与资源 | RT-01 至 RT-05 及新增发送、重开夹具覆盖最终取时、短许可、迟到清理、两类代际、池满时本地急停、停止请求/封闭/排空。KF-08 合成 Loom 夹具扩至单门控、双运行期门控和双等待者关停共 5 项。 [运行时矩阵](27-runtime-lifecycle-contract.md#1-提交域与工作所有权) · [逐池预算](Contracts/0/runtime-budgets.md) | B 复跑交错并核对候选预留、满额行为和相应资源证据。生产线程、池水位与峰值按实际实现实测。 |
-| 平台时间 | Windows 候选 `QueryInterruptTimePrecise`，以 100 ns 为单位。Linux 候选 `CLOCK_BOOTTIME`，将 `timespec` 以检查溢出的整数运算换算为统一经过时间。宿主在业务锁和短许可内使用同一份最后样本。区间样本以 `earliest + TTL` 建立期限，仅当 `latest < deadline` 才放行。 [时间合同](27-runtime-lifecycle-contract.md#2-到期时间与平台合同) | Windows 仅有单台 S3/S4 样本，Linux 只有不挂起的 Azure VM 记录。可信误差界、声明支持的 OS/电源状态和虚拟化类别仍待按下文取证。 |
+| 平台时间 | Windows 候选 `QueryInterruptTimePrecise`，以 100 ns 为单位。Linux 候选 `CLOCK_BOOTTIME`，将 `timespec` 以检查溢出的整数运算换算为统一经过时间。宿主在业务锁和短许可内使用同一份最后样本。区间样本以 `earliest + TTL` 建立期限，仅当 `latest < deadline` 才放行。 [时间合同](27-runtime-lifecycle-contract.md#2-到期时间与平台合同) | Windows 的 S3、S4 各一次实机测量均观察到候选时钟少计，均无可信误差界；Linux 只有不挂起的 Azure VM 记录。支持的 OS、电源状态和虚拟化类别仍须分别取证。 |
 | 请求绑定与适配器 | 规范目的地、固定操作模板、同一次拨号和 TLS 对端、验证依据失效与重用、带 Key 交接和重新准入已有合同。路由合成场景覆盖精确别名、显式默认、组成员、意图代际与发布逆序。公开目录只作目录证据，计费探测需明确确认。 [认证与探测模板](../KeyNexus/Docs/16-provider-catalog.md#认证绑定) · [路由合同](../KeyNexus/Docs/11-routing.md#2-rust-宿主模型与适配器) · [路由验收场景](07-validation.md#路由适配器验收向量) | 实际绑定验证、真实发送、方言、路由安装栅栏及第三方接线按相应阶段实测。 |
 | 证据与性能 | 回环测试以受信本地假 HTTPS 的实际收件和屏障为证，区分准入、认证交接及上游接收。运行时与协议说明分别定义保存、提交、已应用、准入、交接和上游结果。KF-05 已交付 release 逐操作分配计数、分轮时延统计和合成样本。 [运行时复跑](../KeyNexus/Docs/i0-runtime-checks.md) · [性能验收](07-validation.md#性能预算待实测) | 生产准入实现后量测成功、拒绝和争用，计入锁、短许可与清理，记录环境、样本数、p50/p95/p99、最大值、各池水位和额外 RSS。网络、TLS、FFI、系统存储分别测量。 |
 
@@ -54,13 +54,17 @@ KF-04 的候选解释沿用现有语义。错误码按 JSON 解码后的字符�
 
 ### 平台判定
 
-- Windows 11 x64 build 26200 的物理机对 S3、S4 各取一组数据。`QueryInterruptTimePrecise` 两次与墙钟观测的偏差均为 0.0 ms。QPC 在 S4 后多计约 2.8 s。该样本支持保留 Windows 候选时钟，可信误差界仍未确定。托管 Windows 探针允许失败，其成功工作流也只作为对应源码的自动回归记录。
+- Windows 11 x64 build 26200 的物理机对 S3、S4 各取一组数据。`QueryInterruptTimePrecise` 两次与墙钟观测的偏差均为 0.0 ms，QPC 在 S4 后相对墙钟多计约 2.8 s。该历史记录只说明与墙钟的相对差异，不能证明候选时钟准确。托管 Windows 探针允许失败，其成功工作流也只作为对应源码的自动回归记录。
+- 2026-12-19 至 20 日（北京时间），Windows 11 x64 build 26300.10248 的同一设备各完成一次 [S4 休眠](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7869234156)和 [S3 睡眠](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7870199685)。两种时钟的经过量在各自试验中相同：S4 为 90,616.9 ms，S3 为 89,865.2 ms。同一份复核按两个网络参照的偏移变化中位数比较，S4 分别为 +5.214 s、+5.207 s，S3 分别为 +0.499 s、+0.500 s，提示候选时钟分别少计约 5.2 s、0.5 s。进入离开模式的另一次请求不计作 S3。
+- 双参照不是双试次，两次测试都缺少同期往返时延，不能据观测差值给出误差上界。系统日志只支持主板时钟可能参与的解释，不能确认取整机制或误差幅度。两次中断时间与无偏中断时间的差值都在对应窗口内增加，只验证了该设备的两次观测，不证明信号可靠。
+- **Windows S3、S4 均未放行。** 无法排除尚未验收的挂起状态时，相关外控保持关闭；不以固定补偿、墙钟、QPC 或网络时间代替授权时钟。中断时间与无偏中断时间的差值、唤醒通知只作待验证的挂起信号，不能由无变化或无通知推定未挂起。若拟以退场而不是连续计时支持恢复，须先按部署分层证明：恢复后的第一次依赖时钟的决定拒绝旧控制期，即使通知延迟或缺失，并按 [RT-01 失信退场](https://github.com/lalanbv/KeyFabric/issues/195)完成旧期清理。独立本地准入与急停不受此限制。证据边界及下一轮取样要求见 [KF-06 的 S3/S4 裁定](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7871033301)。
 - 在本次 Windows 10 x64 build 19045 复跑中，连续单调性、命名管道和运行目录自动检查均通过。运行目录 DACL 回读按系统规范化后的安全描述符比较，当前用户 SID 显示为 `LA` 别名。另用 Windows 安全描述符解析核对为同一 SID、同一掩码与继承标志、单一允许 ACE 和受保护 DACL。KF-06 仍须取得其他身份边界的证据，生产运行目录由 KF-12 验证。
 - Linux x64 的 KF-06 候选已在 PR #13 的 ubuntu 托管 runner 记录 0 项 FAIL。运行环境为 Azure VM、仅列出 `s2idle` 且未实际挂起。`SO_PEERCRED` 在读首帧前取得并匹配同 UID 子进程，`nobody` 在连接时因 `0700` 目录权限被拒绝；这是该 runner 上的合成同机 IPC 证据，不代表 Linux 实机挂起或生产传输。路径验收按原始 Unix 路径字节计算，并要求 `路径字节数 + 终止 NUL <= sizeof(sun_path)`。超限须在 `bind` 前拒绝，禁止截断、换名或退回通用临时目录。PR #13 探针在长度检查后仍继续调用 `bind`，因此当前标准长度样本不能证明超长分支会在 bind 前短路；需在探针或 KF-12 加超长路径负向用例，断言 bind 未被调用。runner 报告的 95 字节路径含探针自己的额外临时目录段，不能直接当作生产布局长度；KF-12 必须以最终 `XDG_RUNTIME_DIR/keyfabric/sock/<32 hex>.sock` 的实际字节重算。
 - Linux socket 的 `0600` 作为发布前置条件接受 bind 后设置，但 listener 在 `chmod` 成功且权限回读确认前不得 `accept`、对外发布或启用控制。绑定在已验证、由可信目录句柄锚定的 `0700` 运行目录中；设置或回读失败即关闭 listener、保持控制关闭，并仅清理可证明由本次创建的端点。不得为此在已有多线程进程中临时更改进程级 `umask`。PR #13 探针先 bind、回读 umask 产生的模式、chmod 到 `0600` 并回读，然后才执行客户端连接检查；KF-12 仍需对生产实现验证上述发布栅栏、目录句柄和失败清理。
 - 可信误差界应由所支持平台的时钟语义及可论证的量化、换算与取样误差得出。B 按 OS 版本、设备和电源模式用独立经过时间参照反复测试挂起、恢复和边界故障，记录分辨率、参照误差、最大观测差及失信行为，交 A 复核候选上界和适用范围。样本最大值、墙钟偏差或 p99 单独不足以确定这一上界。Linux 平台仍需对应实机证据。
 - 实机取证按将要声明支持的 OS、硬件/固件、电源状态和虚拟化类别分层。每个要支持的层都须有该层代表性设备上的挂起/恢复与故障复现；设备数和重复次数由预先声明的覆盖范围、目标置信度和独立参考源的不确定度推导，不使用一个对所有平台固定的样本数。记录 OS 构建、设备/固件类别、供电状态、睡眠日志、独立参考源校准与不确定度、来源读数区间、换算误差、最大残差和失信行为。Modern Standby、Linux `s2idle`/`deep` 和虚拟机暂停/恢复分别作为独立层，未完成验证的层明确列为不支持并关闭相关控制。经验最大值或置信区间不能替代平台语义与实现误差项所给出的可论证上界；无法给出该上界时相关控制保持关闭。
 - 启动时没有可信误差界则保持相关控制关闭。运行中检测时钟不可用、已知回滚或异常换代时，按一次性失信位与最终决定排序，封闭并清理该控制期。与其无关的本地准入与急停仍可用。 [取时和失信规则](27-runtime-lifecycle-contract.md#2-到期时间与平台合同)
+- 实机执行者按 [KF-06 复验交接](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7898040079) 回填同窗独立参照区间、候选经过量、误差区间及恢复后首个依赖时钟的决定。`time compare` 只作本机对照，不给出可信误差界；交接中的计算示例不计入平台验收。
 
 ## G1、G2、G4 首轮核对
 
@@ -210,7 +214,28 @@ A 从候选用 `git archive` 导出干净源码，在 macOS 27.2.1 arm64 上按[
 | 独立 SDK 和宿主夹具 | 两套 Rust 从独立导出用 `cargo test --workspace --locked --offline` 及相应的 `--all-features`，各通过 Nexus 默认 288、全功能 470（手动 G18 量测不随普通测试运行），Scout 全功能 141；运行时 93、宿主独立核对 26、本地槽 9、Loom 5。RT-02 五个回环场景通过，本机正常握手协商 TLS 1.2。 |
 | 保留原源的观测 | [G1：b51d57a 的 TLC 有限状态复跑](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-7838379228)未在本轮重跑；相对该源，模型、契约与 B 独立夹具无变动。[G18 本机轮转](https://github.com/lalanbv/KeyFabric/issues/123)仍按 `d07ba56` 记录。[I1 双回环](https://github.com/lalanbv/KeyFabric/issues/125)的复验源为 `2c917f7`。不得把历史结果改记为在新 SHA 执行。 |
 
-接手方从工单登记的精确 SHA 干净复跑，分开报告源、平台、工具链、运行命令、实际观察和未覆盖项。工单换源时，先比对公共制品、被验证实现及夹具；注明未变的证据仍来自原运行源，对受影响检查重新取证。当前 A 的复跑不替代 B 的独立结论；[同槽到期判定](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7838271022)尚不一致。团队登记、平台时钟和双进程证据仍在 [#3](https://github.com/lalanbv/KeyFabric/issues/3)、[#5](https://github.com/lalanbv/KeyFabric/issues/5)、[#58](https://github.com/lalanbv/KeyFabric/issues/58) 按各自门禁收集。
+接手方从工单登记的精确 SHA 干净复跑，分开报告源、平台、工具链、运行命令、实际观察和未覆盖项。工单换源时，先比对公共制品、被验证实现及夹具；注明未变的证据仍来自原运行源，对受影响检查重新取证。A 的复跑不替代 B 的独立结论。上述交接源曾有[同槽到期判定分歧](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7838271022)，后续结果见下节。团队登记、平台时钟和双进程证据仍在 [#3](https://github.com/lalanbv/KeyFabric/issues/3)、[#5](https://github.com/lalanbv/KeyFabric/issues/5)、[#58](https://github.com/lalanbv/KeyFabric/issues/58) 按各自门禁收集。
+
+### `e5443ad` 同源证据补记
+
+A 从 `e5443ad17ebeccab2951b777f76194fc581ab14f` 分别导出整仓和两个 SDK。在 macOS arm64 用 Rust 1.100.1 和 1.85.0 锁定依赖离线复跑。对该提交的六份公共制品分别读取 Git 对象原始字节，计算的 SHA-256 与 [`f5a3856` 的摘要表](#公共制品与摘要)全部一致。这只确认制品字节未变，不推定 SDK 实现或运行时行为未变。
+
+| 范围 | 同源观察 | 仍需区分的证据 |
+|---|---|---|
+| G1 · 顺序与关停 | 两版 Rust 各通过公共契约 36 项、本地槽模型 9 项、独立关停模型 5 项。TLC 2.19 检查 345,864 个不同状态，最大深度 29，队列归零，无反例。 | 本次未重跑历史五项模型改动；不等于正式宿主门控的同源并发检查 [#149](https://github.com/lalanbv/KeyFabric/pull/149)。 [模型复跑记录](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-7869068963) |
+| G2 · 公共字节与互操作 | Rust、Python、C# 各通过请求 200 条；Rust 和 Python 各通过应答 367 条、配对 129 条。两版 Rust 跨 SDK 对照各通过 17 项。同一源的托管 Ubuntu 与 Windows 均通过公共向量与跨 SDK 对照步骤。 | 固定向量与合成流式对照不等于 Linux／Windows 正式端点的双进程验收 [#58](https://github.com/lalanbv/KeyFabric/issues/58)。 |
+| G4 · 宿主运行与资源 | 两版 Rust 的宿主运行时各通过 99 项。RT-02 六个回环场景在 macOS、托管 Ubuntu 和 Windows 的收件判定一致：仅交接后场景收到一条 120 字节合成请求并回 `204`。 | macOS 成功场景协商 TLS 1.2，托管环境为 TLS 1.3；不能把握手当作送件，也不替代实机挂起、正式宿主或资源长跑。 |
+| SDK 独立构建 | 两版 Rust 的 KeyNexus 全功能各通过 492 项、略过 5 项；KeyScout 全功能各通过 141 项。 [A 线复跑记录](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-7865471285) | 这不是两侧发行制品或发布批准。 |
+
+[同一主线提交的三项托管检查](https://github.com/lalanbv/KeyFabric/actions/runs/50470610309)均成功。此前的同槽到期分歧已在 `8ca39e1` 合入源上[完成跨侧验收](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7848627476)，不追认历史批准，也不替代 B 对最终冻结源、双方接口及平台缺口的确认。本节仅补记复跑证据，不改变冻结决定。
+
+### `09a2830` 主线平台检查补记
+
+与 `e5443ad` 相比，主线 `09a28307676238d94407dbca8b534cca7fe883f6` 只改动平台探针的说明与子进程代码。两侧 SDK、公共契约、互操作夹具、模型及检查工作流的 Git 树未变；六份公共制品的原始字节摘要仍与 [`f5a3856` 的摘要表](#公共制品与摘要)一致。上节的 macOS 离线复跑仍归属 `e5443ad`，不是此次主线的本机实测。
+
+[主线推送检查 50671391681](https://github.com/lalanbv/KeyFabric/actions/runs/50671391681) 的 Ubuntu、Windows 和 Rust 1.85 三个作业均通过，检出日志均确认上述完整提交。两个稳定版作业的公共向量、跨 SDK 对照和各自平台探针步骤均通过。`peer.roundtrip` 在 Ubuntu 完成同 UID 子进程合成往返并退出，在 Windows 完成 8 字节往返且客户端退出码为 0。
+
+这些结果只补充合入源的托管检查与合成探针证据。不改变 [#5 实机时钟裁定](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7871033301)，不代替 [#58 双平台正式双进程验收](https://github.com/lalanbv/KeyFabric/issues/58) 或 B 对最终冻结源的独立确认。
 
 ## 冻结决定与下一阶段
 
