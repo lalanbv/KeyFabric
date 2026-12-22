@@ -675,3 +675,117 @@ fn the_server_name_is_the_one_in_the_contract() {
         "kf-00010aff102030405060708090a0b0c0.invalid"
     );
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stall {
+    /// Takes this many bytes, then times out.
+    Write(usize),
+    Flush,
+}
+
+/// Fails once as told by `.1`, and counts the calls.
+struct Stalling(TcpStream, Arc<std::sync::Mutex<(Option<Stall>, usize)>>);
+
+impl TimedStream for Stalling {
+    fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.1.lock().unwrap().1 += 1;
+        self.0.read_within(buf, timeout)
+    }
+    fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
+        let mut state = self.1.lock().unwrap();
+        state.1 += 1;
+        match state.0 {
+            Some(Stall::Write(0)) => {
+                state.0 = None;
+                Err(io::ErrorKind::TimedOut.into())
+            }
+            Some(Stall::Write(left)) => {
+                let len = left.min(buf.len());
+                state.0 = Some(Stall::Write(left - len));
+                self.0.write_within(&buf[..len], timeout)
+            }
+            _ => self.0.write_within(buf, timeout),
+        }
+    }
+    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        let mut state = self.1.lock().unwrap();
+        state.1 += 1;
+        if state.0 == Some(Stall::Flush) {
+            state.0 = None;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+
+/// Nothing goes through `tls` any more, in either direction.
+fn assert_unusable(tls: &mut TlsStream<Stalling>) {
+    let calls = tls.stream.1.lock().unwrap().1;
+    let mut buf = [0; 8];
+    for _ in 0..2 {
+        for error in [
+            tls.write_within(b"again", LONG).unwrap_err(),
+            tls.flush_within(LONG).unwrap_err(),
+            tls.read_within(&mut buf, LONG).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
+    assert_eq!(
+        tls.stream.1.lock().unwrap().1,
+        calls,
+        "the peer was reached"
+    );
+}
+
+#[test]
+fn nothing_follows_a_record_that_could_not_be_sent() {
+    let host = HostIdentity::new(plain, plain);
+    let client = ClientIdentity::generate().unwrap();
+    let request = frame(100);
+    for stall in [Stall::Write(0), Stall::Write(7), Stall::Flush] {
+        let config = host.config(client.pin(), TLS13, &[ALPN]);
+        let (socket, served) = serve(config, request.len(), vec![], false);
+        let state = Arc::default();
+        let stream = Stalling(socket, Arc::clone(&state));
+        let mut tls = connect(stream, &host.pin(), &client).unwrap();
+        state.lock().unwrap().0 = Some(stall);
+        let error = tls.write_within(&request, LONG).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{stall:?}");
+        assert_unusable(&mut tls);
+        // Not dropped yet: a reset could overtake what was sent.
+        tls.stream.0.shutdown(Shutdown::Write).unwrap();
+        let seen = served.join().unwrap();
+        // A part of a record is worth nothing to the host.
+        assert_eq!(seen.failed, stall != Stall::Flush, "{stall:?}");
+        assert_eq!(seen.data == request, stall == Stall::Flush, "{stall:?}");
+    }
+}
+
+#[test]
+fn nothing_follows_a_record_that_could_not_be_read() {
+    let host = HostIdentity::new(plain, plain);
+    let client = ClientIdentity::generate().unwrap();
+    let config = host.config(client.pin(), TLS13, &[ALPN]);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(LONG)).unwrap();
+    let served = std::thread::spawn(move || {
+        let mut tls = ServerConnection::new(config).unwrap();
+        while tls.is_handshaking() || tls.wants_write() {
+            tls.complete_io(&mut peer).unwrap();
+        }
+        let mut record = vec![0x17, 3, 3, 0, 32];
+        record.extend([0xa5; 32]);
+        peer.write_all(&record).unwrap();
+        let _ = peer.read_to_end(&mut Vec::new());
+    });
+    let stream = Stalling(socket, Arc::default());
+    let mut tls = connect(stream, &host.pin(), &client).unwrap();
+    let error = tls.read_within(&mut [0; 32], LONG).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_unusable(&mut tls);
+    drop(tls);
+    served.join().unwrap();
+}

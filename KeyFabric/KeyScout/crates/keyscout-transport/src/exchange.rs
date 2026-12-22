@@ -17,7 +17,9 @@ const PREFIX_BYTES: usize = 4;
 /// An ordered byte stream whose calls give up after `timeout`.
 ///
 /// Implementations must not keep readable copies of the bytes once a call returns. `Ok(0)`
-/// means the stream has ended.
+/// means the stream has ended. `Interrupted` means that the call did nothing and may be made
+/// again. After any other error of a write or flush the same bytes must not be written again:
+/// some may have left.
 pub trait TimedStream {
     fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize>;
@@ -128,6 +130,7 @@ impl<S: TimedStream> FrameConnection<S> {
 
     /// Sends one complete frame and reads exactly one reply. `timeout` covers all of it, so a
     /// peer that sends a byte at a time cannot extend it.
+    /// A forgotten reply is wiped even if the new request is rejected before sending.
     ///
     /// Bytes after the reply stay in the stream. They would be read as the next reply, whose
     /// `id` the session then refuses.
@@ -136,6 +139,16 @@ impl<S: TimedStream> FrameConnection<S> {
         request: &[u8],
         timeout: Duration,
     ) -> Result<ReplyFrame<'_>, ExchangeError> {
+        self.exchange_until(request, &Deadline::after(timeout))
+    }
+
+    /// <summary>沿用调用入口的截止时间，绑定与取钥之间不重置等待额度。</summary>
+    pub(crate) fn exchange_until(
+        &mut self,
+        request: &[u8],
+        deadline: &Deadline,
+    ) -> Result<ReplyFrame<'_>, ExchangeError> {
+        self.wipe();
         let declared = request
             .first_chunk::<PREFIX_BYTES>()
             .and_then(|prefix| body_len(*prefix));
@@ -143,11 +156,9 @@ impl<S: TimedStream> FrameConnection<S> {
             return Err(ExchangeError::InvalidRequest);
         }
         let mut stream = self.stream.take().ok_or(ExchangeError::Closed)?;
-        self.wipe();
-        let deadline = Deadline::after(timeout);
         // Wipes the buffer on failure, and when the stream panics.
         let guard = WipeGuard(&mut self.reply);
-        let len = transfer(&mut stream, request, guard.0, &deadline)?;
+        let len = transfer(&mut stream, request, guard.0, deadline)?;
         self.stream = Some(stream);
         std::mem::forget(guard);
         self.dirty = len;
@@ -323,6 +334,23 @@ mod tests {
         assert!(conn.reply.iter().any(|&b| b != 0));
         std::mem::forget(conn.exchange(REQUEST, LONG).unwrap());
         assert!(conn.reply[5..].iter().all(|&b| b == 0));
+    }
+
+    /// <summary>格式错误的请求仍应清除旧应答，但不关闭连接或消费下一笔应答。</summary>
+    #[test]
+    fn an_invalid_request_wipes_a_forgotten_reply_without_closing() {
+        let mut conn = canned(&[REPLY, REPLY].concat(), false);
+        std::mem::forget(conn.exchange(REQUEST, LONG).unwrap());
+        assert!(conn.reply.iter().any(|&byte| byte != 0));
+
+        assert_eq!(
+            conn.exchange(b"\0\0\0\x02{", LONG).err(),
+            Some(ExchangeError::InvalidRequest)
+        );
+        assert!(conn.is_open());
+        assert!(conn.reply.iter().all(|&byte| byte == 0));
+        assert_eq!(conn.dirty, 0);
+        assert!(conn.exchange(REQUEST, LONG).is_ok());
     }
 
     #[test]

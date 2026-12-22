@@ -194,6 +194,9 @@ pub(crate) struct TlsStream<S> {
     /// Decrypted and not yet read.
     plain: Bytes,
     ended: bool,
+    /// TLS failed, or something could not be sent and an unknown part of it has left. Nothing
+    /// may follow.
+    broken: bool,
 }
 
 impl<S: TimedStream> TlsStream<S> {
@@ -217,6 +220,7 @@ impl<S: TimedStream> TlsStream<S> {
             outgoing: Bytes::new(WIRE),
             plain: Bytes::new(RECORD),
             ended: false,
+            broken: false,
         };
         this.drive(deadline, |this| this.ended || !this.tls.is_handshaking())?;
         if this.ended {
@@ -276,6 +280,8 @@ impl<S: TimedStream> TlsStream<S> {
                 Err(error) => Err(failed(error)),
             };
             self.incoming.consume(discard);
+            // Unlike a failed read below, none of these can be tried again.
+            self.broken |= result.is_err();
             result?;
             // One record at a time: the next one may not fit into `plain` yet.
             if (idle || delivered || self.ended) && done(self) {
@@ -300,25 +306,8 @@ impl<S: TimedStream> TlsStream<S> {
             }
         }
     }
-}
 
-impl<S: TimedStream> TimedStream for TlsStream<S> {
-    /// `Ok(0)` only after the peer has closed TLS properly; a cut connection is an error.
-    fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        if self.plain.filled().is_empty() && !self.ended {
-            self.drive(&Deadline::after(timeout), |this| {
-                this.ended || !this.plain.filled().is_empty()
-            })?;
-        }
-        let len = buf.len().min(self.plain.filled().len());
-        buf[..len].copy_from_slice(&self.plain.filled()[..len]);
-        self.plain.consume(len);
-        Ok(len)
-    }
-
-    /// Encrypts up to one record and sends all of it. After an error the stream is unusable:
-    /// part of a record may have left.
-    fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
+    fn write_record(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
         let deadline = Deadline::after(timeout);
         let len = buf.len().min(RECORD);
         // Reach the state that accepts data. Everything is processed already, so this does not
@@ -339,8 +328,52 @@ impl<S: TimedStream> TimedStream for TlsStream<S> {
         Ok(len)
     }
 
+    /// Runs `call`, which sends, unless the stream is unusable. It is after any error.
+    fn sending<T>(&mut self, call: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        self.usable()?;
+        // Set during the call, so that a panic leaves it set.
+        self.broken = true;
+        let result = call(self);
+        self.broken = result.is_err();
+        result
+    }
+
+    fn usable(&self) -> io::Result<()> {
+        if self.broken {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+}
+
+impl<S: TimedStream> TimedStream for TlsStream<S> {
+    /// `Ok(0)` only after the peer has closed TLS properly; a cut connection is an error. A
+    /// read that only timed out may be repeated.
+    fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.usable()?;
+        if self.plain.filled().is_empty() && !self.ended {
+            self.drive(&Deadline::after(timeout), |this| {
+                this.ended || !this.plain.filled().is_empty()
+            })?;
+        }
+        let len = buf.len().min(self.plain.filled().len());
+        buf[..len].copy_from_slice(&self.plain.filled()[..len]);
+        self.plain.consume(len);
+        Ok(len)
+    }
+
+    /// Encrypts up to one record and sends all of it. After an error every later call fails
+    /// too: part of a record may have left.
+    fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
+        self.sending(|this| this.write_record(buf, timeout))
+    }
+
     fn flush_within(&mut self, timeout: Duration) -> io::Result<()> {
-        self.stream.flush_within(timeout)
+        self.sending(|this| {
+            retry(&Deadline::after(timeout), |left| {
+                this.stream.flush_within(left)
+            })
+        })
     }
 }
 
