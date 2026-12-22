@@ -6397,6 +6397,183 @@ mod setting_commit_tests {
         })
     }
 
+    /// <summary>满表先报告目标核验错误；关闭清除待决提议，新对话不继承旧标识及提议。</summary>
+    #[test]
+    fn conversation_capacity_recycles_closed_entry_without_masking_target_validation() {
+        use crate::conversation::PendingSwitchDropProbe;
+        use keynexus_types::limits::MAX_CONVERSATIONS_PER_HOST;
+        use std::sync::{TryLockError, mpsc};
+        use std::thread;
+
+        let (runtime, first) = runtime_with_fixed_conversation();
+        let initial = runtime.conversation_state(first).unwrap();
+        let ConversationTargetMode::FixedLeaf(leaf) = initial.target_mode else {
+            panic!("预期固定目标");
+        };
+        let profile = initial.profile_id.clone();
+        let mut ids = Vec::with_capacity(MAX_CONVERSATIONS_PER_HOST);
+        ids.push(first);
+        while ids.len() < MAX_CONVERSATIONS_PER_HOST {
+            ids.push(
+                runtime
+                    .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            runtime.create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf)),
+            Err(NexusError::CapacityExhausted)
+        );
+
+        let invalid = ConversationLeaf {
+            setting_id: leaf.setting_id,
+            model_entry_id: ModelEntryId::from_bytes([0xEE; 16]),
+            operation: leaf.operation,
+        };
+        assert_eq!(
+            runtime.create_conversation(&profile, ConversationTargetMode::FixedLeaf(invalid)),
+            Err(NexusError::NoModelSelected)
+        );
+
+        let closed = ids.swap_remove(7);
+        let proposal = runtime
+            .propose_conversation_switch(
+                closed,
+                ConversationTargetMode::FixedLeaf(leaf),
+                MigrationContextPolicy::ApprovedLocalSummary {
+                    approved_categories: vec!["summary".to_owned()],
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.conversation_state(closed).unwrap().pending_proposal,
+            Some(proposal.clone())
+        );
+        let (report, observation) = mpsc::channel();
+        let manager = Arc::downgrade(&runtime.conversations);
+        {
+            let mut conversations = runtime.conversations.inner.lock().unwrap();
+            let pending = conversations
+                .conversations
+                .get_mut(&closed)
+                .unwrap()
+                .pending_proposal
+                .as_mut()
+                .unwrap();
+            pending.drop_probe = Some(PendingSwitchDropProbe(Box::new(move || {
+                let held_during_drop = manager.upgrade().is_some_and(|manager| {
+                    thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                matches!(manager.inner.try_lock(), Err(TryLockError::WouldBlock))
+                            })
+                            .join()
+                            .unwrap()
+                    })
+                });
+                let _ = report.send(held_during_drop);
+            })));
+        }
+        runtime.close_conversation(closed).unwrap();
+        assert_eq!(observation.try_recv(), Ok(true));
+        assert!(runtime.conversations.inner.try_lock().is_ok());
+        assert_eq!(
+            runtime.conversation_state(closed),
+            Err(NexusError::NotFound)
+        );
+        let replacement = runtime
+            .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+            .unwrap();
+        assert_ne!(replacement, closed);
+        assert_eq!(
+            runtime
+                .conversation_state(replacement)
+                .unwrap()
+                .pending_proposal,
+            None
+        );
+        assert_eq!(
+            runtime.cancel_conversation_switch(closed, proposal.proposal_id),
+            Err(NexusError::NotFound)
+        );
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        runtime.close_conversation(replacement).unwrap();
+        assert_eq!(
+            runtime.resource_watermarks().unwrap().active_conversations,
+            MAX_CONVERSATIONS_PER_HOST - 1
+        );
+    }
+
+    /// <summary>两个正式建立入口均不得在宿主停止先于短许可时发布；原对话与登记计数保持可收尾。</summary>
+    #[test]
+    fn conversation_creation_rejects_registered_call_when_shutdown_wins() {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        for from_selection in [false, true] {
+            let (runtime, original_id) = runtime_with_fixed_conversation();
+            let original = runtime.conversation_state(original_id).unwrap();
+            let ConversationTargetMode::FixedLeaf(leaf) = original.target_mode else {
+                panic!("预期固定目标");
+            };
+            let selection = runtime
+                .confirm_selection(
+                    0,
+                    SelectionSpec {
+                        profile_id: original.profile_id.clone(),
+                        setting_id: leaf.setting_id,
+                        model_entry_id: Some(leaf.model_entry_id),
+                        operation: leaf.operation,
+                    },
+                )
+                .unwrap();
+            let baseline = runtime.active_registrations();
+            thread::scope(|scope| {
+                let conversations = runtime.conversations.inner.lock().unwrap();
+                let creation = scope.spawn(|| {
+                    if from_selection {
+                        runtime.create_conversation_from_selection(&selection)
+                    } else {
+                        runtime.create_conversation(&original.profile_id, original.target_mode)
+                    }
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while runtime.active_registrations() == baseline && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                let registered = runtime.active_registrations();
+
+                let shutdown = scope.spawn(|| runtime.request_stop());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !runtime.host_gate.is_stop_requested() && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                let stopping = runtime.host_gate.is_stop_requested();
+                drop(conversations);
+                let result = creation.join().unwrap();
+                shutdown.join().unwrap();
+
+                assert_eq!(registered, baseline + 1, "from_selection={from_selection}");
+                assert!(stopping, "from_selection={from_selection}");
+                assert_eq!(result, Err(NexusError::RuntimeStopping));
+            });
+            assert_eq!(runtime.active_registrations(), baseline);
+            assert_eq!(
+                runtime.resource_watermarks().unwrap().active_conversations,
+                1
+            );
+            assert_eq!(runtime.conversation_state(original_id), Ok(original));
+            runtime.close_conversation(original_id).unwrap();
+            assert_eq!(
+                runtime.resource_watermarks().unwrap().active_conversations,
+                0
+            );
+            runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+            assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        }
+    }
+
     /// <summary>检查点改选失败时，原选择、阻断原因与待决提议必须一同保留。</summary>
     #[test]
     fn turn_checkpoint_selection_exhaustion_keeps_original_target() {
