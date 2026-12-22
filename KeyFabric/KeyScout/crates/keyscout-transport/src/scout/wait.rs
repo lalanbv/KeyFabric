@@ -143,6 +143,25 @@ impl Drop for WakeOnRelease<'_> {
             return;
         }
 
+        // 只有一两个等待者时，按有效位复制句柄即可，避免遍历整张表。两个槽不必相邻。
+        if active.count_ones() <= 2 {
+            let first = slots.threads[active.trailing_zeros() as usize].clone();
+            let remaining = active & (active - 1);
+            let second = if remaining == 0 {
+                None
+            } else {
+                slots.threads[remaining.trailing_zeros() as usize].clone()
+            };
+            drop(slots);
+            if let Some(thread) = first {
+                thread.unpark();
+            }
+            if let Some(thread) = second {
+                thread.unpark();
+            }
+            return;
+        }
+
         let snapshot = slots.threads.clone();
         drop(slots);
         for thread in snapshot.iter().flatten() {
@@ -360,6 +379,50 @@ mod tests {
         assert_eq!(retained(&progress), 1);
         drop(replacement);
         assert_eq!(retained(&progress), 0);
+    }
+
+    /// <summary>仅有两个不相邻的槽仍在使用时，通知必须到达两位等待者。</summary>
+    #[test]
+    fn notification_wakes_both_non_adjacent_slots() {
+        let progress = &Progress::default();
+        let mut entries: [_; MAX_STOP_WAITERS] = std::array::from_fn(|_| progress.listen());
+        let timeout = Duration::from_secs(2);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            // 两个登记都由主线程保留到收齐结果，排除首位退出时顺带通知了第二位的情况。
+            let mut registrations = Vec::new();
+            for index in [3, MAX_STOP_WAITERS - 1] {
+                drop(entries[index].take());
+                let (ready, registered) = mpsc::channel();
+                let (start, begin) = mpsc::channel();
+                let (armed, waiting) = mpsc::channel();
+                let (done, finished) = mpsc::channel();
+                scope.spawn(move || {
+                    let entry = progress.listen().expect("free registration");
+                    assert_eq!(entry.bit, 1_u16 << index);
+                    ready.send(entry).unwrap();
+                    begin.recv_timeout(timeout).unwrap();
+                    // 丢弃登记和释放其余槽时留下的通知，单独核对本轮唤醒。
+                    std::thread::park_timeout(Duration::ZERO);
+                    armed.send(()).unwrap();
+                    std::thread::park_timeout(timeout * 3);
+                    done.send(()).unwrap();
+                });
+                registrations.push(registered.recv_timeout(timeout).unwrap());
+                workers.push((start, waiting, finished));
+            }
+            drop(entries);
+            assert_eq!(retained(progress), 2);
+            for (start, waiting, _) in &workers {
+                start.send(()).unwrap();
+                waiting.recv_timeout(timeout).unwrap();
+            }
+            progress.notify();
+            for (_, _, finished) in workers {
+                finished.recv_timeout(timeout).unwrap();
+            }
+        });
+        assert_eq!(retained(progress), 0);
     }
 
     /// <summary>同一线程在等待期间展开异常，登记也应立即归还，可再次用满全部名额。</summary>
