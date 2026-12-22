@@ -295,9 +295,8 @@ impl<S: TimedStream> TlsStream<S> {
                 // A handshake message that does not fit.
                 return Err(broken());
             }
-            let len = retry(deadline, |left| {
-                self.stream.read_within(self.incoming.spare_mut(), left)
-            })?;
+            let len =
+                deadline.retry(|left| self.stream.read_within(self.incoming.spare_mut(), left))?;
             match len {
                 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 1.. if len > room => return Err(broken()),
@@ -365,26 +364,13 @@ impl<S: TimedStream> TlsStream<S> {
 
 fn send(stream: &mut impl TimedStream, out: &mut Bytes, deadline: &Deadline) -> io::Result<()> {
     while !out.filled().is_empty() {
-        let len = retry(deadline, |left| stream.write_within(out.filled(), left))?;
+        let len = deadline.retry(|left| stream.write_within(out.filled(), left))?;
         if len == 0 || len > out.filled().len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
         out.consume(len);
     }
     Ok(())
-}
-
-/// Calls again after an interruption, always with what is left of the time.
-fn retry<T>(deadline: &Deadline, mut call: impl FnMut(Duration) -> io::Result<T>) -> io::Result<T> {
-    loop {
-        let left = deadline
-            .remaining()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
-        match call(left) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
 }
 
 fn broken() -> io::Error {
