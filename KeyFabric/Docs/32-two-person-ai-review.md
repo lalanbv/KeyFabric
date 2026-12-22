@@ -88,7 +88,7 @@ GitHub Issue（工单）是唯一状态来源。合入前须核对所有实际�
 
    - `checks (ubuntu-latest)`
    - `checks (windows-latest)`
-   - `msrv (Rust 1.85)`
+   - `msrv (Rust 1.88)`
 
 3. **再加可信总检查。** 先只观察。[反向演练](ai-review-runbook.md#5-启用前的反向演练)全部符合预期后，再将总检查设为必需。由 PR 无法修改的独立 GitHub App（仓库应用）按已生效规则读取两侧经认证的报告、真实检查、当前审查状态及资格登记。校验角色、来源、运行标识、版本和摘要。将 `kf/review-gate`（审查总检查）的可信来源限定为该应用。应用只获必需的读取和检查写入权限，不给合并、写代码或发行权限。评论、勾选框、自报签名和 PR 自带脚本都不能单独置绿。若总检查还核对批准，先发布技术结论供人确认，收到正式审查事件后再计算总检查，避免相互等待。[检查接口](https://docs.github.com/en/rest/checks/runs)
 4. **处理过期和假绿。** 逐项校验检查来源、工作流版本、实际运行尝试、对应提交和必测场景。只收成功且真实执行的记录。GitHub 原生可接受跳过或中性结论，项目总检查须拒绝缺失、跳过、中性、失败、取消或过期的必需项。PR 默认工作流测试试合提交，须记录 H、T 和 M 的对应关系，合入后再核 S。不能用作业的头字段代替实际检出版本。[试合事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) · [必需检查排错](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)

@@ -34,7 +34,7 @@
 
 每个宿主在构造时为 64 个对话预留记录槽和有序索引。创建前在对话锁与配置锁内准备记录和索引位置，取得宿主短许可后最多移动 63 个索引项并发布一条记录，不扩容、不逐项分配。停止先关闭许可时，即使表已满也返回 `RuntimeStopping`；未发布记录在归还许可后、原运行登记结束前清理。查找按完整对话标识二分定位。关闭时在解锁前清理记录、迁移提议和票据，之后才允许其他调用复用容量；槽号不是对外身份。
 
-从独立的 `KeyNexus` checkout 复跑，Rust 1.85.0 或更新版本：
+从独立的 `KeyNexus` checkout 复跑，Rust 1.88.0 或更新版本：
 
 ```bash
 cargo test --manifest-path Cargo.toml --locked --release -p keynexus-host --test conversation_registration_alloc

@@ -46,10 +46,10 @@ KF-20 的两项 G18 过载时延场景使用固定两个工作线程。主线程
 
 见证用每线程固定槽位和一个可关闭的原子阶段值，不在主线程单项计时区间内引入协调锁或分配。报告每轮窗口长度和两个线程见证操作的起止偏移。急停单项计时包含取得成功版本并传入 `black_box`，结束计时后才核对版本推进及快照。见证时钟读取和这些计时外的核对仍可能改变并发调度和采样间隔。见证只证明采样窗口内各有一项完整控制操作，不保证每个时延样本都与负载重叠，也不模拟 IPC、TLS 或真实外部连接。空闲控制与无控制对照不要求负载见证。不得把这组观察外推为整进程零堆分配、锁等待时长或平台发行验收。
 
-从仓库根目录分别在 stable 与最低支持 Rust 1.85.0 上运行示例回归及优化版 quick/full 时延量测：
+从仓库根目录分别在 stable 与最低支持 Rust 1.88.0 上运行示例回归及优化版 quick/full 时延量测：
 
 ```sh
-for toolchain in stable 1.85.0; do
+for toolchain in stable 1.88.0; do
   cargo +"$toolchain" test --locked --manifest-path KeyFabric/KeyNexus/Cargo.toml \
     -p keynexus-host --all-features --example perf_nexus_latency || exit 1
   cargo +"$toolchain" run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml \
@@ -63,7 +63,7 @@ done
 
 ## 路由与同叶直连的分轮对照
 
-从本 SDK 根目录执行。复核最低工具链时用 `+1.85.0`。第一条用固定输入验证计算方法，第二条跑全量时延；后者加 `-- --quick` 仅用于快速检查，不以共享机器上的时延判定检查成败。
+从本 SDK 根目录执行。复核最低工具链时用 `+1.88.0`。第一条用固定输入验证计算方法，第二条跑全量时延；后者加 `-- --quick` 仅用于快速检查，不以共享机器上的时延判定检查成败。
 
 ```sh
 cargo +stable test --locked --all-features -p keynexus-host --example perf_nexus_latency
@@ -97,7 +97,7 @@ done
 - 字母表示每线程的预热次数／采样次数：A 为 200／500，B 为 200／10,000，C 为 5,000／500，D 为 5,000／10,000。四个次序中各场在每个位置出现一次，每种不同场景的前后相邻组合也只出现一次。比较首批效应时还要跨批轮换第一个进程的次序。
 - 每进程先单线程空计时 80,000 次，仅供参考，不从时延中扣除。每场新建槽与八个线程，共用同一 256 B 合成输入。各线程完成登记、预热和样本空间预留后在屏障会合；屏障不保证预热同时开始，也不保证测量期间线程始终同时运行。
 - 计时包括准入、结果观测及输出清理。只合并同场八个线程的 4,000 或 80,000 个样本，按最近秩列出 p50、p95、p99 及最大值，单位 **ns**，不同于全量和快速表的 μs。逐场对照候选 p99 ≤ 30,000 ns，保留所有超出记录，不跨场合池、不按时延判退出状态。
-- 最低工具链用 `+1.85.0` 替换 `+stable`。交接记录源 SHA、工具链、平台、CPU、电源和调度条件、批次、启动顺序、空闲后或连续运行及各场原表。未测条件记为未知。本机结果不能定位锁等待或调度原因，也不替代目标平台独立验收。
+- 最低工具链用 `+1.88.0` 替换 `+stable`。交接记录源 SHA、工具链、平台、CPU、电源和调度条件、批次、启动顺序、空闲后或连续运行及各场原表。未测条件记为未知。本机结果不能定位锁等待或调度原因，也不替代目标平台独立验收。
 
 ## 八线程同槽准入的阶段探针
 
@@ -119,7 +119,7 @@ done
 
 ## 双连接池满载时的轮转基线
 
-从 `KeyFabric/KeyNexus` 目录运行；复核最低支持工具链时用 `cargo +1.85.0`。报告随 [G18 工作单](https://github.com/lalanbv/KeyFabric/issues/123) 记录源 SHA、工具链、OS、CPU 和负载。此项不随普通测试运行，不以时延或吞吐设通过门槛。
+从 `KeyFabric/KeyNexus` 目录运行；复核最低支持工具链时用 `cargo +1.88.0`。报告随 [G18 工作单](https://github.com/lalanbv/KeyFabric/issues/123) 记录源 SHA、工具链、OS、CPU 和负载。此项不随普通测试运行，不以时延或吞吐设通过门槛。
 
 ```sh
 cargo test --locked --release --all-features -p keynexus-host --test control_overload_g18 g18_measure_ready_rotation_under_pool_pressure -- --ignored --nocapture
@@ -131,7 +131,7 @@ cargo test --locked --release --all-features -p keynexus-host --test control_ove
 
 ## 满配额内存与宿主退场对照
 
-从本 SDK 根目录先构建测试二进制，再在两个独立进程中量测。不要对 `cargo test` 进程取峰值，否则会混入 Cargo 或编译器的开销。以下命令使用 Bash 与 Python 3，复核最低工具链时将 `+stable` 改为 `+1.85.0`。
+从本 SDK 根目录先构建测试二进制，再在两个独立进程中量测。不要对 `cargo test` 进程取峰值，否则会混入 Cargo 或编译器的开销。以下命令使用 Bash 与 Python 3，复核最低工具链时将 `+stable` 改为 `+1.88.0`。
 
 ```bash
 set -o pipefail
@@ -162,7 +162,7 @@ done
 
 ## 同一进程的稳态与退场后驻留内存
 
-从本 SDK 根目录运行。仅适用于 macOS 或提供 `/bin/ps` 且 `rss` 单位为 KiB 的 Linux。每次只启动这一项测试，确认输出为 **1 项通过**，避免其他测试改变同一进程的内存水位。最低工具链用 `+1.85.0` 替换 `+stable`。
+从本 SDK 根目录运行。仅适用于 macOS 或提供 `/bin/ps` 且 `rss` 单位为 KiB 的 Linux。每次只启动这一项测试，确认输出为 **1 项通过**，避免其他测试改变同一进程的内存水位。最低工具链用 `+1.88.0` 替换 `+stable`。
 
 ```bash
 # 短测：五段，每段至少一秒。
@@ -209,7 +209,7 @@ KEYNEXUS_G18_RSS=hour cargo +stable test --locked --release -p keynexus-host --f
 | 审计环有空位，写入事件 | 2,000 | 50,000 | 0 | 0 | 0 |
 | 审计环已满，覆盖最旧事件 | 2,000 | 50,000 | 0 | 0 | 0 |
 
-复核最低支持工具链时，将 `+stable` 替换为 `+1.85.0`。快速模式追加 `-- --quick`，全量模式省略该参数。
+复核最低支持工具链时，将 `+stable` 替换为 `+1.88.0`。快速模式追加 `-- --quick`，全量模式省略该参数。
 
 ```sh
 cargo +stable run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml -p keynexus-host --all-features --example perf_nexus_alloc

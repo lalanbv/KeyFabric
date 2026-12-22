@@ -14,6 +14,7 @@ exclude = [
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+# Core crates retain Rust 1.85. The transport crate and full SDK tests require Rust 1.88.
 rust-version = "1.85"
 publish = false
 

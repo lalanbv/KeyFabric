@@ -137,16 +137,31 @@ unsafe fn copy_sid(sid: PSID) -> Result<Sid, EndpointError> {
 }
 
 /// `S-1-5-5-x-y`. Authorities of logon SIDs fit in the last four of their six bytes.
+/// <summary>将已验证的登录 SID 直接写入一个字符串，保留原有字节序。</summary>
 pub(super) fn sid_text(sid: &[u8]) -> String {
-    let mut text = format!("S-{}-", sid[0]);
-    text += &u32::from_be_bytes([sid[4], sid[5], sid[6], sid[7]]).to_string();
-    for part in sid[8..].chunks_exact(4) {
-        text += &format!(
-            "-{}",
-            u32::from_le_bytes([part[0], part[1], part[2], part[3]])
-        );
+    use std::fmt::Write as _;
+
+    let authority = u32::from_be_bytes([sid[4], sid[5], sid[6], sid[7]]);
+    let (parts, _) = sid[8..].as_chunks::<4>();
+    // 前缀最多 16 字节，每个子标识符最多为连字符加 10 位十进制数字。
+    let mut text = String::with_capacity(16 + 11 * parts.len());
+    write!(text, "S-{}-{authority}", sid[0]).expect("writing to a String");
+    for &part in parts {
+        write!(text, "-{}", u32::from_le_bytes(part)).expect("writing to a String");
     }
     text
+}
+
+/// <summary>核对登录 SID 的权限标识符、子标识符字节序和十进制边界。</summary>
+#[test]
+fn logon_sid_text_keeps_byte_order_and_full_width() {
+    let sid = [
+        1, 3, 0, 0, 0, 0, 0, 5, 5, 0, 0, 0, 4, 3, 2, 1, 255, 255, 255, 255,
+    ];
+    assert_eq!(sid_text(&sid), "S-1-5-5-16909060-4294967295");
+    let mut zero = sid;
+    zero[12..].fill(0);
+    assert_eq!(sid_text(&zero), "S-1-5-5-0-0");
 }
 
 /// The result buffer, aligned for every TOKEN_* structure.
