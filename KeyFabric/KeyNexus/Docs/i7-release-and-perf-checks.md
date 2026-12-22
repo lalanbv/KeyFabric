@@ -40,6 +40,27 @@ cargo run --locked --release --all-features --example perf_nexus_latency
 
 协调与回收在单项计时和线程分配计数窗口之外。更换会合实现可能改变线程起步分布，须按源版本分别留样，不把新旧数据合池。上述保证限于可展开的异常和能够返回的操作，不保证中止进程或永久阻塞的外部调用可恢复，也不表示完整进程零分配。
 
+KF-20 的两项 G18 过载时延场景使用固定两个工作线程。主线程在采样前用同一个 5 秒等待预算等两线程各自正确完成一次实际操作并报告就绪；即使通知已排队，就绪时戳也必须早于共同截止。就绪和预热不充当采样证据。进入采样状态后，每个线程另外记录一项预期操作的单调开始与完成时刻；主线程关闭采样状态后逐一回收线程，并要求 `窗口开始 ≤ 操作开始 ≤ 操作完成 < 窗口结束`。宿主选择场景要求满预绑定池的 `accept_connection` 返回 `ConnectionClosed`，且绑定连接上的 `get_slot` 返回与目标实例、代际、配置档和槽标识一致的快照。合成控制槽须为 `Blocked`、无凭证版本、无租约，且能力仅为检查。急停场景要求满池拒绝，并在每次 `block_and_disarm` 后核对版本推进与槽状态为 `Blocked`。
+
+任一轮缺少见证，整组不输出时延分位数。全量模式以非零退出；`--quick` 将该场标为「无有效汇总」，按原轮次保留已有的负载见证和无效原因，可继续冒烟检查。保留的见证仅供诊断，不改变整组判定。操作结果不符、线程启动失败或线程异常在两种模式下都失败，不得按缺见证忽略。
+
+见证用每线程固定槽位和一个可关闭的原子阶段值，不在主线程单项计时区间内引入协调锁或分配。报告每轮窗口长度和两个线程见证操作的起止偏移。急停单项计时包含取得成功版本并传入 `black_box`，结束计时后才核对版本推进及快照。见证时钟读取和这些计时外的核对仍可能改变并发调度和采样间隔。见证只证明采样窗口内各有一项完整控制操作，不保证每个时延样本都与负载重叠，也不模拟 IPC、TLS 或真实外部连接。空闲控制与无控制对照不要求负载见证。不得把这组观察外推为整进程零堆分配、锁等待时长或平台发行验收。
+
+从仓库根目录分别在 stable 与最低支持 Rust 1.85.0 上运行示例回归及优化版 quick/full 时延量测：
+
+```sh
+for toolchain in stable 1.85.0; do
+  cargo +"$toolchain" test --locked --manifest-path KeyFabric/KeyNexus/Cargo.toml \
+    -p keynexus-host --all-features --example perf_nexus_latency || exit 1
+  cargo +"$toolchain" run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml \
+    -p keynexus-host --all-features --example perf_nexus_latency -- --quick || exit 1
+  cargo +"$toolchain" run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml \
+    -p keynexus-host --all-features --example perf_nexus_latency || exit 1
+done
+```
+
+记录源 SHA、工具链、平台与 CPU、电源／调度条件、模式及完整输出。quick 仅验证运行链路；共享机器上的时延不作发行门槛判定。full 结果仍是本机合成控制负载下的参考数据，不能替代独立平台复验。
+
 ## 路由与同叶直连的分轮对照
 
 从本 SDK 根目录执行。复核最低工具链时用 `+1.85.0`。第一条用固定输入验证计算方法，第二条跑全量时延；后者加 `-- --quick` 仅用于快速检查，不以共享机器上的时延判定检查成败。
@@ -169,8 +190,8 @@ KEYNEXUS_G18_RSS=hour cargo +stable test --locked --release -p keynexus-host --f
   - `SlotCore::admit_auth_into` 空槽拒绝：**0.08 μs**
   - `SlotCore::admit_auth_into` 8 线程同槽竞争 256 B：**29.92 μs**（候选门槛 ≤ 30.00 μs）
   - `SlotCore` 8 Grant 同时到期惰性结算：**1.29 μs**
-  - 宿主选择复核+准入（无控制 / 空闲控制 / G18 控制过载）：**0.17 μs / 0.17 μs / 0.38 μs**
-  - G18 过载下本地急停 `BlockAndDisarm`：**0.12 μs**（最大 0.25 μs）
+  - 宿主选择复核+准入（无控制 / 空闲控制 / G18 控制过载）：**0.17 μs / 0.17 μs / 0.38 μs**。其中 G18 数值未记录逐线程窗内见证，仅保留为历史观测，不用于过载时延或发行验收。
+  - G18 过载下本地急停 `BlockAndDisarm`：**0.12 μs**（最大 0.25 μs）。同样缺少逐线程窗内见证，不用于过载时延或发行验收。
   - Route 准入（64 路由 × 1 成员 / 64 路由 × 64 成员）：**0.17 μs / 0.12 μs**。当时报告的额外 p99 **0.00 μs** 是与独立宿主两边各自最差轮相减后取非负值，不是[同叶配对结果](#路由与同叶直连的分轮对照)，不用于判定 5 μs 候选门槛。
 
 ## 本地急停审计入环分配复核
