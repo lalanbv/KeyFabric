@@ -139,6 +139,15 @@ impl<S: TimedStream> FrameConnection<S> {
         request: &[u8],
         timeout: Duration,
     ) -> Result<ReplyFrame<'_>, ExchangeError> {
+        self.exchange_until(request, &Deadline::after(timeout))
+    }
+
+    /// <summary>沿用调用入口的截止时间，绑定与取钥之间不重置等待额度。</summary>
+    pub(crate) fn exchange_until(
+        &mut self,
+        request: &[u8],
+        deadline: &Deadline,
+    ) -> Result<ReplyFrame<'_>, ExchangeError> {
         self.wipe();
         let declared = request
             .first_chunk::<PREFIX_BYTES>()
@@ -147,10 +156,9 @@ impl<S: TimedStream> FrameConnection<S> {
             return Err(ExchangeError::InvalidRequest);
         }
         let mut stream = self.stream.take().ok_or(ExchangeError::Closed)?;
-        let deadline = Deadline::after(timeout);
         // Wipes the buffer on failure, and when the stream panics.
         let guard = WipeGuard(&mut self.reply);
-        let len = transfer(&mut stream, request, guard.0, &deadline)?;
+        let len = transfer(&mut stream, request, guard.0, deadline)?;
         self.stream = Some(stream);
         std::mem::forget(guard);
         self.dirty = len;

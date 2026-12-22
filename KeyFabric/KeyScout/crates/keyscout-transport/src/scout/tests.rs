@@ -523,6 +523,8 @@ fn an_unknown_write_is_asked_about_and_sent_again_only_if_wanted() {
         wanted.write(release(7)),
         Err(ScoutError::Session(SessionError::WriteBlocked(_)))
     ));
+    assert_eq!(bench.connections(3), 1, "拒绝新写不重连");
+    assert_eq!(wanted.recovery().unwrap().unwrap().queries_left, 3);
     told();
     assert!(matches!(
         wanted.recover(true),
@@ -850,37 +852,37 @@ fn a_stop_is_woken_by_what_it_waits_for() {
 
             let now = Arc::new(AtomicU64::new(0));
             let ((parked, park), clock) = (mpsc::channel(), Arc::clone(&now));
-            let ended = Arc::new(AtomicBool::new(false));
-            let has_ended = Arc::clone(&ended);
+            let sent = AtomicBool::new(false);
             let limit = limit_by_hand(900, &now, move |left| {
                 let passed = Duration::from_micros(clock.load(Ordering::SeqCst));
                 assert_eq!(left, Duration::from_micros(900) - passed);
-                let begun = Instant::now();
-                if ends_at == Some(100) {
-                    let _ = parked.send(());
-                    std::thread::park_timeout(LONG);
-                    if begun.elapsed() < LONG {
-                        // A thread may also wake up for nothing.
-                        if has_ended.load(Ordering::SeqCst) {
-                            clock.store(100, Ordering::SeqCst);
-                        }
-                        return;
+                if ends_at.is_some() {
+                    // A thread may also wake up for nothing. Signal the holder only once.
+                    if !sent.swap(true, Ordering::SeqCst) {
+                        // 清掉登记本身产生的唤醒令牌，之后才允许持有者释放。
+                        std::thread::park_timeout(Duration::ZERO);
+                        parked.send(()).unwrap();
                     }
+                    let begun = Instant::now();
+                    std::thread::park_timeout(LONG);
+                    assert!(begun.elapsed() < LONG, "没有收到释放通知");
+                } else {
+                    // Nothing woke it, so it has slept for all that was left.
+                    clock.store(900, Ordering::SeqCst);
                 }
-                // Nothing woke it, so it has slept for all that was left.
-                clock.store(900, Ordering::SeqCst);
             });
             let (held, holding) = mpsc::channel();
             let (leave, left) = mpsc::channel::<()>();
             std::thread::scope(|scope| {
                 let (hold, scout, session) = (&hold, &bench.scout, &session);
-                let ended = &ended;
+                let now = &now;
                 scope.spawn(move || {
                     hold(scout, session, &mut || {
                         held.send(()).unwrap();
-                        if ends_at == Some(100) {
+                        if let Some(at) = ends_at {
                             park.recv_timeout(LONG).unwrap();
-                            ended.store(true, Ordering::SeqCst);
+                            // 先推进时钟再归还资源，覆盖截止后 1 微秒才归还的真实交错。
+                            now.store(at, Ordering::SeqCst);
                         } else {
                             left.recv_timeout(LONG).unwrap();
                         }
@@ -898,8 +900,8 @@ fn a_stop_is_woken_by_what_it_waits_for() {
                     if ends_at.is_none() {
                         // Still busy, so asking again gives the same answer.
                         assert_eq!(scout.stop(Duration::ZERO), stopped, "{name}");
+                        leave.send(()).unwrap();
                     }
-                    leave.send(()).unwrap();
                 }
             });
             assert_eq!(bench.scout.stop(Duration::ZERO), Ok(()), "{name}: again");
@@ -1361,6 +1363,8 @@ fn cancelling_or_stopping_a_batch_only_keeps_items_from_starting() {
             match stop {
                 true => {
                     let scout = lock(&stopped).clone().unwrap();
+                    // 单项写与整个批次分别登记。回收工作线程前批次登记不能消失。
+                    assert_eq!(scout.inner.gate.running.load(Ordering::SeqCst), 2);
                     assert!(scout.stop(Duration::ZERO).is_err());
                 }
                 false => cancelled.cancel(),
@@ -1380,6 +1384,16 @@ fn cancelling_or_stopping_a_batch_only_keeps_items_from_starting() {
             assert_eq!(result.outcome, BatchOutcome::NotAttempted(reason));
         }
         assert_eq!((bench.connections(4), bench.connections(5)), (0, 0));
+        assert_eq!(bench.scout.inner.gate.running.load(Ordering::SeqCst), 0);
+        if stop {
+            bench.scout.stop(Duration::ZERO).unwrap();
+            let skipped = bench.scout.run_batch(&items, 1, &cancel).unwrap();
+            assert!(
+                skipped
+                    .iter()
+                    .all(|r| r.outcome == BatchOutcome::NotAttempted(reason))
+            );
+        }
         *lock(&runtime) = None;
     }
 }
@@ -1440,8 +1454,9 @@ fn what_could_not_be_sent_is_not_sent_again_by_itself() {
                 outcome: Outcome::Revised { rev: 8 }
             })
         );
-        let asked = ("GetOperation".to_owned(), 3);
-        assert_eq!(*lock(&seen), [asked, release_on(3)], "{fault:?}");
+        // GetSlot 已经在第二条连接上绑定并扣额，直接使用该次尝试。
+        let asked = ("GetOperation".to_owned(), 2);
+        assert_eq!(*lock(&seen), [asked, release_on(2)], "{fault:?}");
     }
 }
 
@@ -1468,12 +1483,132 @@ fn a_read_that_could_not_be_sent_is_reported() {
 /// A host that is slow to take a request is given the whole exchange time.
 #[test]
 fn a_slow_write_is_not_cut_into_steps() {
-    let bench = bench(|request| Act::Reply(revised(request.id, request.seq, 8)));
+    let bench = bench(|request| match request.method.as_str() {
+        "GetSlot" => Act::Reply(error(request.id, ErrorCode::Busy)),
+        "Release" => Act::Reply(revised(request.id, request.seq, 8)),
+        method => panic!("unexpected {method}"),
+    });
     let session = bench.pair(3);
+    // 先绑定，让一次性慢写故障确实命中 Release。
+    assert_eq!(
+        session.get_slot().err(),
+        Some(ScoutError::Refused(ErrorCode::Busy))
+    );
     *lock(&bench.fault) = Some(Fault::Slow(Duration::from_millis(250)));
     assert_eq!(
         settled(session.write(release(7))),
         Outcome::Revised { rev: 8 }
     );
     assert_eq!(bench.connections(3), 1);
+}
+
+/// <summary>停止在等待提议锁时超时，旧提议也不能重新交付。</summary>
+#[test]
+fn stopping_hides_offers_even_before_the_list_is_cleared() {
+    let bench = bench(|_| Act::Lost);
+    let pairing = bench.scout.begin_pairing(trusted(3)).unwrap();
+    let held = bench.scout.inner.offers.lock();
+    assert_eq!(
+        bench.scout.stop(Duration::ZERO),
+        Err(ScoutError::StopTimedOut)
+    );
+    drop(held);
+    assert_eq!(pairing.public_offer(), Err(ScoutError::OfferGone));
+    bench.scout.stop(Duration::ZERO).unwrap();
+    assert_eq!(bench.waiting_offers(), 0);
+}
+
+/// <summary>导入校验跨过最后一毫秒时，不能发布会话。</summary>
+#[test]
+fn pairing_rechecks_the_deadline_before_consuming_the_offer() {
+    let bench = bench(|_| Act::Lost);
+    let pairing = bench.scout.begin_pairing(trusted(3)).unwrap();
+    let material = approval(&pairing.public_offer().unwrap(), 3, 3);
+    let clock = Arc::clone(&bench.clock);
+    clock.set(600_999);
+    let last = clock.reads.load(Ordering::SeqCst) + 2;
+    *lock(&bench.clock.hook) = Some((last, Box::new(move || clock.set(601_000))));
+    assert_eq!(
+        pairing.complete(&material, None).err(),
+        Some(ScoutError::OfferGone)
+    );
+    assert!(bench.scout.inner.sessions.lock().is_empty());
+    assert_eq!(bench.waiting_offers(), 0);
+}
+
+/// <summary>普通读取占用最后一次绑定额度，仍可查询，但不能开启第四次尝试。</summary>
+#[test]
+fn last_paid_binding_can_still_query_without_reconnecting() {
+    let bench = bench(|request| match request.method.as_str() {
+        "Release" => Act::Lost,
+        "GetOperation" if request.connection < 4 => Act::Lost,
+        "GetOperation" => Act::Reply(outcome_expired(request.id, request.seq)),
+        "GetSlot" => Act::Reply(error(request.id, ErrorCode::Busy)),
+        method => panic!("unexpected {method}"),
+    });
+    let session = bench.pair(3);
+    assert_eq!(
+        session.write(release(7)),
+        Ok(WriteReport::Unknown { seq: seq(1) })
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            session.recover(true),
+            Ok(Recovered::Unknown { seq: seq(1) })
+        );
+    }
+    assert_eq!(
+        session.get_slot().err(),
+        Some(ScoutError::Refused(ErrorCode::Busy))
+    );
+    assert_eq!(session.recovery().unwrap().unwrap().queries_left, 0);
+    assert_eq!(
+        session.recover(false),
+        Ok(Recovered::OutcomeExpired { seq: seq(1) })
+    );
+    assert_eq!(bench.connections(3), 4);
+    assert!(session.recovery().unwrap().is_none());
+}
+
+/// <summary>异常持锁退出后，关闭应先清除输入，不再依赖失效的时钟。</summary>
+#[test]
+fn stop_after_a_clock_panic_does_not_sample_again() {
+    let bench = bench(|request| match request.method.as_str() {
+        "Release" => Act::Lost,
+        _ => Act::Reply(error(request.id, ErrorCode::Busy)),
+    });
+    let session = bench.pair(3);
+    session.write(release(7)).unwrap();
+    session.get_slot().unwrap_err();
+    bench.clock.panics.store(true, Ordering::SeqCst);
+    assert!(catch_unwind(AssertUnwindSafe(|| session.recovery())).is_err());
+    let before = bench.clock.reads.load(Ordering::SeqCst);
+    bench.clock.panics.store(true, Ordering::SeqCst);
+    bench.scout.stop(Duration::ZERO).unwrap();
+    assert_eq!(bench.clock.reads.load(Ordering::SeqCst), before);
+    assert!(session.shared().is_closed() && !session.shared().is_connected());
+    assert!(!session.recovery().unwrap().unwrap().input_retained);
+}
+
+/// <summary>首次绑定也受查看时限约束，耗尽预算后不能再发送取钥请求。</summary>
+#[test]
+fn key_view_deadline_includes_the_initial_bind() {
+    let bench = bench(|_| panic!("不应发出取钥请求"));
+    let session = bench.pair(3);
+    *lock(&bench.fault) = Some(Fault::Slow(Duration::from_millis(100)));
+    let mut reveal = RevealBuffer::new();
+    let approval = KeyReadApproval {
+        read_id: Id16::from_bytes([2; 16]),
+        expected_credential_rev: CredentialRev::new(9).unwrap(),
+    };
+    assert_eq!(
+        session.get_key_into(
+            approval,
+            NonZeroU32::new(10).unwrap(),
+            &KeyCancel::new(),
+            &mut reveal
+        ),
+        Err(ScoutError::Exchange(ExchangeError::TimedOut))
+    );
+    assert!(reveal.is_empty() && !session.shared().is_connected());
 }

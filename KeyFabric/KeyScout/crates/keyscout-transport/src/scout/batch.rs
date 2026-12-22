@@ -105,7 +105,8 @@ impl Scout {
     /// copied to another slot. Returns when all started items have ended.
     ///
     /// # Errors
-    /// [`ScoutError::InvalidBatch`]. Nothing was sent.
+    /// [`ScoutError::InvalidBatch`]. Nothing was sent. A stopped runtime reports each
+    /// unstarted item without spawning workers.
     pub fn run_batch(
         &self,
         items: &[BatchItem<'_>],
@@ -122,8 +123,23 @@ impl Scout {
         if !items.iter().all(ours) || names_a_slot_twice(items) {
             return Err(ScoutError::InvalidBatch);
         }
+        // 批次登记覆盖派工、线程回收和结果归集。每项仍独立检查停止状态。
+        let Ok(_batch) = self.inner.gate.enter() else {
+            return Ok(items
+                .iter()
+                .map(|item| BatchResult {
+                    target: *item.session.target(),
+                    if_rev: if_rev(&item.intent),
+                    outcome: BatchOutcome::NotAttempted(
+                        (!cancel.0.load(Ordering::SeqCst)).then_some(ScoutError::Stopping),
+                    ),
+                })
+                .collect());
+        };
         let next = AtomicUsize::new(0);
-        let outcomes: Vec<OnceLock<BatchOutcome>> = items.iter().map(|_| OnceLock::new()).collect();
+        // 项数已经校验，固定槽只在本次调用的栈上存活，返回值仍按实际项数分配。
+        let outcomes: [OnceLock<BatchOutcome>; MAX_BATCH_ITEMS] =
+            [const { OnceLock::new() }; MAX_BATCH_ITEMS];
         std::thread::scope(|scope| {
             for _ in 0..width.min(items.len()) {
                 scope.spawn(|| {

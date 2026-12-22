@@ -15,7 +15,7 @@ use keyscout_types::{CredentialRev, ErrorCode, Seq, Target};
 
 use super::wait::{Held, Watched};
 use super::{AnyStream, Connect, Gate, ScoutError};
-use crate::exchange::{FrameConnection, TimedStream};
+use crate::exchange::{Deadline, FrameConnection, TimedStream};
 use crate::identity::ClientIdentity;
 
 /// How long a read or key view goes on after the runtime or its session was told to stop.
@@ -308,7 +308,8 @@ impl Shared {
     /// Closes the session and returns `true`, unless someone has the state, who then closes it
     /// afterwards.
     pub(super) fn finish(&self) -> bool {
-        let Ok(mut state) = self.try_state() else {
+        // 即使上一次调用异常退出，也先关恢复窗口。普通断线流程可能再次调用外部时钟。
+        let Some((mut state, _)) = self.state.try_lock() else {
             return false;
         };
         state.close();
@@ -327,6 +328,16 @@ impl Shared {
 
     /// Sends what is in `out` and reads its reply. Any failure ends the connection.
     fn exchange(&self, state: &mut State, writing: bool) -> Result<Reply, ScoutError> {
+        self.exchange_until(state, writing, &Deadline::after(self.timeout))
+    }
+
+    /// <summary>写入和绑定共用应答处理，调用方决定截止时间。</summary>
+    fn exchange_until(
+        &self,
+        state: &mut State,
+        writing: bool,
+        deadline: &Deadline,
+    ) -> Result<Reply, ScoutError> {
         state.link()?;
         let State {
             session, out, link, ..
@@ -335,7 +346,7 @@ impl Shared {
             return Err(ScoutError::Session(SessionError::NotBound));
         };
         self.signals.writing.store(writing, Ordering::SeqCst);
-        let reply = match link.stream.exchange(out.as_bytes(), self.timeout) {
+        let reply = match link.stream.exchange_until(out.as_bytes(), deadline) {
             Ok(frame) => session
                 .receive(link.conn, &frame)
                 .map_err(ScoutError::Session),
@@ -350,11 +361,27 @@ impl Shared {
 
     /// Leaves a bound connection in `state` and returns its handle.
     fn connect(&self, state: &mut State) -> Result<Connection, ScoutError> {
+        self.connect_with_limit(state, None)
+    }
+
+    /// <summary>普通操作各阶段单独限时，取钥从调用开始共用一个截止时间。</summary>
+    fn connect_with_limit(
+        &self,
+        state: &mut State,
+        limit: Option<&Deadline>,
+    ) -> Result<Connection, ScoutError> {
         if let Some(link) = state.link.as_ref().filter(|link| link.is_fresh()) {
             return Ok(link.conn);
         }
         state.hang_up();
-        let stream = (self.connect)(&state.grant, &state.identity, self.timeout)?;
+        let timeout = match limit {
+            Some(deadline) => deadline.remaining().map_err(ScoutError::Exchange)?,
+            None => self.timeout,
+        };
+        let stream = (self.connect)(&state.grant, &state.identity, timeout)?;
+        if let Some(deadline) = limit {
+            deadline.remaining().map_err(ScoutError::Exchange)?;
+        }
         let conn = state.session.connect()?;
         let now = Instant::now();
         state.link = Some(Link {
@@ -366,8 +393,16 @@ impl Shared {
             opened: now,
             used: now,
         });
+        let binding;
+        let deadline = match limit {
+            Some(deadline) => deadline,
+            None => {
+                binding = Deadline::after(self.timeout);
+                &binding
+            }
+        };
         let error = match state.session.bind(conn, &mut state.out) {
-            Ok(_) => match self.exchange(state, false) {
+            Ok(_) => match self.exchange_until(state, false, deadline) {
                 Ok(Reply::Bound) => return Ok(conn),
                 Ok(Reply::BindRefused(code)) => ScoutError::Refused(code),
                 Ok(_) => ScoutError::Unverified,
@@ -393,6 +428,11 @@ impl Shared {
 
     pub(super) fn write(&self, intent: WriteIntent<'_>) -> Result<WriteReport, ScoutError> {
         self.call(|state| {
+            // 未知写期间每次重新绑定都会扣一次查询额度。拒绝新写必须早于任何连接动作。
+            let current = state.session.write_state();
+            if !matches!(current, WriteState::Ready { .. }) {
+                return Err(SessionError::WriteBlocked(current).into());
+            }
             let conn = self.connect(state)?;
             // From here on the write counts as possibly sent.
             let seq = state.session.write(conn, intent, &mut state.out)?;
@@ -410,15 +450,21 @@ impl Shared {
                 .session
                 .recovery()
                 .ok_or(ScoutError::Session(SessionError::NothingToRecover))?;
-            if !status.window_open || status.queries_left == 0 {
-                return Err(ScoutError::Session(SessionError::RecoveryClosed));
-            }
             if !still_wanted {
                 state.session.abandon_input();
             }
-            // An attempt is one new connection.
-            state.hang_up();
-            let conn = self.connect(state)?;
+            // 断线后普通读取可能已在新连接上扣过一次额度。最后一次绑定仍有其唯一查询权。
+            if !status.window_open {
+                return Err(SessionError::RecoveryClosed.into());
+            }
+            let conn = match state.link.as_ref().filter(|link| link.is_fresh()) {
+                Some(link) => link.conn,
+                None if status.queries_left == 0 => {
+                    state.hang_up();
+                    return Err(SessionError::RecoveryClosed.into());
+                }
+                None => self.connect(state)?,
+            };
             state.session.query(conn, &mut state.out)?;
             let mut reply = self.exchange(state, false);
             let resend = matches!(reply, Ok(Reply::NotSeen { resend: true, .. }));
@@ -444,16 +490,21 @@ impl Shared {
         cancel: &KeyCancel,
         reveal: &mut RevealBuffer,
     ) -> Result<CredentialRev, ScoutError> {
+        let wait = Duration::from_millis(timeout.get().min(MAX_KEY_VIEW_MS).into());
+        let deadline = Deadline::after(wait.min(self.timeout));
         reveal.clear();
         let result = self.call(|state| {
             if cancel.0.load(Ordering::SeqCst) != WAITING {
                 return Err(ScoutError::ViewCancelled);
             }
-            let conn = self.connect(state)?;
+            let conn = self.connect_with_limit(state, Some(&deadline))?;
+            deadline.remaining().map_err(ScoutError::Exchange)?;
+            if self.signals.ending() || cancel.0.load(Ordering::SeqCst) != WAITING {
+                return Err(ScoutError::ViewCancelled);
+            }
             let view = state
                 .session
                 .get_key(conn, approval, timeout, reveal, &mut state.out)?;
-            let wait = Duration::from_millis(timeout.get().min(MAX_KEY_VIEW_MS).into());
             self.signals.writing.store(false, Ordering::SeqCst);
             let State {
                 session, out, link, ..
@@ -461,7 +512,7 @@ impl Shared {
             let Some(link) = link else {
                 return Err(ScoutError::Session(SessionError::NotBound));
             };
-            let reply = match link.stream.exchange(out.as_bytes(), wait.min(self.timeout)) {
+            let reply = match link.stream.exchange_until(out.as_bytes(), &deadline) {
                 Ok(mut frame) => {
                     // The delivery point. A stop or cancel that comes later is too late.
                     if self.signals.ending() || !cancel.end() {
@@ -552,7 +603,8 @@ impl ScoutSession {
         self.shared.write(intent)
     }
 
-    /// Makes one attempt to find out what became of the unknown write, on a new connection.
+    /// Makes one attempt to find out what became of the unknown write on a connection
+    /// bound after the loss. A read may already have opened it and spent the attempt.
     /// If the host has not seen it and `still_wanted`, the original input is sent once more.
     /// With `still_wanted` false that input is wiped for good.
     ///

@@ -84,7 +84,7 @@ pub enum ScoutError {
     InvalidLimits,
     /// [`Scout::stop`] was called.
     Stopping,
-    /// Some call is still running. Nothing is released; call [`Scout::stop`] again.
+    /// Cleanup did not finish in time. Already released resources stay released. Call [`Scout::stop`] again.
     StopTimedOut,
     /// [`ScoutSession::close`] was called.
     Closed,
@@ -369,9 +369,9 @@ impl Scout {
         let identity = ClientIdentity::generate().map_err(|_| ScoutError::Identity)?;
         let offer = PendingOffer::new(target, Id16::from_bytes(offer_id), identity.pin().clone());
         let ttl = u64::try_from(inner.limits.offer_ttl.as_millis()).unwrap_or(u64::MAX);
-        let now = inner.now();
-
         let mut offers = inner.offers.lock();
+        // 提议锁内按顺序取样和清退，避免较早的失败读数清除后来发布的提议。
+        let now = inner.now();
         // `stop` clears the offers once this can no longer pass.
         if inner.gate.is_stopping() {
             return Err(ScoutError::Stopping);
@@ -403,8 +403,7 @@ impl Scout {
     /// Drops expired offers and, in every session that is not in a call, the retained input of
     /// a write whose recovery window has closed, and connections the host is about to close.
     pub fn tidy(&self) {
-        let now = self.inner.now();
-        self.inner.offers.lock().sweep(now);
+        self.inner.offers.lock().sweep(self.inner.now());
         let sessions = live(&mut self.inner.sessions.lock());
         for session in sessions {
             session.tidy();
@@ -483,10 +482,17 @@ impl Pairing {
     /// # Errors
     /// [`ScoutError::OfferGone`].
     pub fn public_offer(&self) -> Result<Vec<u8>, ScoutError> {
-        let now = self.inner.now();
-        let mut offers = self.inner.offers.lock();
-        offers.sweep(now);
+        let inner = &self.inner;
+        if inner.gate.is_stopping() {
+            return Err(ScoutError::OfferGone);
+        }
+        let mut offers = inner.offers.lock();
+        offers.sweep(inner.now());
         let at = offers.position(self.id)?;
+        // 停止可能仍在等提议锁，即使本轮排空超时也不再交付提议。
+        if inner.gate.is_stopping() {
+            return Err(ScoutError::OfferGone);
+        }
         Ok(offers.waiting[at].offer.encode())
     }
 
@@ -504,9 +510,8 @@ impl Pairing {
     ) -> Result<ScoutSession, ScoutError> {
         let inner = &self.inner;
         let _running = inner.gate.enter()?;
-        let now = inner.now();
         let mut offers = inner.offers.lock();
-        offers.sweep(now);
+        offers.sweep(inner.now());
         let at = offers.position(self.id)?;
         let mut sessions = inner.sessions.lock();
         sessions.retain(|session| session.strong_count() > 0);
@@ -514,6 +519,12 @@ impl Pairing {
             return Err(ScoutError::TooManySessions);
         }
         let grant = offers.waiting[at].offer.import(approval, binding)?;
+        // 等待会话表和校验材料都可能跨过截止点。清退会移动元素，必须凭编号重新定位。
+        offers.sweep(inner.now());
+        if inner.gate.is_stopping() {
+            return Err(ScoutError::Stopping);
+        }
+        let at = offers.position(self.id)?;
         let identity = offers.waiting.swap_remove(at).identity;
         let shared = Arc::new(Shared::new(
             grant,
