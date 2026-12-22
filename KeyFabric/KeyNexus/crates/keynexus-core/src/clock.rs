@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use keynexus_types::NexusError;
 
@@ -161,6 +161,8 @@ impl MonotonicClock for ManualClock {
 pub struct ControlClockGuard {
     clock: Arc<dyn MonotonicClock>,
     faulted: AtomicBool,
+    handler_notified: AtomicBool,
+    fault_handler: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ControlClockGuard {
@@ -171,6 +173,8 @@ impl ControlClockGuard {
         Ok(Self {
             clock,
             faulted: AtomicBool::new(false),
+            handler_notified: AtomicBool::new(false),
+            fault_handler: OnceLock::new(),
         })
     }
 
@@ -217,7 +221,32 @@ impl ControlClockGuard {
 
     /// Permanently latches the control clock fault bit for this control epoch.
     pub fn latch_fault(&self) {
-        self.faulted.store(true, Ordering::Release);
+        if !self.faulted.swap(true, Ordering::AcqRel) {
+            self.notify_fault_handler();
+        }
+    }
+
+    /// Installs the one-shot callback that starts this epoch's non-blocking drain.
+    ///
+    /// The host installs a weak-reference callback after constructing the epoch so a clock
+    /// fault cannot keep the host alive. Returning `false` means a handler was already set.
+    pub fn set_fault_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) -> bool {
+        if self.fault_handler.set(Arc::clone(&handler)).is_err() {
+            return false;
+        }
+        if self.faulted.load(Ordering::Acquire) {
+            self.notify_fault_handler();
+        }
+        true
+    }
+
+    fn notify_fault_handler(&self) {
+        let Some(handler) = self.fault_handler.get() else {
+            return;
+        };
+        if !self.handler_notified.swap(true, Ordering::AcqRel) {
+            handler();
+        }
     }
 
     /// Returns true once this control epoch's clock fault latch has been tripped.
@@ -230,6 +259,7 @@ impl ControlClockGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn interval_clock_enforces_conservative_deadlines_and_overflow() {
@@ -266,5 +296,39 @@ mod tests {
         // Even if the underlying clock stops reporting errors, the epoch latch stays tripped.
         clock.set_faulted(false);
         assert_eq!(guard.sample_verified(), Err(NexusError::ClockFault));
+    }
+
+    #[test]
+    fn clock_guard_notifies_fault_handler_once() {
+        let guard = ControlClockGuard::verify_and_new(ManualClock::new(100)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        assert!(guard.set_fault_handler(Arc::new(move || {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        assert_eq!(
+            guard.deadline_after(ClockSample::exact(u64::MAX), 1),
+            Err(NexusError::ClockFault)
+        );
+        guard.latch_fault();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(guard.is_faulted());
+    }
+
+    #[test]
+    fn clock_guard_notifies_a_late_fault_handler_once() {
+        let guard = ControlClockGuard::verify_and_new(ManualClock::new(100)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        guard.latch_fault();
+        let callback_calls = Arc::clone(&calls);
+
+        assert!(guard.set_fault_handler(Arc::new(move || {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+        })));
+        guard.latch_fault();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
