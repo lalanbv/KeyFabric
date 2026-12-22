@@ -53,6 +53,24 @@
 
 量产前用新用户、已启用 Nexus 的用户和使用原有设置的用户分别做引导演练。关键提示区分「没有 Key」「保存但未启用」「外部授权过期」「配置已提交、发送端未应用」和「上游拒绝」；它们需要不同动作。展示版本、状态与固定理由，不导出 Key、URL 中的非公开字段、请求正文或原始错误。[集成回退](14-existing-app-integration.md#4-启用切换停用与升级回退)
 
+## 传输依赖复核
+
+从主库根目录执行[离线检查](../Tools/check_transport_tls.py)。需要 Python 3.9+、项目支持的 Cargo 和已缓存的锁定依赖。分别用最低版和当前稳定版工具链复跑，记录源提交与工具版本。工具不修改清单、锁文件或 CI。
+
+```sh
+python3 -B KeyFabric/Tools/test_transport_tls.py
+python3 -B KeyFabric/Tools/check_transport_tls.py
+python3 -B KeyFabric/Tools/check_transport_tls.py --include-non-endpoint
+```
+
+默认对 Windows x64 MSVC、Linux x64 GNU 分别检查五项：宿主传输默认无依赖；开启 `control` 的宿主传输及控制器传输各检查正式图和含开发依赖图。正式 `rustls` 只启用 `ring,std`，含开发依赖时另需 `tls12` 用于拒绝旧协议的测试。`rcgen` 要求 `crypto,ring,zeroize`。扩展命令再检查 macOS arm64：两侧非端点正式图不引入 `rustls`、`ring` 和 `rcgen`；宿主传输包不得直接引入 `zeroize`，但不拒绝宿主自身的传递依赖。开发图保留测试能力。不要把默认十项通过记作十五项通过。
+
+扩展矩阵通过的前提是被测提交同时包含[宿主](https://github.com/lalanbv/KeyFabric/issues/167)和[控制器](https://github.com/lalanbv/KeyFabric/issues/166)的非端点依赖隔离。缺少任一侧时，将该侧的正式图失败如实登记；候选试合的十五项通过不代替实际合入源复验。
+
+任一所查依赖图中的 `time` 启用 `parsing` 均判失败，包括同名包解析出多个版本或特性组合的情况。该限制用于防止传输图无意引入未审查的时间解析功能，不是 RustSec 豁免，也不表示锁文件中的受影响版本已经修补。
+
+命令失败、缺项或特性不符均以非零状态退出。核对的是指定传输包的依赖解析，不代表最终应用的特性合并、原生运行、第三方内存清理、签名或发行验收。还要单独查验两端真实握手、对端身份、停机和清理证据。 [同源核对示例](https://github.com/lalanbv/KeyFabric/issues/190)
+
 ## 阶段边界与后续提案
 
 - **M0 开工前。** 冻结上述提交点、严格消息投影、拒绝/重试规则、生成后的跨语言对照向量和测试时钟。用一条本地设置和一条受管设置设计竞态屏障，不把草案当测试结果。[交付阶段](07-validation.md#交付阶段)

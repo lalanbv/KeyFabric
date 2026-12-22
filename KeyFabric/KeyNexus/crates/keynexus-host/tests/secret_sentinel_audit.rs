@@ -33,22 +33,52 @@ const SENTINEL_SUBSTRINGS: &[&str] = &[
     "sentinel-leased-secret",
 ];
 
-fn assert_no_sentinel(label: &str, text: &str) {
+/// <summary>只报告固定检查阶段，不在断言失败时打印命中串或待检文本。</summary>
+fn assert_no_sentinel(label: &'static str, text: &str) {
     for needle in SENTINEL_SUBSTRINGS {
-        assert!(
-            !text.contains(needle),
-            "G4 secret sentinel leak detected in {label}: matched `{needle}` in `{text}`"
-        );
+        assert!(!text.contains(needle), "G4: sentinel detected in {label}");
     }
 }
 
-fn assert_debug_no_sentinel<T: Debug>(label: &str, value: &T) {
+/// <summary>核对调试表示，失败诊断只允许使用静态标签。</summary>
+fn assert_debug_no_sentinel<T: Debug>(label: &'static str, value: &T) {
     let formatted = format!("{value:?}");
     assert_no_sentinel(label, &formatted);
 }
 
+/// <summary>逐字节核对合成值，不让断言格式化任一侧的字节或长度。</summary>
+fn assert_secret_matches(label: &'static str, actual: &[u8], expected: &[u8]) {
+    assert!(actual == expected, "G4: credential mismatch in {label}");
+}
+
+/// <summary>故意触发两类失败，要求诊断严格等于固定文本，不只排除某一种编码。</summary>
+#[test]
+fn g4_failure_messages_only_identify_the_check() {
+    let detected = std::panic::catch_unwind(|| {
+        assert_no_sentinel("snapshot", &format!("prefix:{SENTINEL_LOCAL}:suffix"));
+    });
+    let mismatch = std::panic::catch_unwind(|| {
+        assert_secret_matches(
+            "plugin",
+            SENTINEL_LEASED.as_bytes(),
+            SENTINEL_LOCAL.as_bytes(),
+        );
+    });
+    for (result, expected) in [
+        (detected, "G4: sentinel detected in snapshot"),
+        (mismatch, "G4: credential mismatch in plugin"),
+    ] {
+        let failure = result.expect_err("G4: check did not reject synthetic mismatch");
+        let message = failure
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| failure.downcast_ref::<&str>().copied());
+        assert!(message == Some(expected), "G4: unexpected diagnostic");
+    }
+}
+
 struct AuditingPlugin {
-    expected_secret: Vec<u8>,
+    expected_secret: &'static [u8],
 }
 
 impl HostPluginAdapter for AuditingPlugin {
@@ -68,7 +98,7 @@ impl HostPluginAdapter for AuditingPlugin {
     ) -> Result<PluginAdmissionOutcome, NexusError> {
         assert!(!cancel.is_cancelled());
         assert_debug_no_sentinel("PluginAdmissionRequest", request);
-        assert_eq!(auth_bytes, self.expected_secret.as_slice());
+        assert_secret_matches("plugin", auth_bytes, self.expected_secret);
         Ok(PluginAdmissionOutcome::Delivered)
     }
 }
@@ -196,7 +226,7 @@ fn g4_secret_sentinel_never_leaks_across_snapshots_errors_control_catalog_routin
     )
     .unwrap();
     let plugin = AuditingPlugin {
-        expected_secret: SENTINEL_LOCAL.as_bytes().to_vec(),
+        expected_secret: SENTINEL_LOCAL.as_bytes(),
     };
     let outcome = runtime
         .execute_plugin_dispatch::<MAX_API_KEY_LEN>(&plugin, &prepared, &vconn)
@@ -224,7 +254,7 @@ fn g4_secret_sentinel_never_leaks_across_snapshots_errors_control_catalog_routin
     let cred_rev = local_admin.snapshot().unwrap().credential_rev.unwrap();
     let mut reveal = RevealBuffer::<MAX_API_KEY_LEN>::new();
     local_admin.get_key_into(cred_rev, &mut reveal).unwrap();
-    assert_eq!(reveal.as_bytes(), SENTINEL_LOCAL.as_bytes());
+    assert_secret_matches("local view", reveal.as_bytes(), SENTINEL_LOCAL.as_bytes());
     reveal.clear();
     assert!(reveal.is_empty());
 
@@ -257,7 +287,7 @@ fn g4_secret_sentinel_never_leaks_across_snapshots_errors_control_catalog_routin
     let cat_rec = runtime
         .admit_catalog_page_auth_into(&catalog_attempt, &cat_vconn, &mut auth)
         .unwrap();
-    assert_eq!(auth.as_bytes(), SENTINEL_LOCAL.as_bytes());
+    assert_secret_matches("catalog", auth.as_bytes(), SENTINEL_LOCAL.as_bytes());
     auth.clear();
     assert!(auth.is_empty());
     assert_debug_no_sentinel("Catalog AdmissionRecord", &cat_rec);
@@ -302,7 +332,7 @@ fn g4_secret_sentinel_never_leaks_across_snapshots_errors_control_catalog_routin
     runtime
         .admit_probe_auth_into(&probe_attempt, &probe_vconn, &mut auth)
         .unwrap();
-    assert_eq!(auth.as_bytes(), SENTINEL_LOCAL.as_bytes());
+    assert_secret_matches("probe", auth.as_bytes(), SENTINEL_LOCAL.as_bytes());
     auth.clear();
     probe_attempt.finish();
     let probe_ev = runtime
@@ -534,7 +564,11 @@ fn g4_secret_sentinel_never_leaks_across_snapshots_errors_control_catalog_routin
     ctrl.handoff_get_key(&target, &mut gk_prep, &mut ext_reveal)
         .unwrap();
     drop(gk_prep);
-    assert_eq!(ext_reveal.as_bytes(), SENTINEL_LEASED.as_bytes());
+    assert_secret_matches(
+        "external view",
+        ext_reveal.as_bytes(),
+        SENTINEL_LEASED.as_bytes(),
+    );
     ext_reveal.clear();
     assert!(ext_reveal.is_empty());
 
