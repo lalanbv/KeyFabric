@@ -364,7 +364,7 @@ impl<S: TimedStream> TlsStream<S> {
 
 fn send(stream: &mut impl TimedStream, out: &mut Bytes, deadline: &Deadline) -> io::Result<()> {
     while !out.filled().is_empty() {
-        let len = deadline.retry(|left| stream.write_within(out.filled(), left))?;
+        let len = stream.write_by(out.filled(), deadline)?;
         if len == 0 || len > out.filled().len() {
             return Err(io::ErrorKind::WriteZero.into());
         }

@@ -41,6 +41,33 @@ impl TimedStream for TcpStream {
     }
 }
 
+/// Writes as told by its pace: freely, a little at a time, or not at all, as from a client that
+/// no longer reads.
+struct Paced(TcpStream, Arc<std::sync::atomic::AtomicU8>);
+
+const FREE: u8 = 0;
+const TRICKLE: u8 = 1;
+const STALLED: u8 = 2;
+
+impl TimedStream for Paced {
+    fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.0.read_within(buf, timeout)
+    }
+    fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
+        match self.1.load(Ordering::Relaxed) {
+            TRICKLE => {
+                std::thread::sleep(Duration::from_millis(5));
+                self.0.write_within(&buf[..buf.len().min(256)], timeout)
+            }
+            STALLED => {
+                std::thread::sleep(timeout);
+                Err(io::ErrorKind::TimedOut.into())
+            }
+            _ => self.0.write_within(buf, timeout),
+        }
+    }
+}
+
 /// Moves one byte per call and is interrupted before each one.
 struct Choppy(TcpStream, bool);
 
@@ -543,6 +570,50 @@ fn a_handshake_the_host_no_longer_wants_ends_early() {
         assert!(start.elapsed() >= ASK_AGAIN * 3 && start.elapsed() < LONG / 2);
         stop.send(()).unwrap();
         thread.join().unwrap();
+    }
+}
+
+/// While the host is asked midway: a reply that keeps moving is sent whole; one that does not
+/// ends at the host's next refusal or shorter budget, not when its own time is up.
+#[test]
+fn a_reply_goes_out_whole_or_ends_when_the_host_says() {
+    let (host, client) = (host(), Controller::new(plain, plain));
+    let ms = Duration::from_millis;
+    // Pace, the host's answers in turn, how often it is asked, and the shortest time taken.
+    let cases: [(u8, &[Option<Duration>], usize, Duration); 3] = [
+        (TRICKLE, &[], 2, ASK_AGAIN * 2),
+        (STALLED, &[Some(LONG), Some(LONG), None], 3, ASK_AGAIN * 2),
+        (STALLED, &[Some(ms(50))], 1, ASK_AGAIN),
+    ];
+    for (pace, answers, asks, least) in cases {
+        let config = Arc::new(client.config(&host, TLS13, &[ALPN]));
+        let reply = bytes(FRAME);
+        let whole = pace == TRICKLE;
+        let (socket, seen) = controller(config, bytes(16), FRAME, false);
+        let paced = Arc::new(std::sync::atomic::AtomicU8::new(FREE));
+        let (mut tls, _) =
+            accept(Paced(socket, Arc::clone(&paced)), &host, client.paired()).unwrap();
+        assert!(read_exactly(&mut tls, 16) == bytes(16));
+        paced.store(pace, Ordering::Relaxed);
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            answers.get(asked.get() - 1).copied().unwrap_or(Some(LONG))
+        };
+        let start = Instant::now();
+        let written = tls.write_all_within(&reply, &Deadline::asking(LONG, &ask));
+        let took = start.elapsed();
+        assert_eq!(written.is_ok(), whole, "{pace}: {written:?}");
+        if !whole {
+            assert_eq!(written.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(asked.get(), asks, "{pace}");
+        } else {
+            assert!(asked.get() >= asks, "{pace}: asked {}", asked.get());
+        }
+        assert!(took >= least / 2 && took < LONG / 2, "{pace}: {took:?}");
+        drop(tls);
+        let seen = seen.join().unwrap();
+        assert_eq!(!seen.failed && seen.data == reply, whole, "{pace}");
     }
 }
 

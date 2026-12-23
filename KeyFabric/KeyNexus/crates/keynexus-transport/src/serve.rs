@@ -121,16 +121,26 @@ impl TlsAcceptor {
         wire: &mut WireConnection,
         client: Incoming,
     ) -> Result<SecureConnection, ServeError> {
-        let left = time_left(wire)?;
-        let (wire, refused) = (RefCell::new(wire), Cell::new(None));
-        let ask = || {
-            time_left(&mut wire.borrow_mut())
-                .map_err(|error| refused.set(Some(error)))
-                .ok()
-        };
-        self.accept_by(client, &Deadline::asking(left, &ask))
-            .map_err(|error| refused.get().map_or(error.into(), ServeError::Host))
+        for_the_host(wire, |deadline| self.accept_by(client, deadline))
     }
+}
+
+/// Runs `step` for as long as the host wants it, asking again every [`ASK_AGAIN`], so that a
+/// stopping host or a budget it shortens takes effect midway. The time can only get shorter.
+/// When the host refuses, its first reason is the result.
+fn for_the_host<T, E: Into<ServeError>>(
+    wire: &mut WireConnection,
+    step: impl FnOnce(&Deadline) -> Result<T, E>,
+) -> Result<T, ServeError> {
+    let left = time_left(wire)?;
+    let (wire, refused) = (RefCell::new(wire), Cell::new(None));
+    let ask = || {
+        time_left(&mut wire.borrow_mut())
+            .map_err(|error| refused.set(refused.get().or(Some(error))))
+            .ok()
+    };
+    step(&Deadline::asking(left, &ask))
+        .map_err(|error| refused.get().map_or(error.into(), ServeError::Host))
 }
 
 /// Never zero: what is left may be less than the millisecond the host counts in.
@@ -170,11 +180,12 @@ fn answer(
     Ok(())
 }
 
+/// The whole frame, or nothing more once the host stops or its time is up. Part of it may
+/// have left by then, and the connection is closed: nothing is encrypted or sent again.
 fn send(
     wire: &mut WireConnection,
     link: &mut SecureConnection,
     frame: &[u8],
 ) -> Result<(), ServeError> {
-    let wait = time_left(wire)?;
-    Ok(link.write_all_within(frame, wait)?)
+    for_the_host(wire, |deadline| link.write_all_by(frame, deadline))
 }

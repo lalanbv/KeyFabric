@@ -18,7 +18,7 @@ use keynexus_types::InstanceId;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -533,14 +533,16 @@ impl Listener {
     pub(super) fn accept(&mut self, timeout: Duration) -> Result<Incoming, EndpointError> {
         let deadline = Deadline::after(timeout);
         loop {
-            let left = deadline.remaining().ok_or(EndpointError::TimedOut)?;
+            let mut left = Some(deadline.remaining().ok_or(EndpointError::TimedOut)?);
             let mut stream = match self.waiting.take() {
                 Some(stream) => stream,
                 None => self.instance(0)?,
             };
             // SAFETY: the pipe is open and `state` stays valid until `transfer` returns.
-            let connected =
-                stream.transfer(left, |pipe, state| unsafe { ConnectNamedPipe(pipe, state) });
+            let connected = stream.transfer(
+                || left.take(),
+                |pipe, state| unsafe { ConnectNamedPipe(pipe, state) },
+            );
             match connected {
                 Ok(_) | Err(ERROR_PIPE_CONNECTED) => {
                     // The next instance first, so that the name never becomes free. If that
@@ -614,11 +616,14 @@ impl Stream {
     }
 
     /// Runs one overlapped operation and returns only after the system has let go of the
-    /// buffer. Bytes that moved before a timeout took effect are still reported. The error is
-    /// the system's code.
+    /// buffer. The error is the system's code.
+    ///
+    /// `wait` gives each wait in turn, `None` once there is to be no more. Between waits the
+    /// operation stays as it is. Only then is it cancelled: a cancelled write may have handed
+    /// part of its bytes to the client and still report none.
     fn transfer(
         &mut self,
-        timeout: Duration,
+        mut wait: impl FnMut() -> Option<Duration>,
         start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> BOOL,
     ) -> Result<usize, u32> {
         let pipe = self.pipe.as_raw_handle();
@@ -633,12 +638,22 @@ impl Stream {
             if error != ERROR_IO_PENDING {
                 return Err(error);
             }
-            // SAFETY: the event is open. Anything but completion ends in a cancellation.
-            if unsafe { WaitForSingleObject(self.done.as_raw_handle(), millis(timeout)) }
-                != WAIT_OBJECT_0
-            {
-                // SAFETY: names this very operation. If it has just completed, that is fine.
-                unsafe { CancelIoEx(pipe, state) };
+            loop {
+                // SAFETY: the event is open.
+                let waited = wait().map(|step| unsafe {
+                    WaitForSingleObject(self.done.as_raw_handle(), millis(step))
+                });
+                match waited {
+                    Some(WAIT_OBJECT_0) => break,
+                    Some(WAIT_TIMEOUT) => {}
+                    // No more time, or the wait itself failed.
+                    _ => {
+                        // SAFETY: names this very operation. If it has just completed, that
+                        // is fine.
+                        unsafe { CancelIoEx(pipe, state) };
+                        break;
+                    }
+                }
             }
         }
         let mut moved = 0;
@@ -663,18 +678,42 @@ impl TimedStream for Stream {
             return Ok(1);
         }
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let mut once = Some(timeout);
         // SAFETY: `buf` is writable for `len` bytes and stays borrowed until `transfer` has
-        // waited for completion.
-        self.transfer(timeout, |pipe, state| unsafe {
-            ReadFile(pipe, buf.as_mut_ptr(), len, null_mut(), state)
-        })
+        // waited for completion. A read ends as soon as anything arrives, so one that is
+        // cancelled has moved nothing.
+        self.transfer(
+            || once.take(),
+            |pipe, state| unsafe { ReadFile(pipe, buf.as_mut_ptr(), len, null_mut(), state) },
+        )
         .map_err(io_error)
     }
 
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
+        let mut once = Some(timeout);
+        self.write_while(buf, || once.take())
+    }
+
+    /// One write for the whole time, however often the host is asked meanwhile.
+    fn write_by(&mut self, buf: &[u8], deadline: &Deadline) -> io::Result<usize> {
+        let mut first = Some(
+            deadline
+                .step()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?,
+        );
+        self.write_while(buf, || first.take().or_else(|| deadline.step()))
+    }
+}
+
+impl Stream {
+    fn write_while(
+        &mut self,
+        buf: &[u8],
+        wait: impl FnMut() -> Option<Duration>,
+    ) -> io::Result<usize> {
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: as above, for reading.
-        self.transfer(timeout, |pipe, state| unsafe {
+        // SAFETY: as for reading.
+        self.transfer(wait, |pipe, state| unsafe {
             WriteFile(pipe, buf.as_ptr(), len, null_mut(), state)
         })
         .map_err(io_error)

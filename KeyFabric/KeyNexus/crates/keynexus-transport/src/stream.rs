@@ -8,6 +8,15 @@ use std::time::{Duration, Instant};
 pub(crate) trait TimedStream {
     fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize>;
+
+    /// Writes part of `buf`, at least one byte, for as long as `deadline` allows.
+    ///
+    /// Bytes that may have left are never sent again. This default repeats a write whose step
+    /// timed out, so it is only right for streams that report what left before a timeout,
+    /// as a socket's `send` does. Others keep one write in progress across the steps.
+    fn write_by(&mut self, buf: &[u8], deadline: &Deadline) -> io::Result<usize> {
+        deadline.retry(|left| self.write_within(buf, left))
+    }
 }
 
 /// How long the transport waits, in all its steps together, before it asks the host again
@@ -65,7 +74,8 @@ impl<'a> Deadline<'a> {
     }
 
     /// How long the next step may take: until the end, or until the host is to be asked.
-    fn step(&self) -> Option<Duration> {
+    /// `None` once the time is up or the host no longer wants the connection.
+    pub(crate) fn step(&self) -> Option<Duration> {
         let Some(ask) = self.ask else {
             return self.remaining();
         };
