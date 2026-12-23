@@ -487,7 +487,7 @@ pub struct LocalPersistenceManager<V, M> {
     /// Slots currently fenced against external credential writes because an entry on that slot
     /// holds an active auto-recovery approval or an unconfirmed revocation (`18` §可选的本地自动恢复 #2).
     recovery: Mutex<RecoveryState>,
-    unconfirmed_blocks: Mutex<HashMap<SettingId, (SavedEntryBlock, SlotId)>>,
+    unconfirmed_blocks: Mutex<HashMap<SettingId, UnconfirmedBlock>>,
     /// <summary>在启动事务覆盖上次运行标记前记录核对状态。证据只适用于当前宿主运行。</summary>
     source_startup: Mutex<Option<(HostRunId, SourceStartupStatus)>>,
     /// <summary>按配置和宿主运行保留来源写入结论。未决状态阻断退场，耐久终态阻止同一代重复执行启动恢复。</summary>
@@ -525,6 +525,56 @@ enum SourceWriteStatus {
 enum SavedEntryBlock {
     Disable,
     Delete,
+}
+
+/// <summary>仅保留原操作与非秘密范围。重用协调器时，相同设置标识不足以证明是原来的绑定。</summary>
+struct UnconfirmedBlock {
+    operation: SavedEntryBlock,
+    expected_rev: Option<u64>,
+    slot_id: SlotId,
+    profile_id: ProfileId,
+    binding_id: keynexus_types::BindingId,
+    destination: keynexus_types::CanonicalDestination,
+}
+
+impl UnconfirmedBlock {
+    /// <summary>设置标识由表键核对。重试和新运行阻断还须指向原配置、槽和目的地。</summary>
+    fn matches_setting(&self, setting: &crate::SettingSnapshot) -> bool {
+        self.profile_id == setting.profile_id
+            && setting.slot_id == Some(self.slot_id)
+            && setting.binding.as_ref().is_some_and(|binding| {
+                self.binding_id == binding.binding_id && self.destination == binding.destination
+            })
+    }
+
+    /// <summary>只认领原操作对应的待办或终态。记录结构和提交结果由后续恢复流程核验。</summary>
+    fn matches_record(
+        &self,
+        record: &PersistedMetadataRecord,
+        pending: Option<SavedEntryBlock>,
+    ) -> bool {
+        self.profile_id == record.profile_id
+            && self.slot_id == record.slot_id
+            && self.binding_id == record.binding_id
+            && self.destination == record.destination
+            && record.auto_recovery.is_none()
+            && self.expected_rev.is_none_or(|expected| {
+                record
+                    .pending_intent
+                    .map_or(record.storage_rev, |intent| intent.expected_storage_rev)
+                    == expected
+            })
+            && match pending {
+                Some(operation) => operation == self.operation,
+                None => match self.operation {
+                    SavedEntryBlock::Disable => {
+                        record.state == PersistedEntryState::Disabled
+                            && record.pending_intent.is_none()
+                    }
+                    SavedEntryBlock::Delete => is_confirmed_tombstone(record),
+                },
+            }
+    }
 }
 
 #[derive(Default)]
@@ -873,7 +923,7 @@ where
         &self,
         run: HostRunId,
         transition: SourceStartupTransition,
-    ) -> Result<Vec<PersistedMetadataRecord>, StorageError> {
+    ) -> Result<(Vec<PersistedMetadataRecord>, HashSet<SettingId>), StorageError> {
         let clean = match transition {
             SourceStartupTransition::Initialize => false,
             SourceStartupTransition::Recover(previous) => {
@@ -886,9 +936,10 @@ where
             .map_err(|_| StorageError::Unavailable)?
             .replace((run, SourceStartupStatus::Unconfirmed));
         let result = self.metadata.atomic_startup_transition(run, !clean);
-        if let Ok(records) = &result {
-            snapshot_settings(records)?;
-        }
+        let settings = match &result {
+            Ok(records) => snapshot_settings(records)?,
+            Err(_) => HashSet::new(),
+        };
         let mut status = self
             .source_startup
             .lock()
@@ -907,7 +958,7 @@ where
             Err(_) if matches!(transition, SourceStartupTransition::Initialize) => *status = prior,
             Err(_) => {}
         }
-        result
+        result.map(|records| (records, settings))
     }
 
     /// <summary>只读取与本次宿主运行匹配的启动证据，不沿用协调器此前运行的结果。</summary>
@@ -1426,10 +1477,9 @@ where
                 .unconfirmed_blocks
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?;
-            if pending
-                .get(&setting_id)
-                .is_some_and(|existing| *existing != (operation, slot_id))
-            {
+            if pending.get(&setting_id).is_some_and(|existing| {
+                existing.operation != operation || !existing.matches_setting(&snapshot)
+            }) {
                 return Err(NexusError::Conflict);
             }
         }
@@ -1447,10 +1497,7 @@ where
                     &snapshot,
                     confirm_shared_destroy,
                 )?;
-                self.unconfirmed_blocks
-                    .lock()
-                    .map_err(|_| NexusError::Unavailable)?
-                    .insert(setting_id, (operation, slot_id));
+                self.remember_saved_block(snapshot, operation, slot_id, None)?;
                 return Ok(
                     PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
                 );
@@ -1462,10 +1509,7 @@ where
                 &snapshot,
                 confirm_shared_destroy,
             )?;
-            self.unconfirmed_blocks
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?
-                .insert(setting_id, (operation, slot_id));
+            self.remember_saved_block(snapshot, operation, slot_id, None)?;
             return Ok(
                 PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
                     storage_error: StorageError::ScopeMismatch,
@@ -1497,21 +1541,19 @@ where
         )?;
         runtime.retire_saved_value(&registration, &record, dispatch_rev, confirm_shared_destroy)?;
 
-        if let Err(storage_error) = self.prepare_saved_block_intent(&mut record, operation) {
-            self.unconfirmed_blocks
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?
-                .insert(setting_id, (operation, slot_id));
-            return Ok(
-                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
-            );
-        }
-
-        if let Err(storage_error) = self.commit_saved_block(&mut record, operation) {
-            self.unconfirmed_blocks
-                .lock()
-                .map_err(|_| NexusError::Unavailable)?
-                .insert(setting_id, (operation, slot_id));
+        // 两阶段都可能丢失回执。提交失败时记录仍保留原待办及其精确目标版本。
+        if let Err(storage_error) = self
+            .prepare_saved_block_intent(&mut record, operation)
+            .and_then(|()| self.commit_saved_block(&mut record, operation))
+        {
+            self.remember_saved_block(
+                snapshot,
+                operation,
+                slot_id,
+                record
+                    .pending_intent
+                    .map(|intent| intent.expected_storage_rev),
+            )?;
             return Ok(
                 PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
             );
@@ -1525,6 +1567,34 @@ where
             });
         }
         Ok(self.clean_deleted_record(record))
+    }
+
+    /// <summary>仅在失败路径移入已有快照的范围字段，不复制字符串或保存整份运行快照。</summary>
+    fn remember_saved_block(
+        &self,
+        snapshot: crate::SettingSnapshot,
+        operation: SavedEntryBlock,
+        slot_id: SlotId,
+        expected_rev: Option<u64>,
+    ) -> Result<(), NexusError> {
+        let binding = snapshot.binding.ok_or(NexusError::Forbidden)?;
+        self.unconfirmed_blocks
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?
+            .entry(snapshot.setting_id)
+            // 后续读取失败不能抹掉已知的目标版本。
+            .and_modify(|block| {
+                block.expected_rev = expected_rev.or(block.expected_rev);
+            })
+            .or_insert_with(|| UnconfirmedBlock {
+                operation,
+                expected_rev,
+                slot_id,
+                profile_id: snapshot.profile_id,
+                binding_id: binding.binding_id,
+                destination: binding.destination,
+            });
+        Ok(())
     }
 
     fn confirm_saved_block(&self, setting_id: SettingId) -> Result<(), NexusError> {
@@ -2031,7 +2101,7 @@ where
             .lock()
             .map_err(|_| NexusError::Unavailable)?
             .values()
-            .any(|&(_, blocked_slot)| blocked_slot == slot_id);
+            .any(|block| block.slot_id == slot_id);
         if has_recovery_conflict || has_unconfirmed_recovery || has_unconfirmed_block {
             return Err(NexusError::Forbidden);
         }
@@ -2069,6 +2139,8 @@ where
         Ok((rev, revoke_res))
     }
 
+    /// <summary>重用协调器时先恢复未确认的停用与删除阻断，逐项核对耐久证据。</summary>
+    /// <remarks>启动快照遗漏未决设置时报告该项 NotFound，仍须显式重试。只在旧运行退出后复用协调器。</remarks>
     /// Executes G13 startup recovery on a freshly started [`LocalNexusRuntime`]
     /// (`18` §可选的本地自动恢复 #1).
     ///
@@ -2089,6 +2161,30 @@ where
             .scope
             .try_write()
             .map_err(|_| StorageError::LockConflict)?;
+        // 独占范围内先按旧运行留下的可信范围阻断新设置。即使后端漏项或启动失败，也不能重新放行。
+        // 不在表锁内访问后端；未登记的设置保留原证据，不能据此确认停用或删除。
+        let has_blocks = {
+            let blocks = self
+                .unconfirmed_blocks
+                .lock()
+                .map_err(|_| StorageError::Unavailable)?;
+            for (&setting_id, block) in blocks.iter() {
+                let snapshot = match runtime.setting_snapshot(&block.profile_id, setting_id) {
+                    Ok(snapshot) => snapshot,
+                    Err(NexusError::NotFound) => continue,
+                    Err(_) => return Err(StorageError::Unavailable),
+                };
+                if !block.matches_setting(&snapshot) {
+                    return Err(StorageError::ScopeMismatch);
+                }
+                if !snapshot.local_disabled {
+                    runtime
+                        .block_saved_setting_snapshot(&registration, &snapshot, None)
+                        .map_err(|_| StorageError::Unavailable)?;
+                }
+            }
+            !blocks.is_empty()
+        };
         if let Err(err) = self.check_schema() {
             let entries = self
                 .metadata
@@ -2133,7 +2229,7 @@ where
         };
 
         let revoke_all = !clean_previous_exit;
-        let records = match self.start_run(
+        let (records, settings) = match self.start_run(
             runtime.host_run_id(),
             SourceStartupTransition::Recover(prev_marker),
         ) {
@@ -2172,10 +2268,23 @@ where
                 }
             });
         let mut outcomes = Vec::with_capacity(records.len());
-        self.unconfirmed_blocks
-            .lock()
-            .map_err(|_| StorageError::Unavailable)?
-            .clear();
+        if has_blocks {
+            // 复用启动事务的唯一性索引。漏报的设置也要出现在报告中，不能把空快照当作已结算。
+            let blocks = self
+                .unconfirmed_blocks
+                .lock()
+                .map_err(|_| StorageError::Unavailable)?;
+            for &setting_id in blocks.keys() {
+                if !settings.contains(&setting_id) {
+                    outcomes.push(EntryRecoveryOutcome::BlockedError {
+                        setting_id,
+                        storage_error: Some(StorageError::NotFound),
+                        runtime_error: None,
+                    });
+                }
+            }
+        }
+        drop(settings);
         for record in records {
             if revoke_all {
                 self.release_recovery_fence(record.setting_id)?;
@@ -2184,6 +2293,28 @@ where
                 Some(PendingStorageOpKind::Disable) => Some(SavedEntryBlock::Disable),
                 Some(PendingStorageOpKind::Delete { .. }) => Some(SavedEntryBlock::Delete),
                 _ => None,
+            };
+            // 范围写锁保证此轮核对和结算之间不会插入新的阻断。普通启动不逐条获取表锁。
+            let settle = if has_blocks {
+                let blocks = self
+                    .unconfirmed_blocks
+                    .lock()
+                    .map_err(|_| StorageError::Unavailable)?;
+                if let Some(block) = blocks.get(&record.setting_id) {
+                    if !block.matches_record(&record, pending_block) {
+                        outcomes.push(EntryRecoveryOutcome::BlockedError {
+                            setting_id: record.setting_id,
+                            storage_error: Some(StorageError::LockConflict),
+                            runtime_error: None,
+                        });
+                        continue;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             };
             if pending_block.is_some()
                 || matches!(
@@ -2228,6 +2359,10 @@ where
                     continue;
                 }
                 self.release_recovery_fence(recovered.setting_id)?;
+                if settle {
+                    self.confirm_saved_block(setting_id)
+                        .map_err(|_| StorageError::Unavailable)?;
+                }
                 if operation == SavedEntryBlock::Delete {
                     outcomes.push(EntryRecoveryOutcome::DeletedIgnored {
                         setting_id,
@@ -2240,6 +2375,10 @@ where
                     });
                 }
                 continue;
+            }
+            if settle {
+                self.confirm_saved_block(record.setting_id)
+                    .map_err(|_| StorageError::Unavailable)?;
             }
             // <summary>先落实已提交的停用或删除，再核对撤销待办。矛盾记录不能跳过运行阻断。</summary>
             if let Some(intent) = record

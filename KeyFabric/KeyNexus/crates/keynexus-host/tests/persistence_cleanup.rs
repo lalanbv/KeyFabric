@@ -3321,3 +3321,191 @@ fn failed_retry_of_unconfirmed_delete_preserves_block_fence() {
     );
     host.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+/// <summary>待办写入前失败。重用协调器时，无论启动快照有无原记录，都要保留阻断，直到显式重试。</summary>
+#[test]
+fn incomplete_startup_snapshot_preserves_unconfirmed_saved_block() {
+    for omit in [true, false] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, other]) = runtime();
+        let saved = save(&store, &host, &profile, setting);
+        let sibling = save(&store, &host, &profile, other);
+        store.metadata().interrupt_write(1, false);
+        assert_eq!(
+            store.disable_saved_entry(&host, &profile, setting),
+            Ok(
+                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                    storage_error: StorageError::Unavailable,
+                }
+            )
+        );
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        if omit {
+            *store.metadata().omitted_entry.lock().unwrap() = Some(setting);
+        }
+        let (next, _, _) = runtime();
+        let report = store.recover_on_startup(&next).unwrap();
+        let expected = if omit {
+            StorageError::NotFound
+        } else {
+            StorageError::LockConflict
+        };
+        assert!(
+            report
+                .entries
+                .contains(&EntryRecoveryOutcome::BlockedError {
+                    setting_id: setting,
+                    storage_error: Some(expected),
+                    runtime_error: None,
+                })
+        );
+        let marker = backend.read_exit_marker().unwrap();
+        assert_eq!(
+            store.mark_clean_exit(&next, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(backend.read_exit_marker().unwrap(), marker);
+        assert!(
+            next.setting_snapshot(&profile, setting)
+                .unwrap()
+                .local_disabled
+        );
+        assert!(
+            !next
+                .setting_snapshot(&profile, other)
+                .unwrap()
+                .local_disabled
+        );
+        assert_eq!(backend.get_entry(other).unwrap(), Some(sibling));
+        assert_eq!(backend.get_entry(setting).unwrap(), Some(saved.clone()));
+        assert_eq!(
+            store.allow_external_checked(&next, saved.slot_id, 0),
+            Err(NexusError::Forbidden)
+        );
+        assert!(
+            store
+                .apply_saved_credential(&next, &profile, setting, 1, 0)
+                .is_err()
+        );
+        assert_eq!(
+            store.disable_saved_entry(&next, &profile, setting),
+            Ok(PersistenceStageOutcome::DurablyDisabled { storage_rev: 2 })
+        );
+        store
+            .mark_clean_exit(&next, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
+}
+
+/// <summary>待办或终态已经提交但回执丢失时，重启只结算相符的停用或删除，不重复推进版本。</summary>
+#[test]
+fn startup_settles_matching_disable_and_delete_after_lost_ack() {
+    for delete in [false, true] {
+        for write in [1, 2] {
+            let backend = Arc::new(InMemoryPersistenceBackend::new());
+            let store = manager(&backend);
+            let (host, profile, [setting, _]) = runtime();
+            save(&store, &host, &profile, setting);
+            store.metadata().interrupt_write(write, true);
+            let outcome = if delete {
+                store.delete_saved_entry(&host, &profile, setting, false)
+            } else {
+                store.disable_saved_entry(&host, &profile, setting)
+            };
+            assert_eq!(
+                outcome,
+                Ok(
+                    PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                        storage_error: StorageError::WriteOutcomeUnknown,
+                    }
+                )
+            );
+            host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+            let (next, _, _) = runtime();
+            store.recover_on_startup(&next).unwrap();
+            assert!(
+                next.setting_snapshot(&profile, setting)
+                    .unwrap()
+                    .local_disabled
+            );
+            let record = backend.get_entry(setting).unwrap().unwrap();
+            assert_eq!(record.storage_rev, 2);
+            if delete {
+                assert!(matches!(
+                    record.state,
+                    PersistedEntryState::DeletedPendingCleanup
+                        | PersistedEntryState::DeletedCleaned
+                ));
+            } else {
+                assert_eq!(record.state, PersistedEntryState::Disabled);
+            }
+            store
+                .mark_clean_exit(&next, ShutdownDeadline::from_millis(500))
+                .unwrap();
+        }
+    }
+}
+
+/// <summary>旧版本、错误绑定或不同操作的终态都不能结算原请求。同批已核实的另一项可正常启用。</summary>
+#[test]
+fn startup_settles_only_the_matching_block_in_a_mixed_snapshot() {
+    for mismatch in ["version", "binding", "operation"] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, other]) = runtime();
+        for id in [setting, other] {
+            save(&store, &host, &profile, id);
+            store.metadata().interrupt_write(2, true);
+            assert!(matches!(
+                store.disable_saved_entry(&host, &profile, id),
+                Ok(
+                    PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                        storage_error: StorageError::WriteOutcomeUnknown,
+                    }
+                )
+            ));
+        }
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        let mut changed = backend.get_entry(setting).unwrap().unwrap();
+        match mismatch {
+            "version" => changed.storage_rev -= 1,
+            "binding" => changed.binding_id = BindingId::from_bytes([9; 16]),
+            "operation" => {
+                changed.state = PersistedEntryState::DeletedCleaned;
+                changed.active_secret_ref = None;
+                changed.active_secret_storage_rev = None;
+            }
+            _ => unreachable!(),
+        }
+        *store.metadata().omitted_entry.lock().unwrap() = Some(setting);
+        *store.metadata().extra_snapshot_entry.lock().unwrap() = Some(changed);
+        let (next, _, _) = runtime();
+        let report = store.recover_on_startup(&next).unwrap();
+        assert!(
+            report
+                .entries
+                .contains(&EntryRecoveryOutcome::BlockedError {
+                    setting_id: setting,
+                    storage_error: Some(StorageError::LockConflict),
+                    runtime_error: None,
+                })
+        );
+        assert_eq!(store.enable_saved_entry(&next, &profile, other), Ok(3));
+        assert_eq!(
+            store.enable_saved_entry(&next, &profile, setting),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(
+            store.mark_clean_exit(&next, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
+        assert_eq!(
+            store.disable_saved_entry(&next, &profile, setting),
+            Ok(PersistenceStageOutcome::DurablyDisabled { storage_rev: 2 })
+        );
+        store
+            .mark_clean_exit(&next, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
+}
