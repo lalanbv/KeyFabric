@@ -3447,6 +3447,178 @@ fn startup_settles_matching_disable_and_delete_after_lost_ack() {
     }
 }
 
+/// <summary>启动和显式重试都必须保留原待办的身份。冲突期间不能改写记录、清理引用或确认完整退场。</summary>
+#[test]
+fn startup_and_retry_require_the_original_saved_block_target() {
+    for (delete, write, mismatch) in [
+        (false, 2, "revision"),
+        (true, 2, "revision"),
+        (false, 1, "task"),
+        (true, 1, "task"),
+        (true, 2, "task"),
+        (false, 2, "reference"),
+        (true, 1, "reference"),
+        (true, 2, "reference"),
+        (false, 1, "secret_revision"),
+    ] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, other]) = runtime();
+        let original = save(&store, &host, &profile, setting);
+        let sibling = save(&store, &host, &profile, other);
+        let block = |runtime: &LocalNexusRuntime| {
+            if delete {
+                store.delete_saved_entry(runtime, &profile, setting, false)
+            } else {
+                store.disable_saved_entry(runtime, &profile, setting)
+            }
+        };
+        store.metadata().interrupt_write(write, true);
+        assert_eq!(
+            block(&host),
+            Ok(
+                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                    storage_error: StorageError::WriteOutcomeUnknown,
+                }
+            )
+        );
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        let confirmed = backend.get_entry(setting).unwrap().unwrap();
+        let mut changed = confirmed.clone();
+        match mismatch {
+            "revision" => {
+                changed.storage_rev -= 1;
+                if let Some(intent) = &mut changed.pending_intent {
+                    intent.expected_storage_rev = changed.storage_rev;
+                }
+            }
+            "task" => {
+                let intent = changed.pending_intent.as_mut().unwrap();
+                let alternate = StorageTaskId::from_bytes([7; 16]);
+                intent.task_id = if intent.task_id == alternate {
+                    StorageTaskId::from_bytes([8; 16])
+                } else {
+                    alternate
+                };
+            }
+            "reference" => {
+                if delete {
+                    changed.pending_intent.as_mut().unwrap().kind = PendingStorageOpKind::Delete {
+                        ref_to_cleanup: sibling.active_secret_ref,
+                    };
+                }
+                if delete && write == 2 {
+                    changed.pending_cleanup_refs = vec![sibling.active_secret_ref.unwrap()];
+                } else {
+                    changed.active_secret_ref = sibling.active_secret_ref;
+                }
+            }
+            "secret_revision" => changed.active_secret_storage_rev = None,
+            _ => unreachable!(),
+        }
+        backend.put_entry(changed.clone()).unwrap();
+        let (next, _, _) = runtime();
+        let report = store.recover_on_startup(&next).unwrap();
+        assert!(
+            report
+                .entries
+                .contains(&EntryRecoveryOutcome::BlockedError {
+                    setting_id: setting,
+                    storage_error: Some(StorageError::LockConflict),
+                    runtime_error: None,
+                }),
+            "启动误认 {mismatch}，删除={delete}，写入={write}"
+        );
+        assert_eq!(
+            block(&next),
+            Err(NexusError::Conflict),
+            "重试误认 {mismatch}，删除={delete}，写入={write}"
+        );
+        assert_eq!(backend.get_entry(setting).unwrap(), Some(changed));
+        assert!(backend.vault_contains(original.active_secret_ref.unwrap()));
+        assert_eq!(
+            store.allow_external_checked(&next, original.slot_id, 0),
+            Err(NexusError::Forbidden)
+        );
+        assert_eq!(
+            store.mark_clean_exit(&next, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
+        backend.put_entry(confirmed).unwrap();
+        let expected = if delete {
+            PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev: 2 }
+        } else {
+            PersistenceStageOutcome::DurablyDisabled { storage_rev: 2 }
+        };
+        assert_eq!(block(&next), Ok(expected));
+        assert_eq!(
+            backend.vault_contains(original.active_secret_ref.unwrap()),
+            !delete
+        );
+        assert!(backend.vault_contains(sibling.active_secret_ref.unwrap()));
+        assert_eq!(backend.get_entry(other).unwrap(), Some(sibling));
+        store
+            .mark_clean_exit(&next, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
+}
+
+/// <summary>启动撤销旧批准只更新元数据，不能把撤销当作停用。原引用仍可显式停用，替换的引用不行。</summary>
+#[test]
+fn startup_revocation_allows_retry_only_for_the_original_saved_version() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, other]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    let sibling = save(&store, &host, &profile, other);
+    store
+        .apply_saved_credential(&host, &profile, setting, 1, 0)
+        .unwrap();
+    store
+        .approve_auto_recovery(&host, &profile, setting, 1)
+        .unwrap();
+    store.metadata().interrupt_write(1, false);
+    assert_eq!(
+        store.disable_saved_entry(&host, &profile, setting),
+        Ok(
+            PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                storage_error: StorageError::Unavailable,
+            }
+        )
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    let (next, _, _) = runtime();
+    let report = store.recover_on_startup(&next).unwrap();
+    assert!(report.revoked_stale_approvals);
+    let revoked = backend.get_entry(setting).unwrap().unwrap();
+    assert_eq!(revoked.storage_rev, 2);
+    assert!(revoked.auto_recovery.is_none());
+    assert_eq!(revoked.active_secret_ref, saved.active_secret_ref);
+    assert_eq!(
+        revoked.active_secret_storage_rev,
+        saved.active_secret_storage_rev
+    );
+    let mut replaced = revoked.clone();
+    replaced.active_secret_ref = sibling.active_secret_ref;
+    backend.put_entry(replaced).unwrap();
+    assert_eq!(
+        store.disable_saved_entry(&next, &profile, setting),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        store.mark_clean_exit(&next, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    backend.put_entry(revoked).unwrap();
+    assert_eq!(
+        store.disable_saved_entry(&next, &profile, setting),
+        Ok(PersistenceStageOutcome::DurablyDisabled { storage_rev: 3 })
+    );
+    store
+        .mark_clean_exit(&next, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
 /// <summary>旧版本、错误绑定或不同操作的终态都不能结算原请求。同批已核实的另一项可正常启用。</summary>
 #[test]
 fn startup_settles_only_the_matching_block_in_a_mixed_snapshot() {

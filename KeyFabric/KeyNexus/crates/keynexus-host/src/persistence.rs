@@ -530,11 +530,76 @@ enum SavedEntryBlock {
 /// <summary>仅保留原操作与非秘密范围。重用协调器时，相同设置标识不足以证明是原来的绑定。</summary>
 struct UnconfirmedBlock {
     operation: SavedEntryBlock,
-    expected_rev: Option<u64>,
+    target: Option<SavedBlockTarget>,
     slot_id: SlotId,
     profile_id: ProfileId,
     binding_id: keynexus_types::BindingId,
     destination: keynexus_types::CanonicalDestination,
+}
+
+/// <summary>已生成待办时保留原任务与非秘密引用。元数据版本与不可变的密钥写入版本分别核对。</summary>
+#[derive(Clone, Copy)]
+struct SavedBlockTarget {
+    task_id: StorageTaskId,
+    expected_rev: u64,
+    secret_ref: Option<SecretRefId>,
+    secret_rev: Option<u64>,
+    had_approval: bool,
+}
+
+impl SavedBlockTarget {
+    /// <summary>只接受原待办或对应终态。删除清理可缩短清单，但不能换成另一引用。</summary>
+    fn matches_result(&self, record: &PersistedMetadataRecord) -> bool {
+        if let Some(intent) = record.pending_intent {
+            if intent.task_id != self.task_id || intent.expected_storage_rev != self.expected_rev {
+                return false;
+            }
+        } else if record.storage_rev != self.expected_rev {
+            return false;
+        }
+        match record.state {
+            PersistedEntryState::DeletedCleaned => is_confirmed_tombstone(record),
+            PersistedEntryState::DeletedPendingCleanup => {
+                is_confirmed_tombstone(record)
+                    && match record.pending_intent.map(|intent| intent.kind) {
+                        Some(PendingStorageOpKind::Delete { ref_to_cleanup }) => {
+                            ref_to_cleanup == self.secret_ref
+                                || (ref_to_cleanup.is_none()
+                                    && self.secret_ref.is_some_and(|reference| {
+                                        !record.pending_cleanup_refs.contains(&reference)
+                                    }))
+                        }
+                        _ => false,
+                    }
+            }
+            _ => self.matches_secret(record),
+        }
+    }
+
+    /// <summary>未提交待办可由用户显式重试。启动事务撤销原批准时，只有元数据版本会前进一步。</summary>
+    fn can_retry(&self, record: &PersistedMetadataRecord, operation: SavedEntryBlock) -> bool {
+        if record.pending_intent.is_some()
+            || matches!(
+                record.state,
+                PersistedEntryState::DeletedPendingCleanup | PersistedEntryState::DeletedCleaned
+            )
+            || (operation == SavedEntryBlock::Disable
+                && record.state == PersistedEntryState::Disabled)
+        {
+            return record.auto_recovery.is_none() && self.matches_result(record);
+        }
+        self.matches_secret(record)
+            && (record.storage_rev.checked_add(1) == Some(self.expected_rev)
+                || (self.had_approval
+                    && record.auto_recovery.is_none()
+                    && record.storage_rev == self.expected_rev))
+    }
+
+    /// <summary>停用及未提交的删除都保留原引用与写入版本。</summary>
+    fn matches_secret(&self, record: &PersistedMetadataRecord) -> bool {
+        record.active_secret_ref == self.secret_ref
+            && record.active_secret_storage_rev == self.secret_rev
+    }
 }
 
 impl UnconfirmedBlock {
@@ -558,12 +623,9 @@ impl UnconfirmedBlock {
             && self.binding_id == record.binding_id
             && self.destination == record.destination
             && record.auto_recovery.is_none()
-            && self.expected_rev.is_none_or(|expected| {
-                record
-                    .pending_intent
-                    .map_or(record.storage_rev, |intent| intent.expected_storage_rev)
-                    == expected
-            })
+            && self
+                .target
+                .is_none_or(|target| target.matches_result(record))
             && match pending {
                 Some(operation) => operation == self.operation,
                 None => match self.operation {
@@ -1472,17 +1534,21 @@ where
         } else {
             SavedEntryBlock::Disable
         };
-        {
+        let target = {
             let pending = self
                 .unconfirmed_blocks
                 .lock()
                 .map_err(|_| NexusError::Unavailable)?;
-            if pending.get(&setting_id).is_some_and(|existing| {
-                existing.operation != operation || !existing.matches_setting(&snapshot)
-            }) {
-                return Err(NexusError::Conflict);
+            match pending.get(&setting_id) {
+                Some(existing)
+                    if existing.operation == operation && existing.matches_setting(&snapshot) =>
+                {
+                    existing.target
+                }
+                Some(_) => return Err(NexusError::Conflict),
+                None => None,
             }
-        }
+        };
 
         let mut record = match self
             .check_schema()
@@ -1528,6 +1594,9 @@ where
         if record.pending_intent.is_some() && !pending_block_intent_matches(&record, operation) {
             return Err(NexusError::Conflict);
         }
+        if target.is_some_and(|target| !target.can_retry(&record, operation)) {
+            return Err(NexusError::Conflict);
+        }
         runtime.validate_saved_block(&record, &snapshot, confirm_shared_destroy)?;
 
         // `18-implementation-review.md` §持久化与恢复 #3:
@@ -1542,6 +1611,7 @@ where
         runtime.retire_saved_value(&registration, &record, dispatch_rev, confirm_shared_destroy)?;
 
         // 两阶段都可能丢失回执。提交失败时记录仍保留原待办及其精确目标版本。
+        let had_approval = record.auto_recovery.is_some();
         if let Err(storage_error) = self
             .prepare_saved_block_intent(&mut record, operation)
             .and_then(|()| self.commit_saved_block(&mut record, operation))
@@ -1550,9 +1620,13 @@ where
                 snapshot,
                 operation,
                 slot_id,
-                record
-                    .pending_intent
-                    .map(|intent| intent.expected_storage_rev),
+                record.pending_intent.map(|intent| SavedBlockTarget {
+                    task_id: intent.task_id,
+                    expected_rev: intent.expected_storage_rev,
+                    secret_ref: record.active_secret_ref,
+                    secret_rev: record.active_secret_storage_rev,
+                    had_approval,
+                }),
             )?;
             return Ok(
                 PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { storage_error },
@@ -1575,7 +1649,7 @@ where
         snapshot: crate::SettingSnapshot,
         operation: SavedEntryBlock,
         slot_id: SlotId,
-        expected_rev: Option<u64>,
+        target: Option<SavedBlockTarget>,
     ) -> Result<(), NexusError> {
         let binding = snapshot.binding.ok_or(NexusError::Forbidden)?;
         self.unconfirmed_blocks
@@ -1584,11 +1658,11 @@ where
             .entry(snapshot.setting_id)
             // 后续读取失败不能抹掉已知的目标版本。
             .and_modify(|block| {
-                block.expected_rev = expected_rev.or(block.expected_rev);
+                block.target = target.or(block.target);
             })
             .or_insert_with(|| UnconfirmedBlock {
                 operation,
-                expected_rev,
+                target,
                 slot_id,
                 profile_id: snapshot.profile_id,
                 binding_id: binding.binding_id,
