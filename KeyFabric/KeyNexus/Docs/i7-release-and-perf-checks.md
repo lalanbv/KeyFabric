@@ -48,9 +48,24 @@ cargo test --manifest-path Cargo.toml --locked -p keynexus-host --all-features -
 - [清理快照](../crates/keynexus-host/src/shutdown.rs)在目录读锁内复制最多 64 个槽引用，锁外逐槽清理，按原顺序归还引用。引用数组在 64 位目标为 512 字节，不含其他栈帧。超限会在首次清理前失败。独立失败回归还检查清理过程中可以改动目录、出错不发布停止、引用均释放、重试取新快照。
 - 在 Apple 目标上，门控、完成通知、配置排空和订阅的相关同步对象在构造时准备，首次通知发生在对象发布前。初始化开销计入构造。测试统计 `alloc`、`alloc_zeroed` 和 `realloc`，不计释放。未涵盖其他线程、实际等待、网络收发、适配器回调或任意业务对象的析构，也不证明整进程零分配。
 
+## 准入样本的有效条件
+
+时延和分配示例都使用夹具给定的宿主、目标槽、写入次序和输入长度校验准入记录。固定值的单线程、八线程、宿主选择、同叶直连与路由时延在清理前取得实际输出长度，保留清理计时，停止单项计时后再判定记录与长度。单线程槽、普通八线程槽和宿主选择还在预热时核对合成值。分配示例的成功复制在计数窗口内逐项比较全部字节，失败诊断不打印缓冲内容。八读一写沿用下文单独的计时口径。
+
+| 拒绝场景 | 必须返回 | 额外核对 |
+|---|---|---|
+| 空槽 | `NoCurrentValue` | 单线程时延与分配均检查 |
+| 错绑定、版本冲突、短缓冲 | 依次为 `DestinationMismatch`、`Conflict`、`BufferTooSmall` | 前两组首项各接手非空输出 |
+| 路由急停 | `NoCurrentValue` | 满环测试后先恢复同一叶子，用单独尝试成功准入。另备新尝试再急停，核对版本推进、阻断与凭证版本移除 |
+| 租约到期、八项授权同时到期 | `NoCurrentValue` | 拨钟前有租约，采样后已阻断、版本推进且无凭证版本 |
+
+每次拒绝都要求可读输出为空。路由急停与租约到期的分配测量保留前一次成功输出供第一次拒绝清理。到期分配一行只在首次请求结算到期，其余请求测已阻断的重复拒绝。八项同时到期的时延每次重建夹具。拒绝检查在优化构建也生效，错场景时整次运行作废。
+
+分配计数只在当前线程开启，嵌套进入会在重置计数前失败，正常返回和异常展开均关闭窗口。准备夹具、运行前置探针、检查状态快照和打印结果在单项计时及分配计数之外。新增核对会改变相邻操作间隔与调度，按源版本分开留样。这里只验证观测到的输出和状态，不能单凭输出为空推断后备存储清零。
+
 ## 量测失败与线程回收
 
-`cargo test --locked --all-features` 同时运行时延示例的方法与线程回归，默认构建仍跳过要求 `control` 的示例。快速运行不是这些断言的替代。分配与时延示例共用可关闭的阶段会合；只有本阶段全员到达才继续，正常离场不撤销已经完成的阶段。创建中断、登记或采样异常导致本轮失败，作用域回收已启动线程，不把不完整的样本记入分位数或零分配结论。过载负载在量测展开时也会收到停止信号并逐一回收。进程非零退出时整次输出作废。
+`cargo test --locked --all-features` 同时运行分配与时延示例的场景判定、计数恢复与线程回归，默认构建仍跳过要求 `control` 的示例。快速运行不是这些断言的替代。分配与时延示例共用可关闭的阶段会合；只有本阶段全员到达才继续，正常离场不撤销已经完成的阶段。创建中断、登记或采样异常导致本轮失败，作用域回收已启动线程，不把不完整的样本记入分位数或零分配结论。过载负载在量测展开时也会收到停止信号并逐一回收。进程非零退出时整次输出作废。
 
 协调与回收在单项计时和线程分配计数窗口之外。更换会合实现可能改变线程起步分布，须按源版本分别留样，不把新旧数据合池。上述保证限于可展开的异常和能够返回的操作，不保证中止进程或永久阻塞的外部调用可恢复，也不表示完整进程零分配。
 
@@ -74,11 +89,11 @@ KF-20 的两项 G18 过载时延场景使用固定两个工作线程。主线程
 ```sh
 for toolchain in stable 1.88.0; do
   cargo +"$toolchain" test --locked --manifest-path KeyFabric/KeyNexus/Cargo.toml \
-    -p keynexus-host --all-features --example perf_nexus_latency || exit 1
+    -p keynexus-host --all-features --example perf_nexus_alloc --example perf_nexus_latency || exit 1
   cargo +"$toolchain" run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml \
     -p keynexus-host --all-features --example perf_nexus_latency -- --quick || exit 1
   cargo +"$toolchain" run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml \
-    -p keynexus-host --all-features --example perf_nexus_latency || exit 1
+    -p keynexus-host --all-features --example perf_nexus_alloc --example perf_nexus_latency || exit 1
 done
 ```
 

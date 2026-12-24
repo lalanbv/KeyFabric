@@ -7,6 +7,8 @@
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
 //!     --features control --example perf_nexus_alloc -- [--quick]
 
+#[path = "contention/admission.rs"]
+mod admission;
 mod contention;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -101,19 +103,44 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+/// <summary>只负责当前调用线程的计数开关，异常展开时也恢复关闭。</summary>
+struct CountingWindow;
+
+impl Drop for CountingWindow {
+    /// <summary>先关窗再读取计数，避免后续诊断或回收污染下一轮。</summary>
+    fn drop(&mut self) {
+        COUNTING.with(|active| active.set(false));
+    }
+}
+
+/// <summary>禁止嵌套重置外层计数，每个窗口独占当前线程的三个计数器。</summary>
 fn count_window<R>(f: impl FnOnce() -> R) -> (R, AllocCounts) {
+    assert!(!COUNTING.with(Cell::get), "禁止嵌套分配计数");
     ALLOCS.with(|c| c.set(0));
     ZEROED.with(|c| c.set(0));
     REALLOCS.with(|c| c.set(0));
     COUNTING.with(|active| active.set(true));
+    let window = CountingWindow;
     let out = f();
-    COUNTING.with(|active| active.set(false));
+    drop(window);
     let counts = AllocCounts {
         alloc: ALLOCS.with(Cell::get),
         alloc_zeroed: ZEROED.with(Cell::get),
         realloc: REALLOCS.with(Cell::get),
     };
     (out, counts)
+}
+
+/// <summary>计数期间逐项核对完整合成值，断言只给固定消息，避免打印缓冲内容。</summary>
+fn check_copy(
+    actual: keynexus_types::AdmissionRecord,
+    expected: keynexus_types::AdmissionRecord,
+    output: &[u8],
+    input: &[u8],
+) {
+    let output = black_box(output);
+    admission::check(Ok(black_box(actual)), output.len(), Ok(expected));
+    assert!(output == input, "合成值复制不完整");
 }
 
 fn synthetic_key(len: usize) -> Vec<u8> {
@@ -268,14 +295,21 @@ fn main() -> ExitCode {
     // Empty slot failure path
     let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
     for _ in 0..warmup {
-        let _ = slot.admit_auth_into(&reg, dest, None, &mut out);
+        let result = slot.admit_auth_into(&reg, dest, None, &mut out);
+        admission::check(
+            result,
+            out.as_bytes().len(),
+            Err(NexusError::NoCurrentValue),
+        );
     }
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
-            let err = slot
-                .admit_auth_into(&reg, dest, None, &mut out)
-                .unwrap_err();
-            black_box(err);
+            let err = slot.admit_auth_into(&reg, dest, None, &mut out).err();
+            admission::rejected(
+                black_box(err),
+                out.as_bytes().len(),
+                NexusError::NoCurrentValue,
+            );
         }
     });
     record_row(
@@ -292,17 +326,16 @@ fn main() -> ExitCode {
         .prepare_local_set(0, SecretInput::from_bytes(&key256).unwrap(), &write_pool)
         .unwrap();
     let rev = slot.set_local(&reg, prep).unwrap();
+    let expected256 = admission::expected(host_run_id, slot_id, 1, key256.len());
     for _ in 0..warmup {
         let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
-        black_box(out.as_bytes());
-        black_box(rec);
+        check_copy(rec, expected256, out.as_bytes(), &key256);
         out.clear();
     }
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
             let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
-            black_box(out.as_bytes());
-            black_box(rec);
+            check_copy(rec, expected256, out.as_bytes(), &key256);
             out.clear();
         }
     });
@@ -315,12 +348,17 @@ fn main() -> ExitCode {
     );
 
     // Wrong binding, rev conflict, short buffer failures
+    // 让错绑定、版本冲突的第一项接手上一次成功的非空输出，不能依赖调用方预清理。
+    let seed = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+    check_copy(seed, expected256, out.as_bytes(), &key256);
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
-            let err = slot
-                .admit_auth_into(&reg, wrong_dest, None, &mut out)
-                .unwrap_err();
-            black_box(err);
+            let err = slot.admit_auth_into(&reg, wrong_dest, None, &mut out).err();
+            admission::rejected(
+                black_box(err),
+                out.as_bytes().len(),
+                NexusError::DestinationMismatch,
+            );
         }
     });
     record_row(
@@ -331,12 +369,14 @@ fn main() -> ExitCode {
         &mut failures,
     );
 
+    let seed = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+    check_copy(seed, expected256, out.as_bytes(), &key256);
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
             let err = slot
                 .admit_auth_into(&reg, dest, Some(999_999), &mut out)
-                .unwrap_err();
-            black_box(err);
+                .err();
+            admission::rejected(black_box(err), out.as_bytes().len(), NexusError::Conflict);
         }
     });
     record_row(
@@ -350,10 +390,12 @@ fn main() -> ExitCode {
     let mut short_out = AuthBuffer::<32>::new();
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
-            let err = slot
-                .admit_auth_into(&reg, dest, None, &mut short_out)
-                .unwrap_err();
-            black_box(err);
+            let err = slot.admit_auth_into(&reg, dest, None, &mut short_out).err();
+            admission::rejected(
+                black_box(err),
+                short_out.as_bytes().len(),
+                NexusError::BufferTooSmall,
+            );
         }
     });
     record_row(
@@ -370,11 +412,11 @@ fn main() -> ExitCode {
         .prepare_local_set(rev, SecretInput::from_bytes(&key4096).unwrap(), &write_pool)
         .unwrap();
     slot.set_local(&reg, prep4096).unwrap();
+    let expected4096 = admission::expected(host_run_id, slot_id, 2, key4096.len());
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
             let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
-            black_box(out.as_bytes());
-            black_box(rec);
+            check_copy(rec, expected4096, out.as_bytes(), &key4096);
             out.clear();
         }
     });
@@ -396,6 +438,8 @@ fn main() -> ExitCode {
         )
         .unwrap();
     slot.set_local(&reg, prep256).unwrap();
+    let bytes = key256.as_slice();
+    let contended = admission::expected(host_run_id, slot_id, 3, bytes.len());
     let counts = contention::collect(threads, |_| {
         let slot = Arc::clone(&slot);
         let gate = Arc::clone(&gate);
@@ -406,8 +450,7 @@ fn main() -> ExitCode {
                 let rec = slot
                     .admit_auth_into(&registration, dest, None, &mut local_out)
                     .unwrap();
-                black_box(local_out.as_bytes());
-                black_box(rec);
+                check_copy(rec, contended, local_out.as_bytes(), bytes);
                 local_out.clear();
             }
             round.wait()?;
@@ -416,8 +459,7 @@ fn main() -> ExitCode {
                     let rec = slot
                         .admit_auth_into(&registration, dest, None, &mut local_out)
                         .unwrap();
-                    black_box(local_out.as_bytes());
-                    black_box(rec);
+                    check_copy(rec, contended, local_out.as_bytes(), bytes);
                     local_out.clear();
                 }
             });
@@ -494,6 +536,19 @@ fn main() -> ExitCode {
             .unwrap();
     }
 
+    let selected = admission::expected(
+        runtime.host_run_id(),
+        registered[1].slot_id,
+        1,
+        key256.len(),
+    );
+    let routed = admission::expected(
+        runtime.host_run_id(),
+        registered[63].slot_id,
+        1,
+        key256.len(),
+    );
+
     // RequestAdmitter success & failure
     let admitter = runtime.request_admitter(registered[1].slot_id).unwrap();
     let adm_dest = VerifiedDestinationRef {
@@ -503,15 +558,13 @@ fn main() -> ExitCode {
     };
     for _ in 0..warmup {
         let rec = admitter.admit_auth_into(adm_dest, &mut out).unwrap();
-        black_box(out.as_bytes());
-        black_box(rec);
+        check_copy(rec, selected, out.as_bytes(), &key256);
         out.clear();
     }
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
             let rec = admitter.admit_auth_into(adm_dest, &mut out).unwrap();
-            black_box(out.as_bytes());
-            black_box(rec);
+            check_copy(rec, selected, out.as_bytes(), &key256);
             out.clear();
         }
     });
@@ -806,8 +859,7 @@ fn main() -> ExitCode {
         let rec = runtime
             .admit_route_attempt_record_into(&attempt, &vconn, &mut out)
             .unwrap();
-        black_box(out.as_bytes());
-        black_box(rec);
+        check_copy(rec, routed, out.as_bytes(), &key256);
         out.clear();
     }
     let mut route_ok_counts = AllocCounts::default();
@@ -826,8 +878,7 @@ fn main() -> ExitCode {
             let rec = runtime
                 .admit_route_attempt_record_into(&attempt, &vconn, &mut out)
                 .unwrap();
-            black_box(out.as_bytes());
-            black_box(rec);
+            check_copy(rec, routed, out.as_bytes(), &key256);
             out.clear();
         });
         route_ok_counts.alloc += c.alloc;
@@ -909,6 +960,36 @@ fn main() -> ExitCode {
     );
 
     // Emergency disarm leaf 63 -> failure path MUST also be zero-allocation!
+    // 审计满环用例已经阻断此叶子。先恢复并用独立尝试证明同一路由能正常准入。
+    let armed_rev = emergency_admin
+        .set_local(last_rev, SecretInput::from_bytes(&key256).unwrap())
+        .unwrap();
+    {
+        let ready = emergency_admin.snapshot().unwrap();
+        assert_eq!(ready.rev, armed_rev);
+        assert_eq!(ready.state, keynexus_types::SlotStateKind::Baseline);
+        let rev = ready.credential_rev.unwrap();
+        let probe = runtime
+            .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
+            .unwrap();
+        let connection = VerifiedConnection::verify_route_attempt(
+            &probe,
+            bindings[63].destination.clone(),
+            "m63.alloc.test",
+            true,
+        )
+        .unwrap();
+        let record = runtime
+            .admit_route_attempt_record_into(&probe, &connection, &mut out)
+            .unwrap();
+        check_copy(
+            record,
+            admission::expected(runtime.host_run_id(), emergency_slot, rev, key256.len()),
+            out.as_bytes(),
+            &key256,
+        );
+        // 有意保留探针的输出，第一次拒绝必须清空。
+    }
     let disarmed_attempt = runtime
         .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
         .unwrap();
@@ -919,18 +1000,22 @@ fn main() -> ExitCode {
         true,
     )
     .unwrap();
-    runtime
-        .local_admin(registered[63].slot_id)
-        .unwrap()
-        .block_and_disarm()
-        .unwrap();
+    let blocked_rev = emergency_admin.block_and_disarm().unwrap();
+    let blocked = emergency_admin.snapshot().unwrap();
+    assert_eq!(blocked_rev, armed_rev + 1);
+    assert_eq!(blocked.rev, blocked_rev);
+    assert_eq!(blocked.state, keynexus_types::SlotStateKind::Blocked);
+    assert!(blocked.credential_rev.is_none());
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
             let err = runtime
                 .admit_route_attempt_record_into(&disarmed_attempt, &disarmed_vconn, &mut out)
-                .unwrap_err();
-            black_box(err);
-            assert!(out.is_empty());
+                .err();
+            admission::rejected(
+                black_box(err),
+                out.as_bytes().len(),
+                NexusError::NoCurrentValue,
+            );
         }
     });
     record_row(
@@ -972,8 +1057,7 @@ fn main() -> ExitCode {
             let rec = runtime
                 .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
                 .unwrap();
-            black_box(out.as_bytes());
-            black_box(rec);
+            check_copy(rec, selected, out.as_bytes(), &key256);
             out.clear();
         });
         host_sel_counts.alloc += c.alloc;
@@ -1012,17 +1096,29 @@ fn main() -> ExitCode {
         true,
     )
     .unwrap();
+    let before = admin0.snapshot().unwrap();
+    assert_eq!(before.state, keynexus_types::SlotStateKind::Leased);
+    assert!(before.credential_rev.is_some());
+    // 在另一槽的成功输出仍在缓冲中时触发到期，验证拒绝会清除旧值。
+    let seed = admitter.admit_auth_into(adm_dest, &mut out).unwrap();
+    check_copy(seed, selected, out.as_bytes(), &key256);
     // Advance clock past lease deadline (70_000 ms).
     clock.set_exact(80_000);
     let (_, c) = count_window(|| {
         for _ in 0..single_ops {
             let err = runtime
                 .admit_prepared_auth_into(&leased_attempt, &leased_vconn, &mut out)
-                .unwrap_err();
-            debug_assert_eq!(err, NexusError::NoCurrentValue);
-            black_box(err);
+                .err();
+            admission::rejected(
+                black_box(err),
+                out.as_bytes().len(),
+                NexusError::NoCurrentValue,
+            );
         }
     });
+    let after = admin0.snapshot().unwrap();
+    assert_eq!(after.state, keynexus_types::SlotStateKind::Blocked);
+    assert!(after.rev > before.rev && after.credential_rev.is_none());
     record_row(
         "LocalNexusRuntime::admit_prepared_auth_into（租约到期拒绝）",
         single_ops,
@@ -1041,4 +1137,39 @@ fn main() -> ExitCode {
         eprintln!("\n生产准入零分配验证失败：{failures} 项未达标。");
         ExitCode::FAILURE
     }
+}
+
+/// <summary>异常和嵌套均不得遗留活动窗口，嵌套失败也不能把外层已记录的分配抹掉。</summary>
+#[test]
+fn counting_recovers_without_resetting_an_active_window() {
+    use std::panic::catch_unwind;
+
+    assert!(catch_unwind(|| count_window(|| panic!("中断计数"))).is_err());
+    assert!(!COUNTING.with(Cell::get));
+    let (_, counts) = count_window(|| {
+        black_box(vec![1u8; 64]);
+        assert!(ALLOCS.with(Cell::get) > 0);
+        // 独立标记避免异常展开自身的分配恰好补上被错误重置的计数。
+        ZEROED.with(|n| n.set(1_000_000));
+        assert!(catch_unwind(|| count_window(|| {})).is_err());
+        assert!(COUNTING.with(Cell::get));
+        assert!(ZEROED.with(Cell::get) >= 1_000_000);
+    });
+    assert!(counts.total() > 0);
+    assert!(!COUNTING.with(Cell::get));
+    assert_eq!(count_window(|| ()).1.total(), 0);
+}
+
+/// <summary>用同长度但内容不同的合成值证明零分配不能替代输出核对。</summary>
+#[test]
+fn allocation_evidence_requires_the_expected_content() {
+    let expected = admission::expected(
+        keynexus_types::HostRunId::from_bytes([1; 16]),
+        SlotId::from_bytes([2; 16]),
+        1,
+        3,
+    );
+    let (_, counts) = count_window(|| check_copy(expected, expected, b"abc", b"abc"));
+    assert_eq!(counts.total(), 0);
+    assert!(std::panic::catch_unwind(|| check_copy(expected, expected, b"abd", b"abc")).is_err());
 }
