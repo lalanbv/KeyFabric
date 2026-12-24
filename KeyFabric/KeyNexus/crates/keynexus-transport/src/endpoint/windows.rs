@@ -638,6 +638,17 @@ impl Stream {
             if error != ERROR_IO_PENDING {
                 return Err(error);
             }
+            // 宿主回调可以展开。守卫必须在第一次询问之前就位，并早于栈上的
+            // OVERLAPPED 和调用方借出的缓冲区析构。正常路径仍只取一次结果。
+            let mut guard = DrainOnUnwind(Some(|| {
+                let mut moved = 0;
+                // SAFETY: 同一次操作仍独占 state，管道和事件仍存活。取消可能与完成
+                // 竞争，无论取消结果如何都要等到系统交还操作状态与缓冲区。
+                unsafe {
+                    CancelIoEx(pipe, state);
+                    GetOverlappedResult(pipe, state, &mut moved, 1);
+                }
+            }));
             loop {
                 // SAFETY: the event is open.
                 let waited = wait().map(|step| unsafe {
@@ -655,6 +666,8 @@ impl Stream {
                     }
                 }
             }
+            // 后面直接等待终态，不再调用可能展开的宿主代码。
+            guard.0 = None;
         }
         let mut moved = 0;
         // SAFETY: `state` belongs to this operation; waiting makes the buffer ours again.
@@ -662,6 +675,25 @@ impl Stream {
             return Err(last_error());
         }
         Ok(moved as usize)
+    }
+
+    /// <summary>仅供端点回归确认回调展开后操作的完成事件已经置位。</summary>
+    #[cfg(test)]
+    pub(super) fn transfer_finished(&self) -> bool {
+        // SAFETY: stream 仍持有事件，只读其当前信号，不改变手动重置事件。
+        unsafe { WaitForSingleObject(self.done.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+}
+
+/// <summary>在等待回调异常退出时同步收回在途操作。闭包借用栈上状态，不分配堆内存。</summary>
+struct DrainOnUnwind<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for DrainOnUnwind<F> {
+    /// <summary>只在未移交正常收尾路径时执行一次，保留原有异常。</summary>
+    fn drop(&mut self) {
+        if let Some(drain) = self.0.take() {
+            drain();
+        }
     }
 }
 

@@ -520,6 +520,12 @@ fn stand_in_host_process() {
             println!("\n{MARK}invalid");
             hold();
         }
+        "unreadable" => {
+            let mut output = std::io::stdout().lock();
+            output.write_all(b"\n\xff\n").unwrap();
+            output.flush().unwrap();
+            hold();
+        }
         "silent" => hold(),
         "echo" => {
             println!("\n{MARK}ready");
@@ -572,7 +578,7 @@ impl Drop for Reaped {
 /// 本测试创建的子进程。读它的回应、等它退出都有时限。
 struct HostChild {
     input: ChildStdin,
-    lines: mpsc::Receiver<String>,
+    lines: mpsc::Receiver<Result<String, std::io::ErrorKind>>,
     /// 最后析构：先关上标准输入，再结束和收回子进程。
     reaped: Reaped,
 }
@@ -596,9 +602,17 @@ impl HostChild {
         let output = reaped.child.stdout.take().unwrap();
         let (send, lines) = mpsc::channel();
         reaped.reader = Some(std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
+            for line in BufReader::new(output).lines() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(error) => {
+                        // 只传错误类别。子进程此时可能还活着，不能当成正常的流结束。
+                        let _ = send.send(Err(error.kind()));
+                        break;
+                    }
+                };
                 if let Some(words) = line.strip_prefix(MARK)
-                    && send.send(words.to_owned()).is_err()
+                    && send.send(Ok(words.to_owned())).is_err()
                 {
                     break;
                 }
@@ -621,6 +635,7 @@ impl HostChild {
             Err(RecvTimeoutError::Timeout) => panic!("宿主进程在时限内没有回应"),
             Err(RecvTimeoutError::Disconnected) => panic!("宿主进程提前结束"),
         };
+        let line = line.unwrap_or_else(|kind| panic!("宿主输出读取失败（{kind:?}）"));
         line.split(' ').map(str::to_owned).collect()
     }
 
@@ -722,6 +737,12 @@ fn a_host_child_is_always_reclaimed() {
         HostProcess::from_child(child);
     });
     assert_eq!(message, "宿主没有给出定向材料");
+    assert!(!reclaimed.status.unwrap().success() && reclaimed.reader_ended);
+
+    let (message, reclaimed, _) = fails("unreadable", |child| {
+        child.next_words(LIMIT);
+    });
+    assert_eq!(message, "宿主输出读取失败（InvalidData）");
     assert!(!reclaimed.status.unwrap().success() && reclaimed.reader_ended);
 
     let (message, reclaimed, took) = fails("silent", |child| {
@@ -1390,15 +1411,39 @@ impl RawController {
     }
 }
 
+/// <summary>持有连续写入线程，直到正常收取结果或异常清理结束。</summary>
+struct Flood<'a> {
+    control: &'a ControlRuntime,
+    thread: Option<JoinHandle<bool>>,
+}
+
+impl Flood<'_> {
+    /// <summary>正常停机后传出绑定结果与线程故障。</summary>
+    fn ended(mut self) -> bool {
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for Flood<'_> {
+    /// <summary>先使阻塞写入能够结束，再等线程退出。展开中保留场景原来的失败。</summary>
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.control.request_stop();
+            let _ = thread.join();
+        }
+    }
+}
+
 /// 在另一线程里绑定，然后接连发 `GetSlot`，从不读应答。宿主写不出应答后不再读请求，这一侧
 /// 的写随之停住，直到宿主关闭连接。`sent` 记录已送出的 `GetSlot` 数；线程返回绑定是否得到
 /// 应答。
 fn flood(
+    control: &ControlRuntime,
     target: Target,
     config: Arc<rustls::ClientConfig>,
     sent: Arc<AtomicU64>,
-) -> JoinHandle<bool> {
-    std::thread::spawn(move || {
+) -> Flood<'_> {
+    let thread = std::thread::spawn(move || {
         let mut socket = touch(&target.instance_id);
         let name = format!("kf-{}.invalid", hex::encode(target.instance_id.as_bytes()));
         let name = rustls::pki_types::ServerName::try_from(name).unwrap();
@@ -1423,7 +1468,11 @@ fn flood(
             sent.fetch_add(1, Ordering::SeqCst);
         }
         bound
-    })
+    });
+    Flood {
+        control,
+        thread: Some(thread),
+    }
 }
 
 /// 控制方不读应答、宿主的写回卡住时停止控制期（#176）。宿主在下一次询问时放弃这次写入，
@@ -1432,7 +1481,7 @@ fn stopping_while_a_reply_is_stuck(run: &RunDirectory) {
     let mut served = Served::start(run);
     let (target, config) = RawController::new().pair(&served, 0x71);
     let sent = Arc::new(AtomicU64::new(0));
-    let flooding = flood(target, config, Arc::clone(&sent));
+    let flooding = flood(&served.control, target, config, Arc::clone(&sent));
     // 送出的请求停止增长：宿主在写一个对方不读的应答，不再读后面的请求。宿主给这次写入的
     // 期限约 2 秒，所以 200 毫秒后就停止。
     let (start, mut since, mut seen) = (Instant::now(), Instant::now(), 0);
@@ -1443,7 +1492,10 @@ fn stopping_while_a_reply_is_stuck(run: &RunDirectory) {
         } else if since.elapsed() >= Duration::from_millis(200) {
             break;
         }
-        assert!(!flooding.is_finished(), "连接提前结束");
+        assert!(
+            !flooding.thread.as_ref().unwrap().is_finished(),
+            "连接提前结束"
+        );
         assert!(start.elapsed() < LIMIT, "宿主的写回没有卡住");
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -1458,7 +1510,7 @@ fn stopping_while_a_reply_is_stuck(run: &RunDirectory) {
     assert!(took < Duration::from_secs(1), "停止用了 {took:?}");
     let end = served.last_end(1);
     assert!(matches!(end, Err(ServeError::Host(_))), "{end:?}");
-    assert!(flooding.join().unwrap(), "绑定没有得到应答");
+    assert!(flooding.ended(), "绑定没有得到应答");
     let left = served.control.resource_watermarks().unwrap();
     assert_eq!(left.control_registrations, 0);
     assert_eq!(left.bound_connections.in_use, 0);
@@ -1503,6 +1555,23 @@ fn a_scene_that_fails_midway_still_ends(run: &RunDirectory) {
     assert_eq!(left.control_registrations, 0);
     assert_eq!(left.prebind_connections.in_use, 0);
     assert_eq!(left.bound_connections.in_use, 0);
+    // 单独验证不读应答的线程。宿主在捕获异常后仍由本作用域持有，不能依赖其析构收尾。
+    let served = Served::start(run);
+    let (target, config) = RawController::new().pair(&served, 0x71);
+    let sent = Arc::new(AtomicU64::new(0));
+    let failed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _flooding = flood(&served.control, target, config, Arc::clone(&sent));
+        served.until("连续写入没有开始", |_| {
+            sent.load(Ordering::SeqCst) > 0
+        });
+        std::panic::resume_unwind(Box::new("midway during flood"));
+    }));
+    assert_eq!(
+        failed.unwrap_err().downcast_ref(),
+        Some(&"midway during flood")
+    );
+    assert_eq!(Arc::strong_count(&sent), 1, "连续写入线程未回收");
+    drop(served);
     drop(finished);
     watchdog.join().unwrap();
 }

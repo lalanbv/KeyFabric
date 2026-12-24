@@ -319,6 +319,38 @@ fn a_write_the_host_no_longer_wants_ends_at_the_next_question() {
     drop(client);
 }
 
+/// <summary>对端不读时让重查回调展开。异常传出前，原写入必须已交还缓冲区。</summary>
+#[cfg(windows)]
+#[test]
+fn a_panicking_host_drains_the_pending_pipe_write() {
+    let base = Scratch::new();
+    let id = fresh_id();
+    let mut listener = Listener::bind(&base.run(), &id).unwrap();
+    let mut client = os::connect(&base, &id).unwrap();
+    client.write_all(b"x").unwrap();
+    let mut stream = listener
+        .accept(LONG)
+        .unwrap()
+        .verify(&Deadline::after(LONG))
+        .unwrap();
+    assert_eq!(stream.read_within(&mut [0], LONG).unwrap(), 1);
+    let buf = [0; 64 * 1024];
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ask = || std::panic::resume_unwind(Box::new("synthetic clock failure"));
+        let deadline = Deadline::asking(LONG, &ask);
+        // 管道可能立即收下第一块，继续写到真正需要重查的那次操作。
+        loop {
+            stream.write_by(&buf, &deadline).unwrap();
+        }
+    }));
+    assert_eq!(
+        failure.unwrap_err().downcast_ref(),
+        Some(&"synthetic clock failure")
+    );
+    assert!(stream.transfer_finished());
+    drop(client);
+}
+
 fn is_timeout(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{TimedOut, WouldBlock};
     matches!(error.kind(), TimedOut | WouldBlock)

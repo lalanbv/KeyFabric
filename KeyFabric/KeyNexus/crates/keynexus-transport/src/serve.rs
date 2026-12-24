@@ -132,15 +132,28 @@ fn for_the_host<T, E: Into<ServeError>>(
     wire: &mut WireConnection,
     step: impl FnOnce(&Deadline) -> Result<T, E>,
 ) -> Result<T, ServeError> {
-    let left = time_left(wire)?;
-    let (wire, refused) = (RefCell::new(wire), Cell::new(None));
+    let wire = RefCell::new(wire);
+    with_host_budget(|| time_left(&mut wire.borrow_mut()), step)
+}
+
+/// <summary>宿主首次拒绝是终态。即使最后一段恰好传完，也不能继续写或覆盖拒绝原因。</summary>
+fn with_host_budget<T, E: Into<ServeError>>(
+    remaining: impl Fn() -> Result<Duration, NexusError>,
+    step: impl FnOnce(&Deadline) -> Result<T, E>,
+) -> Result<T, ServeError> {
+    let left = remaining()?;
+    let refused = Cell::new(None);
     let ask = || {
-        time_left(&mut wire.borrow_mut())
-            .map_err(|error| refused.set(refused.get().or(Some(error))))
-            .ok()
+        if refused.get().is_some() {
+            return None;
+        }
+        remaining().map_err(|error| refused.set(Some(error))).ok()
     };
-    step(&Deadline::asking(left, &ask))
-        .map_err(|error| refused.get().map_or(error.into(), ServeError::Host))
+    let result = step(&Deadline::asking(left, &ask));
+    match refused.get() {
+        Some(reason) => Err(ServeError::Host(reason)),
+        None => result.map_err(Into::into),
+    }
 }
 
 /// Never zero: what is left may be less than the millisecond the host counts in.
@@ -188,4 +201,30 @@ fn send(
     frame: &[u8],
 ) -> Result<(), ServeError> {
     for_the_host(wire, |deadline| link.write_all_by(frame, deadline))
+}
+
+/// <summary>取消与完成竞争时分别模拟成功和失败，拒绝后不再取时，首因在两条路径均保留。</summary>
+#[test]
+fn host_refusal_wins_even_if_the_last_write_completed() {
+    for completion in [Ok(()), Err(ConnectionError::TimedOut)] {
+        let calls = Cell::new(0);
+        let result = with_host_budget(
+            || {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1 => Ok(Duration::from_secs(10)),
+                    2 => Err(NexusError::Unavailable),
+                    _ => Err(NexusError::ConnectionClosed),
+                }
+            },
+            |deadline| {
+                std::thread::sleep(ASK_AGAIN);
+                assert!(deadline.step().is_none());
+                assert!(deadline.step().is_none());
+                completion
+            },
+        );
+        assert_eq!(result, Err(ServeError::Host(NexusError::Unavailable)));
+        assert_eq!(calls.get(), 2);
+    }
 }
