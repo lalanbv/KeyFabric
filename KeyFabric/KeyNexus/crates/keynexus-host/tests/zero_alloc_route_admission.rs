@@ -1,5 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
@@ -16,17 +17,31 @@ use keynexus_types::{
 
 struct CountingAllocator;
 
-static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    // 只在同步调用线程上开启窗口。常量初始化、无析构，不在分配器里再次申请内存。
+    static WINDOW: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+// 进程总数只作诊断。各窗口取两次快照之差，不复位其他线程正在观察的计数。
+static PROCESS: AtomicUsize = AtomicUsize::new(0);
+
+/// <summary>分配器回调不能展开栈。线程退出时若局部槽不可用，仍原样转交系统分配器。</summary>
+fn record_allocation() {
+    PROCESS.fetch_add(1, Ordering::Relaxed);
+    let _ = WINDOW.try_with(|slot| {
+        if let Some(count) = slot.get() {
+            slot.set(Some(count.saturating_add(1)));
+        }
+    });
+}
 
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
+// SAFETY: 只观察调用，指针、布局及重分配大小均原样交给 System。
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_allocation();
         unsafe { System.alloc(layout) }
     }
 
@@ -35,29 +50,117 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if COUNTING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_allocation();
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_allocation();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
-fn measure_allocs<F: FnOnce()>(f: F) -> usize {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+/// <summary>返回同步调用线程和进程的分配次数，后者可能包括测试框架或其他用例。</summary>
+fn measure_window(f: impl FnOnce()) -> (usize, usize) {
+    struct Reset;
+
+    impl Drop for Reset {
+        /// <summary>即使被测操作展开栈也要关闭当前窗口，不污染下一次测量。</summary>
+        fn drop(&mut self) {
+            WINDOW.set(None);
+        }
+    }
+
+    assert!(WINDOW.get().is_none(), "禁止嵌套分配测量");
+    let before = PROCESS.load(Ordering::Relaxed);
+    WINDOW.set(Some(0));
+    let reset = Reset;
     f();
-    COUNTING_ENABLED.store(false, Ordering::SeqCst);
-    ALLOC_COUNT.load(Ordering::SeqCst)
+    let local = WINDOW.get().unwrap();
+    drop(reset);
+    (local, PROCESS.load(Ordering::Relaxed).wrapping_sub(before))
 }
 
-/// <summary>与路由用例串行复用进程分配计数器，分别核对首次提交、并存票据与满额轮换。</summary>
+/// <summary>只断言本线程的同步调用。出现分配时在窗口外报告位置和两种读数。</summary>
+#[track_caller]
+fn measure_allocs(f: impl FnOnce()) -> usize {
+    let (local, process) = measure_window(f);
+    if process != 0 || local != 0 {
+        eprintln!(
+            "{} 分配次数：调用线程 {local}，进程 {process}",
+            std::panic::Location::caller()
+        );
+    }
+    local
+}
+
+/// <summary>直接调用三种计数入口，验证计数非空转，释放内存不增加读数。</summary>
+#[test]
+fn counts_each_allocation_entry_on_this_thread() {
+    let word = Layout::new::<u64>();
+    let pair = Layout::new::<[u64; 2]>();
+    // SAFETY: 布局非空且对齐相同。重新分配成功后只按新布局释放，失败时保留原指针。
+    let (local, process) = measure_window(|| unsafe {
+        let ptr = GLOBAL.alloc(word);
+        assert!(!ptr.is_null());
+        let grown = GLOBAL.realloc(ptr, word, pair.size());
+        if grown.is_null() {
+            GLOBAL.dealloc(ptr, word);
+            panic!("合成重分配失败");
+        }
+        GLOBAL.dealloc(grown, pair);
+        let zeroed = GLOBAL.alloc_zeroed(word);
+        assert!(!zeroed.is_null());
+        GLOBAL.dealloc(zeroed, word);
+    });
+    assert_eq!(local, 3);
+    assert!(process >= local);
+}
+
+/// <summary>嵌套测量不能覆盖外层，异常退出后同一线程仍可重新测量。</summary>
+#[test]
+fn an_unwound_window_is_closed() {
+    let failure = std::panic::catch_unwind(|| {
+        measure_window(|| {
+            measure_window(|| {});
+        })
+    });
+    assert!(failure.is_err());
+    assert_eq!(measure_window(|| {}).0, 0);
+}
+
+/// <summary>线程启动和退出都在窗口外，窗口内只让另一个线程申请一块内存。</summary>
+#[test]
+fn other_thread_allocations_are_diagnostic_only() {
+    let stage = AtomicUsize::new(0);
+    let wait_for = |target| {
+        let start = std::time::Instant::now();
+        while stage.load(Ordering::Acquire) < target {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::yield_now();
+        }
+    };
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            stage.store(1, Ordering::Release);
+            wait_for(2);
+            drop(std::hint::black_box(Box::new(42_u64)));
+            stage.store(3, Ordering::Release);
+            wait_for(4);
+        });
+        wait_for(1);
+        let (local, process) = measure_window(|| {
+            stage.store(2, Ordering::Release);
+            wait_for(3);
+        });
+        stage.store(4, Ordering::Release);
+        worker.join().unwrap();
+        assert_eq!(local, 0);
+        assert!(process >= 1);
+    });
+}
+
+/// <summary>与路由用例串行复用调用线程计数器，分别核对首次提交、并存票据与满额轮换。</summary>
 fn check_probe_commits(
     runtime: &keynexus_host::LocalNexusRuntime,
     setting: &keynexus_host::RegisteredLocalSetting,
@@ -169,8 +272,16 @@ fn check_turn_cancellation(
     runtime.close_conversation(id).unwrap();
 }
 
+/// <summary>连续重建十轮独立场景，每轮均验证成功、拒绝、清理与停止。</summary>
 #[test]
 fn route_attempt_hot_path_admission_performs_zero_heap_allocations_on_64_member_group() {
+    for _ in 0..10 {
+        check_route_admission();
+    }
+}
+
+/// <summary>只在已准备好的操作上计数，构建、准备和停止均在窗口之外。</summary>
+fn check_route_admission() {
     let mut builder = NexusBuilder::new(ApplicationId::new("route-zero-alloc").unwrap());
     let p1 = ProfileId::new("default").unwrap();
     builder
