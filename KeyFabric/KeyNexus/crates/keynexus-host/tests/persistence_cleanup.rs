@@ -228,6 +228,15 @@ impl SecretVaultBackend for DeferredVault {
 
 /// <summary>建立使用独立引用的两个条目。重建时沿用目录身份，不继承运行状态。</summary>
 fn runtime() -> (LocalNexusRuntime, ProfileId, [SettingId; 2]) {
+    runtime_with_first(Some((1, 1, DESTINATION)))
+}
+
+const DESTINATION: &str = "https://cleanup.example.test/v1";
+
+/// <summary>重建时可更换首项的槽、绑定或目的地，也可不登记首项。同级条目始终保持原范围。</summary>
+fn runtime_with_first(
+    first: Option<(u8, u8, &str)>,
+) -> (LocalNexusRuntime, ProfileId, [SettingId; 2]) {
     let mut builder = NexusBuilder::new(ApplicationId::new("com.example.cleanup").unwrap());
     let profile = builder
         .register_profile(
@@ -239,7 +248,10 @@ fn runtime() -> (LocalNexusRuntime, ProfileId, [SettingId; 2]) {
         SettingId::from_bytes([1; 16]),
         SettingId::from_bytes([2; 16]),
     ];
-    for (id, index) in [(ids[0], 1), (ids[1], 2)] {
+    for (id, spec) in [(ids[0], first), (ids[1], Some((2, 2, DESTINATION)))] {
+        let Some((index, binding, destination)) = spec else {
+            continue;
+        };
         builder
             .register_restored_local_setting(
                 &profile,
@@ -249,13 +261,10 @@ fn runtime() -> (LocalNexusRuntime, ProfileId, [SettingId; 2]) {
                     label: DisplayLabel::new(format!("Local {index}")).unwrap(),
                     slot_label: None,
                     binding: ProviderBinding {
-                        binding_id: BindingId::from_bytes([index; 16]),
+                        binding_id: BindingId::from_bytes([binding; 16]),
                         provider_id: ProviderId::new("test").unwrap(),
                         endpoint_id: EndpointId::new("local").unwrap(),
-                        destination: CanonicalDestination::parse_https(
-                            "https://cleanup.example.test/v1",
-                        )
-                        .unwrap(),
+                        destination: CanonicalDestination::parse_https(destination).unwrap(),
                         auth_mode: AuthMode::ApiKey,
                         allowed_operations: AllowedOperations::single(
                             OperationKind::OpenAiResponses,
@@ -3598,6 +3607,15 @@ fn startup_revocation_allows_retry_only_for_the_original_saved_version() {
         revoked.active_secret_storage_rev,
         saved.active_secret_storage_rev
     );
+    // 引用和密钥写入版本仍相同。撤销批准只能解释一次元数据推进。
+    let mut advanced = revoked.clone();
+    advanced.storage_rev += 1;
+    backend.put_entry(advanced.clone()).unwrap();
+    assert_eq!(
+        store.disable_saved_entry(&next, &profile, setting),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(advanced));
     let mut replaced = revoked.clone();
     replaced.active_secret_ref = sibling.active_secret_ref;
     backend.put_entry(replaced).unwrap();
@@ -3680,4 +3698,258 @@ fn startup_settles_only_the_matching_block_in_a_mixed_snapshot() {
             .mark_clean_exit(&next, ShutdownDeadline::from_millis(500))
             .unwrap();
     }
+}
+
+/// <summary>目录替换或移除原设置后，旧阻断不能迁移到新范围，也不能阻止独立条目完成恢复。</summary>
+#[test]
+fn startup_isolates_changed_or_missing_runtime_scope_until_original_returns() {
+    for first in [
+        Some((1, 9, DESTINATION)),
+        Some((1, 1, "https://different.example.test/v1")),
+        Some((9, 1, DESTINATION)),
+        None,
+    ] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, other]) = runtime();
+        let saved = save(&store, &host, &profile, setting);
+        save(&store, &host, &profile, other);
+        store.metadata().interrupt_write(1, false);
+        assert_eq!(
+            store.disable_saved_entry(&host, &profile, setting),
+            Ok(
+                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                    storage_error: StorageError::Unavailable,
+                }
+            )
+        );
+        store.metadata().interrupt_write(1, true);
+        assert_eq!(
+            store.disable_saved_entry(&host, &profile, other),
+            Ok(
+                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                    storage_error: StorageError::WriteOutcomeUnknown,
+                }
+            )
+        );
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+        let (next, _, _) = runtime_with_first(first);
+        let report = store.recover_on_startup(&next).unwrap();
+        let (reason, retry) = if first.is_some() {
+            assert!(
+                !next
+                    .setting_snapshot(&profile, setting)
+                    .unwrap()
+                    .local_disabled
+            );
+            (StorageError::ScopeMismatch, NexusError::Conflict)
+        } else {
+            (StorageError::LockConflict, NexusError::NotFound)
+        };
+        assert_eq!(report.entries.len(), 2);
+        assert!(
+            report
+                .entries
+                .contains(&EntryRecoveryOutcome::BlockedError {
+                    setting_id: setting,
+                    storage_error: Some(reason),
+                    runtime_error: None,
+                })
+        );
+        assert!(
+            report
+                .entries
+                .contains(&EntryRecoveryOutcome::DisabledWaitingEnable {
+                    setting_id: other,
+                    storage_rev: 2,
+                })
+        );
+        assert_eq!(store.enable_saved_entry(&next, &profile, other), Ok(3));
+        assert_eq!(
+            store.disable_saved_entry(&next, &profile, setting),
+            Err(retry)
+        );
+        assert_eq!(backend.get_entry(setting).unwrap(), Some(saved.clone()));
+        assert_eq!(
+            store.allow_external_checked(&next, saved.slot_id, 0),
+            Err(NexusError::Forbidden)
+        );
+        assert_eq!(
+            store.mark_clean_exit(&next, ShutdownDeadline::from_millis(500)),
+            Err(NexusError::Conflict)
+        );
+        next.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+        let (restored, _, _) = runtime();
+        let report = store.recover_on_startup(&restored).unwrap();
+        assert!(
+            report
+                .entries
+                .contains(&EntryRecoveryOutcome::BlockedError {
+                    setting_id: setting,
+                    storage_error: Some(StorageError::LockConflict),
+                    runtime_error: None,
+                })
+        );
+        assert!(
+            restored
+                .setting_snapshot(&profile, setting)
+                .unwrap()
+                .local_disabled
+        );
+        assert_eq!(
+            store.disable_saved_entry(&restored, &profile, setting),
+            Ok(PersistenceStageOutcome::DurablyDisabled { storage_rev: 2 })
+        );
+        store
+            .mark_clean_exit(&restored, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
+}
+
+/// <summary>首次写入丢回执，重试又读不到格式。再次重试仍须核对首次任务，不能认领另一份待办。</summary>
+#[test]
+fn startup_preserves_known_task_across_failed_schema_retry() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    let delete =
+        |runtime: &LocalNexusRuntime| store.delete_saved_entry(runtime, &profile, setting, false);
+    store.metadata().interrupt_write(1, true);
+    assert_eq!(
+        delete(&host),
+        Ok(
+            PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                storage_error: StorageError::WriteOutcomeUnknown,
+            }
+        )
+    );
+    let original = backend.get_entry(setting).unwrap().unwrap();
+    backend.configure_faults(|faults| faults.schema_version_override = Some(u32::MAX));
+    assert_eq!(
+        delete(&host),
+        Ok(
+            PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                storage_error: StorageError::CorruptedOrUnknownSchema,
+            }
+        )
+    );
+    backend.configure_faults(|faults| faults.schema_version_override = None);
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+    let mut changed = original.clone();
+    let intent = changed.pending_intent.as_mut().unwrap();
+    let alternate = StorageTaskId::from_bytes([7; 16]);
+    intent.task_id = if intent.task_id == alternate {
+        StorageTaskId::from_bytes([8; 16])
+    } else {
+        alternate
+    };
+    backend.put_entry(changed.clone()).unwrap();
+    let (next, _, _) = runtime();
+    let report = store.recover_on_startup(&next).unwrap();
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::BlockedError {
+            setting_id: setting,
+            storage_error: Some(StorageError::LockConflict),
+            runtime_error: None,
+        }]
+    );
+    assert_eq!(delete(&next), Err(NexusError::Conflict));
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(changed));
+    assert!(backend.vault_contains(saved.active_secret_ref.unwrap()));
+    assert_eq!(
+        store.mark_clean_exit(&next, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    backend.put_entry(original).unwrap();
+    assert_eq!(
+        delete(&next),
+        Ok(PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev: 2 })
+    );
+    assert!(!backend.vault_contains(saved.active_secret_ref.unwrap()));
+    store
+        .mark_clean_exit(&next, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>原待办仍在也不得跨绑定结算。即使记录随后被换成新范围，保存、应用和批准也不得绕过未决阻断。</summary>
+#[test]
+fn startup_changed_scope_cannot_settle_or_replace_a_pending_delete() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    store.metadata().interrupt_write(1, true);
+    assert_eq!(
+        store.delete_saved_entry(&host, &profile, setting, false),
+        Ok(
+            PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                storage_error: StorageError::WriteOutcomeUnknown,
+            }
+        )
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    let pending = backend.get_entry(setting).unwrap().unwrap();
+    let (next, _, _) = runtime_with_first(Some((1, 9, DESTINATION)));
+    let report = store.recover_on_startup(&next).unwrap();
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::BlockedError {
+            setting_id: setting,
+            storage_error: Some(StorageError::ScopeMismatch),
+            runtime_error: None,
+        }]
+    );
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(pending.clone()));
+
+    let mut replacement = saved.clone();
+    replacement.binding_id = BindingId::from_bytes([9; 16]);
+    replacement.state = PersistedEntryState::SavedAndApplied;
+    backend.put_entry(replacement.clone()).unwrap();
+    assert_eq!(
+        store.save_local_credential(
+            &next,
+            &profile,
+            setting,
+            SecretInput::from_bytes(b"synthetic-new").unwrap()
+        ),
+        Err(StorageError::LockConflict)
+    );
+    assert_eq!(
+        store.apply_saved_credential(&next, &profile, setting, 1, 0),
+        Err(NexusError::Forbidden)
+    );
+    assert_eq!(
+        store.approve_auto_recovery(&next, &profile, setting, 1),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(
+        store.delete_saved_entry(&next, &profile, setting, false),
+        Err(NexusError::Conflict)
+    );
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(replacement));
+    assert!(backend.vault_contains(saved.active_secret_ref.unwrap()));
+    assert_eq!(
+        store.mark_clean_exit(&next, ShutdownDeadline::from_millis(500)),
+        Err(NexusError::Conflict)
+    );
+    next.stop(ShutdownDeadline::from_millis(500)).unwrap();
+
+    backend.put_entry(pending).unwrap();
+    let (restored, _, _) = runtime();
+    let report = store.recover_on_startup(&restored).unwrap();
+    assert_eq!(
+        report.entries,
+        [EntryRecoveryOutcome::DeletedIgnored {
+            setting_id: setting,
+            storage_rev: 2
+        }]
+    );
+    store
+        .mark_clean_exit(&restored, ShutdownDeadline::from_millis(500))
+        .unwrap();
 }

@@ -1054,6 +1054,15 @@ where
             .contains(&setting_id))
     }
 
+    /// <summary>即使新目录复用标识且后端也换了记录，仍须先确认原停用或删除，才能保存、应用或批准。</summary>
+    fn has_unconfirmed_block(&self, setting_id: SettingId) -> Result<bool, StorageError> {
+        Ok(self
+            .unconfirmed_blocks
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?
+            .contains_key(&setting_id))
+    }
+
     fn track_recovery_fence(
         &self,
         slot: &Arc<SlotCore>,
@@ -1179,6 +1188,7 @@ where
                     PersistedEntryState::SavedUnapplied | PersistedEntryState::SavedAndApplied
                 )
         }) || self.has_unconfirmed_recovery(setting_id)?
+            || self.has_unconfirmed_block(setting_id)?
         {
             return Err(StorageError::LockConflict);
         }
@@ -1395,6 +1405,13 @@ where
 
         // Verify current runtime setting binding still matches the saved scope.
         let dispatch_rev = runtime.with_saved_setting(&record, None, Ok)?;
+        // 保留原有的版本、范围和运行态拒绝顺序，在读取安全存储前拦住复用标识的新记录。
+        if self
+            .has_unconfirmed_block(setting_id)
+            .map_err(|_| NexusError::Unavailable)?
+        {
+            return Err(NexusError::Forbidden);
+        }
 
         // Load exact saved version outside all runtime locks into a zeroized SecretBuffer.
         let expected_meta = VaultRecordMetadata {
@@ -1460,10 +1477,8 @@ where
         self.ensure_running_marker(runtime.host_run_id())
             .map_err(|_| NexusError::Unavailable)?;
         if self
-            .unconfirmed_blocks
-            .lock()
+            .has_unconfirmed_block(setting_id)
             .map_err(|_| NexusError::Unavailable)?
-            .contains_key(&setting_id)
         {
             return Err(NexusError::Conflict);
         }
@@ -1529,6 +1544,10 @@ where
         let _guard = self.acquire_setting_guard(setting_id)?;
         let snapshot = runtime.setting_snapshot(profile_id, setting_id)?;
         let slot_id = snapshot.slot_id.ok_or(NexusError::Forbidden)?;
+        // 阻断前确保失败时能够登记完整范围。无绑定的条目不能进入持久化流程。
+        if snapshot.binding.is_none() {
+            return Err(NexusError::Forbidden);
+        }
         let operation = if confirm_shared_destroy.is_some() {
             SavedEntryBlock::Delete
         } else {
@@ -1986,6 +2005,9 @@ where
             || self
                 .has_unconfirmed_recovery(setting_id)
                 .map_err(|_| NexusError::Unavailable)?
+            || self
+                .has_unconfirmed_block(setting_id)
+                .map_err(|_| NexusError::Unavailable)?
         {
             return Err(NexusError::Conflict);
         }
@@ -2237,6 +2259,8 @@ where
             .map_err(|_| StorageError::LockConflict)?;
         // 独占范围内先按旧运行留下的可信范围阻断新设置。即使后端漏项或启动失败，也不能重新放行。
         // 不在表锁内访问后端；未登记的设置保留原证据，不能据此确认停用或删除。
+        // 仅在目录复用旧标识且范围改变时分配。不能把旧操作施加到新绑定，也不能因此跳过同批其他阻断。
+        let mut mismatched = HashSet::new();
         let has_blocks = {
             let blocks = self
                 .unconfirmed_blocks
@@ -2249,7 +2273,11 @@ where
                     Err(_) => return Err(StorageError::Unavailable),
                 };
                 if !block.matches_setting(&snapshot) {
-                    return Err(StorageError::ScopeMismatch);
+                    mismatched
+                        .try_reserve(1)
+                        .map_err(|_| StorageError::QuotaExceeded)?;
+                    mismatched.insert(setting_id);
+                    continue;
                 }
                 if !snapshot.local_disabled {
                     runtime
@@ -2375,10 +2403,18 @@ where
                     .lock()
                     .map_err(|_| StorageError::Unavailable)?;
                 if let Some(block) = blocks.get(&record.setting_id) {
-                    if !block.matches_record(&record, pending_block) {
+                    // 即使旧记录正好有相符的待办，目录已换范围时也不能重放或确认。
+                    let conflict = if mismatched.contains(&record.setting_id) {
+                        Some(StorageError::ScopeMismatch)
+                    } else if !block.matches_record(&record, pending_block) {
+                        Some(StorageError::LockConflict)
+                    } else {
+                        None
+                    };
+                    if let Some(error) = conflict {
                         outcomes.push(EntryRecoveryOutcome::BlockedError {
                             setting_id: record.setting_id,
-                            storage_error: Some(StorageError::LockConflict),
+                            storage_error: Some(error),
                             runtime_error: None,
                         });
                         continue;
