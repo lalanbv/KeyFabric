@@ -348,6 +348,11 @@ fn a_panicking_host_drains_the_pending_pipe_write() {
         Some(&"synthetic clock failure")
     );
     assert!(stream.transfer_finished());
+    // 仅在合成管道中复用事件，检查下一次读取不会误收旧操作的完成通知。
+    client.write_all(b"y").unwrap();
+    let mut marker = [0];
+    assert_eq!(stream.read_within(&mut marker, LONG).unwrap(), 1);
+    assert_eq!(&marker, b"y");
     drop(client);
 }
 
