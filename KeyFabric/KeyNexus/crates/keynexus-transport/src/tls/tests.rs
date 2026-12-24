@@ -33,12 +33,25 @@ const TLS13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 impl TimedStream for TcpStream {
     fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         self.set_read_timeout(Some(timeout))?;
-        self.read(buf)
+        within(self.read(buf))
     }
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
         self.set_write_timeout(Some(timeout))?;
-        self.write(buf)
+        within(self.write(buf))
     }
+}
+
+/// On Windows a socket timeout now and then ends with `ERROR_IO_PENDING` (997) instead of
+/// `WSAETIMEDOUT`. Either way only this wait is over.
+fn within(result: io::Result<usize>) -> io::Result<usize> {
+    if cfg!(windows)
+        && result
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(997))
+    {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    result
 }
 
 /// Moves one byte per call and is interrupted before each one.
