@@ -417,6 +417,7 @@ impl TimedStream for Stream {
         self.0.read(buf)
     }
 
+    /// A timeout after part of `buf` left returns that part, so `write_by` may ask again.
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
         self.0.set_write_timeout(Some(timeout))?;
         // Not `write`: a host program that is not Rust may die of the SIGPIPE.

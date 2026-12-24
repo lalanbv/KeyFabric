@@ -8,6 +8,15 @@ use std::time::{Duration, Instant};
 pub(crate) trait TimedStream {
     fn read_within(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize>;
+
+    /// Writes part of `buf`, at least one byte, for as long as `deadline` allows.
+    ///
+    /// Bytes that may have left are never sent again. This default repeats a write whose step
+    /// timed out, so it is only right for streams that report what left before a timeout,
+    /// as a socket's `send` does. Others keep one write in progress across the steps.
+    fn write_by(&mut self, buf: &[u8], deadline: &Deadline) -> io::Result<usize> {
+        deadline.retry(|left| self.write_within(buf, left))
+    }
 }
 
 /// How long the transport waits, in all its steps together, before it asks the host again
@@ -65,13 +74,19 @@ impl<'a> Deadline<'a> {
     }
 
     /// How long the next step may take: until the end, or until the host is to be asked.
-    fn step(&self) -> Option<Duration> {
+    /// `None` once the time is up or the host no longer wants the connection.
+    pub(crate) fn step(&self) -> Option<Duration> {
         let Some(ask) = self.ask else {
             return self.remaining();
         };
         let mut until_asking = ASK_AGAIN.saturating_sub(self.since(self.asked.get()));
         if until_asking.is_zero() {
-            let left = ask()?;
+            // 同一截止点一旦被拒绝就不可重开，尤其不能因取消与写完成同时到达而续写。
+            self.remaining()?;
+            let Some(left) = ask() else {
+                self.timeout.set(Duration::ZERO);
+                return None;
+            };
             self.asked.set((self.now)());
             let end = self.since(self.start).saturating_add(left);
             self.timeout.set(self.timeout.get().min(end));
@@ -227,6 +242,20 @@ mod tests {
         // At 0, 30, 60 and 90 ms; the next one would begin at 120 ms.
         assert_eq!((reads, bench.at_ms()), (4, 120));
         assert_eq!(*bench.asked.borrow(), [120]);
+    }
+
+    /// <summary>停机拒绝是本次等待的终态。迟到的完成通知不能重新取得后续写入预算。</summary>
+    #[test]
+    fn a_refusal_ends_the_whole_deadline() {
+        let bench = Bench::new(None);
+        let (now, ask) = (|| bench.now(), || bench.ask());
+        let deadline = Deadline::on(&now, ms(5_000), Some(&ask));
+        bench.pass(ASK_AGAIN);
+        assert_eq!(deadline.step(), None);
+        bench.host.set(Some(ms(5_000)));
+        assert_eq!(deadline.step(), None);
+        assert_eq!(deadline.remaining(), None);
+        assert_eq!(*bench.asked.borrow(), [100]);
     }
 
     #[test]
