@@ -108,6 +108,17 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_iden
 
 这些 Rust 夹具使用缩小的合成池和确定性事件，以有限状态探索检查登记、许可和停止的交错。完整 I0 仍需实机挂起和唤醒、实际实现的容量及性能证据、剩余 wire 契约和独立评审。 [运行时向量](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#5-首批可复现反例) · [M0 冻结产物](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/24-implementation-contract-audit.md#m0-冻结产物)
 
+### 回调复入与线程隔离
+
+```sh
+cargo test --locked -p keynexus-core --test shutdown_gate callback_
+cargo test --locked --release -p keynexus-core --test zero_alloc_admission callback_
+```
+
+每个线程在固定空间中记录前四层门控编号，更深时使用可增长的后备向量。四层可容纳宿主与控制门控各两次进入，不是调用深度上限。只有未退出的层参与自等检查。第一条命令覆盖同门复入、跨门深层嵌套、其他线程、异常展开后继续调用和最终停止。
+
+第二条命令在新线程中分别检查首次与重复进入四层回调、查询和拒绝等待自身，另用故意分配核对计数器。记录本线程通过 Rust 全局分配器发起的普通分配、清零分配和重分配。门控构造、线程启动、系统线程局部存储、任意用户回调、异常及深层扩容不在零分配结论内。
+
 ## 性能基线方法
 
 ```text

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64 as GateIdCounter, Ordering};
 use std::time::Instant;
@@ -17,8 +17,68 @@ const PERMIT_ONE: u64 = 1 << PERMIT_SHIFT;
 
 static NEXT_GATE_ID: GateIdCounter = GateIdCounter::new(1);
 
+// 宿主和控制门控各嵌套两次仍无需堆空间。此容量不限制回调深度。
+const INLINE_CALLBACKS: usize = 4;
+
+/// <summary>每个线程独立记录活动回调。低层始终留在数组内，只有更深的层使用向量。</summary>
+struct CallbackStack {
+    inline: [Cell<u64>; INLINE_CALLBACKS],
+    depth: Cell<usize>,
+    overflow: RefCell<Vec<u64>>,
+}
+
+impl CallbackStack {
+    /// <summary>同一门控复入也独占一层，确保内层退出时外层仍可拒绝同步等待。</summary>
+    /// <remarks>只有超过固定空间才借用后备向量。登记成功后才更新深度。返回进入前的深度。</remarks>
+    #[inline]
+    fn push(&self, gate_id: u64) -> usize {
+        let depth = self.depth.get();
+        if depth < INLINE_CALLBACKS {
+            self.inline[depth].set(gate_id);
+        } else {
+            self.overflow.borrow_mut().push(gate_id);
+        }
+        self.depth.set(depth + 1);
+        depth
+    }
+
+    /// <summary>按进入的逆序归还。正常返回与异常展开均由同一作用域守卫调用。</summary>
+    #[inline]
+    fn leave(&self, depth: usize, gate_id: u64) {
+        debug_assert_eq!(self.depth.get(), depth + 1);
+        if depth >= INLINE_CALLBACKS {
+            let last = self.overflow.borrow_mut().pop();
+            debug_assert_eq!(last, Some(gate_id));
+        } else {
+            debug_assert_eq!(self.inline[depth].get(), gate_id);
+        }
+        self.depth.set(depth);
+    }
+
+    /// <summary>只查询仍在作用域内的编号。已退出层留下的旧值不参与判定。</summary>
+    #[inline]
+    fn contains(&self, gate_id: u64) -> bool {
+        let depth = self.depth.get();
+        // 深层优先查刚进入的回调，浅层完全不借用后备向量。
+        if depth > INLINE_CALLBACKS && self.overflow.borrow().iter().rev().any(|&id| id == gate_id)
+        {
+            return true;
+        }
+        self.inline[..depth.min(INLINE_CALLBACKS)]
+            .iter()
+            .rev()
+            .any(|entry| entry.get() == gate_id)
+    }
+}
+
 thread_local! {
-    static ACTIVE_CALLBACK_GATES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_CALLBACK_GATES: CallbackStack = const {
+        CallbackStack {
+            inline: [const { Cell::new(0) }; INLINE_CALLBACKS],
+            depth: Cell::new(0),
+            overflow: RefCell::new(Vec::new()),
+        }
+    };
 }
 
 fn reg_count(state: u64) -> u64 {
@@ -29,17 +89,17 @@ fn permit_count(state: u64) -> u64 {
     (state >> PERMIT_SHIFT) & COUNT_MASK
 }
 
+/// <summary>仅保存进入前的深度和门控编号，退出时恢复本线程的回调栈。</summary>
 struct CallbackScopeGuard {
+    depth: usize,
     gate_id: u64,
 }
 
 impl Drop for CallbackScopeGuard {
+    /// <summary>只归还本次登记，不改变外层的等待判定。</summary>
+    #[inline]
     fn drop(&mut self) {
-        ACTIVE_CALLBACK_GATES.with(|stack| {
-            let mut stack = stack.borrow_mut();
-            let popped = stack.pop();
-            debug_assert_eq!(popped, Some(self.gate_id));
-        });
+        ACTIVE_CALLBACK_GATES.with(|stack| stack.leave(self.depth, self.gate_id));
     }
 }
 
@@ -344,8 +404,10 @@ impl RuntimeGate {
     where
         F: FnOnce() -> R,
     {
-        ACTIVE_CALLBACK_GATES.with(|stack| stack.borrow_mut().push(self.gate_id));
+        // 调用用户代码前结束线程局部访问，允许同线程再次进入或查询。
+        let depth = ACTIVE_CALLBACK_GATES.with(|stack| stack.push(self.gate_id));
         let _guard = CallbackScopeGuard {
+            depth,
             gate_id: self.gate_id,
         };
         f()
@@ -353,8 +415,9 @@ impl RuntimeGate {
 
     /// Returns true if the current thread is executing inside a callback scope for this gate.
     #[must_use]
+    #[inline]
     pub fn is_in_callback_scope(&self) -> bool {
-        ACTIVE_CALLBACK_GATES.with(|stack| stack.borrow().contains(&self.gate_id))
+        ACTIVE_CALLBACK_GATES.with(|stack| stack.contains(self.gate_id))
     }
 
     fn check_not_in_callback(&self) -> Result<(), NexusError> {

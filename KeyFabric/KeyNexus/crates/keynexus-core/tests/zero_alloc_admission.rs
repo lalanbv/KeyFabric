@@ -102,6 +102,42 @@ fn synthetic_key(len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// <summary>新线程首次直接进入四层回调，包含同门复入、外层归属检查和拒绝等待自身。</summary>
+#[test]
+fn callback_tracking_needs_no_heap_on_first_entry_or_reuse() {
+    let host = RuntimeGate::new(1);
+    let control = RuntimeGate::new(1);
+    let nested = RuntimeGate::new(1);
+    thread::spawn(move || {
+        let visit = || {
+            host.enter_callback_scope(|| {
+                control.enter_callback_scope(|| {
+                    host.enter_callback_scope(|| {
+                        nested.enter_callback_scope(|| {
+                            assert!(nested.is_in_callback_scope());
+                            assert!(control.is_in_callback_scope());
+                            host.wait_drained(keynexus_types::ShutdownDeadline::from_millis(0))
+                        })
+                    })
+                })
+            })
+        };
+        for _ in 0..2 {
+            let (result, counts) = count_window(visit);
+            assert_eq!(result, Err(NexusError::CallbackReentrancy));
+            assert_eq!(counts, AllocCounts::default());
+            for gate in [&host, &control, &nested] {
+                assert!(!gate.is_in_callback_scope());
+                assert!(!gate.is_stop_requested());
+            }
+        }
+        let (_, control_counts) = count_window(|| drop(black_box(Box::new(1_u64))));
+        assert!(control_counts.total() > 0);
+    })
+    .join()
+    .unwrap();
+}
+
 /// <summary>预先构造时钟和无分配回调，分别核对正常采样、首次失信与迟到安装的交接。</summary>
 #[test]
 fn initialized_clock_notification_needs_no_heap_staging() {
