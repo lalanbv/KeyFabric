@@ -160,6 +160,155 @@ fn other_thread_allocations_are_diagnostic_only() {
     });
 }
 
+/// <summary>在所有宿主句柄离开作用域之后，首次快照的文字和版本仍可在另一线程读取。</summary>
+#[cfg(feature = "control")]
+#[test]
+fn bound_get_slot_rechecks_policy_without_allocating_snapshot_text() {
+    let label = "测".repeat(21) + "a";
+    let (original, rev) = measure_bound_snapshot(&label);
+    std::thread::spawn(move || {
+        assert_eq!(original.rev, rev);
+        assert_eq!(original.application_id.as_str(), "snapshot");
+        assert_eq!(original.display_name.unwrap().as_str(), "宿主");
+        assert_eq!(original.application_version.unwrap().as_str(), "1+local");
+        assert_eq!(original.keynexus_sdk_version.unwrap().as_str(), "2+sdk");
+        assert_eq!(original.slot_label.unwrap().as_str(), label);
+        assert_eq!(original.provider_id.as_str(), "provider");
+        assert_eq!(original.endpoint_id.as_str(), "endpoint");
+    })
+    .join()
+    .unwrap();
+}
+
+/// <summary>计数覆盖首次及后续宿主直接查询。关闭查询不改变旧快照，恢复后须按当次权限与版本重读。</summary>
+#[cfg(feature = "control")]
+fn measure_bound_snapshot(label: &str) -> (keynexus_types::ExternalSlotSnapshot, u64) {
+    use keynexus_core::ManualClock;
+    use keynexus_host::ControlStartConfig;
+    use keynexus_types::{
+        CertFingerprint, GrantCapabilities, OfferId, PairingOffer, SlotLabel, TargetAddress,
+        VerifiedPeerIdentity,
+    };
+
+    // 填齐全部可选文字字段，包含 64 字节的多字节槽名。构造、批准和绑定在窗口外。
+    let mut builder = NexusBuilder::new(ApplicationId::new("snapshot").unwrap())
+        .display_name(DisplayLabel::new("宿主").unwrap())
+        .application_version(VersionLabel::new("1+local").unwrap())
+        .keynexus_sdk_version(VersionLabel::new("2+sdk").unwrap());
+    let profile = builder
+        .register_profile(
+            ProfileId::new("main").unwrap(),
+            DisplayLabel::new("Main").unwrap(),
+        )
+        .unwrap();
+    let policy = SlotAccessPolicy {
+        pair: true,
+        inspect: true,
+        ..SlotAccessPolicy::private()
+    };
+    let slot = builder
+        .register_local_setting(
+            &profile,
+            LocalSettingSpec {
+                label: DisplayLabel::new("Private").unwrap(),
+                slot_label: Some(SlotLabel::new(label).unwrap()),
+                binding: ProviderBinding {
+                    binding_id: BindingId::from_bytes([1; 16]),
+                    provider_id: ProviderId::new("provider").unwrap(),
+                    endpoint_id: EndpointId::new("endpoint").unwrap(),
+                    destination: CanonicalDestination::parse_https(
+                        "https://snapshot.example.test/v1",
+                    )
+                    .unwrap(),
+                    auth_mode: AuthMode::ApiKey,
+                    allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+                },
+                access_policy: policy,
+                initial_models: Vec::new(),
+            },
+        )
+        .unwrap()
+        .slot_id;
+    let host = builder.start_local().unwrap().runtime;
+    let admin = host.local_admin(slot).unwrap();
+    let control = host
+        .start_control(ControlStartConfig {
+            clock: ManualClock::new(1_000),
+            server_ca_der: vec![0x30, 1],
+            server_leaf_sha256: CertFingerprint::from_bytes([2; 32]),
+            registry_label: None,
+        })
+        .unwrap();
+    let id = control.control_runtime_id();
+    control.mark_listener_ready(id).unwrap();
+    let peer = VerifiedPeerIdentity {
+        instance_id: id.instance_id,
+        epoch: id.epoch,
+        client_leaf_sha256: CertFingerprint::from_bytes([3; 32]),
+    };
+    let pending = control
+        .import_pairing_offer(
+            &profile,
+            slot,
+            PairingOffer {
+                offer_id: OfferId::from_bytes([4; 16]),
+                instance_id: id.instance_id,
+                epoch: id.epoch,
+                client_ca_der: vec![0x30, 2],
+                client_leaf_sha256: peer.client_leaf_sha256,
+            },
+            GrantCapabilities {
+                inspect: true,
+                ..GrantCapabilities::empty()
+            },
+            60_000,
+            None,
+        )
+        .unwrap();
+    let (rev, material) = control.approve_grant(&pending).unwrap();
+    let grant = material.approval.grant_id;
+    let target = TargetAddress {
+        instance_id: id.instance_id,
+        epoch: id.epoch,
+        profile_id: profile,
+        slot_id: slot,
+    };
+    let conn = control.accept_connection().unwrap();
+    control
+        .bind_target(conn, Some(peer), target.clone(), grant)
+        .unwrap();
+
+    let read = || control.get_slot(conn, &target, grant);
+    let mut retained = None;
+    let first = measure_allocs(|| {
+        retained = Some(read().unwrap());
+    });
+    assert_eq!(first, 0);
+    let original = retained.unwrap();
+    assert_eq!(original.rev, rev);
+    let paused = admin
+        .set_access_policy(rev, SlotAccessPolicy::private())
+        .unwrap();
+    let denied = measure_allocs(|| {
+        assert_eq!(read(), Err(NexusError::Forbidden));
+    });
+    assert_eq!(denied, 0);
+    let resumed = admin.set_access_policy(paused, policy).unwrap();
+    let repeated = measure_allocs(|| {
+        for _ in 0..64 {
+            let current = std::hint::black_box(read().unwrap());
+            assert_eq!((current.rev, current.policy_rev), (resumed, resumed));
+            assert_eq!(current.slot_label, original.slot_label);
+        }
+    });
+    assert_eq!(repeated, 0);
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(host.active_registrations(), 0);
+    assert_eq!(control.resource_watermarks().unwrap().grants.in_use, 0);
+
+    (original, rev)
+}
+
 /// <summary>与路由用例串行复用调用线程计数器，分别核对首次提交、并存票据与满额轮换。</summary>
 fn check_probe_commits(
     runtime: &keynexus_host::LocalNexusRuntime,
