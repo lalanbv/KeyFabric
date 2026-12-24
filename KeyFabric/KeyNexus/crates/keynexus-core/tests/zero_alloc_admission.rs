@@ -102,6 +102,48 @@ fn synthetic_key(len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// <summary>预先构造时钟和无分配回调，分别核对正常采样、首次失信与迟到安装的交接。</summary>
+#[test]
+fn initialized_clock_notification_needs_no_heap_staging() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for fault_first in [false, true] {
+        let clock = ManualClock::new(10);
+        let guard = ControlClockGuard::verify_and_new(clock.clone()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let handler: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        let (sample, normal_counts) = count_window(|| guard.sample_verified());
+        assert_eq!(sample.unwrap().latest_ms(), 10);
+        assert_eq!(normal_counts, AllocCounts::default());
+
+        clock.set_faulted(true);
+        let ((installed, failure), counts) = count_window(|| {
+            if fault_first {
+                let failure = guard.sample_verified();
+                (guard.set_fault_handler(handler), failure)
+            } else {
+                let installed = guard.set_fault_handler(handler);
+                (installed, guard.sample_verified())
+            }
+        });
+        assert!(installed);
+        assert_eq!(failure, Err(NexusError::ClockFault));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(counts, AllocCounts::default());
+
+        let (retry, retry_counts) = count_window(|| {
+            guard.latch_fault();
+            guard.sample_verified()
+        });
+        assert_eq!(retry, Err(NexusError::ClockFault));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(retry_counts, AllocCounts::default());
+    }
+}
+
 /// <summary>只计向已有容量写入公开摘要的过程，不计接收方准备和拥有字符串的转换接口。</summary>
 #[test]
 fn digest_formatting_uses_no_heap_staging() {
