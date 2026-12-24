@@ -737,6 +737,7 @@ impl Drop for LoadWorkers {
 enum BenchmarkError {
     LoadWorker(LoadWorkerError),
     ControlOperation,
+    IncompleteRound,
 }
 
 impl From<LoadWorkerError> for BenchmarkError {
@@ -766,10 +767,49 @@ impl std::fmt::Display for BenchmarkError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LoadWorker(error) => write!(formatter, "load worker failed: {error}"),
+            Self::IncompleteRound => {
+                formatter.write_str("control sample count or load evidence does not match the plan")
+            }
             Self::ControlOperation => {
                 formatter.write_str("control operation returned an unexpected result")
             }
         }
+    }
+}
+
+/// <summary>宿主选择的三个对照与本地急停使用相同的固定工作量。</summary>
+#[derive(Clone, Copy)]
+enum ControlScenario {
+    Selection(ControlLoadMode),
+    Disarm,
+}
+
+impl ControlScenario {
+    /// <summary>开窗前确定整轮样本数。短窗口可能在控制线程再次调度前就结束。</summary>
+    fn measure(self, quick: bool, warmup: usize) -> Result<LatencySummary, BenchmarkError> {
+        // 用连续的真实操作覆盖更长区间，不根据见证是否出现来等待、追加或挑选样本。
+        let samples = if quick { 16_384 } else { 50_000 };
+        let summary = match self {
+            Self::Selection(mode) => bench_host_selection_admission(mode, warmup, samples)?,
+            Self::Disarm => bench_disarm_under_g18_overload(samples)?,
+        };
+        self.check_round(summary, samples)
+    }
+
+    /// <summary>在回收后核对结果与计划。缺少整份记录不能被当作普通的调度缺见证。</summary>
+    fn check_round(
+        self,
+        summary: LatencySummary,
+        samples: usize,
+    ) -> Result<LatencySummary, BenchmarkError> {
+        let overloaded = matches!(
+            self,
+            Self::Selection(ControlLoadMode::Overloaded) | Self::Disarm
+        );
+        if summary.samples != samples || summary.load_progress.is_some() != overloaded {
+            return Err(BenchmarkError::IncompleteRound);
+        }
+        Ok(summary)
     }
 }
 
@@ -1522,7 +1562,6 @@ fn main() -> ExitCode {
     let warmup = if quick { 200 } else { 5_000 };
     let per_thread = if quick { 500 } else { 10_000 };
     let expiry_samples = if quick { 20 } else { 100 };
-    let disarm_samples = if quick { 100 } else { 1_000 };
     let threads = 8usize;
 
     let key256 = synthetic_key(256);
@@ -1563,52 +1602,31 @@ fn main() -> ExitCode {
     let _ = report_rounds("SlotCore 8 Grant 同时到期结算", rounds, || {
         bench_8_grants_simultaneous_expiry(expiry_samples)
     });
-    let host_samples = if quick { 500 } else { 5_000 };
     let host_warmup = if quick { 50 } else { 500 };
-    let report = report_checked_rounds(
-        "宿主选择复核+准入（无控制）",
-        rounds,
-        quick,
-        print_report_row,
-        || bench_host_selection_admission(ControlLoadMode::Disabled, host_warmup, host_samples),
-    );
-    if let Err(error) = report {
-        eprintln!("量测轮次无效：{error}");
-        return ExitCode::FAILURE;
+    for (name, scenario) in [
+        (
+            "宿主选择复核+准入（无控制）",
+            ControlScenario::Selection(ControlLoadMode::Disabled),
+        ),
+        (
+            "宿主选择复核+准入（空闲控制）",
+            ControlScenario::Selection(ControlLoadMode::Idle),
+        ),
+        (
+            "宿主选择复核+准入（G18 控制过载）",
+            ControlScenario::Selection(ControlLoadMode::Overloaded),
+        ),
+        ("G18 过载下本地急停 BlockAndDisarm", ControlScenario::Disarm),
+    ] {
+        if let Err(error) = report_checked_rounds(name, rounds, quick, print_report_row, || {
+            scenario.measure(quick, host_warmup)
+        }) {
+            eprintln!("量测轮次无效：{error}");
+            return ExitCode::FAILURE;
+        }
     }
-    let report = report_checked_rounds(
-        "宿主选择复核+准入（空闲控制）",
-        rounds,
-        quick,
-        print_report_row,
-        || bench_host_selection_admission(ControlLoadMode::Idle, host_warmup, host_samples),
-    );
-    if let Err(error) = report {
-        eprintln!("量测轮次无效：{error}");
-        return ExitCode::FAILURE;
-    }
-    let report = report_checked_rounds(
-        "宿主选择复核+准入（G18 控制过载）",
-        rounds,
-        quick,
-        print_report_row,
-        || bench_host_selection_admission(ControlLoadMode::Overloaded, host_warmup, host_samples),
-    );
-    if let Err(error) = report {
-        eprintln!("量测轮次无效：{error}");
-        return ExitCode::FAILURE;
-    }
-    let report = report_checked_rounds(
-        "G18 过载下本地急停 BlockAndDisarm",
-        rounds,
-        quick,
-        print_report_row,
-        || bench_disarm_under_g18_overload(disarm_samples),
-    );
-    if let Err(error) = report {
-        eprintln!("量测轮次无效：{error}");
-        return ExitCode::FAILURE;
-    }
+    // 路由配对比较沿用原样本数，独立于上面的控制负载窗口。
+    let host_samples = if quick { 500 } else { 5_000 };
     let one_member = report_route_rounds(1, rounds, host_warmup, host_samples);
     let full_group = report_route_rounds(
         MAX_MEMBERS_PER_ROUTE_GROUP,
@@ -1983,6 +2001,51 @@ mod tests {
                     | (true, Err(LoadWorkerError::WorkerPanicked))
             ));
             assert!(load.workers.iter().all(Option::is_none));
+        }
+    }
+
+    /// <summary>拒绝少采、多采和负载记录错配。快速模式也不能忽略坏结果。</summary>
+    #[test]
+    fn control_window_requires_exact_samples_and_matching_evidence() {
+        use super::{BenchmarkError, ControlLoadMode, ControlScenario, LoadWindowProgress};
+
+        let unloaded = summarize(&mut [10, 20]);
+        let loaded = super::LatencySummary {
+            load_progress: Some(LoadWindowProgress {
+                window_ns: 20,
+                witness_offsets_ns: [(1, 4), (6, 19)],
+            }),
+            ..unloaded
+        };
+        for (scenario, expected, wrong) in [
+            (
+                ControlScenario::Selection(ControlLoadMode::Disabled),
+                unloaded,
+                loaded,
+            ),
+            (
+                ControlScenario::Selection(ControlLoadMode::Idle),
+                unloaded,
+                loaded,
+            ),
+            (
+                ControlScenario::Selection(ControlLoadMode::Overloaded),
+                loaded,
+                unloaded,
+            ),
+            (ControlScenario::Disarm, loaded, unloaded),
+        ] {
+            assert!(scenario.check_round(expected, 2).is_ok());
+            for (summary, count) in [(expected, 1), (expected, 3), (wrong, 2)] {
+                let result = super::report_checked_rounds(
+                    "test",
+                    1,
+                    true,
+                    |_| panic!("不完整的轮次不能输出"),
+                    || scenario.check_round(summary, count),
+                );
+                assert!(matches!(result, Err(BenchmarkError::IncompleteRound)));
+            }
         }
     }
 
