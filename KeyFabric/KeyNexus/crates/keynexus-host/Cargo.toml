@@ -67,6 +67,7 @@ required-features = ["control"]
 [[example]]
 name = "perf_nexus_alloc"
 required-features = ["control"]
+test = true
 
 [[example]]
 name = "perf_nexus_latency"

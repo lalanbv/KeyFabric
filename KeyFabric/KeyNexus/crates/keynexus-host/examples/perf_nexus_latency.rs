@@ -9,6 +9,8 @@
 //!     --features control --example perf_nexus_latency -- \
 //!     [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes]
 
+#[path = "contention/admission.rs"]
+mod admission;
 mod contention;
 // 会合模块还供分配基准使用。写竞争仅在时延示例编译。
 #[path = "contention/writes.rs"]
@@ -259,32 +261,49 @@ fn make_slot_core(
     (gate, slot, dest)
 }
 
+/// <summary>预热与计时均核对实际准入，计时保留输出清理，判定在计时结束后执行。</summary>
 fn bench_slot_single_thread(
     key_bytes: Option<&[u8]>,
     warmup: usize,
     samples: usize,
 ) -> LatencySummary {
     let (gate, slot, dest) = make_slot_core(key_bytes);
+    let expected = key_bytes.map_or(Err(NexusError::NoCurrentValue), |key| {
+        Ok(admission::expected(
+            dest.host_run_id,
+            dest.slot_id,
+            1,
+            key.len(),
+        ))
+    });
     let reg = gate.register().unwrap();
     let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
     for _ in 0..warmup {
         let res = slot.admit_auth_into(&reg, dest, None, &mut out);
-        black_box(out.as_bytes());
+        let written = black_box(out.as_bytes()).len();
         black_box(&res);
+        admission::check(res, written, expected);
+        assert!(
+            out.as_bytes() == key_bytes.unwrap_or_default(),
+            "预热输出不符"
+        );
         out.clear();
     }
     let mut buf = Vec::with_capacity(samples);
     for _ in 0..samples {
         let start = Instant::now();
         let res = slot.admit_auth_into(&reg, dest, None, &mut out);
-        black_box(out.as_bytes());
+        let written = black_box(out.as_bytes()).len();
         black_box(&res);
         out.clear();
-        buf.push(elapsed_ns(start));
+        let elapsed = elapsed_ns(start);
+        admission::check(res, written, expected);
+        buf.push(elapsed);
     }
     summarize(&mut buf)
 }
 
+/// <summary>每个读者独立核对版本、目标和输出长度，一项不符即作废整轮。</summary>
 fn bench_slot_8_thread_contention(
     key_bytes: &[u8],
     threads: usize,
@@ -292,6 +311,7 @@ fn bench_slot_8_thread_contention(
     per_thread: usize,
 ) -> LatencySummary {
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
+    let expected = admission::expected(dest.host_run_id, dest.slot_id, 1, key_bytes.len());
     let samples = contention::collect(threads, |_| {
         let gate = Arc::clone(&gate);
         let slot = Arc::clone(&slot);
@@ -300,8 +320,10 @@ fn bench_slot_8_thread_contention(
             let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
             for _ in 0..warmup {
                 let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
-                black_box(out.as_bytes());
+                let written = black_box(out.as_bytes()).len();
                 black_box(rec);
+                admission::check(Ok(rec), written, Ok(expected));
+                assert!(out.as_bytes() == key_bytes, "预热输出不符");
                 out.clear();
             }
             let mut local_buf = Vec::with_capacity(per_thread);
@@ -309,10 +331,12 @@ fn bench_slot_8_thread_contention(
             for _ in 0..per_thread {
                 let start = Instant::now();
                 let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
-                black_box(out.as_bytes());
+                let written = black_box(out.as_bytes()).len();
                 black_box(rec);
                 out.clear();
-                local_buf.push(elapsed_ns(start));
+                let elapsed = elapsed_ns(start);
+                admission::check(Ok(rec), written, Ok(expected));
+                local_buf.push(elapsed);
             }
             Some(local_buf)
         }
@@ -324,6 +348,7 @@ fn bench_slot_8_thread_contention(
     summarize(&mut merged)
 }
 
+/// <summary>确认采样前确有租约，采样后因到期拒绝且不保留输出。</summary>
 fn bench_8_grants_simultaneous_expiry(samples: usize) -> LatencySummary {
     let key = synthetic_key(256);
     let mut buf = Vec::with_capacity(samples);
@@ -467,17 +492,25 @@ fn bench_8_grants_simultaneous_expiry(samples: usize) -> LatencySummary {
             true,
         )
         .unwrap();
+        let before = admin.snapshot().unwrap();
+        assert_eq!(before.state, SlotStateKind::Leased);
+        assert!(before.credential_rev.is_some());
         // Advance clock so all 8 grants AND the active lease expire simultaneously.
         clock.set_exact(20_000);
         let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
         let start = Instant::now();
         let err = runtime
             .admit_prepared_auth_into(&attempt, &vconn, &mut out)
-            .unwrap_err();
+            .err();
         black_box(err);
-        buf.push(elapsed_ns(start));
+        let elapsed = elapsed_ns(start);
+        let after = admin.snapshot().unwrap();
         drop(attempt);
         runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        admission::rejected(err, out.as_bytes().len(), NexusError::NoCurrentValue);
+        assert_eq!(after.state, SlotStateKind::Blocked);
+        assert!(after.credential_rev.is_none() && after.rev > before.rev);
+        buf.push(elapsed);
     }
     summarize(&mut buf)
 }
@@ -979,6 +1012,7 @@ fn bench_host_selection_admission(
 
     let sample_result = (|| {
         startup?;
+        let expected = admission::expected(runtime.host_run_id(), reg_local.slot_id, 1, key.len());
         let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
         for _ in 0..warmup {
             let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
@@ -992,8 +1026,10 @@ fn bench_host_selection_admission(
             let adm = runtime
                 .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
                 .unwrap();
-            black_box(out.as_bytes());
+            let written = black_box(out.as_bytes()).len();
             black_box(adm);
+            admission::check(Ok(adm), written, Ok(expected));
+            assert!(out.as_bytes() == key, "宿主预热输出不符");
             out.clear();
         }
         let mut buf = Vec::with_capacity(samples);
@@ -1012,10 +1048,12 @@ fn bench_host_selection_admission(
             let adm = runtime
                 .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
                 .unwrap();
-            black_box(out.as_bytes());
+            let written = black_box(out.as_bytes()).len();
             black_box(adm);
             out.clear();
-            buf.push(elapsed_ns(start));
+            let elapsed = elapsed_ns(start);
+            admission::check(Ok(adm), written, Ok(expected));
+            buf.push(elapsed);
         }
         let load_progress = sample_window_start
             .map(|started| load.finish_sampling(started))
@@ -1254,6 +1292,12 @@ fn bench_route_admission(
             },
         )
         .unwrap();
+    let expected = admission::expected(
+        runtime.host_run_id(),
+        registered[last].slot_id,
+        1,
+        key.len(),
+    );
     let direct = |out: &mut AuthBuffer<MAX_API_KEY_LEN>| {
         let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
         let connection = VerifiedConnection::verify(
@@ -1267,10 +1311,12 @@ fn bench_route_admission(
         let record = runtime
             .admit_prepared_auth_record_into(&attempt, &connection, out)
             .unwrap();
-        black_box(out.as_bytes());
+        let written = black_box(out.as_bytes()).len();
         black_box(record);
         out.clear();
-        elapsed_ns(start)
+        let elapsed = elapsed_ns(start);
+        admission::check(Ok(record), written, Ok(expected));
+        elapsed
     };
     let routed = |out: &mut AuthBuffer<MAX_API_KEY_LEN>| {
         let attempt = runtime
@@ -1287,10 +1333,12 @@ fn bench_route_admission(
         let record = runtime
             .admit_route_attempt_record_into(&attempt, &connection, out)
             .unwrap();
-        black_box(out.as_bytes());
+        let written = black_box(out.as_bytes()).len();
         black_box(record);
         out.clear();
-        elapsed_ns(start)
+        let elapsed = elapsed_ns(start);
+        admission::check(Ok(record), written, Ok(expected));
+        elapsed
     };
     let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let mut direct_samples = Vec::with_capacity(samples);
@@ -1390,25 +1438,28 @@ struct ContentionPhase {
 }
 
 /// <summary>先分配样本空间和预热，再会合；每项只计操作本身，不计写入样本的时间。</summary>
-fn measure_phase(
+fn measure_phase<T>(
     slot: &Arc<SlotCore>,
     round: &contention::Round,
     warmup: usize,
     per_thread: usize,
-    mut operation: impl FnMut(&SlotCore),
+    mut operation: impl FnMut(&SlotCore) -> T,
+    check: impl Fn(T),
 ) -> Option<ContentionPhase> {
     let mut samples = Vec::with_capacity(per_thread);
     let warmup_started = Instant::now();
     for _ in 0..warmup {
-        operation(slot);
+        check(operation(slot));
     }
     let warmed = Instant::now();
     round.wait()?;
     let started = Instant::now();
     for _ in 0..per_thread {
         let entered = Instant::now();
-        operation(slot);
-        samples.push(elapsed_ns(entered));
+        let result = operation(slot);
+        let elapsed = elapsed_ns(entered);
+        check(result);
+        samples.push(elapsed);
     }
     Some(ContentionPhase {
         warmup_started,
@@ -1441,23 +1492,55 @@ fn bench_slot_8_thread_contention_phases(
     per_thread: usize,
 ) -> (Vec<ContentionPhase>, Vec<ContentionPhase>) {
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
+    let expected = admission::expected(dest.host_run_id, dest.slot_id, 1, key_bytes.len());
     let phases = contention::collect(threads, |_| {
         let gate = Arc::clone(&gate);
         let slot = Arc::clone(&slot);
         move |round: &contention::Round| {
             let reg = gate.register().unwrap();
             let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
-            let admission = measure_phase(&slot, round, warmup, per_thread, |slot| {
-                let record = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
-                black_box(out.as_bytes());
-                black_box(record);
-                out.clear();
-            })?;
+            let admission = measure_phase(
+                &slot,
+                round,
+                warmup,
+                per_thread,
+                |slot| {
+                    let record = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+                    let written = black_box(out.as_bytes()).len();
+                    black_box(record);
+                    out.clear();
+                    (record, written)
+                },
+                |(record, written)| {
+                    admission::check(Ok(record), written, Ok(expected));
+                },
+            )?;
             // 所有准入样本都已收齐才允许快照预热，避免快线程改变慢线程的竞争负载。
             round.wait()?;
-            let lock_probe = measure_phase(&slot, round, warmup, per_thread, |slot| {
-                black_box(slot.snapshot().unwrap());
-            })?;
+            let lock_probe = measure_phase(
+                &slot,
+                round,
+                warmup,
+                per_thread,
+                |slot| {
+                    let snapshot = black_box(slot.snapshot().unwrap());
+                    (
+                        snapshot.host_run_id,
+                        snapshot.slot_id,
+                        snapshot.credential_rev,
+                    )
+                },
+                |observed| {
+                    assert_eq!(
+                        observed,
+                        (
+                            expected.host_run_id,
+                            expected.slot_id,
+                            Some(expected.credential_rev)
+                        )
+                    );
+                },
+            )?;
             Some((admission, lock_probe))
         }
     });
@@ -2276,5 +2359,50 @@ mod tests {
         assert_eq!(max_paired_p99_delta(&direct, &routed), 200);
         let faster = [summarize(&mut [300]), summarize(&mut [99])];
         assert_eq!(max_paired_p99_delta(&direct, &faster), -1);
+    }
+}
+
+/// <summary>使用独立构造的错误样本，确保优化构建也拒绝错路径、残留、错误目标与过期记录。</summary>
+#[test]
+fn admission_mismatches_invalidate_the_round() {
+    use std::panic::catch_unwind;
+
+    let expected = admission::expected(
+        HostRunId::from_bytes([1; 16]),
+        SlotId::from_bytes([2; 16]),
+        1,
+        256,
+    );
+    let empty = Err(NexusError::NoCurrentValue);
+    admission::check(Ok(expected), 256, Ok(expected));
+    admission::check(empty, 0, empty);
+    for (result, written, required) in [
+        (empty, 0, Ok(expected)),
+        (Ok(expected), 256, empty),
+        (Err(NexusError::Conflict), 0, empty),
+        (empty, 1, empty),
+        (Ok(expected), 255, Ok(expected)),
+    ] {
+        assert!(catch_unwind(|| admission::check(result, written, required)).is_err());
+    }
+    for invalid in [
+        keynexus_types::AdmissionRecord {
+            host_run_id: HostRunId::from_bytes([3; 16]),
+            ..expected
+        },
+        keynexus_types::AdmissionRecord {
+            slot_id: SlotId::from_bytes([4; 16]),
+            ..expected
+        },
+        keynexus_types::AdmissionRecord {
+            credential_rev: 2,
+            ..expected
+        },
+        keynexus_types::AdmissionRecord {
+            len: 255,
+            ..expected
+        },
+    ] {
+        assert!(catch_unwind(|| admission::check(Ok(invalid), 256, Ok(expected))).is_err());
     }
 }
