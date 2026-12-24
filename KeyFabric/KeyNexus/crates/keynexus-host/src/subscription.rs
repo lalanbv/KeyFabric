@@ -27,15 +27,20 @@ pub(crate) struct SubscriptionHub {
 
 impl SubscriptionHub {
     pub(crate) fn new() -> Arc<Self> {
+        let state = Mutex::new(SubscriptionState {
+            generation: Some(1),
+            global_seq: 0,
+            closed: false,
+            active: 0,
+        });
+        // 即使没有订阅或数据变更，宿主首次关闭也要锁定水位并通知等待者。
+        if cfg!(target_vendor = "apple") {
+            drop(state.lock());
+        }
         Arc::new(Self {
             max_subscriptions: MAX_LOCAL_SUBSCRIPTIONS,
-            state: Mutex::new(SubscriptionState {
-                generation: Some(1),
-                global_seq: 0,
-                closed: false,
-                active: 0,
-            }),
-            changed: Condvar::new(),
+            state,
+            changed: crate::shutdown::shutdown_signal(),
         })
     }
 

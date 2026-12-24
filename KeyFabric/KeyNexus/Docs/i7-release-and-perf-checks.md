@@ -34,6 +34,20 @@ cargo run --locked --release --all-features --example perf_nexus_alloc
 cargo run --locked --release --all-features --example perf_nexus_latency
 ```
 
+## 控制期和宿主退场时的分配
+
+从 KeyNexus 根目录运行，分别使用稳定版和 Rust 1.88.0。保留默认构建的本地停机用例，显式加 `control` 再核对控制期。只指定默认特性会漏掉后者。
+
+```sh
+cargo test --manifest-path Cargo.toml --locked --release -p keynexus-host --test zero_alloc_route_admission -- --test-threads=1
+cargo test --manifest-path Cargo.toml --locked --release -p keynexus-host --features control --test zero_alloc_route_admission -- --test-threads=1
+cargo test --manifest-path Cargo.toml --locked -p keynexus-host --all-features --lib shutdown_snapshot_unlocks_before_cleanup_and_releases_failed_batch
+```
+
+- [调用线程计数](../crates/keynexus-host/tests/zero_alloc_route_admission.rs)只覆盖已构建对象上的同步调用。空、单槽和满 64 槽分别请求宿主停止，保留一份回调登记，以零等待核对超时、归还、重试和重复停止。宿主完成后逐槽检查阻断、版本推进、凭证清空及拒绝再操作。另测控制期失信后保留连接、归还两级登记、旧期重试、新期重开及宿主联动停止。已绑定查询用例同时检查带授权和连接的停止。
+- [清理快照](../crates/keynexus-host/src/shutdown.rs)在目录读锁内复制最多 64 个槽引用，锁外逐槽清理，按原顺序归还引用。引用数组在 64 位目标为 512 字节，不含其他栈帧。超限会在首次清理前失败。独立失败回归还检查清理过程中可以改动目录、出错不发布停止、引用均释放、重试取新快照。
+- 在 Apple 目标上，门控、完成通知、配置排空和订阅的相关同步对象在构造时准备，首次通知发生在对象发布前。初始化开销计入构造。测试统计 `alloc`、`alloc_zeroed` 和 `realloc`，不计释放。未涵盖其他线程、实际等待、网络收发、适配器回调或任意业务对象的析构，也不证明整进程零分配。
+
 ## 量测失败与线程回收
 
 `cargo test --locked --all-features` 同时运行时延示例的方法与线程回归，默认构建仍跳过要求 `control` 的示例。快速运行不是这些断言的替代。分配与时延示例共用可关闭的阶段会合；只有本阶段全员到达才继续，正常离场不撤销已经完成的阶段。创建中断、登记或采样异常导致本轮失败，作用域回收已启动线程，不把不完整的样本记入分位数或零分配结论。过载负载在量测展开时也会收到停止信号并逐一回收。进程非零退出时整次输出作废。

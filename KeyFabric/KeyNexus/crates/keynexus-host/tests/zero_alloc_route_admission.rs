@@ -160,6 +160,141 @@ fn other_thread_allocations_are_diagnostic_only() {
     });
 }
 
+/// <summary>建立全新槽目录。构建在窗口外，建好后不执行读写。</summary>
+fn shutdown_host(count: usize) -> keynexus_host::StartedLocalNexus {
+    let mut builder = NexusBuilder::new(ApplicationId::new("shutdown").unwrap());
+    let profile = builder
+        .register_profile(
+            ProfileId::new("local").unwrap(),
+            DisplayLabel::new("本地").unwrap(),
+        )
+        .unwrap();
+    for index in 0..count {
+        let byte = u8::try_from(index + 1).unwrap();
+        builder
+            .register_local_setting(
+                &profile,
+                LocalSettingSpec {
+                    label: DisplayLabel::new(format!("设置{index}")).unwrap(),
+                    slot_label: None,
+                    binding: ProviderBinding {
+                        binding_id: BindingId::from_bytes([byte; 16]),
+                        provider_id: ProviderId::new("provider").unwrap(),
+                        endpoint_id: EndpointId::new("endpoint").unwrap(),
+                        destination: CanonicalDestination::parse_https(
+                            "https://stop.example.test/v1",
+                        )
+                        .unwrap(),
+                        auth_mode: AuthMode::ApiKey,
+                        allowed_operations: AllowedOperations::single(
+                            OperationKind::OpenAiResponses,
+                        ),
+                    },
+                    access_policy: SlotAccessPolicy::private(),
+                    initial_models: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    builder.start_local().unwrap()
+}
+
+/// <summary>首次停止、仍有登记时的超时和重试都不得分配。通过保留的管理句柄逐槽核对最终清理。</summary>
+#[test]
+fn host_shutdown_drains_empty_and_full_directories_without_allocating() {
+    use keynexus_types::{RuntimeLifecycleState, SlotStateKind, limits::MAX_SLOTS_PER_HOST};
+    let now = ShutdownDeadline::from_millis(0);
+    for count in [0, 1, MAX_SLOTS_PER_HOST] {
+        let started = shutdown_host(count);
+        let host = started.runtime;
+        let admins: Vec<_> = started
+            .registered_settings
+            .iter()
+            .map(|setting| host.local_admin(setting.slot_id).unwrap())
+            .collect();
+        let last = host.register_external_callback_handle().unwrap();
+        assert_eq!(measure_allocs(|| host.request_stop()), 0);
+        let timeout = measure_allocs(|| {
+            assert_eq!(host.stop(now), Err(NexusError::ShutdownTimeout));
+            assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Draining);
+            assert_eq!(host.active_registrations(), 1);
+            drop(last);
+        });
+        assert_eq!(timeout, 0);
+        assert_eq!(host.active_registrations(), 0);
+        assert_eq!(measure_allocs(|| host.stop(now).unwrap()), 0);
+        assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        for admin in admins {
+            let slot = admin.snapshot().unwrap();
+            assert_eq!(slot.state, SlotStateKind::Blocked);
+            assert_eq!(slot.rev, 1);
+            assert_eq!(admin.block_and_disarm(), Err(NexusError::RuntimeStopped));
+            assert_eq!(slot.credential_rev, None);
+        }
+        assert_eq!(measure_allocs(|| host.stop(now).unwrap()), 0);
+    }
+}
+
+/// <summary>旧控制期失信时等待物理连接归还，保留本地基线。新期与宿主一起停止也无需临时清单。</summary>
+#[cfg(feature = "control")]
+#[test]
+fn control_shutdown_retries_and_reopens_without_allocating() {
+    use keynexus_core::ManualClock;
+    use keynexus_host::ControlStartConfig;
+    use keynexus_types::{CertFingerprint, RuntimeLifecycleState, limits::MAX_SLOTS_PER_HOST};
+    let now = ShutdownDeadline::from_millis(0);
+    let started = shutdown_host(MAX_SLOTS_PER_HOST);
+    let host = started.runtime;
+    let config = || ControlStartConfig {
+        clock: ManualClock::new(1_000),
+        server_ca_der: vec![0x30, 1],
+        server_leaf_sha256: CertFingerprint::from_bytes([2; 32]),
+        registry_label: None,
+    };
+    let old = host.start_control(config()).unwrap();
+    old.mark_listener_ready(old.control_runtime_id()).unwrap();
+    let admin = host
+        .local_admin(started.registered_settings[0].slot_id)
+        .unwrap();
+    admin
+        .set_local(0, SecretInput::from_bytes(b"synthetic-shutdown").unwrap())
+        .unwrap();
+    let rev = admin.snapshot().unwrap().credential_rev;
+    assert!(rev.is_some());
+    let wire = old.accept_wire_connection().unwrap();
+    let fault = measure_allocs(|| {
+        old.latch_clock_fault();
+        assert_eq!(host.stop_control(now), Err(NexusError::ShutdownTimeout));
+    });
+    assert_eq!(fault, 0);
+    assert_eq!(old.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(old.active_registrations(), 1);
+    assert_eq!(host.start_control(config()).err(), Some(NexusError::Busy));
+    assert_eq!(measure_allocs(|| drop(wire)), 0);
+    assert_eq!(measure_allocs(|| host.stop_control(now).unwrap()), 0);
+    assert_eq!(old.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(
+        old.resource_watermarks()
+            .unwrap()
+            .prebind_connections
+            .in_use,
+        0
+    );
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+
+    let next = host.start_control(config()).unwrap();
+    next.mark_listener_ready(next.control_runtime_id()).unwrap();
+    assert_ne!(old.control_runtime_id(), next.control_runtime_id());
+    assert_eq!(measure_allocs(|| old.stop(now).unwrap()), 0);
+    assert_eq!(next.lifecycle_state(), RuntimeLifecycleState::Serving);
+    assert_eq!(admin.snapshot().unwrap().credential_rev, rev);
+    assert_eq!(measure_allocs(|| host.stop(now).unwrap()), 0);
+    assert_eq!(admin.snapshot().unwrap().credential_rev, None);
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(next.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(host.active_registrations(), 0);
+}
+
 /// <summary>在所有宿主句柄离开作用域之后，首次快照的文字和版本仍可在另一线程读取。</summary>
 #[cfg(feature = "control")]
 #[test]
@@ -302,7 +437,11 @@ fn measure_bound_snapshot(label: &str) -> (keynexus_types::ExternalSlotSnapshot,
         }
     });
     assert_eq!(repeated, 0);
-    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    // 已绑定连接与实际授权同时存在，清理时只归还当前代际的资源。
+    assert_eq!(
+        measure_allocs(|| host.stop(ShutdownDeadline::from_millis(0)).unwrap()),
+        0
+    );
     assert_eq!(host.active_registrations(), 0);
     assert_eq!(control.resource_watermarks().unwrap().grants.in_use, 0);
 
