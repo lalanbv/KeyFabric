@@ -632,6 +632,153 @@ fn lost_delete_ack_requires_confirmation_before_cleanup() {
     }
 }
 
+/// <summary>删除标记丢回执后，批量清理不能用不符的任务抹掉仍可供重试和启动核对的证据。</summary>
+#[test]
+fn batch_cleanup_checks_unconfirmed_delete_before_removing_evidence() {
+    for mismatch in [
+        "task",
+        "revision",
+        "reference",
+        "profile",
+        "slot",
+        "binding",
+        "destination",
+        "empty",
+    ] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, _]) = runtime();
+        let saved = save(&store, &host, &profile, setting);
+        let reference = saved.active_secret_ref.unwrap();
+        let delete = || store.delete_saved_entry(&host, &profile, setting, false);
+        store.metadata().interrupt_write(2, true);
+        assert_eq!(
+            delete(),
+            Ok(
+                PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                    storage_error: StorageError::WriteOutcomeUnknown,
+                }
+            )
+        );
+        let original = backend.get_entry(setting).unwrap().unwrap();
+        let mut changed = original.clone();
+        let intent = changed.pending_intent.as_mut().unwrap();
+        // 各自仍是结构有效的删除记录，清单和按设置重读也完全一致。
+        match mismatch {
+            "task" | "empty" => {
+                let alternate = StorageTaskId::from_bytes([7; 16]);
+                intent.task_id = if intent.task_id == alternate {
+                    StorageTaskId::from_bytes([8; 16])
+                } else {
+                    alternate
+                };
+                if mismatch == "empty" {
+                    intent.kind = PendingStorageOpKind::Delete {
+                        ref_to_cleanup: None,
+                    };
+                    changed.pending_cleanup_refs.clear();
+                }
+            }
+            "revision" => {
+                changed.storage_rev += 1;
+                intent.expected_storage_rev = changed.storage_rev;
+            }
+            "reference" => {
+                let mut alternate = SecretRefId::from_bytes([7; 16]);
+                if alternate == reference {
+                    alternate = SecretRefId::from_bytes([8; 16]);
+                }
+                intent.kind = PendingStorageOpKind::Delete {
+                    ref_to_cleanup: Some(alternate),
+                };
+                changed.pending_cleanup_refs.push(alternate);
+            }
+            "profile" => changed.profile_id = ProfileId::new("other").unwrap(),
+            "slot" => changed.slot_id = SlotId::from_bytes([2; 16]),
+            "binding" => changed.binding_id = BindingId::from_bytes([2; 16]),
+            "destination" => {
+                changed.destination =
+                    CanonicalDestination::parse_https("https://other.example.test/v1").unwrap()
+            }
+            _ => unreachable!(),
+        }
+        backend.put_entry(changed.clone()).unwrap();
+        // 保留一次性故障，确保不匹配时连第一笔物理删除也没有发出。
+        backend.configure_faults(|f| f.next_vault_delete_err = Some(StorageError::Unavailable));
+        assert_eq!(
+            store.reconcile_pending_cleanups(),
+            Err(StorageError::LockConflict),
+            "{mismatch}"
+        );
+        assert_eq!(backend.get_entry(setting).unwrap(), Some(changed));
+        assert!(backend.vault_contains(reference));
+        let exit = || store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500));
+        assert_eq!(exit(), Err(NexusError::Conflict));
+
+        backend.put_entry(original.clone()).unwrap();
+        assert_eq!(store.reconcile_pending_cleanups(), Ok(0));
+        assert_eq!(backend.get_entry(setting).unwrap(), Some(original));
+        assert!(backend.vault_contains(reference));
+        assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+        assert!(!backend.vault_contains(reference));
+        assert_eq!(store.reconcile_pending_cleanups(), Ok(0));
+        // 物理回收不代替运行期操作结算。
+        assert_eq!(exit(), Err(NexusError::Conflict));
+        assert_eq!(
+            delete(),
+            Ok(PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev: 2 })
+        );
+        exit().unwrap();
+    }
+}
+
+/// <summary>即使沿用停用任务的标识、版本及原引用，也不能授权清理另一种操作的删除标记。</summary>
+#[test]
+fn batch_cleanup_cannot_turn_unconfirmed_disable_into_delete() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let saved = save(&store, &host, &profile, setting);
+    let reference = saved.active_secret_ref.unwrap();
+    store.metadata().interrupt_write(1, true);
+    let disable = || store.disable_saved_entry(&host, &profile, setting);
+    assert_eq!(
+        disable(),
+        Ok(
+            PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed {
+                storage_error: StorageError::WriteOutcomeUnknown,
+            }
+        )
+    );
+    let pending = backend.get_entry(setting).unwrap().unwrap();
+    let mut deleted = pending.clone();
+    let intent = deleted.pending_intent.as_mut().unwrap();
+    intent.kind = PendingStorageOpKind::Delete {
+        ref_to_cleanup: Some(reference),
+    };
+    deleted.state = PersistedEntryState::DeletedPendingCleanup;
+    deleted.storage_rev = intent.expected_storage_rev;
+    deleted.active_secret_ref = None;
+    deleted.active_secret_storage_rev = None;
+    deleted.pending_cleanup_refs.push(reference);
+    backend.put_entry(deleted.clone()).unwrap();
+    assert_eq!(
+        store.reconcile_pending_cleanups(),
+        Err(StorageError::LockConflict)
+    );
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(deleted));
+    assert!(backend.vault_contains(reference));
+    backend.put_entry(pending).unwrap();
+    assert_eq!(
+        disable(),
+        Ok(PersistenceStageOutcome::DurablyDisabled { storage_rev: 2 })
+    );
+    assert!(backend.vault_contains(reference));
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
 /// <summary>启用写入明确失败或丢失确认时，本次调用不解除运行阻断；重试不重复推进版本。</summary>
 #[test]
 fn enable_write_failure_keeps_block_and_retries_same_revision() {
