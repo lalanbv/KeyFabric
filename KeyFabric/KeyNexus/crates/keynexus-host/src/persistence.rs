@@ -1963,6 +1963,19 @@ where
             if self.metadata.get_entry(record.setting_id)?.as_ref() != Some(&record) {
                 return Err(StorageError::LockConflict);
             }
+            // 收尾会抹去删除任务标识，空清单也是如此。条目写入权挡住同项重试，
+            // 先按启动恢复的规则核对原操作，再释放表锁调用后端。清理不结算运行阻断。
+            if record.state == PersistedEntryState::DeletedPendingCleanup {
+                let blocks = self
+                    .unconfirmed_blocks
+                    .lock()
+                    .map_err(|_| StorageError::Unavailable)?;
+                if blocks.get(&record.setting_id).is_some_and(|block| {
+                    !block.matches_record(&record, Some(SavedEntryBlock::Delete))
+                }) {
+                    return Err(StorageError::LockConflict);
+                }
+            }
             if let Some(new_ref) = pending_save {
                 self.vault.delete_secret(new_ref)?;
                 record.pending_intent = None;
