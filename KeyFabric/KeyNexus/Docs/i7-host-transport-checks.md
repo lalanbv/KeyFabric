@@ -77,4 +77,4 @@ cargo test --manifest-path KeyFabric/Tests/interop/Cargo.toml --locked --test sc
 - 真实的另一账户、另一登录会话、提升权限的宿主。测试以改动过的身份代替。
 - 真实的平台时钟、挂起与休眠；对照使用手动时钟。因此两进程对照还不是 I2 的完整验收。
 - 长时间运行、满负载下的时延与资源占用。
-- 宿主写应答期间停止控制期的两进程真实端点对照（[#176](https://github.com/lalanbv/KeyFabric/issues/176)）。目前只有端点与 TLS 层的测试：真实管道或套接字上的慢读与停止，以及合成流上的缓慢写出、停滞写出和宿主缩短期限。停止的尾延迟、登记归零和同一宿主重开尚未在 Windows 与 Linux 上实测。
+- 宿主写应答期间停止控制期（[#176](https://github.com/lalanbv/KeyFabric/issues/176)）只在测试中覆盖，未经实机长跑。除了端点与 TLS 层的测试，真实端点对照里有一个不读应答的控制方：它让 `serve` 的写回卡住，再停止控制期，核对停止不等写入期限、登记归零、同一宿主可以重开。该对照与宿主在同一进程，控制方是 rustls 的普通客户端，不是 KeyScout。

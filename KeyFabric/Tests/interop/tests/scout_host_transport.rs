@@ -16,10 +16,10 @@ mod nexus_host;
 #[path = "support/scout_controller.rs"]
 mod scout_controller;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,19 +34,20 @@ use keynexus_transport::{
     ServerIdentity, TlsAcceptor,
 };
 use keynexus_types::{
-    AuthScheme, CertFingerprint, ControlResourceWatermarks, ControlRuntimeId, GrantCapabilities,
-    GrantId, NexusError, OwnerId, ProviderId, ShutdownDeadline, SlotId, TlsBoundary,
+    ApprovedGrantMaterial, AuthScheme, CertFingerprint, ControlResourceWatermarks,
+    ControlRuntimeId, GrantCapabilities, GrantId, NexusError, OfferId, OwnerId, PairingOffer,
+    ProviderId, ShutdownDeadline, SlotId, TlsBoundary,
 };
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
-    PendingOffer, ReadIntent, Reply, RevealBuffer, RuntimeId, SlotSnapshot, TargetSession,
-    TrustedTarget, WriteIntent, WriteState, decode_directed_target,
+    PendingOffer, ReadIntent, Reply, Request, RevealBuffer, RuntimeId, SlotSnapshot, TargetSession,
+    TrustedTarget, WriteIntent, WriteState, decode_directed_target, encode_request,
 };
 use keyscout_transport::{
     BatchCancel, BatchItem, BatchOutcome, ClientIdentity, ExchangeError, FrameConnection,
     KeyCancel, LocalError, OpenError, ScoutBuilder, ScoutError, SecureStream, discover, open,
 };
-use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, ProfileId, Rev};
+use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, ProfileId, RequestId, Rev, Target};
 use nexus_host::{Host, open_control, prepare_host, prepare_host_with};
 use scout_controller::{ScoutClock, seq};
 
@@ -139,7 +140,17 @@ impl Served {
     }
 
     fn approve_on(&self, slot: SlotId, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
-        let read = decode_pairing_offer_json(offer).unwrap();
+        let material = self.grant(slot, decode_pairing_offer_json(offer).unwrap());
+        let binding = material.binding_confirmation.as_ref().unwrap();
+        (
+            encode_pairing_approval_json(&material.approval).unwrap(),
+            encode_binding_confirmation_json(binding).unwrap(),
+            material.approval.grant_id,
+        )
+    }
+
+    /// 宿主一侧：导入已读出的提议并批准。
+    fn grant(&self, slot: SlotId, read: PairingOffer) -> ApprovedGrantMaterial {
         let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
         let disclosure = BindingDisclosureSpec {
             audience: "api.example.invalid".to_owned(),
@@ -164,12 +175,7 @@ impl Served {
         let (_, material) = control
             .approve_grant_with_owner(&pending, Some(owner))
             .unwrap();
-        let binding = material.binding_confirmation.as_ref().unwrap();
-        (
-            encode_pairing_approval_json(&material.approval).unwrap(),
-            encode_binding_confirmation_json(binding).unwrap(),
-            material.approval.grant_id,
-        )
+        material
     }
 
     /// 等到宿主的计数符合条件。
@@ -671,6 +677,7 @@ fn everything() {
         scene(&run);
     }
     a_scene_that_fails_midway_still_ends(&run);
+    stopping_while_a_reply_is_stuck(&run);
     drop(run);
     a_host_process_comes_and_goes();
     println!(
@@ -1120,6 +1127,159 @@ fn one_runtime_manages_three_settings(run: &RunDirectory) {
         served.control.resource_watermarks().unwrap().grants.in_use,
         2
     );
+}
+
+/// 不经 KeyScout 的控制方：rustls 的普通客户端，用合成证书走宿主的配对流程。只用来做
+/// KeyScout 不会做的事：接连发请求而不读应答。
+struct RawController {
+    root: rcgen::Certificate,
+    leaf: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+impl RawController {
+    fn new() -> Self {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose,
+        };
+        let mut p = CertificateParams::default();
+        p.distinguished_name
+            .push(DnType::CommonName, "synthetic root");
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let root_key = KeyPair::generate().unwrap();
+        let root = p.self_signed(&root_key).unwrap();
+        let mut p = CertificateParams::default();
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let key = KeyPair::generate().unwrap();
+        let leaf = p.signed_by(&key, &root, &root_key).unwrap();
+        Self { root, leaf, key }
+    }
+
+    /// 经宿主批准后，请求要带的目标，以及按批准材料信任宿主的客户端设置。
+    #[allow(
+        deprecated,
+        reason = "与两侧 SDK 相同：ring 没有后量子密钥交换，这条连接不离开本机"
+    )]
+    fn pair(&self, served: &Served, seed: u8) -> (Target, Arc<rustls::ClientConfig>) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use sha2::{Digest, Sha256};
+        let id = served.control.control_runtime_id();
+        let offer = PairingOffer {
+            offer_id: OfferId::from_bytes([seed; 16]),
+            instance_id: id.instance_id,
+            epoch: id.epoch,
+            client_ca_der: self.root.der().to_vec(),
+            client_leaf_sha256: CertFingerprint::from_bytes(Sha256::digest(self.leaf.der()).into()),
+        };
+        let approval = served.grant(served.host.slot_id, offer).approval;
+        let trusted = served.trusted(served.host.slot_id);
+        let target = Target {
+            instance_id: trusted.runtime.instance_id,
+            epoch: trusted.runtime.epoch,
+            profile_id: trusted.profile_id,
+            slot_id: trusted.slot_id,
+            grant_id: Id16::from_bytes(*approval.grant_id.as_bytes()),
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(approval.server_ca_der))
+            .unwrap();
+        let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.serialize_der()));
+        let signer = rustls::crypto::ring::sign::any_ecdsa_type(&der).unwrap();
+        let key = rustls::sign::CertifiedKey::new(vec![self.leaf.der().clone()], signer);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
+        config.alpn_protocols = vec![b"keyfabric/0".to_vec()];
+        (target, Arc::new(config))
+    }
+}
+
+/// 在另一线程里绑定，然后接连发 `GetSlot`，从不读应答。宿主写不出应答后不再读请求，这一侧
+/// 的写随之停住，直到宿主关闭连接。`sent` 记录已送出的 `GetSlot` 数；线程返回绑定是否得到
+/// 应答。
+fn flood(
+    target: Target,
+    config: Arc<rustls::ClientConfig>,
+    sent: Arc<AtomicU64>,
+) -> JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let mut socket = touch(&target.instance_id);
+        let name = format!("kf-{}.invalid", hex::encode(target.instance_id.as_bytes()));
+        let name = rustls::pki_types::ServerName::try_from(name).unwrap();
+        let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+        let mut stream = rustls::Stream::new(&mut tls, &mut socket);
+        let mut out = FrameBuffer::new();
+        let id = |n| RequestId::new(n).unwrap();
+        encode_request(id(1), &target, &Request::BindTarget, &mut out).unwrap();
+        if stream.write_all(out.as_bytes()).is_err() {
+            return false;
+        }
+        let mut prefix = [0; 4];
+        let bound = stream.read_exact(&mut prefix).is_ok() && {
+            let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+            stream.read_exact(&mut body).is_ok()
+        };
+        for n in 2..=1_000_000 {
+            encode_request(id(n), &target, &Request::GetSlot, &mut out).unwrap();
+            if stream.write_all(out.as_bytes()).is_err() {
+                break;
+            }
+            sent.fetch_add(1, Ordering::SeqCst);
+        }
+        bound
+    })
+}
+
+/// 控制方不读应答、宿主的写回卡住时停止控制期（#176）。宿主在下一次询问时放弃这次写入，
+/// 停止不用等到写入期限；名额、登记与授权全部归还，同一宿主随即可以开启新的控制期。
+fn stopping_while_a_reply_is_stuck(run: &RunDirectory) {
+    let mut served = Served::start(run);
+    let (target, config) = RawController::new().pair(&served, 0x71);
+    let sent = Arc::new(AtomicU64::new(0));
+    let flooding = flood(target, config, Arc::clone(&sent));
+    // 送出的请求停止增长：宿主在写一个对方不读的应答，不再读后面的请求。宿主给这次写入的
+    // 期限约 2 秒，所以 200 毫秒后就停止。
+    let (start, mut since, mut seen) = (Instant::now(), Instant::now(), 0);
+    loop {
+        let now = sent.load(Ordering::SeqCst);
+        if now == 0 || now != seen {
+            (since, seen) = (Instant::now(), now);
+        } else if since.elapsed() >= Duration::from_millis(200) {
+            break;
+        }
+        assert!(!flooding.is_finished(), "连接提前结束");
+        assert!(start.elapsed() < LIMIT, "宿主的写回没有卡住");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let start = Instant::now();
+    let stopped = served
+        .host
+        .runtime
+        .stop_control(ShutdownDeadline::from_millis(5_000));
+    let took = start.elapsed();
+    stopped.unwrap();
+    assert!(took < Duration::from_secs(1), "停止用了 {took:?}");
+    let end = served.last_end(1);
+    assert!(matches!(end, Err(ServeError::Host(_))), "{end:?}");
+    assert!(flooding.join().unwrap(), "绑定没有得到应答");
+    let left = served.control.resource_watermarks().unwrap();
+    assert_eq!(left.control_registrations, 0);
+    assert_eq!(left.bound_connections.in_use, 0);
+    assert_eq!(left.in_flight_bound_requests, 0);
+    assert_eq!(left.grants.in_use, 0);
+    assert_eq!(served.host.runtime.active_registrations(), 0);
+    served.close_listener();
+
+    let next = Served::again(run, &served.host);
+    let mut scout = Scout::new(next.pair());
+    assert!(matches!(scout.bind(), Ok(Reply::Bound)));
 }
 
 /// 场景在连续请求已经开始、宿主还没有停止时失败：清理仍须结束，不留下线程。
