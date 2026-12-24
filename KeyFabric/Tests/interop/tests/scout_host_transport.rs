@@ -16,11 +16,11 @@ mod nexus_host;
 #[path = "support/scout_controller.rs"]
 mod scout_controller;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -36,19 +36,20 @@ use keynexus_transport::{
     ServerIdentity, TlsAcceptor,
 };
 use keynexus_types::{
-    AuthScheme, CertFingerprint, ControlResourceWatermarks, ControlRuntimeId, GrantCapabilities,
-    GrantId, NexusError, OwnerId, ProviderId, ShutdownDeadline, SlotId, TlsBoundary,
+    ApprovedGrantMaterial, AuthScheme, CertFingerprint, ControlResourceWatermarks,
+    ControlRuntimeId, GrantCapabilities, GrantId, NexusError, OfferId, OwnerId, PairingOffer,
+    ProviderId, ShutdownDeadline, SlotId, TlsBoundary,
 };
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
-    PendingOffer, ReadIntent, Reply, RevealBuffer, RuntimeId, SlotSnapshot, TargetSession,
-    TrustedTarget, WriteIntent, WriteState, decode_directed_target,
+    PendingOffer, ReadIntent, Reply, Request, RevealBuffer, RuntimeId, SlotSnapshot, TargetSession,
+    TrustedTarget, WriteIntent, WriteState, decode_directed_target, encode_request,
 };
 use keyscout_transport::{
     BatchCancel, BatchItem, BatchOutcome, ClientIdentity, ExchangeError, FrameConnection,
     KeyCancel, LocalError, OpenError, ScoutBuilder, ScoutError, SecureStream, discover, open,
 };
-use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, ProfileId, Rev};
+use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, ProfileId, RequestId, Rev, Target};
 use nexus_host::{Host, open_control, prepare_host, prepare_host_with};
 use scout_controller::{ScoutClock, seq};
 
@@ -141,7 +142,17 @@ impl Served {
     }
 
     fn approve_on(&self, slot: SlotId, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
-        let read = decode_pairing_offer_json(offer).unwrap();
+        let material = self.grant(slot, decode_pairing_offer_json(offer).unwrap());
+        let binding = material.binding_confirmation.as_ref().unwrap();
+        (
+            encode_pairing_approval_json(&material.approval).unwrap(),
+            encode_binding_confirmation_json(binding).unwrap(),
+            material.approval.grant_id,
+        )
+    }
+
+    /// 宿主一侧：导入已读出的提议并批准。
+    fn grant(&self, slot: SlotId, read: PairingOffer) -> ApprovedGrantMaterial {
         let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
         let disclosure = BindingDisclosureSpec {
             audience: "api.example.invalid".to_owned(),
@@ -166,12 +177,7 @@ impl Served {
         let (_, material) = control
             .approve_grant_with_owner(&pending, Some(owner))
             .unwrap();
-        let binding = material.binding_confirmation.as_ref().unwrap();
-        (
-            encode_pairing_approval_json(&material.approval).unwrap(),
-            encode_binding_confirmation_json(binding).unwrap(),
-            material.approval.grant_id,
-        )
+        material
     }
 
     /// 等到宿主的计数符合条件。
@@ -514,6 +520,12 @@ fn stand_in_host_process() {
             println!("\n{MARK}invalid");
             hold();
         }
+        "unreadable" => {
+            let mut output = std::io::stdout().lock();
+            output.write_all(b"\n\xff\n").unwrap();
+            output.flush().unwrap();
+            hold();
+        }
         "silent" => hold(),
         "echo" => {
             println!("\n{MARK}ready");
@@ -566,7 +578,7 @@ impl Drop for Reaped {
 /// 本测试创建的子进程。读它的回应、等它退出都有时限。
 struct HostChild {
     input: ChildStdin,
-    lines: mpsc::Receiver<String>,
+    lines: mpsc::Receiver<Result<String, std::io::ErrorKind>>,
     /// 最后析构：先关上标准输入，再结束和收回子进程。
     reaped: Reaped,
 }
@@ -590,9 +602,17 @@ impl HostChild {
         let output = reaped.child.stdout.take().unwrap();
         let (send, lines) = mpsc::channel();
         reaped.reader = Some(std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
+            for line in BufReader::new(output).lines() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(error) => {
+                        // 只传错误类别。子进程此时可能还活着，不能当成正常的流结束。
+                        let _ = send.send(Err(error.kind()));
+                        break;
+                    }
+                };
                 if let Some(words) = line.strip_prefix(MARK)
-                    && send.send(words.to_owned()).is_err()
+                    && send.send(Ok(words.to_owned())).is_err()
                 {
                     break;
                 }
@@ -617,6 +637,7 @@ impl HostChild {
             Ok(_) | Err(RecvTimeoutError::Timeout) => panic!("宿主进程在时限内没有回应"),
             Err(RecvTimeoutError::Disconnected) => panic!("宿主进程提前结束"),
         };
+        let line = line.unwrap_or_else(|kind| panic!("宿主输出读取失败（{kind:?}）"));
         line.split(' ').map(str::to_owned).collect()
     }
 
@@ -747,6 +768,12 @@ fn a_host_child_is_always_reclaimed() {
         HostProcess::from_child(child);
     });
     assert_eq!(message, "宿主没有给出定向材料");
+    assert!(!reclaimed.status.unwrap().success() && reclaimed.reader_ended);
+
+    let (message, reclaimed, _) = fails("unreadable", |child| {
+        child.next_words(LIMIT);
+    });
+    assert_eq!(message, "宿主输出读取失败（InvalidData）");
     assert!(!reclaimed.status.unwrap().success() && reclaimed.reader_ended);
 
     let (message, reclaimed, took) = fails("silent", |child| {
@@ -892,6 +919,7 @@ fn everything() {
         scene(&run);
     }
     a_scene_that_fails_midway_still_ends(&run);
+    stopping_while_a_reply_is_stuck(&run);
     drop(run);
     a_host_process_comes_and_goes();
     println!(
@@ -1343,6 +1371,190 @@ fn one_runtime_manages_three_settings(run: &RunDirectory) {
     );
 }
 
+/// 不经 KeyScout 的控制方：rustls 的普通客户端，用合成证书走宿主的配对流程。只用来做
+/// KeyScout 不会做的事：接连发请求而不读应答。
+struct RawController {
+    root: rcgen::Certificate,
+    leaf: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+impl RawController {
+    fn new() -> Self {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose,
+        };
+        let mut p = CertificateParams::default();
+        p.distinguished_name
+            .push(DnType::CommonName, "synthetic root");
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let root_key = KeyPair::generate().unwrap();
+        let root = p.self_signed(&root_key).unwrap();
+        let mut p = CertificateParams::default();
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let key = KeyPair::generate().unwrap();
+        let leaf = p.signed_by(&key, &root, &root_key).unwrap();
+        Self { root, leaf, key }
+    }
+
+    /// 经宿主批准后，请求要带的目标，以及按批准材料信任宿主的客户端设置。
+    #[allow(
+        deprecated,
+        reason = "与两侧 SDK 相同：ring 没有后量子密钥交换，这条连接不离开本机"
+    )]
+    fn pair(&self, served: &Served, seed: u8) -> (Target, Arc<rustls::ClientConfig>) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use sha2::{Digest, Sha256};
+        let id = served.control.control_runtime_id();
+        let offer = PairingOffer {
+            offer_id: OfferId::from_bytes([seed; 16]),
+            instance_id: id.instance_id,
+            epoch: id.epoch,
+            client_ca_der: self.root.der().to_vec(),
+            client_leaf_sha256: CertFingerprint::from_bytes(Sha256::digest(self.leaf.der()).into()),
+        };
+        let approval = served.grant(served.host.slot_id, offer).approval;
+        let trusted = served.trusted(served.host.slot_id);
+        let target = Target {
+            instance_id: trusted.runtime.instance_id,
+            epoch: trusted.runtime.epoch,
+            profile_id: trusted.profile_id,
+            slot_id: trusted.slot_id,
+            grant_id: Id16::from_bytes(*approval.grant_id.as_bytes()),
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(approval.server_ca_der))
+            .unwrap();
+        let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.serialize_der()));
+        let signer = rustls::crypto::ring::sign::any_ecdsa_type(&der).unwrap();
+        let key = rustls::sign::CertifiedKey::new(vec![self.leaf.der().clone()], signer);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
+        config.alpn_protocols = vec![b"keyfabric/0".to_vec()];
+        (target, Arc::new(config))
+    }
+}
+
+/// <summary>持有连续写入线程，直到正常收取结果或异常清理结束。</summary>
+struct Flood<'a> {
+    control: &'a ControlRuntime,
+    thread: Option<JoinHandle<bool>>,
+}
+
+impl Flood<'_> {
+    /// <summary>正常停机后传出绑定结果与线程故障。</summary>
+    fn ended(mut self) -> bool {
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for Flood<'_> {
+    /// <summary>先使阻塞写入能够结束，再等线程退出。展开中保留场景原来的失败。</summary>
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.control.request_stop();
+            let _ = thread.join();
+        }
+    }
+}
+
+/// 在另一线程里绑定，然后接连发 `GetSlot`，从不读应答。宿主写不出应答后不再读请求，这一侧
+/// 的写随之停住，直到宿主关闭连接。`sent` 记录已送出的 `GetSlot` 数；线程返回绑定是否得到
+/// 应答。
+fn flood(
+    control: &ControlRuntime,
+    target: Target,
+    config: Arc<rustls::ClientConfig>,
+    sent: Arc<AtomicU64>,
+) -> Flood<'_> {
+    let thread = std::thread::spawn(move || {
+        let mut socket = touch(&target.instance_id);
+        let name = format!("kf-{}.invalid", hex::encode(target.instance_id.as_bytes()));
+        let name = rustls::pki_types::ServerName::try_from(name).unwrap();
+        let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+        let mut stream = rustls::Stream::new(&mut tls, &mut socket);
+        let mut out = FrameBuffer::new();
+        let id = |n| RequestId::new(n).unwrap();
+        encode_request(id(1), &target, &Request::BindTarget, &mut out).unwrap();
+        if stream.write_all(out.as_bytes()).is_err() {
+            return false;
+        }
+        let mut prefix = [0; 4];
+        let bound = stream.read_exact(&mut prefix).is_ok() && {
+            let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+            stream.read_exact(&mut body).is_ok()
+        };
+        for n in 2..=1_000_000 {
+            encode_request(id(n), &target, &Request::GetSlot, &mut out).unwrap();
+            if stream.write_all(out.as_bytes()).is_err() {
+                break;
+            }
+            sent.fetch_add(1, Ordering::SeqCst);
+        }
+        bound
+    });
+    Flood {
+        control,
+        thread: Some(thread),
+    }
+}
+
+/// 控制方不读应答、宿主的写回卡住时停止控制期（#176）。宿主在下一次询问时放弃这次写入，
+/// 停止不用等到写入期限；名额、登记与授权全部归还，同一宿主随即可以开启新的控制期。
+fn stopping_while_a_reply_is_stuck(run: &RunDirectory) {
+    let mut served = Served::start(run);
+    let (target, config) = RawController::new().pair(&served, 0x71);
+    let sent = Arc::new(AtomicU64::new(0));
+    let flooding = flood(&served.control, target, config, Arc::clone(&sent));
+    // 送出的请求停止增长：宿主在写一个对方不读的应答，不再读后面的请求。宿主给这次写入的
+    // 期限约 2 秒，所以 200 毫秒后就停止。
+    let (start, mut since, mut seen) = (Instant::now(), Instant::now(), 0);
+    loop {
+        let now = sent.load(Ordering::SeqCst);
+        if now == 0 || now != seen {
+            (since, seen) = (Instant::now(), now);
+        } else if since.elapsed() >= Duration::from_millis(200) {
+            break;
+        }
+        assert!(
+            !flooding.thread.as_ref().unwrap().is_finished(),
+            "连接提前结束"
+        );
+        assert!(start.elapsed() < LIMIT, "宿主的写回没有卡住");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let start = Instant::now();
+    let stopped = served
+        .host
+        .runtime
+        .stop_control(ShutdownDeadline::from_millis(5_000));
+    let took = start.elapsed();
+    stopped.unwrap();
+    assert!(took < Duration::from_secs(1), "停止用了 {took:?}");
+    let end = served.last_end(1);
+    assert!(matches!(end, Err(ServeError::Host(_))), "{end:?}");
+    assert!(flooding.ended(), "绑定没有得到应答");
+    let left = served.control.resource_watermarks().unwrap();
+    assert_eq!(left.control_registrations, 0);
+    assert_eq!(left.bound_connections.in_use, 0);
+    assert_eq!(left.in_flight_bound_requests, 0);
+    assert_eq!(left.grants.in_use, 0);
+    assert_eq!(served.host.runtime.active_registrations(), 0);
+    served.close_listener();
+
+    let next = Served::again(run, &served.host);
+    let mut scout = Scout::new(next.pair());
+    assert!(matches!(scout.bind(), Ok(Reply::Bound)));
+}
+
 /// 场景在连续请求已经开始、宿主还没有停止时失败：清理仍须结束，不留下线程。
 fn a_scene_that_fails_midway_still_ends(run: &RunDirectory) {
     let (finished, finish) = std::sync::mpsc::channel::<()>();
@@ -1374,6 +1586,23 @@ fn a_scene_that_fails_midway_still_ends(run: &RunDirectory) {
     assert_eq!(left.control_registrations, 0);
     assert_eq!(left.prebind_connections.in_use, 0);
     assert_eq!(left.bound_connections.in_use, 0);
+    // 单独验证不读应答的线程。宿主在捕获异常后仍由本作用域持有，不能依赖其析构收尾。
+    let served = Served::start(run);
+    let (target, config) = RawController::new().pair(&served, 0x71);
+    let sent = Arc::new(AtomicU64::new(0));
+    let failed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _flooding = flood(&served.control, target, config, Arc::clone(&sent));
+        served.until("连续写入没有开始", |_| {
+            sent.load(Ordering::SeqCst) > 0
+        });
+        std::panic::resume_unwind(Box::new("midway during flood"));
+    }));
+    assert_eq!(
+        failed.unwrap_err().downcast_ref(),
+        Some(&"midway during flood")
+    );
+    assert_eq!(Arc::strong_count(&sent), 1, "连续写入线程未回收");
+    drop(served);
     drop(finished);
     watchdog.join().unwrap();
 }

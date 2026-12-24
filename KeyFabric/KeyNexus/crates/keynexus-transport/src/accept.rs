@@ -184,8 +184,17 @@ impl SecureConnection {
         frame: &[u8],
         timeout: Duration,
     ) -> Result<(), ConnectionError> {
+        self.write_all_by(frame, &Deadline::after(timeout))
+    }
+
+    /// As [`SecureConnection::write_all_within`], until `deadline` ends.
+    pub(crate) fn write_all_by(
+        &mut self,
+        frame: &[u8],
+        deadline: &Deadline,
+    ) -> Result<(), ConnectionError> {
         self.stream
-            .write_all_within(frame, &Deadline::after(timeout))
+            .write_all_within(frame, deadline)
             .map_err(reduce)
     }
 }

@@ -121,15 +121,38 @@ impl TlsAcceptor {
         wire: &mut WireConnection,
         client: Incoming,
     ) -> Result<SecureConnection, ServeError> {
-        let left = time_left(wire)?;
-        let (wire, refused) = (RefCell::new(wire), Cell::new(None));
-        let ask = || {
-            time_left(&mut wire.borrow_mut())
-                .map_err(|error| refused.set(Some(error)))
-                .ok()
-        };
-        self.accept_by(client, &Deadline::asking(left, &ask))
-            .map_err(|error| refused.get().map_or(error.into(), ServeError::Host))
+        for_the_host(wire, |deadline| self.accept_by(client, deadline))
+    }
+}
+
+/// Runs `step` for as long as the host wants it, asking again every [`ASK_AGAIN`], so that a
+/// stopping host or a budget it shortens takes effect midway. The time can only get shorter.
+/// When the host refuses, its first reason is the result.
+fn for_the_host<T, E: Into<ServeError>>(
+    wire: &mut WireConnection,
+    step: impl FnOnce(&Deadline) -> Result<T, E>,
+) -> Result<T, ServeError> {
+    let wire = RefCell::new(wire);
+    with_host_budget(|| time_left(&mut wire.borrow_mut()), step)
+}
+
+/// <summary>宿主首次拒绝是终态。即使最后一段恰好传完，也不能继续写或覆盖拒绝原因。</summary>
+fn with_host_budget<T, E: Into<ServeError>>(
+    remaining: impl Fn() -> Result<Duration, NexusError>,
+    step: impl FnOnce(&Deadline) -> Result<T, E>,
+) -> Result<T, ServeError> {
+    let left = remaining()?;
+    let refused = Cell::new(None);
+    let ask = || {
+        if refused.get().is_some() {
+            return None;
+        }
+        remaining().map_err(|error| refused.set(Some(error))).ok()
+    };
+    let result = step(&Deadline::asking(left, &ask));
+    match refused.get() {
+        Some(reason) => Err(ServeError::Host(reason)),
+        None => result.map_err(Into::into),
     }
 }
 
@@ -170,11 +193,38 @@ fn answer(
     Ok(())
 }
 
+/// The whole frame, or nothing more once the host stops or its time is up. Part of it may
+/// have left by then, and the connection is closed: nothing is encrypted or sent again.
 fn send(
     wire: &mut WireConnection,
     link: &mut SecureConnection,
     frame: &[u8],
 ) -> Result<(), ServeError> {
-    let wait = time_left(wire)?;
-    Ok(link.write_all_within(frame, wait)?)
+    for_the_host(wire, |deadline| link.write_all_by(frame, deadline))
+}
+
+/// <summary>取消与完成竞争时分别模拟成功和失败，拒绝后不再取时，首因在两条路径均保留。</summary>
+#[test]
+fn host_refusal_wins_even_if_the_last_write_completed() {
+    for completion in [Ok(()), Err(ConnectionError::TimedOut)] {
+        let calls = Cell::new(0);
+        let result = with_host_budget(
+            || {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1 => Ok(Duration::from_secs(10)),
+                    2 => Err(NexusError::Unavailable),
+                    _ => Err(NexusError::ConnectionClosed),
+                }
+            },
+            |deadline| {
+                std::thread::sleep(ASK_AGAIN);
+                assert!(deadline.step().is_none());
+                assert!(deadline.step().is_none());
+                completion
+            },
+        );
+        assert_eq!(result, Err(ServeError::Host(NexusError::Unavailable)));
+        assert_eq!(calls.get(), 2);
+    }
 }

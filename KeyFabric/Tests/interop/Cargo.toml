@@ -26,3 +26,9 @@ keyscout-types = { path = "../../KeyScout/crates/keyscout-types" }
 # 独立参照实现，只用于计算对照 MAC。
 hmac = "0.12.1"
 sha2 = "0.10.9"
+
+# 真实端点场景里不经 KeyScout 的控制方，用来接连发请求而不读应答。版本与特性同
+# keynexus-transport，不引入新的依赖。
+[target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
+rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "ring", "zeroize"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }

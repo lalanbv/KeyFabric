@@ -144,6 +144,8 @@ dependencies = [
  "keyscout-core",
  "keyscout-transport",
  "keyscout-types",
+ "rcgen",
+ "rustls",
  "serde_json",
  "sha2",
 ]
