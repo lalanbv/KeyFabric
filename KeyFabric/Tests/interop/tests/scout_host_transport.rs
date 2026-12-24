@@ -630,9 +630,11 @@ impl HostChild {
     }
 
     fn next_words(&self, limit: Duration) -> Vec<String> {
+        // 已排队的回应即使剩余预算为零也能被取出，按实际观察时间复查截止点。
+        let start = Instant::now();
         let line = match self.lines.recv_timeout(limit) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => panic!("宿主进程在时限内没有回应"),
+            Ok(line) if start.elapsed() < limit => line,
+            Ok(_) | Err(RecvTimeoutError::Timeout) => panic!("宿主进程在时限内没有回应"),
             Err(RecvTimeoutError::Disconnected) => panic!("宿主进程提前结束"),
         };
         let line = line.unwrap_or_else(|kind| panic!("宿主输出读取失败（{kind:?}）"));
@@ -643,11 +645,15 @@ impl HostChild {
     fn exit_within(&mut self, limit: Duration) -> ExitStatus {
         let end = Instant::now() + limit;
         loop {
-            if let Some(status) = self.reaped.child.try_wait().unwrap() {
+            // try_wait 也可能在父进程被延迟调度后才返回。以观察到结果的时间判定，
+            // 不能把超时后才读到的退出状态当成按时完成，也不能睡过剩余预算。
+            let status = self.reaped.child.try_wait().unwrap();
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "宿主进程没有在时限内退出");
+            if let Some(status) = status {
                 return status;
             }
-            assert!(Instant::now() < end, "宿主进程没有在时限内退出");
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(left.min(Duration::from_millis(10)));
         }
     }
 
@@ -703,6 +709,31 @@ impl HostProcess {
     fn file_name(&self) -> String {
         hex::encode(self.target.runtime.instance_id.as_bytes())
     }
+}
+
+/// <summary>已就绪的结果也不能越过截止点。零预算固定边界，不依赖系统调度精度。</summary>
+#[test]
+fn expired_waits_reject_even_ready_results() {
+    let mut child = HostChild::spawn("stand_in_host_process", "echo");
+    let record = child.record();
+    child.send("quit");
+    assert!(child.exit_within(LIMIT).success());
+    // 先读到第一行，再等读线程收完最后一行。此时退出状态和应答都已就绪。
+    assert_eq!(child.next_words(LIMIT), ["ready"]);
+    child.reaped.reader.take().unwrap().join().unwrap();
+    let exit = std::panic::catch_unwind(AssertUnwindSafe(|| child.exit_within(Duration::ZERO)));
+    assert_eq!(
+        exit.unwrap_err().downcast_ref::<&str>(),
+        Some(&"宿主进程没有在时限内退出")
+    );
+    let reply = std::panic::catch_unwind(AssertUnwindSafe(|| child.next_words(Duration::ZERO)));
+    assert_eq!(
+        reply.unwrap_err().downcast_ref::<&str>(),
+        Some(&"宿主进程在时限内没有回应")
+    );
+    drop(child);
+    let reclaimed = *record.lock().unwrap();
+    assert!(reclaimed.status.unwrap().success() && reclaimed.reader_ended);
 }
 
 /// 子进程从创建起就有人回收（#157）：一言不发就退出、首行无效、一直沉默、正常退出和被强制
