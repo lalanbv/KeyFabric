@@ -1,6 +1,6 @@
 # I0 · 运行时切片验收
 
-KF-03 / KF-05 的本地验收切片覆盖合成时间判定、回环 HTTPS 交接、代际隔离、资源池满额与停机排空，另附性能基线的量测方法。下列命令适用于主仓库的 `KeyFabric/KeyNexus/` 目录和独立镜像的根目录，使用 Rust 1.85+ 和 .NET 10 SDK。
+KF-03 / KF-05 的本地验收切片覆盖合成时间判定、回环 HTTPS 交接、代际隔离、资源池满额与停机排空，另附性能基线的量测方法。下列命令适用于主仓库的 `KeyFabric/KeyNexus/` 目录和独立镜像的根目录。独立运行时夹具使用 Rust 1.85+ 和 .NET 10 SDK，宿主工作区测试使用 Rust 1.88+。
 
 ```text
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked
@@ -25,9 +25,14 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test pairing_boun
 
 ```text
 cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_clock
+cargo test --locked --all-features -p keynexus-host --test control_admission connection_lifecycle::
 ```
 
 使用显式时间区间和确定的事件顺序覆盖截止前、恰到、超过、量化误差、运算溢出、grant 截止、最小有效租期和取样后失信。依赖控制的决定在时钟失信后拒绝；显式闩锁、取样失败和期限算术失败都立即封闭当前控制期监听并进入 `Draining`，由既有 `stop` 流程在锁外完成排空和清理，超时后仍可重试。独立的本地准入与急停仍可用。
+
+第二条命令运行宿主连接生命周期回归。用已绑定请求占住登记，分别让失信通知先到、在首次取样失败后到或始终缺席，另测握手期限溢出。检查首笔接入立即拒绝、原控制期等待清理、独立本地槽仍可准入和急停，以及旧期清理后重开。另一例在采样暂停时通知失信，再返回与先前相同的正常读数，验证该读数不能发布新连接。
+
+上述用例由手动时钟或同步屏障提供失信信号。它们只能证明宿主收到信号后的行为。实机挂起恢复后，平台能否在首个决定前提供可信信号与误差界，仍需单独验证。
 
 ## RT-02 · HTTPS 准入与交接
 

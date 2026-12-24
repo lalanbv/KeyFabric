@@ -10,6 +10,150 @@ use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+/// <summary>显式通知先到、采样先报错后补通知、只有采样失败，以及单独的期限算术失败。</summary>
+#[derive(Clone, Copy, Debug)]
+enum ResumeFault {
+    Early,
+    Late,
+    Missing,
+    DeadlineOverflow,
+}
+
+/// <summary>旧控制期失信后，独立本地槽仍可完成一次交接与急停，急停后不能继续发送。</summary>
+fn assert_local_survives_fault(host: &LocalNexusRuntime, slot_id: SlotId) {
+    let admin = host.local_admin(slot_id).unwrap();
+    let synthetic = b"synthetic-local-clock";
+    admin
+        .set_local(0, SecretInput::from_bytes(synthetic).unwrap())
+        .unwrap();
+    let admitter = host.request_admitter(slot_id).unwrap();
+    let destination = keynexus_core::VerifiedDestinationRef {
+        host_run_id: host.host_run_id(),
+        slot_id,
+        binding_id: admitter.binding_id(),
+    };
+    let mut output = AuthBuffer::<MAX_API_KEY_LEN>::new();
+    admitter.admit_auth_into(destination, &mut output).unwrap();
+    assert!(output.as_bytes() == synthetic);
+    admin.block_and_disarm().unwrap();
+    assert_eq!(admin.snapshot().unwrap().state, SlotStateKind::Blocked);
+    assert_eq!(
+        admitter.admit_auth_into(destination, &mut output).err(),
+        Some(NexusError::NoCurrentValue)
+    );
+    assert!(output.is_empty());
+}
+
+/// <summary>恢复后首个决定必须拒绝旧期。已受理请求仍占用登记，清理后才能重开。</summary>
+#[test]
+fn first_decision_after_clock_fault_drains_only_the_original_epoch() {
+    for fault in [
+        ResumeFault::Early,
+        ResumeFault::Late,
+        ResumeFault::Missing,
+        ResumeFault::DeadlineOverflow,
+    ] {
+        let (host, ctrl, clock, profile, managed, local) =
+            start_host_and_control(1_000, public_full_policy());
+        let (grant, id, _) = approve_and_bind(
+            &ctrl,
+            &profile,
+            managed.slot_id,
+            41,
+            42,
+            GrantCapabilities::empty(),
+            60_000,
+            false,
+        );
+        let request = ctrl
+            .begin_bound_request(
+                id,
+                target_for(&ctrl, &profile, managed.slot_id),
+                grant,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Serving);
+        assert_eq!(ctrl.in_flight_bound_request_count(), 1);
+
+        // 即使读数看似正常递增，失信也必须由适配输入同步传达，不能等事后通知。
+        clock.advance(1);
+        match fault {
+            ResumeFault::Early => {
+                ctrl.latch_clock_fault();
+                assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+            }
+            ResumeFault::Late | ResumeFault::Missing => clock.set_faulted(true),
+            ResumeFault::DeadlineOverflow => clock.set_exact(u64::MAX),
+        }
+        assert_eq!(
+            ctrl.accept_wire_connection().err(),
+            Some(NexusError::ClockFault),
+            "{fault:?}"
+        );
+        assert!(ctrl.is_clock_faulted());
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+        assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+        assert_local_survives_fault(&host, local.slot_id);
+
+        // 迟到通知与重复通知只作用于原控制期。缺席时不注入任何补偿通知。
+        if matches!(fault, ResumeFault::Early | ResumeFault::Late) {
+            ctrl.latch_clock_fault();
+            ctrl.latch_clock_fault();
+        }
+        clock.set_faulted(false);
+        // 溢出用例不回拨时钟。其他用例恢复正常递增的样本，旧期仍须拒绝。
+        clock.advance(1);
+        assert_eq!(
+            ctrl.accept_wire_connection().err(),
+            Some(NexusError::ClockFault)
+        );
+        assert_eq!(
+            host.stop_control(ShutdownDeadline::from_millis(0)),
+            Err(NexusError::ShutdownTimeout)
+        );
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+        assert_eq!(ctrl.active_registrations(), 1);
+        assert_eq!(host.active_registrations(), 1);
+        request.finish();
+        host.stop_control(ShutdownDeadline::from_millis(500))
+            .unwrap();
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        let marks = ctrl.resource_watermarks().unwrap();
+        assert_eq!(marks.prebind_connections.in_use, 0);
+        assert_eq!(marks.bound_connections.in_use, 0);
+        assert_eq!(marks.in_flight_bound_requests, 0);
+        assert_eq!(marks.control_registrations, 0);
+        assert_eq!(host.active_registrations(), 0);
+
+        let next = host
+            .start_control(ControlStartConfig {
+                clock: ManualClock::new(1_002),
+                server_ca_der: vec![0x30, 0x82, 0x01, 0x05],
+                server_leaf_sha256: CertFingerprint::from_bytes([0xf1; 32]),
+                registry_label: None,
+            })
+            .unwrap();
+        next.mark_listener_ready(next.control_runtime_id()).unwrap();
+        assert_ne!(ctrl.control_runtime_id(), next.control_runtime_id());
+        if matches!(fault, ResumeFault::Late) {
+            ctrl.latch_clock_fault();
+        }
+        assert_eq!(
+            ctrl.accept_wire_connection().err(),
+            Some(NexusError::ClockFault)
+        );
+        assert!(!next.is_clock_faulted());
+        let wire = next.accept_wire_connection().unwrap();
+        assert_eq!(wire.phase(), WirePhase::Handshake);
+        drop(wire);
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        assert_eq!(next.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        assert_eq!(next.active_registrations(), 0);
+    }
+}
+
 /// <summary>选定一次取时，等另一线程发出停止请求后再交回有效读数。</summary>
 struct PausedClock {
     pause: Mutex<Option<Pause>>,
@@ -52,6 +196,38 @@ impl MonotonicClock for PausedClock {
         }
         Ok(ClockSample::exact(1_000))
     }
+}
+
+/// <summary>采样已开始才接到失信通知。即使适配器交回看似正常的旧读数，也不得发布连接。</summary>
+#[test]
+fn clock_fault_during_sample_discards_the_returned_reading() {
+    let clock = Arc::new(PausedClock {
+        pause: Mutex::new(None),
+    });
+    let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+    let (waiting, release) = clock.pause_after(0);
+    std::thread::scope(|scope| {
+        let attempt = scope.spawn(|| ctrl.accept_connection());
+        waiting.recv_timeout(WAIT).unwrap();
+        ctrl.latch_clock_fault();
+        let state = ctrl.lifecycle_state();
+        let active = (host.active_registrations(), ctrl.active_registrations());
+        let stop = host.stop_control(ShutdownDeadline::from_millis(0));
+        release.send(()).unwrap();
+        assert_eq!(attempt.join().unwrap(), Err(NexusError::ClockFault));
+        assert_eq!(state, RuntimeLifecycleState::Draining);
+        assert_eq!(active, (1, 1));
+        assert_eq!(stop, Err(NexusError::ShutdownTimeout));
+    });
+    let marks = ctrl.resource_watermarks().unwrap();
+    assert_eq!(marks.prebind_connections.in_use, 0);
+    assert_eq!(marks.control_registrations, 0);
+    assert_eq!(host.active_registrations(), 0);
+    host.stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
 /// <summary>直接接入在采样期间持有两级登记。停机先到时不得把名额写回已清空的旧控制期。</summary>
