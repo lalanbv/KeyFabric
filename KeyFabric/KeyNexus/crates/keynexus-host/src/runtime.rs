@@ -66,7 +66,7 @@ use crate::routing::{
     ApprovedLeafDependency, PendingRouteIntent, PreparedRouteAttempt, RouteManager, RouteRecord,
     validate_and_compile_draft,
 };
-use crate::shutdown::ShutdownCompletion;
+use crate::shutdown::{ShutdownCompletion, for_each_shutdown_slot};
 use crate::subscription::{Subscription, SubscriptionHub};
 
 /// <summary>显式指定目标与采用工作区默认值有不同的版本约束。</summary>
@@ -3278,11 +3278,7 @@ impl LocalNexusRuntime {
             ShutdownDeadline::from_duration(deadline.as_duration().saturating_sub(start.elapsed())),
             || {
                 // After final seal & drain, zeroize all slot secrets and grants in memory.
-                let slot_list: Vec<Arc<SlotCore>> = {
-                    let guard = self.slots.read().map_err(|_| NexusError::Unavailable)?;
-                    guard.values().cloned().collect()
-                };
-                for slot in slot_list {
+                for_each_shutdown_slot(&self.slots, |slot| {
                     match slot.clear_for_host_shutdown() {
                         Ok(_) | Err(NexusError::Closed) => {}
                         Err(err) => {
@@ -3291,8 +3287,8 @@ impl LocalNexusRuntime {
                             }
                         }
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             },
         )
     }
@@ -6290,6 +6286,63 @@ mod setting_commit_tests {
     use super::*;
     use crate::NexusBuilder;
     use keynexus_types::{AllowedOperations, AuthMode, BindingId, EndpointId, ProviderId};
+
+    /// <summary>取快照后允许目录继续变化。失败须及时释放引用，重试重读目录且超限时不做部分清理。</summary>
+    #[test]
+    fn shutdown_snapshot_unlocks_before_cleanup_and_releases_failed_batch() {
+        let (runtime, _, _, _) = two_local_settings();
+        let slots = RwLock::new(runtime.slots.read().unwrap().clone());
+        let expected: Vec<_> = slots.read().unwrap().keys().copied().collect();
+        assert_eq!(expected.len(), 2);
+        let retained = Arc::clone(&slots.read().unwrap()[&expected[0]]);
+        let before = Arc::strong_count(&retained);
+        let completion = ShutdownCompletion::default();
+        let now = ShutdownDeadline::from_millis(0);
+        let mut visited = Vec::new();
+        let failed = completion.finish(now, || {
+            for_each_shutdown_slot(&slots, |slot| {
+                visited.push(slot.slot_id());
+                if visited.len() == 1 {
+                    // 使用副本模拟控制期退场时仍在工作的宿主，不修改运行期的真实目录。
+                    slots.try_write().unwrap().clear();
+                    return Ok(());
+                }
+                Err(NexusError::Unavailable)
+            })
+        });
+        assert_eq!(failed, Err(NexusError::Unavailable));
+        assert_eq!(visited, expected);
+        assert!(!completion.is_complete());
+        assert_eq!(Arc::strong_count(&retained), before - 1);
+
+        // 故意构造无法由正式入口发布的超限目录，不能静默截断后发布 Stopped。
+        for index in 0..=MAX_SLOTS_PER_HOST {
+            let id = SlotId::from_bytes([u8::try_from(index + 1).unwrap(); 16]);
+            slots.write().unwrap().insert(id, Arc::clone(&retained));
+        }
+        let overflow = completion.finish(now, || {
+            for_each_shutdown_slot(&slots, |_| panic!("超限时不得清理部分槽"))
+        });
+        assert_eq!(overflow, Err(NexusError::CapacityExhausted));
+        assert!(!completion.is_complete());
+        slots.write().unwrap().clear();
+        slots
+            .write()
+            .unwrap()
+            .insert(retained.slot_id(), Arc::clone(&retained));
+        visited.clear();
+        completion
+            .finish(now, || {
+                for_each_shutdown_slot(&slots, |slot| {
+                    visited.push(slot.slot_id());
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(visited, [retained.slot_id()]);
+        assert!(completion.is_complete());
+        assert_eq!(Arc::strong_count(&retained), before);
+    }
 
     /// <summary>建立有合成凭证的固定对话，供宿主停止与对话封闭的交错回归使用。</summary>
     fn runtime_with_fixed_conversation() -> (LocalNexusRuntime, ConversationId) {

@@ -45,7 +45,7 @@ use crate::directory::{
     external_model_projection,
 };
 use crate::id_gen::{IssuedIdRegistry, next_sequence, random_id};
-use crate::shutdown::ShutdownCompletion;
+use crate::shutdown::{ShutdownCompletion, for_each_shutdown_slot};
 use crate::subscription::SubscriptionHub;
 
 /// Configuration supplied when explicitly starting an optional control epoch on a serving host.
@@ -639,13 +639,9 @@ impl ControlRuntimeInner {
     }
 
     fn clear_epoch(&self) -> Result<(), NexusError> {
-        let slot_list: Vec<Arc<SlotCore>> = {
-            let guard = self.slots.read().map_err(|_| NexusError::Unavailable)?;
-            guard.values().cloned().collect()
-        };
-        for slot in slot_list {
-            slot.clear_control_epoch(self.control_runtime_id)?;
-        }
+        for_each_shutdown_slot(&self.slots, |slot| {
+            slot.clear_control_epoch(self.control_runtime_id)
+        })?;
 
         {
             let mut coord = self

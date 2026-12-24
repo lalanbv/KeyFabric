@@ -138,17 +138,7 @@ impl RuntimeGate {
     pub fn new(max_registrations: usize) -> Arc<Self> {
         let max_u64 = u64::try_from(max_registrations).expect("max_registrations fits in u64");
         assert!(max_u64 > 0 && max_u64 <= COUNT_MASK);
-        Arc::new(Self {
-            gate_id: NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed),
-            max_registrations: max_u64,
-            local_cap: max_registrations,
-            control_linked_cap: max_registrations,
-            local_regs: AtomicUsize::new(0),
-            control_linked_regs: AtomicUsize::new(0),
-            state: AtomicU64::new(0),
-            wait_lock: Mutex::new(()),
-            changed: Condvar::new(),
-        })
+        Self::with_limits(max_u64, max_registrations, max_registrations)
     }
 
     /// Creates an open serving gate with isolated local and control-linked registration
@@ -162,9 +152,18 @@ impl RuntimeGate {
             .expect("partitioned registration capacity fits in usize");
         let max_u64 = u64::try_from(total).expect("total registrations fits in u64");
         assert!(local_cap > 0 && control_linked_cap > 0 && max_u64 <= COUNT_MASK);
-        Arc::new(Self {
+        Self::with_limits(max_u64, local_cap, control_linked_cap)
+    }
+
+    /// <summary>两个入口共用相同的初始门控。发布前准备原生等待资源，不取得许可或改变门控状态。</summary>
+    fn with_limits(
+        max_registrations: u64,
+        local_cap: usize,
+        control_linked_cap: usize,
+    ) -> Arc<Self> {
+        let gate = Arc::new(Self {
             gate_id: NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed),
-            max_registrations: max_u64,
+            max_registrations,
             local_cap,
             control_linked_cap,
             local_regs: AtomicUsize::new(0),
@@ -172,7 +171,12 @@ impl RuntimeGate {
             state: AtomicU64::new(0),
             wait_lock: Mutex::new(()),
             changed: Condvar::new(),
-        })
+        });
+        // macOS 首次锁定和通知会分配原生对象。此时门控尚未交出，不存在等待者。
+        if cfg!(target_vendor = "apple") {
+            gate.wake_waiters();
+        }
+        gate
     }
 
     /// Returns the configured maximum registration capacity.

@@ -1103,7 +1103,7 @@ impl ProfileDirectory {
             host_run_id,
             profile_id,
             inner,
-            dispatch_drained: Condvar::new(),
+            dispatch_drained: crate::shutdown::shutdown_signal(),
         }
     }
 
