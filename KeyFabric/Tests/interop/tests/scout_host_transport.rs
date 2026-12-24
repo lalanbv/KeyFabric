@@ -18,8 +18,10 @@ mod scout_controller;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::panic::AssertUnwindSafe;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -500,24 +502,163 @@ fn host_process() {
     println!("\n{MARK}stopped");
 }
 
-struct HostProcess {
+/// 替身子进程的行为，经环境变量交给它。
+const MODE: &str = "KFHOST_MODE";
+
+/// 替身宿主，按 [`MODE`] 给出一种结局，用来核对回收：`exit` 一言不发就退出，`invalid` 给出
+/// 无效的首行，`silent` 一直不说话，`echo` 逐行回应直到 `quit`。不自行退出的几种在两分钟后
+/// 才结束，回收若失效也不会一直留着。
+#[test]
+#[ignore = "由 a_host_child_is_always_reclaimed 在另一进程中运行"]
+fn stand_in_host_process() {
+    fn hold() {
+        std::thread::sleep(Duration::from_secs(120));
+    }
+    match std::env::var(MODE).unwrap().as_str() {
+        "exit" => {}
+        "invalid" => {
+            println!("\n{MARK}invalid");
+            hold();
+        }
+        "silent" => hold(),
+        "echo" => {
+            println!("\n{MARK}ready");
+            for line in std::io::stdin().lines() {
+                let line = line.unwrap();
+                if line == "quit" {
+                    println!("\n{MARK}stopped");
+                    return;
+                }
+                println!("\n{MARK}{line}");
+            }
+        }
+        mode => panic!("未知的替身行为 {mode}"),
+    }
+}
+
+/// 子进程收回时留下的记录，供测试核对。
+#[derive(Clone, Copy, Debug, Default)]
+struct Reclaimed {
+    status: Option<ExitStatus>,
+    reader_ended: bool,
+}
+
+/// 子进程从创建起就由它回收：无论正常结束、被主动终止还是中途失败，析构时都先结束子进程、
+/// 收取退出状态，再等读输出的线程结束。子进程结束后输出随之关闭，所以这一等也有尽头。
+struct Reaped {
     child: Child,
+    reader: Option<JoinHandle<()>>,
+    record: Arc<Mutex<Reclaimed>>,
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        // 可能正在展开，所以这里不再报错，原来的失败照旧传出。
+        let _ = self.child.kill();
+        let status = self.child.wait().ok();
+        let reader_ended = self
+            .reader
+            .take()
+            .is_none_or(|reader| reader.join().is_ok());
+        if let Ok(mut record) = self.record.lock() {
+            *record = Reclaimed {
+                status,
+                reader_ended,
+            };
+        }
+    }
+}
+
+/// 本测试创建的子进程。读它的回应、等它退出都有时限。
+struct HostChild {
     input: ChildStdin,
-    output: std::io::Lines<BufReader<ChildStdout>>,
+    lines: mpsc::Receiver<String>,
+    /// 最后析构：先关上标准输入，再结束和收回子进程。
+    reaped: Reaped,
+}
+
+impl HostChild {
+    fn spawn(test: &str, mode: &str) -> Self {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env(MODE, mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // 回收责任先于其他一切建立。
+        let mut reaped = Reaped {
+            child,
+            reader: None,
+            record: Arc::default(),
+        };
+        let input = reaped.child.stdin.take().unwrap();
+        let output = reaped.child.stdout.take().unwrap();
+        let (send, lines) = mpsc::channel();
+        reaped.reader = Some(std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Some(words) = line.strip_prefix(MARK)
+                    && send.send(words.to_owned()).is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        Self {
+            input,
+            lines,
+            reaped,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        writeln!(self.input, "{line}").unwrap();
+    }
+
+    fn next_words(&self, limit: Duration) -> Vec<String> {
+        let line = match self.lines.recv_timeout(limit) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => panic!("宿主进程在时限内没有回应"),
+            Err(RecvTimeoutError::Disconnected) => panic!("宿主进程提前结束"),
+        };
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    /// 等子进程自己退出。到时限仍未退出就算失败，由析构结束它。
+    fn exit_within(&mut self, limit: Duration) -> ExitStatus {
+        let end = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.reaped.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < end, "宿主进程没有在时限内退出");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn kill(&mut self) -> ExitStatus {
+        self.reaped.child.kill().unwrap();
+        self.reaped.child.wait().unwrap()
+    }
+
+    fn record(&self) -> Arc<Mutex<Reclaimed>> {
+        Arc::clone(&self.reaped.record)
+    }
+}
+
+struct HostProcess {
+    child: HostChild,
     target: TrustedTarget,
 }
 
 impl HostProcess {
     fn start() -> Self {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "host_process", "--ignored", "--nocapture"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-        let words = next_words(&mut output);
+        Self::from_child(HostChild::spawn("host_process", "host"))
+    }
+
+    /// 子进程已有人回收，首行缺失或有误时照样收回。
+    fn from_child(child: HostChild) -> Self {
+        let words = child.next_words(LIMIT);
         let [locator, profile, slot] = &words[..] else {
             panic!("宿主没有给出定向材料");
         };
@@ -527,18 +668,14 @@ impl HostProcess {
             profile_id: ProfileId::new(profile).unwrap(),
             slot_id: Id16::from_bytes(slot),
         };
-        Self {
-            child,
-            input,
-            output,
-            target,
-        }
+        Self { child, target }
     }
 
     fn pair(&mut self) -> Scout {
         let (offer, identity) = propose(self.target);
-        writeln!(self.input, "offer {}", hex::encode(offer.encode())).unwrap();
-        let words = next_words(&mut self.output);
+        self.child
+            .send(&format!("offer {}", hex::encode(offer.encode())));
+        let words = self.child.next_words(LIMIT);
         let [approval, binding] = [&words[0], &words[1]].map(|text| hex::decode(text).unwrap());
         Scout::with(offer.import(&approval, Some(&binding)).unwrap(), identity)
     }
@@ -553,19 +690,73 @@ impl HostProcess {
     }
 }
 
-impl Drop for HostProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+/// 子进程从创建起就有人回收（#157）：一言不发就退出、首行无效、一直沉默、正常退出和被强制
+/// 结束，每一种都收取了退出状态，读输出的线程也已结束。等待都有时限，原来的失败照旧传出。
+#[test]
+fn a_host_child_is_always_reclaimed() {
+    const SHORT: Duration = Duration::from_millis(500);
+    fn record(child: &HostChild) -> impl FnOnce() -> Reclaimed + use<> {
+        let record = child.record();
+        move || *record.lock().unwrap()
     }
-}
+    fn fails(mode: &str, step: impl FnOnce(HostChild)) -> (String, Reclaimed, Duration) {
+        let child = HostChild::spawn("stand_in_host_process", mode);
+        let reclaimed = record(&child);
+        let start = Instant::now();
+        let failure = std::panic::catch_unwind(AssertUnwindSafe(|| step(child))).unwrap_err();
+        let message = failure
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| failure.downcast_ref::<String>().cloned())
+            .unwrap();
+        (message, reclaimed(), start.elapsed())
+    }
 
-fn next_words(output: &mut std::io::Lines<BufReader<ChildStdout>>) -> Vec<String> {
-    let line = output
-        .map(Result::unwrap)
-        .find_map(|line| line.strip_prefix(MARK).map(str::to_owned))
-        .expect("宿主进程提前结束");
-    line.split(' ').map(str::to_owned).collect()
+    let (message, reclaimed, _) = fails("exit", |child| {
+        child.next_words(LIMIT);
+    });
+    assert_eq!(message, "宿主进程提前结束");
+    assert!(reclaimed.status.unwrap().success() && reclaimed.reader_ended);
+
+    let (message, reclaimed, _) = fails("invalid", |child| {
+        HostProcess::from_child(child);
+    });
+    assert_eq!(message, "宿主没有给出定向材料");
+    assert!(!reclaimed.status.unwrap().success() && reclaimed.reader_ended);
+
+    let (message, reclaimed, took) = fails("silent", |child| {
+        child.next_words(SHORT);
+    });
+    assert_eq!(message, "宿主进程在时限内没有回应");
+    assert!(!reclaimed.status.unwrap().success() && reclaimed.reader_ended);
+    assert!(took >= SHORT && took < LIMIT / 2);
+
+    let (message, reclaimed, took) = fails("silent", |mut child| {
+        child.exit_within(SHORT);
+    });
+    assert_eq!(message, "宿主进程没有在时限内退出");
+    assert!(!reclaimed.status.unwrap().success() && reclaimed.reader_ended);
+    assert!(took >= SHORT && took < LIMIT / 2);
+
+    let mut child = HostChild::spawn("stand_in_host_process", "echo");
+    let reclaimed = record(&child);
+    assert_eq!(child.next_words(LIMIT), ["ready"]);
+    child.send("synthetic");
+    assert_eq!(child.next_words(LIMIT), ["synthetic"]);
+    child.send("quit");
+    assert_eq!(child.next_words(LIMIT), ["stopped"]);
+    assert!(child.exit_within(LIMIT).success());
+    drop(child);
+    let reclaimed = reclaimed();
+    assert!(reclaimed.status.unwrap().success() && reclaimed.reader_ended);
+
+    let mut child = HostChild::spawn("stand_in_host_process", "echo");
+    let reclaimed = record(&child);
+    assert_eq!(child.next_words(LIMIT), ["ready"]);
+    assert!(!child.kill().success());
+    drop(child);
+    let reclaimed = reclaimed();
+    assert!(!reclaimed.status.unwrap().success() && reclaimed.reader_ended);
 }
 
 /// 崩溃的宿主留下的文件。SDK 有意不清理，由测试自己删除。
@@ -614,8 +805,7 @@ fn a_host_process_comes_and_goes() {
     let rev = scout.slot().rev;
 
     // 确认宿主已退出后，在既有连接上尝试写入失败；控制方保守记录为结果未知。
-    first.child.kill().unwrap();
-    first.child.wait().unwrap();
+    first.child.kill();
     let conn = scout.conn();
     let release = WriteIntent::Release {
         if_rev: Rev(rev),
@@ -644,16 +834,16 @@ fn a_host_process_comes_and_goes() {
     assert_eq!(fresh.slot().credential_rev, None);
 
     // 撤权：旧连接的下一次请求被拒，同一身份重连止于握手。重新配对后可用。
-    writeln!(second.input, "revoke").unwrap();
-    assert_eq!(next_words(&mut second.output), ["revoked"]);
+    second.child.send("revoke");
+    assert_eq!(second.child.next_words(LIMIT), ["revoked"]);
     refused_after_revocation(&mut fresh, || {});
     let mut fresh = second.pair();
     assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
 
     // 正常停机：撤下自己的登记，不碰别人留下的；连接由宿主结束。
-    writeln!(second.input, "quit").unwrap();
-    assert_eq!(next_words(&mut second.output), ["stopped"]);
-    assert!(second.child.wait().unwrap().success());
+    second.child.send("quit");
+    assert_eq!(second.child.next_words(LIMIT), ["stopped"]);
+    assert!(second.child.exit_within(LIMIT).success());
     assert_eq!(fresh.read_slot().err(), Some(ExchangeError::Lost));
     assert!(first.is_listed() && !second.is_listed());
     assert!(Residue(second.file_name()).files().is_empty());
