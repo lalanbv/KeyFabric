@@ -7,9 +7,12 @@
 //! Usage:
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
 //!     --features control --example perf_nexus_latency -- \
-//!     [--quick | --contention-order 0..3 | --contention-locks 0..3]
+//!     [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes]
 
 mod contention;
+// 会合模块还供分配基准使用。写竞争仅在时延示例编译。
+#[path = "contention/writes.rs"]
+mod writes;
 
 use std::env;
 use std::ffi::OsString;
@@ -1352,6 +1355,7 @@ enum BenchmarkMode {
     Quick,
     Contention(usize),
     ContentionLocks(usize),
+    ContentionWrites,
 }
 
 /// <summary>一次进程只运行一种模式；拒绝模糊输入，避免误把全量或快速结果记为交叉实验。</summary>
@@ -1359,6 +1363,7 @@ fn parse_mode(args: &[OsString]) -> Option<BenchmarkMode> {
     match args {
         [] => Some(BenchmarkMode::Full),
         [flag] if flag == "--quick" => Some(BenchmarkMode::Quick),
+        [flag] if flag == "--contention-writes" => Some(BenchmarkMode::ContentionWrites),
         [flag, order] if flag == "--contention-order" && order.len() == 1 => {
             let index = order.to_str()?.parse::<usize>().ok()?;
             (index < CONTENTION_ORDERS.len()).then_some(BenchmarkMode::Contention(index))
@@ -1550,9 +1555,10 @@ fn main() -> ExitCode {
             report_contention_locks(order);
             return ExitCode::SUCCESS;
         }
+        Some(BenchmarkMode::ContentionWrites) => return writes::report(),
         None => {
             eprintln!(
-                "用法：perf_nexus_latency [--quick | --contention-order 0..3 | --contention-locks 0..3]"
+                "用法：perf_nexus_latency [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes]"
             );
             return ExitCode::FAILURE;
         }
@@ -2143,6 +2149,20 @@ mod tests {
             |args: &[&str]| parse_mode(&args.iter().map(OsString::from).collect::<Vec<_>>());
         assert_eq!(parse(&[]), Some(BenchmarkMode::Full));
         assert_eq!(parse(&["--quick"]), Some(BenchmarkMode::Quick));
+        assert_eq!(
+            parse(&["--contention-writes"]),
+            Some(BenchmarkMode::ContentionWrites)
+        );
+        for extra in [
+            "0",
+            "--quick",
+            "--contention-writes",
+            "--contention-locks",
+            "--contention-order",
+        ] {
+            assert_eq!(parse(&["--contention-writes", extra]), None);
+            assert_eq!(parse(&[extra, "--contention-writes"]), None);
+        }
         for order in 0..4 {
             assert_eq!(
                 parse(&["--contention-order", &order.to_string()]),
