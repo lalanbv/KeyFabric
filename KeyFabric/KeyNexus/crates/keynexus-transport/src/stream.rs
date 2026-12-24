@@ -81,7 +81,12 @@ impl<'a> Deadline<'a> {
         };
         let mut until_asking = ASK_AGAIN.saturating_sub(self.since(self.asked.get()));
         if until_asking.is_zero() {
-            let left = ask()?;
+            // 同一截止点一旦被拒绝就不可重开，尤其不能因取消与写完成同时到达而续写。
+            self.remaining()?;
+            let Some(left) = ask() else {
+                self.timeout.set(Duration::ZERO);
+                return None;
+            };
             self.asked.set((self.now)());
             let end = self.since(self.start).saturating_add(left);
             self.timeout.set(self.timeout.get().min(end));
@@ -237,6 +242,20 @@ mod tests {
         // At 0, 30, 60 and 90 ms; the next one would begin at 120 ms.
         assert_eq!((reads, bench.at_ms()), (4, 120));
         assert_eq!(*bench.asked.borrow(), [120]);
+    }
+
+    /// <summary>停机拒绝是本次等待的终态。迟到的完成通知不能重新取得后续写入预算。</summary>
+    #[test]
+    fn a_refusal_ends_the_whole_deadline() {
+        let bench = Bench::new(None);
+        let (now, ask) = (|| bench.now(), || bench.ask());
+        let deadline = Deadline::on(&now, ms(5_000), Some(&ask));
+        bench.pass(ASK_AGAIN);
+        assert_eq!(deadline.step(), None);
+        bench.host.set(Some(ms(5_000)));
+        assert_eq!(deadline.step(), None);
+        assert_eq!(deadline.remaining(), None);
+        assert_eq!(*bench.asked.borrow(), [100]);
     }
 
     #[test]
