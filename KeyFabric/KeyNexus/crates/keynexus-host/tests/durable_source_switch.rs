@@ -107,13 +107,15 @@ fn managed(reg: &RegisteredLocalSetting) -> SelectedSource {
 #[derive(Default)]
 struct Store {
     backend: Arc<InMemoryPersistenceBackend>,
-    before_marker_read: Mutex<Option<MarkerReadHook>>,
+    before_schema_read: Mutex<Option<ReadHook>>,
+    before_source_read: Mutex<Option<ReadHook>>,
+    before_marker_read: Mutex<Option<ReadHook>>,
     before_write: Mutex<Option<WriteHook>>,
     fail_next_put: std::sync::atomic::AtomicBool,
     lose_startup_ack: std::sync::atomic::AtomicBool,
 }
 
-type MarkerReadHook = Box<dyn FnOnce() + Send>;
+type ReadHook = Box<dyn FnOnce() + Send>;
 type WriteHook = Box<dyn FnOnce(&SourceIntentRecord) + Send>;
 type Manager = LocalPersistenceManager<Arc<InMemoryPersistenceBackend>, Arc<Store>>;
 type AuditHook = Box<dyn FnOnce(&HostAuditEvent) + Send>;
@@ -148,6 +150,14 @@ fn manager(store: &Arc<Store>) -> Arc<Manager> {
 }
 
 impl Store {
+    /// <summary>先归还钩子锁再模拟读取中断，后续重试仍能读取真实的测试记录。</summary>
+    fn before_read(slot: &Mutex<Option<ReadHook>>) {
+        let hook = slot.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// <summary>只拦截下一次写入，调用钩子前归还锁，允许被测代码同步重入。</summary>
     fn on_write(&self, hook: impl FnOnce(&SourceIntentRecord) + Send + 'static) {
         *self.before_write.lock().unwrap() = Some(Box::new(hook));
@@ -157,14 +167,12 @@ impl Store {
 impl MetadataStoreBackend for Store {
     /// <summary>沿用参考后端结构版本。</summary>
     fn schema_version(&self) -> Result<u32, StorageError> {
+        Self::before_read(&self.before_schema_read);
         self.backend.schema_version()
     }
     /// <summary>读取原退场标记，可在协调器持有标记锁时模拟重入。</summary>
     fn read_exit_marker(&self) -> Result<Option<CleanExitMarker>, StorageError> {
-        let hook = self.before_marker_read.lock().unwrap().take();
-        if let Some(hook) = hook {
-            hook();
-        }
+        Self::before_read(&self.before_marker_read);
         self.backend.read_exit_marker()
     }
     /// <summary>保留参考后端的退场语义。</summary>
@@ -200,6 +208,7 @@ impl MetadataStoreBackend for Store {
         &self,
         profile: &ProfileId,
     ) -> Result<Option<SourceIntentRecord>, StorageError> {
+        Self::before_read(&self.before_source_read);
         self.backend.get_source_intent(profile)
     }
     /// <summary>在指定的持久化阶段注入一次交错。</summary>
@@ -1125,6 +1134,162 @@ fn exhausted_selection_revision_preserves_the_last_active_source() {
     assert_eq!(rt.source_intent_record(&work).unwrap(), last);
     assert_eq!(store.get_source_intent(&work).unwrap(), None);
     rt.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>提交前后使用相同的异常载荷，协调器不得猜测存储结果或吞掉原异常。</summary>
+fn interrupt_write(store: &Store, committed: bool) {
+    let backend = Arc::clone(&store.backend);
+    store.on_write(move |record| {
+        if committed {
+            backend.put_source_intent(record.clone()).unwrap();
+        }
+        std::panic::panic_any(record.clone());
+    });
+}
+
+/// <summary>初始登记和启动恢复无法核实来源时，都应保留目标并要求用户明确确认。</summary>
+fn check_interrupted_snapshot(
+    mgr: &Manager,
+    rt: &LocalNexusRuntime,
+    work: &ProfileId,
+    other: &ProfileId,
+) {
+    let held = rt.source_intent_record(work).unwrap();
+    assert_eq!(held.selection_rev, 1);
+    assert_eq!(
+        held.state,
+        SourceIntentState::BlockedPendingConfirmation {
+            reason: BlockedConfirmationReason::CorruptedOrIncompleteIntent,
+            last_intended: Some(legacy()),
+        }
+    );
+    assert_eq!(rt.begin_dispatch(work).err(), Some(NexusError::Forbidden));
+    assert_eq!(
+        mgr.mark_clean_exit(rt, ShutdownDeadline::from_millis(0)),
+        Err(NexusError::Conflict)
+    );
+    drop(rt.begin_dispatch(other).unwrap());
+    let confirmed = rt.confirm_source_selection(work, 1, local()).unwrap();
+    assert_eq!(mgr.record_initial_source_intent(rt, work), Ok(confirmed));
+    drop(rt.begin_dispatch(work).unwrap());
+    mgr.mark_clean_exit(rt, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>首次登记在写入前后中断都不能留下可直接派发的旧选择。</summary>
+#[test]
+fn initial_write_unwind_requires_explicit_confirmation() {
+    for committed in [false, true] {
+        let store = Arc::new(Store::default());
+        let mgr = manager(&store);
+        let (rt, work, other, _) = host();
+        rt.confirm_source_selection(&other, 0, legacy()).unwrap();
+        let original = rt.confirm_source_selection(&work, 0, legacy()).unwrap();
+        interrupt_write(&store, committed);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mgr.record_initial_source_intent(&rt, &work)
+        }))
+        .unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<SourceIntentRecord>(),
+            Some(&original)
+        );
+        assert_eq!(
+            store.get_source_intent(&work).unwrap(),
+            committed.then_some(original)
+        );
+        check_interrupted_snapshot(&mgr, &rt, &work, &other);
+    }
+}
+
+/// <summary>恢复时标记、格式或来源读取中断，不得让预先加载的选择绕过核对。</summary>
+#[test]
+fn restore_read_unwind_requires_explicit_confirmation() {
+    for stage in ["schema", "marker", "source"] {
+        let store = Arc::new(Store::default());
+        let mgr = manager(&store);
+        let (rt, work, other, _) = host();
+        mgr.recover_on_startup(&rt).unwrap();
+        rt.confirm_source_selection(&work, 0, legacy()).unwrap();
+        rt.confirm_source_selection(&other, 0, legacy()).unwrap();
+        let hook: ReadHook = Box::new(move || std::panic::panic_any(stage));
+        let slot = match stage {
+            "schema" => &store.before_schema_read,
+            "marker" => &store.before_marker_read,
+            _ => &store.before_source_read,
+        };
+        *slot.lock().unwrap() = Some(hook);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mgr.restore_mixed_source_intent_on_startup(&rt, &work)
+        }))
+        .unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&stage));
+        assert_eq!(store.get_source_intent(&work).unwrap(), None);
+        check_interrupted_snapshot(&mgr, &rt, &work, &other);
+    }
+}
+
+/// <summary>待办和终态中断均须归还切换权。终态可能已提交时，重试不得复用该版本。</summary>
+#[test]
+fn switch_write_unwind_preserves_revision_and_allows_retry() {
+    for final_write in [false, true] {
+        for committed in [false, true] {
+            let store = Arc::new(Store::default());
+            let mgr = manager(&store);
+            let (rt, work, other, _) = host();
+            rt.confirm_source_selection(&other, 0, legacy()).unwrap();
+            let original = rt.confirm_source_selection(&work, 0, legacy()).unwrap();
+            mgr.record_initial_source_intent(&rt, &work).unwrap();
+            // 待办先于排空写入。中断不能抢先归还仍在执行的旧派发。
+            let old = (!final_write).then(|| rt.begin_dispatch(&work).unwrap());
+            if final_write {
+                let writer = Arc::downgrade(&store);
+                store.on_write(move |_| interrupt_write(&writer.upgrade().unwrap(), committed));
+            } else {
+                interrupt_write(&store, committed);
+            }
+            let now = ShutdownDeadline::from_millis(0);
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mgr.switch_source_durably(&rt, &work, 1, local(), now)
+            }))
+            .unwrap_err();
+            let attempted = payload.downcast_ref::<SourceIntentRecord>().unwrap();
+            let rev = if final_write { 2 } else { 1 };
+            assert_eq!(attempted.profile_id, work);
+            assert_eq!(attempted.selection_rev, rev);
+            let durable = store.get_source_intent(&work).unwrap().unwrap();
+            if committed {
+                assert_eq!(&durable, attempted);
+            } else if final_write {
+                assert_eq!(durable.selection_rev, 1);
+                assert!(
+                    matches!(durable.state, SourceIntentState::PendingSwitch { target, .. } if target == local())
+                );
+            } else {
+                assert_eq!(durable, original);
+            }
+            assert_held(&rt, &work, local(), rev);
+            assert_eq!(mgr.mark_clean_exit(&rt, now), Err(NexusError::Conflict));
+            drop(rt.begin_dispatch(&other).unwrap());
+            if let Some(old) = old {
+                assert_eq!(
+                    rt.confirm_source_selection(&work, rev, local()),
+                    Err(NexusError::Busy)
+                );
+                drop(old);
+            }
+            assert!(matches!(
+                mgr.switch_source_durably(&rt, &work, rev, legacy(), now),
+                Ok(DurableSourceSwitchOutcome::Committed(next)) if next.selection_rev == rev + 1
+            ));
+            assert!(matches!(
+                rt.begin_dispatch(&work),
+                Ok(DispatchedRoute::Existing(_))
+            ));
+            mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
+                .unwrap();
+        }
+    }
 }
 
 /// <summary>终态提交前失败或提交后丢失回执时，均不自动派发。已确认写入的版本不得被下一次切换复用。</summary>
