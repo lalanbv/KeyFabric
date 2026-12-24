@@ -418,3 +418,175 @@ fn onboarding_rechecks_identity_and_returns_unpublished_ids() {
         Some(row.offer.client_ca_der)
     );
 }
+
+/// <summary>私有槽允许只绑定。新配对、当前查询开关和已批准的查询能力分别决定各自操作。</summary>
+#[test]
+fn private_directed_binding_rechecks_inspection_without_regranting() {
+    let pairing = SlotAccessPolicy {
+        pair: true,
+        ..SlotAccessPolicy::private()
+    };
+    let (host, ctrl, _, profile, managed, _) = start_host_and_control(1_000, pairing);
+    let slot = managed.slot_id;
+    let admin = host.local_admin(slot).unwrap();
+    let target = target_for(&ctrl, &profile, slot);
+    let locator = ctrl.directed_target().unwrap();
+    assert_eq!(locator.instance_id, target.instance_id);
+    assert_eq!(locator.epoch, target.epoch);
+    assert!(ctrl.discovery_candidate().is_none());
+
+    let (limited, bound, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        slot,
+        1,
+        11,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let query_limited = || ctrl.get_slot(bound, &target, limited);
+    assert_eq!(query_limited(), Err(NexusError::Forbidden));
+
+    // 打开查询不扩大原授权。单独批准另一条连接后，两个授权在同一槽上有不同的查询结果。
+    let enabled = SlotAccessPolicy {
+        inspect: true,
+        ..pairing
+    };
+    let policy_rev = admin.set_access_policy(1, enabled).unwrap();
+    assert_eq!(query_limited(), Err(NexusError::Forbidden));
+    let (reader, conn, offer) = approve_and_bind(
+        &ctrl,
+        &profile,
+        slot,
+        2,
+        12,
+        GrantCapabilities {
+            inspect: true,
+            ..GrantCapabilities::empty()
+        },
+        60_000,
+        false,
+    );
+    let first = ctrl.get_slot(conn, &target, reader).unwrap();
+    assert_eq!((first.rev, first.policy_rev), (3, policy_rev));
+    let existing = SlotAccessPolicy {
+        pair: false,
+        ..enabled
+    };
+    let rev = admin.set_access_policy(first.rev, existing).unwrap();
+    let snapshot = ctrl.get_slot(conn, &target, reader).unwrap();
+    assert_eq!((snapshot.rev, snapshot.policy_rev), (rev, rev));
+
+    // 关闭配对后原授权仍可重新绑定。关闭查询只改变当次决定，重开后同一条连接可继续读取。
+    ctrl.disconnect(conn);
+    let rebound = ctrl.accept_connection().unwrap();
+    ctrl.bind_target(
+        rebound,
+        Some(peer_from_offer(&offer)),
+        target.clone(),
+        reader,
+    )
+    .unwrap();
+    let read = || ctrl.get_slot(rebound, &target, reader);
+    assert_eq!(read().unwrap(), snapshot);
+    let paused = admin
+        .set_access_policy(rev, SlotAccessPolicy::private())
+        .unwrap();
+    assert_eq!(read(), Err(NexusError::Forbidden));
+    assert_eq!(ctrl.bound_connection_count(), 2);
+    let resumed = admin.set_access_policy(paused, existing).unwrap();
+    let restored = read().unwrap();
+    assert_eq!((restored.rev, restored.policy_rev), (resumed, resumed));
+    assert_eq!(query_limited(), Err(NexusError::Forbidden));
+    assert_eq!(ctrl.directed_target(), Some(locator));
+    assert!(ctrl.discovery_candidate().is_none());
+
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    let marks = ctrl.resource_watermarks().unwrap();
+    assert_eq!(marks.bound_connections.in_use, 0);
+    assert_eq!(marks.grants.in_use, 0);
+    assert_eq!(marks.control_registrations, 0);
+    assert_eq!(host.active_registrations(), 0);
+    assert!(ctrl.directed_target().is_none());
+}
+
+/// <summary>另一槽的公有候选只定位实例。隐藏最后一个公有槽后，旧候选既不能批准配对，也不能跨代。</summary>
+#[test]
+fn private_directed_pairing_is_independent_of_another_slots_discovery() {
+    let (host, ctrl, _, profile, public, private) =
+        start_host_and_control(1_000, public_full_policy());
+    let locator = ctrl.directed_target().unwrap();
+    let cached = ctrl.discovery_candidate().unwrap();
+    assert_eq!(cached.instance_id, locator.instance_id);
+    assert_eq!(cached.epoch, locator.epoch);
+    let old = ControlRuntimeId {
+        instance_id: cached.instance_id,
+        epoch: cached.epoch,
+    };
+    let slot = private.slot_id;
+    let admin = host.local_admin(slot).unwrap();
+    let confirm = |control: &ControlRuntime, runtime| {
+        control.import_pairing_offer(
+            &profile,
+            slot,
+            make_offer(runtime, 3, 13),
+            GrantCapabilities::empty(),
+            60_000,
+            None,
+        )
+    };
+    let public_admin = host.local_admin(public.slot_id).unwrap();
+    for visible in [true, false] {
+        if !visible {
+            public_admin
+                .set_access_policy(0, SlotAccessPolicy::private())
+                .unwrap();
+        }
+        assert_eq!(ctrl.discovery_candidate().is_some(), visible);
+        assert_eq!(ctrl.directed_target().as_ref(), Some(&locator));
+
+        // 导入只建立待确认项。批准被拒须清退它，且不消耗版本、授权名额或身份编号。
+        let pending = confirm(&ctrl, old).unwrap();
+        assert_eq!(ctrl.approve_grant(&pending), Err(NexusError::Forbidden));
+        assert!(!ctrl.cancel_pairing_confirmation(&pending).unwrap());
+        assert_eq!(admin.snapshot().unwrap().rev, 0);
+        let marks = ctrl.resource_watermarks().unwrap();
+        assert_eq!(marks.grants.in_use, 0);
+        assert_eq!(marks.issued_grant_ids, 0);
+        assert_eq!((marks.used_offers, marks.used_client_leaves), (0, 0));
+    }
+
+    // 重新允许私有定向配对并重新确认同一提议，排除因材料无效而始终拒绝的假阳性。
+    admin
+        .set_access_policy(
+            0,
+            SlotAccessPolicy {
+                pair: true,
+                ..SlotAccessPolicy::private()
+            },
+        )
+        .unwrap();
+    let approved = confirm(&ctrl, old).unwrap();
+    assert_eq!(ctrl.approve_grant(&approved).unwrap().0, 2);
+    assert!(ctrl.discovery_candidate().is_none());
+    host.stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    let (fresh, id) = host
+        .start_control_with_identity(|id| Ok((config(id), id)))
+        .unwrap();
+    fresh.mark_listener_ready(id).unwrap();
+    assert_ne!(id.instance_id, old.instance_id);
+    assert_ne!(id.epoch, old.epoch);
+    assert!(fresh.discovery_candidate().is_none());
+    assert_eq!(confirm(&fresh, old).err(), Some(NexusError::Forbidden));
+    assert_eq!(fresh.resource_watermarks().unwrap().grants.in_use, 0);
+
+    // 除实例和代际外完全相同的材料可立即重新确认，排除新控制期未就绪或残留待确认项。
+    let current = confirm(&fresh, id).unwrap();
+    fresh.approve_grant(&current).unwrap();
+    assert_eq!(fresh.resource_watermarks().unwrap().grants.in_use, 1);
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(fresh.resource_watermarks().unwrap().grants.in_use, 0);
+    assert_eq!(host.active_registrations(), 0);
+}
