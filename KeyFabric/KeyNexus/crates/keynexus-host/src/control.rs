@@ -374,10 +374,10 @@ impl CursorTable {
         } = page;
         let current = scope.visible_rev(profile, runtime, grant.owner_id);
         if let Some((old, id)) = previous {
-            if !self
+            if self
                 .by_token
                 .get(old)
-                .is_some_and(|entry| entry.chain_id == id)
+                .is_none_or(|entry| entry.chain_id != id)
             {
                 // 另一请求已推进旧链时也先遵守当前对象权限，不得移除后继令牌。
                 return Err(if current.is_none() {
@@ -4078,9 +4078,13 @@ mod setting_page_tests {
     use keynexus_core::ClockSample;
     use keynexus_types::SourceIntentState;
 
-    /// <summary>在锁外组页期间改变所有者。首页不签发新链，续页只能回收原链，不能返回准备好的内容。</summary>
-    #[test]
-    fn owner_change_during_page_preparation_discards_both_first_and_later_pages() {
+    /// <summary>每个用例独占一个空目录，初始授权与目录的所有者一致。</summary>
+    fn page_fixture() -> (
+        ProfileDirectory,
+        ControlRuntimeId,
+        CursorScope,
+        ExternalSettingGrantContext,
+    ) {
         let runtime = ControlRuntimeId {
             instance_id: InstanceId::from_bytes([1; 16]),
             epoch: EpochId::from_bytes([2; 16]),
@@ -4111,9 +4115,85 @@ mod setting_page_tests {
             grant_deadline_ms: 1_000,
             sample: ClockSample::exact(1),
         };
+        directory
+            .inner
+            .lock()
+            .unwrap()
+            .observe_grant_owner(runtime, grant, slot, first.owner_id);
+        (directory, runtime, scope, first)
+    }
+
+    /// <summary>两次续页先后提交。迟到的一方不能消费后继，也不能移除复用旧令牌的新链。</summary>
+    #[test]
+    fn late_page_preserves_successor_and_reused_token() {
+        let (directory, runtime, scope, grant) = page_fixture();
+        let profile = directory.inner.lock().unwrap();
+        let visible_rev = scope
+            .visible_rev(&profile, runtime, grant.owner_id)
+            .unwrap();
+        let page = |previous| PageCursor {
+            scope: scope.clone(),
+            visible_rev,
+            previous,
+            after_id: None,
+            deadline_ms: 1_000,
+        };
+        let mut table = CursorTable::new();
+        let old = || Some((String::from("old"), [1; 16]));
+        table
+            .finish_page(page(None), &profile, runtime, grant, old())
+            .unwrap();
+        let id = table.by_token["old"].chain_id;
+        let pending = || page(Some(("old", id)));
+        table
+            .finish_page(
+                pending(),
+                &profile,
+                runtime,
+                grant,
+                Some((String::from("next"), [2; 16])),
+            )
+            .unwrap();
+        assert_eq!(
+            table.finish_page(pending(), &profile, runtime, grant, None),
+            Err(NexusError::CursorStale)
+        );
+        // 旧令牌已消费。第二条链有相同的令牌文本，但链号必须不同。
+        table
+            .finish_page(page(None), &profile, runtime, grant, old())
+            .unwrap();
+        let other = table.by_token["old"].chain_id;
+        assert_ne!(id, other);
+        let hidden = ExternalSettingGrantContext {
+            owner_id: None,
+            ..grant
+        };
+        assert_eq!(
+            table.finish_page(pending(), &profile, runtime, hidden, None),
+            Err(NexusError::Forbidden)
+        );
+        assert_eq!(
+            table.finish_page(pending(), &profile, runtime, grant, None),
+            Err(NexusError::CursorStale)
+        );
+        // 实际完成两条仍有效的链，避免只凭表的长度判定未误删。
+        for cursor in [("next", id), ("old", other)] {
+            assert_eq!(
+                table.finish_page(page(Some(cursor)), &profile, runtime, grant, None),
+                Ok(None)
+            );
+        }
+        assert!(table.by_token.is_empty());
+    }
+
+    /// <summary>在锁外组页期间改变所有者。首页不签发新链，续页只能回收原链，不能返回准备好的内容。</summary>
+    #[test]
+    fn owner_change_during_page_preparation_discards_both_first_and_later_pages() {
+        let (directory, runtime, scope, first) = page_fixture();
+        let slot = scope.target.slot_id;
+        let grant = scope.grant_id;
         let mut table = CursorTable::new();
         let mut profile = directory.inner.lock().unwrap();
-        profile.observe_grant_owner(runtime, grant, slot, first.owner_id);
         let visible_rev = scope
             .visible_rev(&profile, runtime, first.owner_id)
             .unwrap();

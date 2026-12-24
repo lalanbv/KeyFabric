@@ -296,10 +296,7 @@ fn fixture_request_accepts_complete_requests_at_explicit_limits() {
     assert_eq!(parsed.path, "/v1");
     assert_eq!(parsed.body, "{}");
 
-    let head = format!(
-        "POST /v1 HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-        FIXTURE_REQUEST_BODY_LIMIT
-    );
+    let head = format!("POST /v1 HTTP/1.1\r\nContent-Length: {FIXTURE_REQUEST_BODY_LIMIT}\r\n\r\n");
     let mut exact_body = head.into_bytes();
     exact_body.extend(std::iter::repeat_n(b'x', FIXTURE_REQUEST_BODY_LIMIT));
     let parsed = read_http_request(&mut exact_body.as_slice()).unwrap();

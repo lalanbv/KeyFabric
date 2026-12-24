@@ -4833,10 +4833,9 @@ impl LocalNexusRuntime {
                     return Err(NexusError::Conflict);
                 }
             }
-        } else {
-            if expected_route_rev != 0 || expected_intent_gen != 0 || draft.pure_preference_only {
-                return Err(NexusError::Conflict);
-            }
+        } else if expected_route_rev != 0 || expected_intent_gen != 0 || draft.pure_preference_only
+        {
+            return Err(NexusError::Conflict);
         }
 
         let expired = routes_inner.check_route_capacity(&draft, now_ms)?;
