@@ -16,7 +16,7 @@ mod gate_sync {
 #[path = "../../../../KeyNexus/crates/keynexus-core/src/gate.rs"]
 pub mod gate;
 
-/// <summary>从初始调度探索两线程、至多两次抢占；不以墙钟或运行次数截断搜索。</summary>
+/// <summary>从初始调度探索两或三线程、至多两次抢占，不以墙钟或运行次数截断搜索。</summary>
 fn explore(scenario: impl Fn() + Send + Sync + 'static) {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = Some(2);
@@ -129,6 +129,43 @@ fn waiter_observes_sealing_then_drain() {
         sealed_receiver.recv().unwrap();
         registration.finish();
         waiter.join().unwrap();
+        assert_stopped(&gate);
+    });
+}
+
+/// <summary>封闭与排空共用条件变量，两个等待者须分别等到自己的条件成立。</summary>
+#[test]
+fn separate_waiters_for_seal_and_drain() {
+    explore(|| {
+        let gate = RuntimeGate::new(1);
+        let registration = gate.register().unwrap();
+        let permit = registration.try_permit().unwrap();
+        gate.request_stop();
+        assert!(!gate.is_sealed());
+
+        // 排空方可能先醒，此时还有登记，必须继续等待，且封闭方也要能收到通知。
+        let draining = Arc::clone(&gate);
+        let drain = thread::spawn(move || {
+            let deadline = ShutdownDeadline::from_millis(60_000);
+            draining.wait_drained(deadline).unwrap();
+            assert!(draining.is_drained());
+            assert_eq!(draining.active_registrations(), 0);
+        });
+        let sealing = Arc::clone(&gate);
+        let seal = thread::spawn(move || {
+            let deadline = ShutdownDeadline::from_millis(60_000);
+            sealing.wait_sealed(deadline).unwrap();
+            assert!(sealing.is_sealed() && !sealing.is_drained());
+            assert_eq!(sealing.active_permits(), 0);
+            assert_eq!(sealing.active_registrations(), 1);
+        });
+
+        permit.release();
+        // 先确认封闭方已返回，避免最后登记归还时的广播掩盖只唤醒排空方的错误。
+        seal.join().unwrap();
+        assert!(gate.is_sealed() && !gate.is_drained());
+        registration.finish();
+        drain.join().unwrap();
         assert_stopped(&gate);
     });
 }
