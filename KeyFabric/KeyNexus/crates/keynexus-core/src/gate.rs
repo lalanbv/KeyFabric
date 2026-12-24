@@ -17,8 +17,50 @@ const PERMIT_ONE: u64 = 1 << PERMIT_SHIFT;
 
 static NEXT_GATE_ID: GateIdCounter = GateIdCounter::new(1);
 
+// 宿主和控制门控各嵌套两次仍无需堆空间。此容量不限制回调深度。
+const INLINE_CALLBACKS: usize = 4;
+
+/// <summary>每个线程独立记录活动回调。低层始终留在数组内，只有更深的层使用向量。</summary>
+struct CallbackStack {
+    inline: [u64; INLINE_CALLBACKS],
+    inline_len: usize,
+    overflow: Vec<u64>,
+}
+
+impl CallbackStack {
+    /// <summary>同一门控复入也独占一层，确保内层退出时外层仍可拒绝同步等待。</summary>
+    fn push(&mut self, gate_id: u64) {
+        if self.inline_len < INLINE_CALLBACKS {
+            self.inline[self.inline_len] = gate_id;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(gate_id);
+        }
+    }
+
+    /// <summary>按进入的逆序归还。正常返回与异常展开均由同一作用域守卫调用。</summary>
+    fn pop(&mut self) -> Option<u64> {
+        if let Some(id) = self.overflow.pop() {
+            return Some(id);
+        }
+        self.inline_len = self.inline_len.checked_sub(1)?;
+        Some(self.inline[self.inline_len])
+    }
+
+    /// <summary>只查询仍在作用域内的编号。已退出层留下的旧值不参与判定。</summary>
+    fn contains(&self, gate_id: &u64) -> bool {
+        self.inline[..self.inline_len].contains(gate_id) || self.overflow.contains(gate_id)
+    }
+}
+
 thread_local! {
-    static ACTIVE_CALLBACK_GATES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_CALLBACK_GATES: RefCell<CallbackStack> = const {
+        RefCell::new(CallbackStack {
+            inline: [0; INLINE_CALLBACKS],
+            inline_len: 0,
+            overflow: Vec::new(),
+        })
+    };
 }
 
 fn reg_count(state: u64) -> u64 {

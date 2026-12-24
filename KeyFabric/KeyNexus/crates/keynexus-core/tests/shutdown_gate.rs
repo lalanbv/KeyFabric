@@ -97,6 +97,64 @@ fn callback_cannot_wait_synchronously_on_its_own_runtime_drain() {
     );
 }
 
+/// <summary>检查每层的活动门控。正常返回后只应移除刚退出的层。</summary>
+fn visit_callbacks(gates: &[Arc<RuntimeGate>], depth: usize, unwind: bool) {
+    for (index, gate) in gates.iter().enumerate() {
+        assert_eq!(gate.is_in_callback_scope(), index < depth);
+    }
+    if depth == gates.len() {
+        let immediate = ShutdownDeadline::from_millis(0);
+        for gate in gates {
+            assert_eq!(
+                gate.wait_sealed(immediate),
+                Err(NexusError::CallbackReentrancy)
+            );
+            assert_eq!(
+                gate.wait_drained(immediate),
+                Err(NexusError::CallbackReentrancy)
+            );
+        }
+        if unwind {
+            panic!("展开嵌套回调");
+        }
+        return;
+    }
+    gates[depth].enter_callback_scope(|| visit_callbacks(gates, depth + 1, unwind));
+    assert!(!gates[depth].is_in_callback_scope());
+}
+
+/// <summary>跨越内联容量和后备存储。异常展开要保留外层，同门复入不影响其他线程。</summary>
+#[test]
+fn callback_nesting_is_thread_local_and_survives_unwind() {
+    let host = RuntimeGate::new(1);
+    let gates: [_; 16] = std::array::from_fn(|_| RuntimeGate::new(1));
+    host.enter_callback_scope(|| {
+        let result = std::panic::catch_unwind(|| {
+            host.enter_callback_scope(|| visit_callbacks(&gates, 0, true));
+        });
+        // 必须到达最深处，不能把前面的断言失败当成预期的异常。
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"展开嵌套回调")
+        );
+        assert!(host.is_in_callback_scope());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(!host.is_in_callback_scope());
+                visit_callbacks(&gates, 0, false);
+            });
+        });
+        visit_callbacks(&gates, 0, false);
+        assert!(host.is_in_callback_scope());
+    });
+    for gate in gates.iter().chain([&host]) {
+        assert!(!gate.is_in_callback_scope());
+        assert!(!gate.is_stop_requested());
+        gate.wait_drained(ShutdownDeadline::from_millis(0)).unwrap();
+        assert!(gate.is_drained());
+    }
+}
+
 #[test]
 fn dual_permit_refusal_returns_host_permit_and_keeps_local_decisions_open() {
     let host = RuntimeGate::new(4);
