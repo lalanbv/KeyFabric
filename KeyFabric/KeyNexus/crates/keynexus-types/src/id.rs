@@ -285,14 +285,30 @@ define_opaque_id!(
     ConditionalTurnTicketId
 );
 
-fn encode_lower_hex(bytes: &[u8]) -> String {
+/// <summary>字符串转换与格式化共用同一份小写字母表，先输出高四位。</summary>
+fn lower_hex_pair(byte: u8) -> [u8; 2] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    [HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]]
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        let [hi, lo] = lower_hex_pair(b);
+        out.push(hi as char);
+        out.push(lo as char);
     }
     out
+}
+
+/// <summary>在栈上编码固定长度的公开摘要，保留原来一次写入正文的行为和接收方错误。</summary>
+fn fmt_digest(bytes: &[u8; 32], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut encoded = [0u8; 64];
+    for (pair, &byte) in encoded.chunks_exact_mut(2).zip(bytes) {
+        pair.copy_from_slice(&lower_hex_pair(byte));
+    }
+    // 所有字节均来自上述 ASCII 表，借用仅持续到本次同步写入结束。
+    f.write_str(core::str::from_utf8(&encoded).expect("hex alphabet is ASCII"))
 }
 
 fn decode_lower_hex_nibble(byte: u8) -> Result<u8, NexusError> {
@@ -344,13 +360,13 @@ impl CertFingerprint {
 
 impl fmt::Display for CertFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_lower_hex())
+        fmt_digest(&self.0, f)
     }
 }
 
 impl fmt::Debug for CertFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CertFingerprint({})", self)
+        write!(f, "CertFingerprint({self})")
     }
 }
 
@@ -382,19 +398,59 @@ impl ProjectionDigest {
 
 impl fmt::Display for ProjectionDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_lower_hex())
+        fmt_digest(&self.0, f)
     }
 }
 
 impl fmt::Debug for ProjectionDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ProjectionDigest({})", self)
+        write!(f, "ProjectionDigest({self})")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// <summary>覆盖全部字节值，核对两个公开摘要、原有字符串接口及短输出的错误传播。</summary>
+    #[test]
+    fn digest_formatting_preserves_text_and_write_errors() {
+        use std::fmt::Write as _;
+        use std::io::Write;
+
+        for block in 0..8 {
+            let bytes = core::array::from_fn(|i| (block * 32 + i) as u8);
+            let mut expected = String::with_capacity(64);
+            for b in bytes {
+                write!(expected, "{b:02x}").unwrap();
+            }
+            let instance = InstanceId::from_bytes(bytes[..16].try_into().unwrap());
+            assert_eq!(instance.to_hex(), &expected[..32]);
+            let fingerprint = CertFingerprint::from_bytes(bytes);
+            let digest = ProjectionDigest::from_bytes(bytes);
+            assert_eq!(fingerprint.to_lower_hex(), expected);
+            assert_eq!(CertFingerprint::from_lower_hex(&expected), Ok(fingerprint));
+            assert_eq!(digest.to_lower_hex(), expected);
+            assert_eq!(fingerprint.to_string(), expected);
+            assert_eq!(digest.to_string(), expected);
+            assert_eq!(
+                format!("{fingerprint:?}"),
+                format!("CertFingerprint({expected})")
+            );
+            assert_eq!(
+                format!("{digest:?}"),
+                format!("ProjectionDigest({expected})")
+            );
+        }
+
+        let fingerprint = CertFingerprint::from_bytes([0; 32]);
+        let digest = ProjectionDigest::from_bytes([0xff; 32]);
+        let mut short = [0u8; 63];
+        assert!(write!(&mut short[..], "{fingerprint}").is_err());
+        assert!(write!(&mut short[..], "{digest}").is_err());
+        assert!(write!(&mut short[..], "{fingerprint:?}").is_err());
+        assert!(write!(&mut short[..], "{digest:?}").is_err());
+    }
 
     #[test]
     fn canonical_base64url_roundtrip_and_non_canonical_rejection() {

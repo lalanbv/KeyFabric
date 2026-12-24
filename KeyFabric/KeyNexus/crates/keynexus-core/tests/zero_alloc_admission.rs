@@ -13,8 +13,8 @@ use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_LOCAL_WRITE_PREPARATIONS};
 use keynexus_types::{
     AcquireMode, ApprovedGrantMaterial, AuthMode, BindingId, CertFingerprint, ConfirmationTicketId,
     ControlRuntimeId, EndpointId, EpochId, GrantCapabilities, GrantId, HostRunId, InstanceId,
-    LeaseId, NexusError, OfferId, PairingApproval, ProfileId, ProviderId, SlotAccessPolicy, SlotId,
-    SlotSpec, SlotVisibility, TargetAddress, VerifiedPeerIdentity,
+    LeaseId, NexusError, OfferId, PairingApproval, ProfileId, ProjectionDigest, ProviderId,
+    SlotAccessPolicy, SlotId, SlotSpec, SlotVisibility, TargetAddress, VerifiedPeerIdentity,
 };
 
 struct CountingAlloc;
@@ -100,6 +100,24 @@ fn synthetic_key(len: usize) -> Vec<u8> {
         .cycle()
         .take(len)
         .collect()
+}
+
+/// <summary>只计向已有容量写入公开摘要的过程，不计接收方准备和拥有字符串的转换接口。</summary>
+#[test]
+fn digest_formatting_uses_no_heap_staging() {
+    use std::fmt::Write;
+
+    let fingerprint = CertFingerprint::from_bytes(black_box([0xab; 32]));
+    let digest = ProjectionDigest::from_bytes(black_box([0x10; 32]));
+    let a = "ab".repeat(32);
+    let b = "10".repeat(32);
+    let expected = format!("{a} CertFingerprint({a}) {b} ProjectionDigest({b})");
+    let mut out = String::with_capacity(expected.len());
+    let (result, counts) =
+        count_window(|| write!(out, "{fingerprint} {fingerprint:?} {digest} {digest:?}"));
+    result.unwrap();
+    assert_eq!(out, expected);
+    assert_eq!(counts, AllocCounts::default());
 }
 
 /// <summary>只计已构造输入的规范写入校验，不计解码、参数构造、传输或整个控制请求。</summary>
