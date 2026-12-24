@@ -919,14 +919,25 @@ fn everything() {
         scene(&run);
     }
     a_scene_that_fails_midway_still_ends(&run);
-    stopping_while_a_reply_is_stuck(&run);
+    // 只保留整组通过的读数。每轮创建独立宿主，同时验证本轮的宿主能重开。
+    let mut stop_ns = [0_u128; 8];
+    let mut drained_ns = [0_u128; 8];
+    for (stop, drained) in stop_ns.iter_mut().zip(&mut drained_ns) {
+        (*stop, *drained) = stopping_while_a_reply_is_stuck(&run);
+    }
     drop(run);
     a_host_process_comes_and_goes();
-    println!(
-        "KeyScout over the real endpoint vs KeyNexus control runtime: \
-         {} scenes in one process, 1 with the host in another process",
-        scenes.len()
-    );
+    // 直接写标准输出，让默认捕获成功用例输出的平台也保留这两组非秘密数值。
+    writeln!(
+        std::io::stdout().lock(),
+        "\nKF176 stop_ns={stop_ns:?} drained_ns={drained_ns:?}\n\
+         KeyScout over the real endpoint vs KeyNexus control runtime: \
+         {} scenes in one process, 1 with the host in another process, \
+         plus failure cleanup and {} stalled reply stops",
+        scenes.len(),
+        stop_ns.len()
+    )
+    .unwrap();
 }
 
 fn registration_comes_and_goes(run: &RunDirectory) {
@@ -1506,9 +1517,10 @@ fn flood(
     }
 }
 
+/// <summary>从发起停止起，分别计到停止返回和确认线程、资源全数归还，单位为纳秒。</summary>
 /// 控制方不读应答、宿主的写回卡住时停止控制期（#176）。宿主在下一次询问时放弃这次写入，
 /// 停止不用等到写入期限；名额、登记与授权全部归还，同一宿主随即可以开启新的控制期。
-fn stopping_while_a_reply_is_stuck(run: &RunDirectory) {
+fn stopping_while_a_reply_is_stuck(run: &RunDirectory) -> (u128, u128) {
     let mut served = Served::start(run);
     let (target, config) = RawController::new().pair(&served, 0x71);
     let sent = Arc::new(AtomicU64::new(0));
@@ -1517,17 +1529,22 @@ fn stopping_while_a_reply_is_stuck(run: &RunDirectory) {
     // 期限约 2 秒，所以 200 毫秒后就停止。
     let (start, mut since, mut seen) = (Instant::now(), Instant::now(), 0);
     loop {
-        let now = sent.load(Ordering::SeqCst);
-        if now == 0 || now != seen {
-            (since, seen) = (Instant::now(), now);
-        } else if since.elapsed() >= Duration::from_millis(200) {
-            break;
-        }
         assert!(
             !flooding.thread.as_ref().unwrap().is_finished(),
             "连接提前结束"
         );
         assert!(start.elapsed() < LIMIT, "宿主的写回没有卡住");
+        let now = sent.load(Ordering::SeqCst);
+        if now == 0 || now != seen {
+            (since, seen) = (Instant::now(), now);
+        } else if since.elapsed() >= Duration::from_millis(200) {
+            // 在决定采样的这一轮也检查连接。若读水位期间又有进展，重新观察停滞。
+            let before = served.control.resource_watermarks().unwrap();
+            assert_eq!(before.bound_connections.in_use, 1);
+            if sent.load(Ordering::SeqCst) == seen {
+                break;
+            }
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
 
@@ -1544,15 +1561,22 @@ fn stopping_while_a_reply_is_stuck(run: &RunDirectory) {
     assert!(flooding.ended(), "绑定没有得到应答");
     let left = served.control.resource_watermarks().unwrap();
     assert_eq!(left.control_registrations, 0);
+    assert_eq!(left.prebind_connections.in_use, 0);
     assert_eq!(left.bound_connections.in_use, 0);
     assert_eq!(left.in_flight_bound_requests, 0);
     assert_eq!(left.grants.in_use, 0);
     assert_eq!(served.host.runtime.active_registrations(), 0);
     served.close_listener();
+    let drained = start.elapsed();
 
     let next = Served::again(run, &served.host);
+    assert_ne!(
+        next.control.control_runtime_id().instance_id,
+        served.control.control_runtime_id().instance_id
+    );
     let mut scout = Scout::new(next.pair());
     assert!(matches!(scout.bind(), Ok(Reply::Bound)));
+    (took.as_nanos(), drained.as_nanos())
 }
 
 /// 场景在连续请求已经开始、宿主还没有停止时失败：清理仍须结束，不留下线程。
