@@ -237,6 +237,21 @@ A 从 `e5443ad17ebeccab2951b777f76194fc581ab14f` 分别导出整仓和两个 SDK
 
 这些结果只补充合入源的托管检查与合成探针证据。不改变 [#5 实机时钟裁定](https://github.com/lalanbv/KeyFabric/issues/5#issuecomment-7871033301)，不代替 [#58 双平台正式双进程验收](https://github.com/lalanbv/KeyFabric/issues/58) 或 B 对最终冻结源的独立确认。
 
+### 2026-12-25 同源复验
+
+A 从 [`113886d2ba9b6a9bd3e7adbf7724a7ff0aa71799`](https://github.com/lalanbv/KeyFabric/commit/113886d2ba9b6a9bd3e7adbf7724a7ff0aa71799) 分别导出主库、KeyNexus 和 KeyScout。六份公共制品逐文件核对原始字节，与[摘要表](#公共制品与摘要)一致。以下是该源在 macOS 27.3.1 ARM64 的[复验记录](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-8042817406)。两侧独立执行 `cargo test --offline --locked --all-features`，交叉验证从主库执行。完整 SDK、传输和跨端对照的最低版本为 Rust 1.88。下表另列本次仍以 1.85 复验的项目。
+
+| 复验范围 | 工具链与观察 |
+|---|---|
+| 宿主、控制器与跨端 | Rust 1.100.1 和 1.88.0 各通过 KeyNexus 568 项、KeyScout 149 项、跨端对照 17 项。宿主各有 6 项手动量测，已在同一提交的优化构建中另跑。驻留采样仅约 5 秒。 |
+| 契约、运行时与模型 | Rust 1.100.1 和 1.85.0 各通过契约 36 项、运行时 99 项、宿主独立检查 26 项、本地槽 9 项、Loom 关停 9 项。两版 Rust 和 Python 3.11 各通过请求 200 条、应答 367 条、配对 129 条，C# 通过请求 200 条。 |
+| G1 顺序模型 | 按[顺序模型命令](#g1-顺序模型复跑)以 TLC 2.19 和 Temurin 21.0.8+9 生成 1,529,882 个状态，345,864 个不同状态，深度 29，队列清空，未发现反例。[五个单项改动](../Tests/model/README.md#首次结果)分别触发预期违例。 |
+| RT-02 回环交接 | .NET 11.0.101 六项通过。交接后收到一条 120 字节合成请求。握手后重置用例收到零请求。握手成功不能单独证明交付。 |
+
+[主线三个作业](https://github.com/lalanbv/KeyFabric/actions/runs/51644134484/attempts/1)均检出上述完整提交。Ubuntu 和 Windows 稳定版均执行了向量命令及六项回环交接，最低版作业未执行这两组命令。平台探针在 Ubuntu 通过 6 项、略过 2 项，两个 Windows 作业各通过 5 项、略过 1 项。macOS 的平台测试为零项，不计通过。
+
+当前仅交接复跑输入。仍需 B 独立核对同一源和双方接口，补齐[实机时钟 #5](https://github.com/lalanbv/KeyFabric/issues/5)、[失信退场 #195](https://github.com/lalanbv/KeyFabric/issues/195)及[双进程 #58](https://github.com/lalanbv/KeyFabric/issues/58)对应阶段的证据。[同槽时延 #143](https://github.com/lalanbv/KeyFabric/issues/143#issuecomment-8042820160)仍有超限场次。[持久化交接 #247](https://github.com/lalanbv/KeyFabric/pull/247#issuecomment-8042797947)只验证临时整数记录。未放行生产性能、持久化或平台支持。
+
 ## 冻结决定与下一阶段
 
 **待冻结。** B 需在干净环境复跑最终集成候选的准确 SHA，完成 KF-01 至 KF-06 的适用记录。团队需确认 Nexus 与 Scout 双侧接口，取得适用的独立审批，并按平台范围补齐 Linux 实机挂起与可信时钟误差界。冻结决定须在最终合入源 SHA 上复跑适用门禁，确认合同版本与制品摘要后记录。生产性能基线在实现阶段取证。 [合并与验收规则](25-team-collaboration.md#从开工到合并)
