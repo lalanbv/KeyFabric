@@ -3021,6 +3021,97 @@ fn interrupted_save_requires_the_original_setting_and_revision() {
         .unwrap();
 }
 
+/// <summary>设置唯一性须在首笔删除前确认。相邻及隔项重复均拒绝，合法逆序仍可清理。</summary>
+#[test]
+fn batch_cleanup_checks_all_settings_before_deleting_in_snapshot_order() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [first, second]) = runtime();
+    let old = save(&store, &host, &profile, first)
+        .active_secret_ref
+        .unwrap();
+    let sibling = save(&store, &host, &profile, second);
+    backend.configure_faults(|f| f.next_vault_delete_err = Some(StorageError::Unavailable));
+    let pending = save(&store, &host, &profile, first);
+    assert_eq!(pending.pending_cleanup_refs, [old]);
+
+    // 清单按设置递增。追加的记录没有待办，让重复设置成为唯一的拒绝原因。
+    for duplicate in [second, first] {
+        let mut extra = sibling.clone();
+        extra.setting_id = duplicate;
+        *store.metadata().extra_snapshot_entry.lock().unwrap() = Some(extra);
+        assert_eq!(
+            store.reconcile_pending_cleanups(),
+            Err(StorageError::CorruptedOrUnknownSchema)
+        );
+        assert!(backend.vault_contains(old));
+        assert_eq!(backend.get_entry(first).unwrap().as_ref(), Some(&pending));
+    }
+
+    // 只改变这一份清单的次序。后端逐项重读仍返回同一份权威内容。
+    *store.metadata().omitted_entry.lock().unwrap() = Some(first);
+    *store.metadata().extra_snapshot_entry.lock().unwrap() = Some(pending.clone());
+    assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+    assert!(!backend.vault_contains(old));
+    let mut cleaned = pending;
+    cleaned.pending_cleanup_refs.clear();
+    assert_eq!(backend.get_entry(first).unwrap(), Some(cleaned));
+    assert_eq!(backend.get_entry(second).unwrap(), Some(sibling));
+    assert_eq!(store.reconcile_pending_cleanups(), Ok(0));
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>批量清理没有进展时不写回。写回失败或回执丢失时按原删除版本重读再结算。</summary>
+#[test]
+fn batch_cleanup_writes_only_changed_records_and_retries_the_same_revision() {
+    for committed in [false, true] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [id, _]) = runtime();
+        let reference = save(&store, &host, &profile, id).active_secret_ref.unwrap();
+        backend.configure_faults(|f| f.next_vault_delete_err = Some(StorageError::Unavailable));
+        store
+            .delete_saved_entry(&host, &profile, id, false)
+            .unwrap();
+        let pending = backend.get_entry(id).unwrap().unwrap();
+        assert_eq!(pending.pending_cleanup_refs, [reference]);
+        assert_eq!(pending.storage_rev, 2);
+
+        // 本轮删除明确失败，没有状态变化。下一次写入故障应保留到确实要收尾时。
+        store.metadata().interrupt_write(1, committed);
+        backend.configure_faults(|f| f.next_vault_delete_err = Some(StorageError::Unavailable));
+        assert_eq!(store.reconcile_pending_cleanups(), Ok(0));
+        assert!(backend.vault_contains(reference));
+        assert_eq!(backend.get_entry(id).unwrap().as_ref(), Some(&pending));
+        let error = if committed {
+            StorageError::WriteOutcomeUnknown
+        } else {
+            StorageError::Unavailable
+        };
+        assert_eq!(store.reconcile_pending_cleanups(), Err(error));
+        assert!(!backend.vault_contains(reference));
+        let mut cleaned = pending.clone();
+        cleaned.pending_cleanup_refs.clear();
+        cleaned.pending_intent = None;
+        cleaned.state = PersistedEntryState::DeletedCleaned;
+        assert_eq!(
+            backend.get_entry(id).unwrap().as_ref(),
+            Some(if committed { &cleaned } else { &pending })
+        );
+        assert_eq!(
+            store.reconcile_pending_cleanups(),
+            Ok(usize::from(!committed))
+        );
+        assert_eq!(backend.get_entry(id).unwrap(), Some(cleaned));
+        assert_eq!(store.reconcile_pending_cleanups(), Ok(0));
+        store
+            .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
+}
+
 /// <summary>快照中的保存待办已经终结时，迟到的清理不能回收刚发布的有效版本。</summary>
 #[test]
 fn stale_cleanup_snapshot_never_deletes_the_published_reference() {

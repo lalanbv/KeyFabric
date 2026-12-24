@@ -1892,6 +1892,16 @@ where
         record: &mut PersistedMetadataRecord,
     ) -> Result<CleanupProgress, StorageError> {
         let mut next = record.clone();
+        let progress = self.cleanup_into_snapshot(&mut next);
+        if next != *record {
+            self.metadata.put_entry(next.clone())?;
+            *record = next;
+        }
+        Ok(progress)
+    }
+
+    /// <summary>执行物理清理并就地更新私有快照。调用方须在写回确认后才能发布清单和计数。</summary>
+    fn cleanup_into_snapshot(&self, next: &mut PersistedMetadataRecord) -> CleanupProgress {
         let mut progress = CleanupProgress::default();
         let mut outcome_unknown = false;
         next.pending_cleanup_refs
@@ -1922,11 +1932,7 @@ where
                 intent.outcome_unknown |= outcome_unknown;
             }
         }
-        if next != *record {
-            self.metadata.put_entry(next.clone())?;
-            *record = next;
-        }
-        Ok(progress)
+        progress
     }
 
     /// Retries physical vault deletion ONLY for references explicitly recorded in `pending_cleanup_refs` or a pending save
@@ -1945,7 +1951,10 @@ where
             .map_err(|_| StorageError::LockConflict)?;
         self.check_schema()?;
         let entries = self.metadata.list_entries()?;
-        snapshot_settings(&entries)?;
+        // 严格递增已证明设置唯一。后端无需保证顺序，遇到相等或逆序仍核对整批。
+        if !entries.is_sorted_by(|a, b| a.setting_id < b.setting_id) {
+            snapshot_settings(&entries)?;
+        }
         validate_cleanup_refs(&entries, None)?;
         let mut cleaned_count = 0usize;
         for mut record in entries {
@@ -1956,11 +1965,16 @@ where
             {
                 continue;
             }
+            let setting_id = record.setting_id;
             let _guard = self
-                .reserve_setting(record.setting_id, &scope)
+                .reserve_setting(setting_id, &scope)
                 .map_err(|_| StorageError::LockConflict)?;
-            // 快照仅用于核对引用。取得条目写入权后重新读取，拒绝处理已被替换的待办。
-            if self.metadata.get_entry(record.setting_id)?.as_ref() != Some(&record) {
+            // 取得条目写入权后重新读取，拒绝处理已被替换的待办。保留原记录判断是否需要写回。
+            let current = self
+                .metadata
+                .get_entry(setting_id)?
+                .ok_or(StorageError::LockConflict)?;
+            if current != record {
                 return Err(StorageError::LockConflict);
             }
             // 收尾会抹去删除任务标识，空清单也是如此。条目写入权挡住同项重试，
@@ -1970,25 +1984,27 @@ where
                     .unconfirmed_blocks
                     .lock()
                     .map_err(|_| StorageError::Unavailable)?;
-                if blocks.get(&record.setting_id).is_some_and(|block| {
+                if blocks.get(&setting_id).is_some_and(|block| {
                     !block.matches_record(&record, Some(SavedEntryBlock::Delete))
                 }) {
                     return Err(StorageError::LockConflict);
                 }
             }
-            if let Some(new_ref) = pending_save {
+            // 批量快照归本次调用所有，可在核实后直接改写。未收到确认时由下次重读决定进度。
+            let cleaned = if let Some(new_ref) = pending_save {
                 self.vault.delete_secret(new_ref)?;
                 record.pending_intent = None;
-                self.metadata.put_entry(record.clone())?;
-                cleaned_count += 1;
+                1
             } else {
-                cleaned_count += self.cleanup_verified_refs(&mut record)?.cleaned;
+                self.cleanup_into_snapshot(&mut record).cleaned
+            };
+            let settled = record.auto_recovery.is_none() && record.pending_intent.is_none();
+            if record != current {
+                self.metadata.put_entry(record)?;
             }
-            if record.auto_recovery.is_none()
-                && record.pending_intent.is_none()
-                && !self.has_unconfirmed_recovery(record.setting_id)?
-            {
-                self.release_recovery_fence(record.setting_id)?;
+            cleaned_count += cleaned;
+            if settled && !self.has_unconfirmed_recovery(setting_id)? {
+                self.release_recovery_fence(setting_id)?;
             }
         }
         Ok(cleaned_count)
