@@ -1,7 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::AtomicU8;
+use std::sync::{Arc, Mutex};
 
 use keynexus_types::NexusError;
+
+mod notification;
+use notification::FaultNotification;
 
 /// Monotonic-with-sleep time sample represented as a conservative interval `[earliest_ms, latest_ms]`.
 ///
@@ -160,9 +163,7 @@ impl MonotonicClock for ManualClock {
 /// `faulted` is latched to `true` for the remainder of the control epoch and never cleared.
 pub struct ControlClockGuard {
     clock: Arc<dyn MonotonicClock>,
-    faulted: AtomicBool,
-    handler_notified: AtomicBool,
-    fault_handler: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    notification: FaultNotification,
 }
 
 impl ControlClockGuard {
@@ -172,9 +173,7 @@ impl ControlClockGuard {
         ClockSample::interval(initial.earliest_ms(), initial.latest_ms())?;
         Ok(Self {
             clock,
-            faulted: AtomicBool::new(false),
-            handler_notified: AtomicBool::new(false),
-            fault_handler: OnceLock::new(),
+            notification: FaultNotification::default(),
         })
     }
 
@@ -182,7 +181,7 @@ impl ControlClockGuard {
     ///
     /// Performs zero heap allocations on initialized clocks.
     pub fn sample_verified(&self) -> Result<ClockSample, NexusError> {
-        if self.faulted.load(Ordering::Acquire) {
+        if self.is_faulted() {
             return Err(NexusError::ClockFault);
         }
         let sample = match self.clock.sample() {
@@ -198,7 +197,7 @@ impl ControlClockGuard {
                 return Err(NexusError::ClockFault);
             }
         };
-        if self.faulted.load(Ordering::Acquire) {
+        if self.is_faulted() {
             return Err(NexusError::ClockFault);
         }
         Ok(sample)
@@ -207,7 +206,7 @@ impl ControlClockGuard {
     /// Computes `sample.deadline_after(ttl_ms)` and permanently latches the epoch fault
     /// bit if arithmetic overflows (`04-protocol.md` §5 #2).
     pub fn deadline_after(&self, sample: ClockSample, ttl_ms: u64) -> Result<u64, NexusError> {
-        if self.faulted.load(Ordering::Acquire) {
+        if self.is_faulted() {
             return Err(NexusError::ClockFault);
         }
         match sample.deadline_after(ttl_ms) {
@@ -221,45 +220,30 @@ impl ControlClockGuard {
 
     /// Permanently latches the control clock fault bit for this control epoch.
     pub fn latch_fault(&self) {
-        if !self.faulted.swap(true, Ordering::AcqRel) {
-            self.notify_fault_handler();
-        }
+        self.notification.latch();
     }
 
     /// Installs the one-shot callback that starts this epoch's non-blocking drain.
     ///
     /// The host installs a weak-reference callback after constructing the epoch so a clock
     /// fault cannot keep the host alive. Returning `false` means a handler was already set.
+    /// <remarks>首次失信与成功安装中后到的一方同步调用处理器一次。
+    /// 处理器应只请求非阻塞退场，不得等待清理完成。</remarks>
     pub fn set_fault_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) -> bool {
-        if self.fault_handler.set(Arc::clone(&handler)).is_err() {
-            return false;
-        }
-        if self.faulted.load(Ordering::Acquire) {
-            self.notify_fault_handler();
-        }
-        true
-    }
-
-    fn notify_fault_handler(&self) {
-        let Some(handler) = self.fault_handler.get() else {
-            return;
-        };
-        if !self.handler_notified.swap(true, Ordering::AcqRel) {
-            handler();
-        }
+        self.notification.install(handler)
     }
 
     /// Returns true once this control epoch's clock fault latch has been tripped.
     #[must_use]
     pub fn is_faulted(&self) -> bool {
-        self.faulted.load(Ordering::Acquire)
+        self.notification.is_faulted()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn interval_clock_enforces_conservative_deadlines_and_overflow() {
@@ -330,5 +314,57 @@ mod tests {
         guard.latch_fault();
 
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// <summary>两种顺序下回调都能看到失信。重入、重复安装和后续采样不得替换或重放回调。</summary>
+    #[test]
+    fn clock_fault_notification_survives_reentry_and_duplicate_install() {
+        for fault_first in [false, true] {
+            let guard = Arc::new(ControlClockGuard::verify_and_new(ManualClock::new(10)).unwrap());
+            let weak = Arc::downgrade(&guard);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&calls);
+            if fault_first {
+                guard.latch_fault();
+            }
+            assert!(guard.set_fault_handler(Arc::new(move || {
+                let guard = weak.upgrade().unwrap();
+                assert!(guard.is_faulted());
+                assert_eq!(count.fetch_add(1, Ordering::Relaxed), 0);
+                guard.latch_fault();
+                assert!(!guard.set_fault_handler(Arc::new(|| panic!("不能替换当前处理器"))));
+            })));
+            assert_eq!(guard.is_faulted(), fault_first);
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(fault_first));
+            assert!(!guard.set_fault_handler(Arc::new(|| panic!("不能重放失信通知"))));
+            guard.latch_fault();
+            assert_eq!(guard.sample_verified(), Err(NexusError::ClockFault));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(Arc::strong_count(&guard), 1);
+        }
+    }
+
+    /// <summary>两个安装者与首次失信竞争，只有返回成功的处理器可以被调用一次。</summary>
+    #[test]
+    fn clock_fault_only_notifies_the_winning_installer() {
+        let guard = ControlClockGuard::verify_and_new(ManualClock::new(10)).unwrap();
+        let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let install = |index: usize| {
+            let calls = Arc::clone(&calls);
+            guard.set_fault_handler(Arc::new(move || {
+                calls[index].fetch_add(1, Ordering::Relaxed);
+            }))
+        };
+        let installed = std::thread::scope(|scope| {
+            let first = scope.spawn(|| install(0));
+            let second = scope.spawn(|| install(1));
+            guard.latch_fault();
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_ne!(installed[0], installed[1]);
+        guard.latch_fault();
+        for (counter, won) in calls.iter().zip(installed) {
+            assert_eq!(counter.load(Ordering::Relaxed), usize::from(won));
+        }
     }
 }
