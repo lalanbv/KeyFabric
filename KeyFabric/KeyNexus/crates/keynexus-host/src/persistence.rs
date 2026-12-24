@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, TryLockError, Weak};
 
 use keynexus_core::{SecretBuffer, SecretInput, SlotCore};
@@ -2750,6 +2751,27 @@ where
         Ok(())
     }
 
+    /// <summary>来源后端展开时先阻断退场和当前配置，再继续传播原异常。</summary>
+    /// <remarks>展开边界只含存储调用。预留、任务登记和范围读锁留在外层，
+    /// 不在异常路径重读、补写或假定提交失败。正常返回仍按后端的提交语义处理。</remarks>
+    fn source_io<T>(
+        &self,
+        profile_id: &ProfileId,
+        host_run_id: HostRunId,
+        operation: impl FnOnce() -> Result<T, StorageError>,
+        block: impl FnOnce() -> Result<SourceIntentRecord, NexusError>,
+    ) -> Result<T, StorageError> {
+        match catch_unwind(AssertUnwindSafe(operation)) {
+            Ok(result) => result,
+            Err(payload) => {
+                // 来源状态锁失效本身就会拒绝完整退场，仍须独立尝试阻断派发。
+                let _ = self.flag_unconfirmed_source(profile_id, host_run_id);
+                let _ = block();
+                resume_unwind(payload);
+            }
+        }
+    }
+
     /// Durably records a profile's current authoritative non-secret [`SourceIntentRecord`]
     /// when onboarding that profile into mixed-source management (`18-implementation-review.md` §4).
     /// <remarks>同一配置的切换或恢复已在进行时返回 Busy，后端写入结束前不接受新的选择。</remarks>
@@ -2769,7 +2791,13 @@ where
             self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }
-        if let Err(storage_error) = self.metadata.put_source_intent(record.clone()) {
+        let initial = record.clone();
+        if let Err(storage_error) = self.source_io(
+            profile_id,
+            host_run_id,
+            || self.metadata.put_source_intent(initial),
+            || snapshot.block(BlockedConfirmationReason::CorruptedOrIncompleteIntent),
+        ) {
             if storage_error == StorageError::WriteOutcomeUnknown {
                 self.flag_unconfirmed_source(profile_id, host_run_id)
                     .map_err(|_| NexusError::Unavailable)?;
@@ -2818,7 +2846,12 @@ where
         let (handle, pending_record) =
             runtime.begin_source_switch(profile_id, expected_selection_rev, target)?;
 
-        if let Err(storage_error) = self.metadata.put_source_intent(pending_record) {
+        if let Err(storage_error) = self.source_io(
+            profile_id,
+            host_run_id,
+            || self.metadata.put_source_intent(pending_record),
+            || runtime.mark_source_switch_unknown(handle.clone()),
+        ) {
             return match storage_error {
                 StorageError::WriteOutcomeUnknown => {
                     self.flag_unconfirmed_source(profile_id, host_run_id)
@@ -2854,7 +2887,12 @@ where
         // Persist finalized `Active` intent WHILE still paused in `PendingSwitch` so no
         // concurrent dispatch can observe the new source prior to durable confirmation.
         let rev = proposed_committed_record.selection_rev;
-        if let Err(storage_error) = self.metadata.put_source_intent(proposed_committed_record) {
+        if let Err(storage_error) = self.source_io(
+            profile_id,
+            host_run_id,
+            || self.metadata.put_source_intent(proposed_committed_record),
+            || runtime.hold_interrupted_switch(handle.clone(), Some(rev)),
+        ) {
             // 终态回执丢失时该版本可能已写入。保留其编号以免下次提交复用，仍报告结果未知。
             let reserved_rev = (storage_error == StorageError::WriteOutcomeUnknown).then_some(rev);
             let blocked = runtime.hold_interrupted_switch(handle, reserved_rev)?;
@@ -2914,17 +2952,23 @@ where
         {
             return Err(NexusError::Conflict);
         }
+        let reason = BlockedConfirmationReason::CorruptedOrIncompleteIntent;
+        let block = || snapshot.block(reason);
         let invalid = || {
             self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
-            let reason = BlockedConfirmationReason::CorruptedOrIncompleteIntent;
-            let record = snapshot.block(reason)?;
+            let record = block()?;
             Ok(SourceIntentRestoreOutcome::BlockedPendingConfirmation { record, reason })
         };
-        let Ok(marker) = self
-            .check_schema()
-            .and_then(|()| self.metadata.read_exit_marker())
-        else {
+        let Ok(marker) = self.source_io(
+            profile_id,
+            host_run_id,
+            || {
+                self.check_schema()
+                    .and_then(|()| self.metadata.read_exit_marker())
+            },
+            block,
+        ) else {
             return invalid();
         };
         let startup = self
@@ -2939,7 +2983,12 @@ where
         let clean_exit_verified =
             current_marker && startup == Some(SourceStartupStatus::CleanPreviousExit);
         let force_confirmation = marker.is_some_and(requires_source_confirmation);
-        let Ok(Some(saved)) = self.metadata.get_source_intent(profile_id) else {
+        let Ok(Some(saved)) = self.source_io(
+            profile_id,
+            host_run_id,
+            || self.metadata.get_source_intent(profile_id),
+            block,
+        ) else {
             return invalid();
         };
         if !valid_source_identity_and_revision(profile_id, &saved) {
