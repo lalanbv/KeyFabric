@@ -12,6 +12,8 @@
 #[path = "contention/admission.rs"]
 mod admission;
 mod contention;
+#[path = "contention/window.rs"]
+mod window;
 // 会合模块还供分配基准使用。写竞争仅在时延示例编译。
 #[path = "contention/writes.rs"]
 mod writes;
@@ -306,13 +308,13 @@ fn bench_slot_single_thread(
 /// <summary>每个读者独立核对版本、目标和输出长度，一项不符即作废整轮。</summary>
 fn bench_slot_8_thread_contention(
     key_bytes: &[u8],
-    threads: usize,
+    round_index: usize,
     warmup: usize,
     per_thread: usize,
 ) -> LatencySummary {
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
     let expected = admission::expected(dest.host_run_id, dest.slot_id, 1, key_bytes.len());
-    let samples = contention::collect(threads, |_| {
+    let samples = contention::collect(window::READERS, |_| {
         let gate = Arc::clone(&gate);
         let slot = Arc::clone(&slot);
         move |round: &contention::Round| {
@@ -334,17 +336,19 @@ fn bench_slot_8_thread_contention(
                 let written = black_box(out.as_bytes()).len();
                 black_box(rec);
                 out.clear();
-                let elapsed = elapsed_ns(start);
+                // 保留既有两次读钟，回收所有读者后再换算时延与交集。
+                let end = Instant::now();
                 admission::check(Ok(rec), written, Ok(expected));
-                local_buf.push(elapsed);
+                local_buf.push((start, end));
             }
             Some(local_buf)
         }
     });
-    let mut merged = Vec::with_capacity(threads * per_thread);
-    for batch in samples {
-        merged.extend(batch);
-    }
+    let (mut merged, progress) = window::analyze(samples, per_thread);
+    // 诊断与原有标准输出分流，避免改变四次序和分轮报告的表格格式。
+    eprintln!(
+        "同槽采样（ns） 场次={round_index} 每线程预热={warmup} 每线程采样={per_thread} {progress}"
+    );
     summarize(&mut merged)
 }
 
@@ -1556,7 +1560,7 @@ fn bench_slot_8_thread_contention_phases(
 
 /// <summary>每场分别按线程分列准入与快照起步，两阶段不合池推断差值。</summary>
 fn report_contention_locks(order: usize) {
-    const THREADS: usize = 8;
+    const THREADS: usize = window::READERS;
     let key = synthetic_key(256);
     println!("# 256 B 八线程同槽准入阶段探针 · 次序 {order}（ns，不判定发行）");
     println!(
@@ -1595,7 +1599,7 @@ fn report_contention_locks(order: usize) {
 
 /// <summary>先独立量测空计时，再按选定次序逐场重建槽和线程；保留原始分位数，不扣减或合池。</summary>
 fn report_contention_order(order: usize) {
-    const THREADS: usize = 8;
+    const THREADS: usize = window::READERS;
     let key = synthetic_key(256);
     let mut clock_samples = Vec::with_capacity(80_000);
     for _ in 0..80_000 {
@@ -1612,7 +1616,7 @@ fn report_contention_order(order: usize) {
     );
     for (position, index) in CONTENTION_ORDERS[order].into_iter().enumerate() {
         let (warmup, samples) = CONTENTION_CASES[index];
-        let timing = bench_slot_8_thread_contention(&key, THREADS, warmup, samples);
+        let timing = bench_slot_8_thread_contention(&key, position + 1, warmup, samples);
         assert_eq!(timing.samples, THREADS * samples);
         println!(
             "| {} | {warmup} | {samples} | {} | {} | {} | {} | {} |",
@@ -1651,7 +1655,6 @@ fn main() -> ExitCode {
     let warmup = if quick { 200 } else { 5_000 };
     let per_thread = if quick { 500 } else { 10_000 };
     let expiry_samples = if quick { 20 } else { 100 };
-    let threads = 8usize;
 
     let key256 = synthetic_key(256);
     let key4096 = synthetic_key(MAX_API_KEY_LEN);
@@ -1685,9 +1688,10 @@ fn main() -> ExitCode {
     let _ = report_rounds("SlotCore 空槽拒绝", rounds, || {
         bench_slot_single_thread(None, warmup, samples)
     });
-    let contention_p99 = report_rounds("SlotCore 8 线程同槽竞争 256 B", rounds, || {
-        bench_slot_8_thread_contention(&key256, threads, warmup, per_thread)
-    });
+    let contention: Vec<_> = (1..=rounds)
+        .map(|index| bench_slot_8_thread_contention(&key256, index, warmup, per_thread))
+        .collect();
+    let contention_p99 = print_rounds("SlotCore 8 线程同槽竞争 256 B", &contention);
     let _ = report_rounds("SlotCore 8 Grant 同时到期结算", rounds, || {
         bench_8_grants_simultaneous_expiry(expiry_samples)
     });
