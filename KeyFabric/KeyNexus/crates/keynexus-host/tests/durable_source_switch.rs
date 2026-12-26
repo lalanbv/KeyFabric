@@ -923,6 +923,7 @@ fn initial_write_pauses_route_preparation_and_admission() {
         .unwrap(),
     );
     let running = Arc::clone(&rt);
+    let retry_alias = alias.clone();
     let prepared = Arc::clone(&attempt);
     let verified = Arc::clone(&connection);
     store.on_write(move |record| {
@@ -946,6 +947,27 @@ fn initial_write_pauses_route_preparation_and_admission() {
     assert_eq!(out.as_bytes(), b"kf_synth_source_route");
     out.clear();
     Arc::into_inner(attempt).unwrap().finish();
+
+    // 未知结果后改选受管来源，普通与路由准备均须等待耐久确认。
+    interrupt_write(&store, true);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mgr.record_initial_source_intent(&rt, &work)
+        }))
+        .is_err()
+    );
+    let confirmed = rt
+        .confirm_source_selection(&work, 0, managed(&reg))
+        .unwrap();
+    let prepare = || rt.prepare_route_attempt(&work, route_id, Some(&retry_alias), leaf);
+    assert_eq!(prepare().err(), Some(NexusError::Forbidden));
+    assert_eq!(
+        rt.prepare_selected_dispatch(&work).err(),
+        Some(NexusError::Forbidden)
+    );
+    assert_eq!(mgr.record_initial_source_intent(&rt, &work), Ok(confirmed));
+    prepare().unwrap().finish();
+    drop(rt.prepare_selected_dispatch(&work).unwrap());
     mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
         .unwrap();
 }
@@ -1170,6 +1192,8 @@ fn check_interrupted_snapshot(
     );
     drop(rt.begin_dispatch(other).unwrap());
     let confirmed = rt.confirm_source_selection(work, 1, local()).unwrap();
+    // 用户已选择目标，但重新登记尚未完成，不能提前派发。
+    assert_eq!(rt.begin_dispatch(work).err(), Some(NexusError::Forbidden));
     assert_eq!(mgr.record_initial_source_intent(rt, work), Ok(confirmed));
     drop(rt.begin_dispatch(work).unwrap());
     mgr.mark_clean_exit(rt, ShutdownDeadline::from_millis(500))
@@ -1424,8 +1448,18 @@ fn unknown_initial_write_blocks_profile_and_clean_exit_until_confirmed() {
     let confirmed = rt
         .confirm_source_selection(&work, current.selection_rev, local())
         .unwrap();
+    assert_eq!(rt.begin_dispatch(&work).err(), Some(NexusError::Forbidden));
+    store.backend.configure_faults(|f| {
+        f.next_source_intent_put_err = Some(StorageError::Unavailable);
+    });
+    assert_eq!(
+        mgr.record_initial_source_intent(&rt, &work),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(rt.begin_dispatch(&work).err(), Some(NexusError::Forbidden));
     mgr.record_initial_source_intent(&rt, &work).unwrap();
     assert_eq!(rt.source_intent_record(&work).unwrap(), confirmed);
+    drop(rt.begin_dispatch(&work).unwrap());
     mgr.mark_clean_exit(&rt, ShutdownDeadline::from_millis(500))
         .unwrap();
 }
@@ -2044,4 +2078,58 @@ fn clean_exit_checks_unloaded_source_revision_before_publishing_marker() {
             }
         }
     }
+}
+
+/// <summary>初始登记在前置读取中断时也阻断原选择，保留原异常并允许同一协调器重新登记。</summary>
+#[test]
+fn initial_read_unwind_requires_durable_reconfirmation() {
+    for stage in ["marker", "schema"] {
+        let store = Arc::new(Store::default());
+        let mgr = manager(&store);
+        let (rt, work, other, _) = host();
+        rt.confirm_source_selection(&work, 0, legacy()).unwrap();
+        rt.confirm_source_selection(&other, 0, legacy()).unwrap();
+        let slot = if stage == "marker" {
+            &store.before_marker_read
+        } else {
+            &store.before_schema_read
+        };
+        *slot.lock().unwrap() = Some(Box::new(move || std::panic::panic_any(stage)));
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mgr.record_initial_source_intent(&rt, &work)
+        }))
+        .unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&stage));
+        assert_eq!(store.get_source_intent(&work).unwrap(), None);
+        check_interrupted_snapshot(&mgr, &rt, &work, &other);
+    }
+}
+
+/// <summary>持久化中断后，分步完成切换只更新选择，只有耐久切换成功才恢复派发。</summary>
+#[test]
+fn interrupted_durable_switch_cannot_be_settled_by_runtime_switch() {
+    let store = Arc::new(Store::default());
+    let mgr = manager(&store);
+    let (rt, work, _, _) = host();
+    let deadline = ShutdownDeadline::from_millis(500);
+    interrupt_write(&store, true);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mgr.switch_source_durably(&rt, &work, 0, legacy(), deadline)
+        }))
+        .is_err()
+    );
+    let (handle, _) = rt.begin_source_switch(&work, 0, local()).unwrap();
+    let changed = rt.complete_source_switch(&handle, deadline).unwrap();
+    assert_eq!(rt.begin_dispatch(&work).err(), Some(NexusError::Forbidden));
+    assert_eq!(
+        mgr.mark_clean_exit(&rt, deadline),
+        Err(NexusError::Conflict)
+    );
+    assert!(matches!(
+        mgr.switch_source_durably(&rt, &work, changed.selection_rev, local(), deadline),
+        Ok(DurableSourceSwitchOutcome::Committed(_))
+    ));
+    drop(rt.begin_dispatch(&work).unwrap());
+    mgr.mark_clean_exit(&rt, deadline).unwrap();
 }

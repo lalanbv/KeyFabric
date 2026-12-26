@@ -499,6 +499,10 @@ fn bench_8_grants_simultaneous_expiry(samples: usize) -> LatencySummary {
         let before = admin.snapshot().unwrap();
         assert_eq!(before.state, SlotStateKind::Leased);
         assert!(before.credential_rev.is_some());
+        assert_eq!(
+            ctrl.resource_watermarks().unwrap().grants.in_use,
+            MAX_GRANTS_PER_SLOT
+        );
         // Advance clock so all 8 grants AND the active lease expire simultaneously.
         clock.set_exact(20_000);
         let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -508,12 +512,16 @@ fn bench_8_grants_simultaneous_expiry(samples: usize) -> LatencySummary {
             .err();
         black_box(err);
         let elapsed = elapsed_ns(start);
+        // 在任何可能触发再次结算的快照或停机之前取样，避免掩盖残余授权。
+        let remaining = ctrl.resource_watermarks().unwrap().grants.in_use;
         let after = admin.snapshot().unwrap();
         drop(attempt);
         runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
         admission::rejected(err, out.as_bytes().len(), NexusError::NoCurrentValue);
         assert_eq!(after.state, SlotStateKind::Blocked);
-        assert!(after.credential_rev.is_none() && after.rev > before.rev);
+        assert!(after.credential_rev.is_none());
+        assert_eq!(remaining, 0);
+        assert_eq!(after.rev, before.rev + 1);
         buf.push(elapsed);
     }
     summarize(&mut buf)
