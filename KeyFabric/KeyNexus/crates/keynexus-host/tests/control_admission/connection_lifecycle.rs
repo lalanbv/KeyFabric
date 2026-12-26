@@ -794,3 +794,170 @@ fn first_frame_clock_unwind_cleans_up_before_propagation() {
     assert!(ctrl.is_clock_faulted());
     host.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
+
+/// <summary>显式回收没有连接对象代持登记，锁外取样返回前不得完成停机或开启下一期。</summary>
+#[test]
+fn reaper_is_tracked_until_the_clock_returns() {
+    for (stop_host, fault) in [(false, false), (true, false), (false, true)] {
+        let clock = Arc::new(PausedClock {
+            pause: Mutex::new(None),
+        });
+        let (host, ctrl, _, _, local) = start_host_with_clock(public_full_policy(), clock.clone());
+        let now = ShutdownDeadline::from_millis(0);
+        let config = || ControlStartConfig {
+            clock: ManualClock::new(1_000),
+            server_ca_der: vec![0x30, 1],
+            server_leaf_sha256: CertFingerprint::from_bytes([4; 32]),
+            registry_label: None,
+        };
+        let (waiting, release) = clock.pause_after(0);
+        std::thread::scope(|scope| {
+            let attempt = scope.spawn(|| ctrl.reap_expired_connections());
+            waiting.recv_timeout(WAIT).unwrap();
+            let active = host.resource_watermarks().unwrap();
+            let control_regs = ctrl.active_registrations();
+            if fault {
+                ctrl.latch_clock_fault();
+            }
+            let stop = if stop_host {
+                host.stop(now)
+            } else {
+                host.stop_control(now)
+            };
+            let state = ctrl.lifecycle_state();
+            let restart = host.start_control(config()).err();
+            release.send(()).unwrap();
+            let result = attempt.join().unwrap();
+            assert_eq!(stop, Err(NexusError::ShutdownTimeout));
+            assert_eq!(state, RuntimeLifecycleState::Draining);
+            assert_eq!(active.host_local_registrations, 0);
+            assert_eq!((active.host_control_registrations, control_regs), (1, 1));
+            if fault {
+                assert_eq!(result, Err(NexusError::ClockFault));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+                ));
+            }
+            if stop_host {
+                assert_eq!(restart, Some(NexusError::RuntimeStopping));
+                assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Draining);
+            } else {
+                assert_eq!(restart, Some(NexusError::Busy));
+                assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+            }
+        });
+        assert_eq!(
+            (host.active_registrations(), ctrl.active_registrations()),
+            (0, 0)
+        );
+        if !stop_host {
+            assert_local_survives_fault(&host, local.slot_id);
+            host.stop_control(now).unwrap();
+            let next = host.start_control(config()).unwrap();
+            next.mark_listener_ready(next.control_runtime_id()).unwrap();
+            assert_ne!(next.control_runtime_id(), ctrl.control_runtime_id());
+            ctrl.latch_clock_fault();
+            assert_eq!(next.reap_expired_connections(), Ok((0, 0)));
+        }
+        host.stop(now).unwrap();
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    }
+}
+
+/// <summary>仅在指定的一次取样中同步调用停机，避免构造期间触发或长期保留运行期引用。</summary>
+#[derive(Default)]
+struct ReaperClock(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl MonotonicClock for ReaperClock {
+    /// <summary>调用前先归还夹具锁。返回恰好达到原连接截止的读数。</summary>
+    fn sample(&self) -> Result<ClockSample, NexusError> {
+        let action = self.0.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+            return Ok(ClockSample::exact(1_000 + CONTROL_PREBIND_TIMEOUT_MS));
+        }
+        Ok(ClockSample::exact(1_000))
+    }
+}
+
+/// <summary>取样回调不能同步等待自己。只请求停止则应成功，不能拿旧读数改动已封闭的连接表。</summary>
+#[test]
+fn reaper_rejects_self_drain_and_respects_nonblocking_stop() {
+    for request_stop in [false, true] {
+        let clock = Arc::new(ReaperClock::default());
+        let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+        let host = Arc::new(host);
+        let now = ShutdownDeadline::from_millis(0);
+        ctrl.accept_connection().unwrap();
+        let parent = Arc::clone(&host);
+        let epoch = ctrl.clone();
+        *clock.0.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(parent.stop(now), Err(NexusError::CallbackReentrancy));
+            assert_eq!(epoch.stop(now), Err(NexusError::CallbackReentrancy));
+            if request_stop {
+                epoch.request_stop();
+            }
+        }));
+        let result = ctrl.reap_expired_connections();
+        if request_stop {
+            assert!(matches!(
+                result,
+                Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+            ));
+            assert_eq!(ctrl.prebind_connection_count(), 1);
+            assert_eq!(
+                ctrl.resource_watermarks().unwrap().prebind_timeouts_reaped,
+                0
+            );
+        } else {
+            assert_eq!(result, Ok((1, 0)));
+            assert_eq!(
+                ctrl.resource_watermarks().unwrap().prebind_timeouts_reaped,
+                1
+            );
+        }
+        host.stop(now).unwrap();
+        assert_eq!(
+            ctrl.resource_watermarks()
+                .unwrap()
+                .prebind_connections
+                .in_use,
+            0
+        );
+    }
+}
+
+/// <summary>主动回收取样展开时保留原异常，锁存控制期失信并归还双登记，后续停止负责最终清理。</summary>
+#[test]
+fn reaper_clock_unwind_drains_only_the_faulted_epoch() {
+    let clock = Arc::new(ScriptClock::default());
+    let (host, ctrl, _, _, local) = start_host_with_clock(public_full_policy(), clock.clone());
+    ctrl.accept_connection().unwrap();
+    clock.set(&[None]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctrl.reap_expired_connections()
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"合成连接取时异常")
+    );
+    assert!(ctrl.is_clock_faulted());
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(ctrl.reap_expired_connections(), Err(NexusError::ClockFault));
+    assert_eq!(
+        (host.active_registrations(), ctrl.active_registrations()),
+        (0, 0)
+    );
+    assert_eq!(ctrl.prebind_connection_count(), 1);
+    assert_local_survives_fault(&host, local.slot_id);
+    host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+    assert_eq!(
+        ctrl.resource_watermarks()
+            .unwrap()
+            .prebind_connections
+            .in_use,
+        0
+    );
+}

@@ -336,6 +336,43 @@ fn control_cleanup_cannot_revive_closed_subscriptions() {
     assert_eq!(host.resource_watermarks().unwrap().subscriptions_active, 0);
 }
 
+/// <summary>主动回收只释放逻辑连接。首次回收、重复、取样失败和失信拒绝都不申请堆空间。</summary>
+#[cfg(feature = "control")]
+#[test]
+fn reaper_tracks_both_gates_without_allocating() {
+    use keynexus_core::ManualClock;
+    use keynexus_host::ControlStartConfig;
+    use keynexus_types::{CertFingerprint, limits::CONTROL_PREBIND_TIMEOUT_MS};
+
+    let host = shutdown_host(1).runtime;
+    let clock = ManualClock::new(1_000);
+    let ctrl = host
+        .start_control(ControlStartConfig {
+            clock: clock.clone(),
+            server_ca_der: vec![0x30, 1],
+            server_leaf_sha256: CertFingerprint::from_bytes([5; 32]),
+            registry_label: None,
+        })
+        .unwrap();
+    ctrl.mark_listener_ready(ctrl.control_runtime_id()).unwrap();
+    ctrl.accept_connection().unwrap();
+    clock.advance(CONTROL_PREBIND_TIMEOUT_MS);
+    let count = measure_allocs(|| {
+        assert_eq!(ctrl.reap_expired_connections(), Ok((1, 0)));
+        assert_eq!(ctrl.reap_expired_connections(), Ok((0, 0)));
+        clock.set_faulted(true);
+        assert_eq!(ctrl.reap_expired_connections(), Err(NexusError::ClockFault));
+        clock.set_faulted(false);
+        assert_eq!(ctrl.reap_expired_connections(), Err(NexusError::ClockFault));
+    });
+    assert_eq!(count, 0);
+    assert_eq!(
+        (host.active_registrations(), ctrl.active_registrations()),
+        (0, 0)
+    );
+    host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+}
+
 /// <summary>旧控制期失信时等待物理连接归还，保留本地基线。新期与宿主一起停止也无需临时清单。</summary>
 #[cfg(feature = "control")]
 #[test]

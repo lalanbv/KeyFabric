@@ -787,16 +787,31 @@ impl ControlRuntime {
     /// Reaps expired pre-binding (2 s) and bound (30 s idle / 60 s max) connections using a
     /// verified monotonic clock sample (`04-protocol.md` §7).
     ///
-    /// Reaping releases connection pool slots without revoking grants or active leases.
+    /// Reaping retires logical connections without revoking grants or active leases.
+    /// A live transport handle retains its pool slot until it is dropped.
     /// Returns `(reaped_prebind, reaped_bound)`.
+    /// <summary>主动回收计入宿主控制组和当前控制期。登记不足时拒绝本次回收，不取时或修改连接表。</summary>
     pub fn reap_expired_connections(&self) -> Result<(usize, usize), NexusError> {
         self.inner.require_ready()?;
-        let sample = self.inner.clock_guard.sample_verified()?;
+        // 主动扫描没有连接对象代持登记。先登记再调用时钟，既不持协调锁也不占提交许可。
+        let host = self.inner.host_gate.register_control_linked()?;
+        let control = self.inner.control_gate.register()?;
+        // 宿主和控制期的同步停止都检查宿主回调作用域，禁止时钟等待本次扫描自身。
+        let sample = self
+            .inner
+            .host_gate
+            .enter_callback_scope(|| self.connection_sample())?;
         let mut coord = self
             .inner
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
+        // 取时或等锁期间可能失信或退场。先保留失信错误，再用双许可排除已封闭的提交。
+        self.inner.require_ready()?;
+        let (_host, _control) = acquire_dual_permits(&host, &control)?;
+        if self.inner.clock_guard.is_faulted() {
+            return Err(NexusError::ClockFault);
+        }
         Ok(coord.reap_expired(sample))
     }
 
@@ -4248,4 +4263,56 @@ mod setting_page_tests {
             Some(visible_rev)
         );
     }
+}
+
+/// <summary>分别占满宿主控制组和控制期。登记不足时不取时，第二级失败也不残留第一级登记。</summary>
+#[cfg(test)]
+#[test]
+fn reaper_rejects_full_groups_before_sampling() {
+    use keynexus_core::ManualClock;
+    use keynexus_types::{ApplicationId, limits::MAX_HOST_CONTROL_REGISTRATIONS};
+
+    let mut builder = crate::NexusBuilder::new(ApplicationId::new("reaper").unwrap());
+    builder
+        .register_profile(
+            ProfileId::new("local").unwrap(),
+            DisplayLabel::new("本地").unwrap(),
+        )
+        .unwrap();
+    let host = builder.start_local().unwrap().runtime;
+    let clock = ManualClock::new(1_000);
+    let ctrl = host
+        .start_control(ControlStartConfig {
+            clock: clock.clone(),
+            server_ca_der: vec![0x30, 1],
+            server_leaf_sha256: CertFingerprint::from_bytes([3; 32]),
+            registry_label: None,
+        })
+        .unwrap();
+    ctrl.mark_listener_ready(ctrl.control_runtime_id()).unwrap();
+    ctrl.accept_connection().unwrap();
+    // 若越过登记失败继续取时，故障会永久锁存，下一轮将无法恢复。
+    clock.set_faulted(true);
+    let full_host: [_; MAX_HOST_CONTROL_REGISTRATIONS] =
+        std::array::from_fn(|_| ctrl.inner.host_gate.register_control_linked().unwrap());
+    assert_eq!(
+        ctrl.reap_expired_connections(),
+        Err(NexusError::CapacityExhausted)
+    );
+    assert_eq!(ctrl.active_registrations(), 0);
+    drop(full_host);
+    let full_epoch: [_; MAX_CONTROL_REGISTRATIONS] =
+        std::array::from_fn(|_| ctrl.inner.control_gate.register().unwrap());
+    assert_eq!(
+        ctrl.reap_expired_connections(),
+        Err(NexusError::CapacityExhausted)
+    );
+    assert_eq!(host.active_registrations(), 0);
+    assert_eq!(ctrl.prebind_connection_count(), 1);
+    assert!(!ctrl.is_clock_faulted());
+    drop(full_epoch);
+    clock.set_faulted(false);
+    clock.advance(CONTROL_PREBIND_TIMEOUT_MS);
+    assert_eq!(ctrl.reap_expired_connections(), Ok((1, 0)));
+    host.stop(ShutdownDeadline::from_millis(0)).unwrap();
 }
