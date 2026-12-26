@@ -9,10 +9,12 @@
 
 #[path = "contention/admission.rs"]
 mod admission;
+#[path = "../../../Tests/support/allocation.rs"]
+mod allocation;
+#[path = "../../../Tests/support/contention.rs"]
 mod contention;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use allocation::{AllocCounts, calibrate, count_window};
 use std::env;
 use std::hint::black_box;
 use std::process::ExitCode;
@@ -41,95 +43,6 @@ use keynexus_types::{
     ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec, SlotVisibility, TargetAddress,
     TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
-
-struct CountingAlloc;
-
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-struct AllocCounts {
-    alloc: u64,
-    alloc_zeroed: u64,
-    realloc: u64,
-}
-
-impl AllocCounts {
-    const fn total(self) -> u64 {
-        self.alloc + self.alloc_zeroed + self.realloc
-    }
-}
-
-thread_local! {
-    static COUNTING: Cell<bool> = const { Cell::new(false) };
-    static ALLOCS: Cell<u64> = const { Cell::new(0) };
-    static ZEROED: Cell<u64> = const { Cell::new(0) };
-    static REALLOCS: Cell<u64> = const { Cell::new(0) };
-}
-
-// SAFETY: Delegates directly to `std::alloc::System` while counting allocations on threads
-// that explicitly opt into a measurement window.
-#[allow(unsafe_code)]
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        COUNTING.with(|active| {
-            if active.get() {
-                ALLOCS.with(|c| c.set(c.get() + 1));
-            }
-        });
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        COUNTING.with(|active| {
-            if active.get() {
-                ZEROED.with(|c| c.set(c.get() + 1));
-            }
-        });
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        COUNTING.with(|active| {
-            if active.get() {
-                REALLOCS.with(|c| c.set(c.get() + 1));
-            }
-        });
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
-
-/// <summary>只负责当前调用线程的计数开关，异常展开时也恢复关闭。</summary>
-struct CountingWindow;
-
-impl Drop for CountingWindow {
-    /// <summary>先关窗再读取计数，避免后续诊断或回收污染下一轮。</summary>
-    fn drop(&mut self) {
-        COUNTING.with(|active| active.set(false));
-    }
-}
-
-/// <summary>禁止嵌套重置外层计数，每个窗口独占当前线程的三个计数器。</summary>
-fn count_window<R>(f: impl FnOnce() -> R) -> (R, AllocCounts) {
-    assert!(!COUNTING.with(Cell::get), "禁止嵌套分配计数");
-    ALLOCS.with(|c| c.set(0));
-    ZEROED.with(|c| c.set(0));
-    REALLOCS.with(|c| c.set(0));
-    COUNTING.with(|active| active.set(true));
-    let window = CountingWindow;
-    let out = f();
-    drop(window);
-    let counts = AllocCounts {
-        alloc: ALLOCS.with(Cell::get),
-        alloc_zeroed: ZEROED.with(Cell::get),
-        realloc: REALLOCS.with(Cell::get),
-    };
-    (out, counts)
-}
 
 /// <summary>计数期间逐项核对完整合成值，断言只给固定消息，避免打印缓冲内容。</summary>
 fn check_copy(
@@ -171,7 +84,12 @@ fn record_row(name: &str, ops: u64, counts: AllocCounts, expect_zero: bool, fail
             *failures += 1;
             "FAIL (non-zero)"
         }
-    } else if counts.total() == ops {
+    } else if counts
+        == (AllocCounts {
+            alloc: ops,
+            ..AllocCounts::default()
+        })
+    {
         "PASS (control detected)"
     } else {
         *failures += 1;
@@ -214,6 +132,7 @@ fn main() -> ExitCode {
 
     let mut failures = 0usize;
 
+    calibrate();
     // 0. Control sentinel: intentional 1 allocation per op must be 100% detected.
     let (_, ctrl_counts) = count_window(|| {
         for _ in 0..100 {
@@ -453,6 +372,8 @@ fn main() -> ExitCode {
                 check_copy(rec, contended, local_out.as_bytes(), bytes);
                 local_out.clear();
             }
+            // 每个工作线程都有独立计数器，在会合前验证三种分配入口。
+            calibrate();
             round.wait()?;
             let (_, counts) = count_window(|| {
                 for _ in 0..contended_per_thread {
@@ -466,11 +387,10 @@ fn main() -> ExitCode {
             Some(counts)
         }
     });
+    let calibrated_readers = counts.len();
     let mut total_contended = AllocCounts::default();
     for count in counts {
-        total_contended.alloc += count.alloc;
-        total_contended.alloc_zeroed += count.alloc_zeroed;
-        total_contended.realloc += count.realloc;
+        total_contended += count;
     }
     record_row(
         "SlotCore::admit_auth_into（8 线程同槽竞争 256 B）",
@@ -693,9 +613,7 @@ fn main() -> ExitCode {
             frame.clear();
             drop(prepared);
         });
-        handoff_counts.alloc += counts.alloc;
-        handoff_counts.alloc_zeroed += counts.alloc_zeroed;
-        handoff_counts.realloc += counts.realloc;
+        handoff_counts += counts;
     }
     assert_eq!(ctrl.in_flight_bound_request_count(), 0);
     // 用同一个小缓冲分批排出满队列，计数覆盖移交、归还额度和复用时的清理。
@@ -768,9 +686,7 @@ fn main() -> ExitCode {
             black_box(&batch);
             batch.clear();
         });
-        typed_counts.alloc += counts.alloc;
-        typed_counts.alloc_zeroed += counts.alloc_zeroed;
-        typed_counts.realloc += counts.realloc;
+        typed_counts += counts;
     }
     assert_eq!(ctrl.in_flight_bound_request_count(), 0);
     record_row(
@@ -881,9 +797,7 @@ fn main() -> ExitCode {
             check_copy(rec, routed, out.as_bytes(), &key256);
             out.clear();
         });
-        route_ok_counts.alloc += c.alloc;
-        route_ok_counts.alloc_zeroed += c.alloc_zeroed;
-        route_ok_counts.realloc += c.realloc;
+        route_ok_counts += c;
     }
     record_row(
         "Route 准入（64 路由 x 64 成员组成功）",
@@ -907,9 +821,7 @@ fn main() -> ExitCode {
         assert_eq!(runtime.drain_host_audit_events_into(&mut events), Ok(1));
         check_emergency_event(&events[0], emergency_slot, rev);
         events.clear();
-        emergency_enqueue_counts.alloc += counts.alloc;
-        emergency_enqueue_counts.alloc_zeroed += counts.alloc_zeroed;
-        emergency_enqueue_counts.realloc += counts.realloc;
+        emergency_enqueue_counts += counts;
     }
     assert_eq!(
         runtime.resource_watermarks().unwrap().audit_dropped_events,
@@ -1060,9 +972,7 @@ fn main() -> ExitCode {
             check_copy(rec, selected, out.as_bytes(), &key256);
             out.clear();
         });
-        host_sel_counts.alloc += c.alloc;
-        host_sel_counts.alloc_zeroed += c.alloc_zeroed;
-        host_sel_counts.realloc += c.realloc;
+        host_sel_counts += c;
     }
     record_row(
         "LocalNexusRuntime::admit_prepared_auth_record_into（宿主选择成功）",
@@ -1130,6 +1040,7 @@ fn main() -> ExitCode {
 
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
 
+    println!("\n分配计数校准完成（普通、清零、重分配） 主线程=1 同槽读者={calibrated_readers}");
     if failures == 0 {
         println!("\n全部生产准入路径零分配验证通过（0 失败）。");
         ExitCode::SUCCESS
@@ -1137,27 +1048,6 @@ fn main() -> ExitCode {
         eprintln!("\n生产准入零分配验证失败：{failures} 项未达标。");
         ExitCode::FAILURE
     }
-}
-
-/// <summary>异常和嵌套均不得遗留活动窗口，嵌套失败也不能把外层已记录的分配抹掉。</summary>
-#[test]
-fn counting_recovers_without_resetting_an_active_window() {
-    use std::panic::catch_unwind;
-
-    assert!(catch_unwind(|| count_window(|| panic!("中断计数"))).is_err());
-    assert!(!COUNTING.with(Cell::get));
-    let (_, counts) = count_window(|| {
-        black_box(vec![1u8; 64]);
-        assert!(ALLOCS.with(Cell::get) > 0);
-        // 独立标记避免异常展开自身的分配恰好补上被错误重置的计数。
-        ZEROED.with(|n| n.set(1_000_000));
-        assert!(catch_unwind(|| count_window(|| {})).is_err());
-        assert!(COUNTING.with(Cell::get));
-        assert!(ZEROED.with(Cell::get) >= 1_000_000);
-    });
-    assert!(counts.total() > 0);
-    assert!(!COUNTING.with(Cell::get));
-    assert_eq!(count_window(|| ()).1.total(), 0);
 }
 
 /// <summary>用同长度但内容不同的合成值证明零分配不能替代输出核对。</summary>

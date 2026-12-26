@@ -1,7 +1,11 @@
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "../../../Tests/support/allocation.rs"]
+mod allocation;
+#[path = "../../../Tests/support/contention.rs"]
+mod contention;
+
+use allocation::{AllocCounts, calibrate, count_window};
 use std::hint::black_box;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::thread;
 
 use keynexus_core::{
@@ -16,82 +20,6 @@ use keynexus_types::{
     LeaseId, NexusError, OfferId, PairingApproval, ProfileId, ProjectionDigest, ProviderId,
     SlotAccessPolicy, SlotId, SlotSpec, SlotVisibility, TargetAddress, VerifiedPeerIdentity,
 };
-
-struct CountingAlloc;
-
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-struct AllocCounts {
-    alloc: u64,
-    alloc_zeroed: u64,
-    realloc: u64,
-}
-
-impl AllocCounts {
-    fn total(self) -> u64 {
-        self.alloc + self.alloc_zeroed + self.realloc
-    }
-}
-
-thread_local! {
-    static COUNTING: Cell<bool> = const { Cell::new(false) };
-    static ALLOCS: Cell<u64> = const { Cell::new(0) };
-    static ZEROED: Cell<u64> = const { Cell::new(0) };
-    static REALLOCS: Cell<u64> = const { Cell::new(0) };
-}
-
-// SAFETY: Delegates directly to `std::alloc::System` while incrementing
-// thread-local counters only when explicitly enabled on the current thread.
-#[allow(unsafe_code)]
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        COUNTING.with(|active| {
-            if active.get() {
-                ALLOCS.with(|c| c.set(c.get() + 1));
-            }
-        });
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        COUNTING.with(|active| {
-            if active.get() {
-                ZEROED.with(|c| c.set(c.get() + 1));
-            }
-        });
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        COUNTING.with(|active| {
-            if active.get() {
-                REALLOCS.with(|c| c.set(c.get() + 1));
-            }
-        });
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
-
-fn count_window<R>(f: impl FnOnce() -> R) -> (R, AllocCounts) {
-    ALLOCS.with(|c| c.set(0));
-    ZEROED.with(|c| c.set(0));
-    REALLOCS.with(|c| c.set(0));
-    COUNTING.with(|active| active.set(true));
-    let out = f();
-    COUNTING.with(|active| active.set(false));
-    let counts = AllocCounts {
-        alloc: ALLOCS.with(Cell::get),
-        alloc_zeroed: ZEROED.with(Cell::get),
-        realloc: REALLOCS.with(Cell::get),
-    };
-    (out, counts)
-}
 
 fn synthetic_key(len: usize) -> Vec<u8> {
     b"synthetic-kf08-zero-alloc-"
@@ -363,11 +291,10 @@ fn admit_auth_into_is_zero_allocation_on_success_and_all_failure_paths() {
     assert_eq!(c_stop.total(), 0);
 }
 
-#[test]
-fn admit_auth_into_is_zero_allocation_under_8_thread_same_slot_contention() {
-    let gate = RuntimeGate::new(16);
+/// <summary>登记和预热完成才开始计数。会合前失败时唤醒同伴，退出作用域时归还全部登记。</summary>
+fn check_same_slot_readers(gate: &Arc<RuntimeGate>) {
     let write_pool = BoundedPool::new(MAX_LOCAL_WRITE_PREPARATIONS);
-    let slot = Arc::new(make_slot(&gate));
+    let slot = make_slot(gate);
     let verified = VerifiedDestinationRef {
         host_run_id: slot.host_run_id(),
         slot_id: slot.slot_id(),
@@ -382,40 +309,61 @@ fn admit_auth_into_is_zero_allocation_under_8_thread_same_slot_contention() {
     assert_eq!(slot.set_local(&setup_reg, prep), Ok(1));
     setup_reg.finish();
 
-    let threads = 8usize;
-    let barrier = Arc::new(Barrier::new(threads));
-    let mut handles = Vec::with_capacity(threads);
-
-    for _ in 0..threads {
-        let gate = Arc::clone(&gate);
-        let slot = Arc::clone(&slot);
-        let barrier = Arc::clone(&barrier);
-        handles.push(thread::spawn(move || {
-            let reg = gate.register().unwrap();
+    let slot = &slot;
+    let key = key.as_slice();
+    let workers = contention::collect(8, |_| {
+        move |round: &contention::Round| {
+            let reg = gate
+                .register()
+                .unwrap_or_else(|error| std::panic::panic_any(error));
             let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
             // Warm up before barrier.
-            let _ = slot
-                .admit_auth_into(&reg, verified, Some(1), &mut auth)
-                .unwrap();
-            auth.clear();
-            barrier.wait();
+            let read = |auth: &mut AuthBuffer<MAX_API_KEY_LEN>| {
+                let rec = slot.admit_auth_into(&reg, verified, Some(1), auth).unwrap();
+                assert!(rec.host_run_id == verified.host_run_id && rec.slot_id == verified.slot_id);
+                assert_eq!((rec.credential_rev, rec.len), (1, key.len()));
+                assert!(black_box(auth.as_bytes()) == key, "合成值复制不完整");
+                auth.clear();
+            };
+            read(&mut auth);
+            calibrate();
+            round.wait()?;
             for _ in 0..1_000 {
-                let (res, counts) = count_window(|| {
-                    let rec = slot.admit_auth_into(&reg, verified, Some(1), &mut auth);
-                    black_box(auth.as_bytes());
-                    auth.clear();
-                    rec
-                });
-                assert_eq!(res.unwrap().len, 256);
-                assert_eq!(counts.total(), 0);
+                let ((), counts) = count_window(|| read(&mut auth));
+                assert_eq!(counts, AllocCounts::default());
             }
             reg.finish();
-        }));
-    }
+            Some(())
+        }
+    });
+    assert_eq!(workers.len(), 8);
+    assert_eq!(write_pool.in_use(), 0);
+}
 
-    for handle in handles {
-        handle.join().unwrap();
-    }
+/// <summary>八名读者均完成全部窗口，返回时没有遗留的登记或提交许可。</summary>
+#[test]
+fn admit_auth_into_is_zero_allocation_under_8_thread_same_slot_contention() {
+    let gate = RuntimeGate::new(16);
+    check_same_slot_readers(&gate);
+    assert_eq!(gate.active_registrations(), 0);
+    assert_eq!(gate.active_permits(), 0);
+}
+
+/// <summary>七份名额不能完成八方会合。拒绝必须向外传播，并让全部已登记读者退出。</summary>
+#[test]
+fn registration_failure_releases_waiting_readers() {
+    let gate = RuntimeGate::new(7);
+    let failure = std::panic::catch_unwind(|| check_same_slot_readers(&gate)).unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<NexusError>(),
+        Some(&NexusError::CapacityExhausted)
+    );
+    assert_eq!(gate.active_registrations(), 0);
+    assert_eq!(gate.active_permits(), 0);
+    let registrations: Vec<_> = (0..7).map(|_| gate.register().unwrap()).collect();
+    assert_eq!(gate.active_registrations(), 7);
+    drop(registrations);
+    assert_eq!(gate.active_registrations(), 0);
 }
 
 #[test]

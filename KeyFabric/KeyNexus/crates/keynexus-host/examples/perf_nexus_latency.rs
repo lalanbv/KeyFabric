@@ -11,6 +11,7 @@
 
 #[path = "contention/admission.rs"]
 mod admission;
+#[path = "../../../Tests/support/contention.rs"]
 mod contention;
 #[path = "contention/window.rs"]
 mod window;
