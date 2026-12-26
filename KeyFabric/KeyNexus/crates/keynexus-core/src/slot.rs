@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use keynexus_types::limits::{
@@ -59,7 +59,7 @@ pub struct ControlAdmissionContext<'a> {
 pub struct CatalogCommitGuard<'a> {
     _control: Option<CommitPermit<'a>>,
     _host: CommitPermit<'a>,
-    inner: MutexGuard<'a, SlotInner>,
+    inner: RwLockWriteGuard<'a, SlotInner>,
     _retired: RetiredGrants,
 }
 
@@ -237,6 +237,9 @@ struct RecoveryFence {
     current: bool,
 }
 
+/// <summary>将槽数据按 128 字节对齐，减少共享读取时锁计数更新对数据缓存的干扰。</summary>
+/// <remarks>仅用于内部布局。锁实现和缓存行大小因平台而异，正确性不依赖字段偏移。</remarks>
+#[repr(align(128))]
 struct SlotInner {
     state: SlotStateKind,
     rev: u64,
@@ -446,6 +449,57 @@ impl SlotInner {
 /// zero heap allocation.
 pub type RevokedSlotGrants = [Option<(ControlRuntimeId, GrantId)>; MAX_GRANTS_PER_SLOT];
 
+/// <summary>槽状态只存一份。除已观测的本地准入外，各入口仍按原有顺序独占访问。</summary>
+struct SlotLock {
+    state: RwLock<SlotInner>,
+    pending_writers: AtomicUsize,
+    admission: Mutex<()>,
+}
+
+impl SlotLock {
+    /// <summary>在构造阶段初始化实际使用的两种锁，避免将首次初始化推迟到准入时。</summary>
+    fn new(state: SlotInner) -> Self {
+        let lock = Self {
+            state: RwLock::new(state),
+            pending_writers: AtomicUsize::new(0),
+            admission: Mutex::new(()),
+        };
+        // Touch the mutex once during cold-path construction so platforms whose
+        // `std::sync::Mutex` lazily allocates an immovable OS lock on first use
+        // (e.g. macOS) never allocate on the first hot-path admission.
+        drop(lock.admission.lock());
+        drop(lock.state.read());
+        drop(lock.state.write());
+        lock
+    }
+
+    /// <summary>先登记独占意图，取得写锁后才撤销。多个写者间不能提前开放新的共享读取。</summary>
+    fn lock(&self) -> LockResult<RwLockWriteGuard<'_, SlotInner>> {
+        self.pending_writers.fetch_add(1, Ordering::AcqRel);
+        let guard = self.state.write();
+        self.pending_writers.fetch_sub(1, Ordering::Release);
+        guard
+    }
+
+    /// <summary>仅共享已成功观测过的当前本地版本。看到独占请求就让行，状态判定始终以槽锁为准。</summary>
+    fn try_repeated_admission(&self) -> Option<RwLockReadGuard<'_, SlotInner>> {
+        if self.pending_writers.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let inner = self.state.try_read().ok()?;
+        // 首次观测与轮换会修改观测版本或变更序号，只能在独占路径提交。
+        if inner.state == SlotStateKind::Baseline
+            && inner.rev != CLOSED_REV
+            && inner.credential_rev.is_some()
+            && inner.last_admitted_credential_rev == inner.credential_rev
+        {
+            Some(inner)
+        } else {
+            None
+        }
+    }
+}
+
 /// Authoritative per-slot state core protected by a short per-slot lock.
 ///
 /// All mutating and reading paths operate on fixed-capacity buffers without
@@ -456,7 +510,7 @@ pub struct SlotCore {
     spec: SlotSpec,
     host_gate: Arc<RuntimeGate>,
     write_in_flight: Arc<AtomicBool>,
-    inner: Mutex<SlotInner>,
+    inner: SlotLock,
 }
 
 impl SlotCore {
@@ -469,18 +523,13 @@ impl SlotCore {
     ) -> Result<Self, NexusError> {
         spec.access_policy.validate()?;
         let policy = spec.access_policy;
-        let inner = Mutex::new(SlotInner::new(policy));
-        // Touch the mutex once during cold-path construction so platforms whose
-        // `std::sync::Mutex` lazily allocates an immovable OS lock on first use
-        // (e.g. macOS) never allocate on the first hot-path admission.
-        drop(inner.lock());
         Ok(Self {
             host_run_id,
             slot_id,
             spec,
             host_gate,
             write_in_flight: Arc::new(AtomicBool::new(false)),
-            inner,
+            inner: SlotLock::new(SlotInner::new(policy)),
         })
     }
 
@@ -3318,6 +3367,7 @@ impl SlotCore {
         )
     }
 
+    /// <summary>先清空输出并核对目标，按槽状态和授权依赖选择准入路径，许可覆盖最终复制。</summary>
     fn admit_auth_inner<const N: usize>(
         &self,
         registration: &Registration,
@@ -3339,6 +3389,30 @@ impl SlotCore {
         }
 
         let mut retired = RetiredGrants::new();
+        // 有授权依赖时必须走双许可和到期结算。其余准入在一次共享尝试失败后串行复核，
+        // 让同一版本只需一个读者独占发布。排队时不持有状态锁或短许可，写者无需经过此门。
+        let _admission;
+        if control_ctx.is_none_or(|ctx| ctx.required_use_grant.is_none()) {
+            let shared = if let Some(inner) = self.inner.try_repeated_admission() {
+                Some(inner)
+            } else {
+                _admission = self
+                    .inner
+                    .admission
+                    .lock()
+                    .map_err(|_| NexusError::Unavailable)?;
+                self.inner.try_repeated_admission()
+            };
+            if let Some(inner) = shared {
+                let _permit = registration.try_permit()?;
+                if !inner.organization_allows {
+                    return Err(NexusError::Forbidden);
+                }
+                let record = self.copy_auth(&inner, expected_credential_rev, attempt, out)?;
+                return Ok((record, false));
+            }
+        }
+        // 读取失败或尚未观测时不保留任何状态。重新加锁后检查关槽、租约、授权和目标版本。
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
             return Err(NexusError::Closed);
@@ -3414,6 +3488,7 @@ impl SlotCore {
         }
     }
 
+    /// <summary>独占槽锁内先完成交付，只在成功观测到不同版本时推进一次变更序号。</summary>
     fn commit_auth_copy<const N: usize>(
         &self,
         inner: &mut SlotInner,
@@ -3421,6 +3496,24 @@ impl SlotCore {
         attempt: Option<&AttemptAdmission>,
         out: &mut AuthBuffer<N>,
     ) -> Result<(AdmissionRecord, bool), NexusError> {
+        let record = self.copy_auth(inner, expected_credential_rev, attempt, out)?;
+        let current = record.credential_rev;
+        let observation_changed = inner.last_admitted_credential_rev != Some(current);
+        if observation_changed {
+            inner.last_admitted_credential_rev = Some(current);
+            inner.change_seq = inner.change_seq.saturating_add(1);
+        }
+        Ok((record, observation_changed))
+    }
+
+    /// <summary>同一槽锁与短许可内核对版本和写入容量。仅成功交付产生记录，调用者负责首次观测。</summary>
+    fn copy_auth<const N: usize>(
+        &self,
+        inner: &SlotInner,
+        expected_credential_rev: Option<u64>,
+        attempt: Option<&AttemptAdmission>,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<AdmissionRecord, NexusError> {
         let current = inner.credential_rev.ok_or(NexusError::NoCurrentValue)?;
         if expected_credential_rev.is_some_and(|expected| expected != current) {
             return Err(NexusError::Conflict);
@@ -3435,20 +3528,12 @@ impl SlotCore {
             attempt.commit(current)?;
         }
         let len = out.write_from_secret(&inner.secret)?;
-        let observation_changed = inner.last_admitted_credential_rev != Some(current);
-        if observation_changed {
-            inner.last_admitted_credential_rev = Some(current);
-            inner.change_seq = inner.change_seq.saturating_add(1);
-        }
-        Ok((
-            AdmissionRecord {
-                host_run_id: self.host_run_id,
-                slot_id: self.slot_id,
-                credential_rev: current,
-                len,
-            },
-            observation_changed,
-        ))
+        Ok(AdmissionRecord {
+            host_run_id: self.host_run_id,
+            slot_id: self.slot_id,
+            credential_rev: current,
+            len,
+        })
     }
 
     /// Returns the slot's current `(state, credential_rev)` without cloning snapshot metadata.
@@ -3501,11 +3586,23 @@ impl SlotCore {
         })
     }
 
+    /// <summary>测试中持有一次真实的共享观测，便于核对并行读取和排队的写者。</summary>
+    #[cfg(test)]
+    pub(crate) fn shared_admission_for_test(&self) -> Option<impl Drop + '_> {
+        self.inner.try_repeated_admission()
+    }
+
+    /// <summary>仅供测试等待独占入口登记完成，避免通过延时推测线程次序。</summary>
+    #[cfg(test)]
+    pub(crate) fn pending_writers_for_test(&self) -> usize {
+        self.inner.pending_writers.load(Ordering::Acquire)
+    }
+
     /// <summary>测试时非阻塞检查提交守卫是否仍持有槽锁，不需要延迟或安排线程竞争。</summary>
     #[cfg(test)]
     pub(crate) fn locked_for_test(&self) -> bool {
         matches!(
-            self.inner.try_lock(),
+            self.inner.state.try_write(),
             Err(std::sync::TryLockError::WouldBlock)
         )
     }
