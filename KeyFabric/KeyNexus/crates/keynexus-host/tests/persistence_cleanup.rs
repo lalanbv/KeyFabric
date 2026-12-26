@@ -644,6 +644,7 @@ fn batch_cleanup_checks_unconfirmed_delete_before_removing_evidence() {
         "binding",
         "destination",
         "empty",
+        "missing",
     ] {
         let backend = Arc::new(InMemoryPersistenceBackend::new());
         let store = manager(&backend);
@@ -665,6 +666,13 @@ fn batch_cleanup_checks_unconfirmed_delete_before_removing_evidence() {
         let intent = changed.pending_intent.as_mut().unwrap();
         // 各自仍是结构有效的删除记录，清单和按设置重读也完全一致。
         match mismatch {
+            "missing" => {
+                // 只移除原引用，保留正确的任务、版本和范围。
+                intent.kind = PendingStorageOpKind::Delete {
+                    ref_to_cleanup: None,
+                };
+                changed.pending_cleanup_refs.clear();
+            }
             "task" | "empty" => {
                 let alternate = StorageTaskId::from_bytes([7; 16]);
                 intent.task_id = if intent.task_id == alternate {
@@ -712,6 +720,16 @@ fn batch_cleanup_checks_unconfirmed_delete_before_removing_evidence() {
         );
         assert_eq!(backend.get_entry(setting).unwrap(), Some(changed));
         assert!(backend.vault_contains(reference));
+        if mismatch == "missing" {
+            assert_eq!(delete(), Err(NexusError::Conflict));
+            let mut terminal = original.clone();
+            terminal.state = PersistedEntryState::DeletedCleaned;
+            terminal.pending_intent = None;
+            terminal.pending_cleanup_refs.clear();
+            backend.put_entry(terminal).unwrap();
+            assert_eq!(delete(), Err(NexusError::Conflict));
+            assert!(backend.vault_contains(reference));
+        }
         let exit = || store.mark_clean_exit(&host, ShutdownDeadline::from_millis(500));
         assert_eq!(exit(), Err(NexusError::Conflict));
 
@@ -4190,4 +4208,108 @@ fn startup_changed_scope_cannot_settle_or_replace_a_pending_delete() {
     store
         .mark_clean_exit(&restored, ShutdownDeadline::from_millis(500))
         .unwrap();
+}
+
+/// <summary>首次保存的旧待办即使在两次读取中一致，也不能覆盖协调器仍掌握的停用证据。</summary>
+#[test]
+fn batch_cleanup_rejects_stale_save_during_disable() {
+    let backend = Arc::new(InMemoryPersistenceBackend::new());
+    let store = manager(&backend);
+    let (host, profile, [setting, _]) = runtime();
+    let mut stale = save(&store, &host, &profile, setting);
+    let reference = stale.active_secret_ref.take().unwrap();
+    stale.active_secret_storage_rev = None;
+    stale.storage_rev = 0;
+    stale.pending_intent = Some(PendingStorageIntent {
+        task_id: StorageTaskId::from_bytes([1; 16]),
+        setting_id: setting,
+        expected_storage_rev: 1,
+        kind: PendingStorageOpKind::SaveNewVersion {
+            new_secret_ref: reference,
+            replacing_ref: None,
+        },
+        outcome_unknown: false,
+    });
+    store.metadata().interrupt_write(1, true);
+    let disable = || store.disable_saved_entry(&host, &profile, setting);
+    assert!(matches!(
+        disable(),
+        Ok(PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { .. })
+    ));
+    let pending = backend.get_entry(setting).unwrap().unwrap();
+    backend.put_entry(stale.clone()).unwrap();
+    assert_eq!(
+        store.reconcile_pending_cleanups(),
+        Err(StorageError::LockConflict)
+    );
+    assert!(backend.vault_contains(reference));
+    assert_eq!(backend.get_entry(setting).unwrap(), Some(stale));
+    // 原设置在快照中遗漏时，同级清单也不能取得该引用的删除权。
+    backend.put_entry(pending.clone()).unwrap();
+    let sibling = save(&store, &host, &profile, SettingId::from_bytes([2; 16]));
+    let mut changed = sibling.clone();
+    changed.pending_cleanup_refs.push(reference);
+    backend.put_entry(changed).unwrap();
+    *store.metadata().omitted_entry.lock().unwrap() = Some(setting);
+    assert_eq!(
+        store.reconcile_pending_cleanups(),
+        Err(StorageError::LockConflict)
+    );
+    assert!(backend.vault_contains(reference));
+    backend.put_entry(sibling).unwrap();
+    assert_eq!(
+        disable(),
+        Ok(PersistenceStageOutcome::DurablyDisabled { storage_rev: 2 })
+    );
+    assert!(backend.vault_contains(reference));
+    store
+        .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+        .unwrap();
+}
+
+/// <summary>同一删除任务中，原引用确实删完后允许只重试更早的退役版本，包括清单写入丢回执。</summary>
+#[test]
+fn batch_cleanup_keeps_confirmed_partial_progress_after_lost_ack() {
+    for lose_ack in [false, true] {
+        let backend = Arc::new(InMemoryPersistenceBackend::new());
+        let store = manager(&backend);
+        let (host, profile, [setting, _]) = runtime();
+        let first = save(&store, &host, &profile, setting)
+            .active_secret_ref
+            .unwrap();
+        let fail_first = || {
+            backend.configure_faults(|f| f.next_vault_delete_err = Some(StorageError::Unavailable))
+        };
+        fail_first();
+        let second = save(&store, &host, &profile, setting)
+            .active_secret_ref
+            .unwrap();
+        store.metadata().interrupt_write(2, true);
+        let delete = || store.delete_saved_entry(&host, &profile, setting, false);
+        assert!(matches!(
+            delete(),
+            Ok(PersistenceStageOutcome::RuntimeBlockedDurabilityUnconfirmed { .. })
+        ));
+        fail_first();
+        if lose_ack {
+            store.metadata().interrupt_write(1, true);
+            assert_eq!(
+                store.reconcile_pending_cleanups(),
+                Err(StorageError::WriteOutcomeUnknown)
+            );
+        } else {
+            assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+        }
+        assert!(backend.vault_contains(first));
+        assert!(!backend.vault_contains(second));
+        assert_eq!(store.reconcile_pending_cleanups(), Ok(1));
+        assert!(!backend.vault_contains(first));
+        assert_eq!(
+            delete(),
+            Ok(PersistenceStageOutcome::DurablyDeletedCleaned { storage_rev: 3 })
+        );
+        store
+            .mark_clean_exit(&host, ShutdownDeadline::from_millis(500))
+            .unwrap();
+    }
 }

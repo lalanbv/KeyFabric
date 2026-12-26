@@ -230,6 +230,26 @@ impl SourceSnapshotGuard<'_> {
         Ok(record)
     }
 
+    /// <summary>在预留释放前更新本配置的耐久阻断。用户改选不改变这一位。</summary>
+    pub(crate) fn set_write_required(&self, required: bool) -> Result<(), NexusError> {
+        let mut inner = self
+            .profile
+            .inner
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        inner.source_write_required = required;
+        Ok(())
+    }
+
+    /// <summary>存储操作无法核实时保留原意图，明确改选后仍须等待耐久写入。</summary>
+    pub(crate) fn block_unconfirmed(
+        &self,
+        reason: BlockedConfirmationReason,
+    ) -> Result<SourceIntentRecord, NexusError> {
+        self.set_write_required(true)?;
+        self.block(reason)
+    }
+
     /// <summary>记录不完整时保留该配置原有意图，等待用户确认。</summary>
     pub(crate) fn block(
         &self,
@@ -1253,6 +1273,7 @@ impl LocalNexusRuntime {
             &reg,
             handle.switch_id,
             expected_next_selection_rev,
+            true,
         )?;
         self.subscriptions.notify_change();
         self.audit_log.record_best_effort(HostAuditEvent {
@@ -1289,7 +1310,7 @@ impl LocalNexusRuntime {
         &self,
         handle: SourceSwitchHandle,
     ) -> Result<SourceIntentRecord, NexusError> {
-        self.hold_interrupted_switch(handle, None)
+        self.hold_interrupted_switch(handle, None, false)
     }
 
     /// <summary>中断时只阻断原配置的同一次切换，保留终态写入可能已占用的版本。</summary>
@@ -1297,12 +1318,13 @@ impl LocalNexusRuntime {
         &self,
         handle: SourceSwitchHandle,
         reserved_rev: Option<u64>,
+        durable: bool,
     ) -> Result<SourceIntentRecord, NexusError> {
         if handle.host_run_id != self.host_run_id {
             return Err(NexusError::WrongTarget);
         }
         let profile = self.profile(&handle.profile_id)?;
-        let record = profile.mark_source_switch_unknown(handle.switch_id, reserved_rev)?;
+        let record = profile.mark_source_switch_unknown(handle.switch_id, reserved_rev, durable)?;
         self.subscriptions.notify_change();
         Ok(record)
     }
@@ -5760,9 +5782,7 @@ fn ensure_setting_dispatchable(entry: &SettingEntry) -> Result<(), NexusError> {
 
 /// <summary>来源登记、启动恢复或切换尚未结束时，路由准备与准入都不能抢先派发。</summary>
 fn ensure_route_source_state_allows_managed(profile: &ProfileInner) -> Result<(), NexusError> {
-    if profile.source_snapshot_busy {
-        return Err(NexusError::Busy);
-    }
+    profile.check_source_dispatch()?;
     match &profile.source_state {
         keynexus_types::SourceIntentState::Unselected
         | keynexus_types::SourceIntentState::Active(SelectedSource::Nexus { .. }) => Ok(()),

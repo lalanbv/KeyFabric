@@ -451,6 +451,8 @@ pub(crate) struct ProfileInner {
     pending_dispatch_rev: Option<u64>,
     /// <summary>登记初始来源或恢复来源时预留当前配置，不持有目录锁跨后端调用。</summary>
     pub(crate) source_snapshot_busy: bool,
+    /// <summary>未确认的耐久写入独立于用户选择。仅确认持久化后才解除派发阻断。</summary>
+    pub(crate) source_write_required: bool,
     pub(crate) in_flight_dispatches: usize,
     pub(crate) settings: BTreeMap<SettingId, SettingEntry>,
     /// Independent host-level dispatch blocks keyed by `(bindingId, providerModelId, operation)`.
@@ -528,6 +530,19 @@ impl ProfileInner {
             || matches!(self.source_state, SourceIntentState::PendingSwitch { .. })
         {
             return Err(NexusError::Busy);
+        }
+        Ok(())
+    }
+
+    /// <summary>登记期间返回忙。未知结果经用户改选后仍需确认耐久写入。</summary>
+    pub(crate) fn check_source_dispatch(&self) -> Result<(), NexusError> {
+        if self.source_snapshot_busy {
+            return Err(NexusError::Busy);
+        }
+        if self.source_write_required
+            && !matches!(self.source_state, SourceIntentState::PendingSwitch { .. })
+        {
+            return Err(NexusError::Forbidden);
         }
         Ok(())
     }
@@ -1090,6 +1105,7 @@ impl ProfileDirectory {
             previous_before_switch: None,
             pending_dispatch_rev: None,
             source_snapshot_busy: false,
+            source_write_required: false,
             in_flight_dispatches: 0,
             settings,
             host_model_blocks: HashSet::new(),
@@ -2061,7 +2077,7 @@ impl ProfileDirectory {
     ) -> Result<SourceIntentRecord, NexusError> {
         let proposed =
             self.drain_source_switch_for_durable_commit(host_gate, reg, switch_id, deadline)?;
-        self.finalize_durable_source_switch(reg, switch_id, proposed.selection_rev)
+        self.finalize_durable_source_switch(reg, switch_id, proposed.selection_rev, false)
     }
 
     /// Drains in-flight dispatches on THIS profile while KEEPING `source_state == PendingSwitch`
@@ -2129,6 +2145,7 @@ impl ProfileDirectory {
         reg: &Registration,
         switch_id: SwitchId,
         expected_next_selection_rev: u64,
+        durable: bool,
     ) -> Result<SourceIntentRecord, NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let target = inner.checked_switch_target(switch_id)?.clone();
@@ -2142,6 +2159,10 @@ impl ProfileDirectory {
         }
         inner.selection_rev = next_selection_rev;
         inner.source_state = SourceIntentState::Active(target);
+        // 分步完成的运行态切换没有持久化回执，不得解除先前的耐久阻断。
+        if durable {
+            inner.source_write_required = false;
+        }
         inner.previous_before_switch = None;
         inner.pending_dispatch_rev = None;
         drop(permit);
@@ -2182,6 +2203,7 @@ impl ProfileDirectory {
         &self,
         switch_id: SwitchId,
         reserved_rev: Option<u64>,
+        durable: bool,
     ) -> Result<SourceIntentRecord, NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
         let target = match &inner.source_state {
@@ -2199,6 +2221,7 @@ impl ProfileDirectory {
         }
         inner.previous_before_switch = None;
         inner.pending_dispatch_rev = None;
+        inner.source_write_required |= durable;
         inner.source_state = SourceIntentState::BlockedPendingConfirmation {
             reason: BlockedConfirmationReason::SwitchOutcomeUnknown,
             last_intended: Some(target),
@@ -2312,9 +2335,7 @@ impl ProfileDirectory {
         NexusError,
     > {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        if inner.source_snapshot_busy {
-            return Err(NexusError::Busy);
-        }
+        inner.check_source_dispatch()?;
         let source = match &inner.source_state {
             SourceIntentState::Active(src) => src.clone(),
             SourceIntentState::PendingSwitch { .. } => return Err(NexusError::Busy),
@@ -2346,9 +2367,7 @@ impl ProfileDirectory {
         self: &Arc<Self>,
     ) -> Result<(ResolvedDispatch, ProfileDispatchToken), NexusError> {
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        if inner.source_snapshot_busy {
-            return Err(NexusError::Busy);
-        }
+        inner.check_source_dispatch()?;
         match &inner.source_state {
             SourceIntentState::Active(SelectedSource::Nexus { .. }) => {}
             SourceIntentState::PendingSwitch { .. } => return Err(NexusError::Busy),
@@ -2455,9 +2474,7 @@ pub(crate) fn resolve_leaf_ref_in_profile(
 pub(crate) fn resolve_current_selection_ref(
     inner: &ProfileInner,
 ) -> Result<ResolvedDispatchRef<'_>, NexusError> {
-    if inner.source_snapshot_busy {
-        return Err(NexusError::Busy);
-    }
+    inner.check_source_dispatch()?;
     let selected = inner
         .selected_nexus_target()
         .ok_or(NexusError::NoModelSelected)?;

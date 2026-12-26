@@ -546,6 +546,8 @@ struct SavedBlockTarget {
     secret_ref: Option<SecretRefId>,
     secret_rev: Option<u64>,
     had_approval: bool,
+    /// <summary>仅在密钥库确认精确引用删除后设置，不从后端清单缩短推断。</summary>
+    cleanup_confirmed: bool,
 }
 
 impl SavedBlockTarget {
@@ -559,13 +561,17 @@ impl SavedBlockTarget {
             return false;
         }
         match record.state {
-            PersistedEntryState::DeletedCleaned => is_confirmed_tombstone(record),
+            PersistedEntryState::DeletedCleaned => {
+                (self.secret_ref.is_none() || self.cleanup_confirmed)
+                    && is_confirmed_tombstone(record)
+            }
             PersistedEntryState::DeletedPendingCleanup => {
                 is_confirmed_tombstone(record)
                     && match record.pending_intent.map(|intent| intent.kind) {
                         Some(PendingStorageOpKind::Delete { ref_to_cleanup }) => {
                             ref_to_cleanup == self.secret_ref
-                                || (ref_to_cleanup.is_none()
+                                || (self.cleanup_confirmed
+                                    && ref_to_cleanup.is_none()
                                     && self.secret_ref.is_some_and(|reference| {
                                         !record.pending_cleanup_refs.contains(&reference)
                                     }))
@@ -947,10 +953,13 @@ where
     /// <summary>串行核对并初始化运行标记；同步重入或其他任务核对时不等待。</summary>
     /// <remarks>缺少既有标记时，必须在建立本次运行标记的同一事务中阻断可恢复的旧意图。</remarks>
     fn check_running_marker(&self, host_run_id: HostRunId) -> Result<(), RunningMarkerError> {
-        let _marker = self.run_marker.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => RunningMarkerError::InProgress,
-            TryLockError::Poisoned(_) => RunningMarkerError::Storage(StorageError::Unavailable),
-        })?;
+        // 此锁只占用名额，不保存业务状态。展开后仍须核对独立的启动证据和后端标记，
+        // 中断的启动事务保留 Unconfirmed，不能靠重新取得名额放行。
+        let _marker = match self.run_marker.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(RunningMarkerError::InProgress),
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
         // 启动事务失败或回执丢失时，本次运行已标为 Unconfirmed；即使后端读到 Running 标记，
         // 也不得放行该保存范围的读写、应用或来源切换。
         let startup = self
@@ -1646,6 +1655,7 @@ where
                     secret_ref: record.active_secret_ref,
                     secret_rev: record.active_secret_storage_rev,
                     had_approval,
+                    cleanup_confirmed: false,
                 }),
             )?;
             return Ok(
@@ -1883,7 +1893,44 @@ where
             .try_lock()
             .map_err(|_| StorageError::LockConflict)?;
         validate_cleanup_refs(&self.metadata.list_entries()?, Some(record))?;
+        self.check_cleanup_blocks(record)?;
         self.cleanup_verified_refs(record)
+    }
+
+    /// <summary>在条目写入权内核对运行阻断。旧保存待办和同级清单都不能回收未决操作保护的引用。</summary>
+    /// <remarks>仅返回本次可确认的原删除引用。离开表锁后才能调用后端。</remarks>
+    fn check_cleanup_blocks(
+        &self,
+        record: &PersistedMetadataRecord,
+    ) -> Result<Option<SecretRefId>, StorageError> {
+        let blocks = self
+            .unconfirmed_blocks
+            .lock()
+            .map_err(|_| StorageError::Unavailable)?;
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        let mut original = None;
+        for (&id, block) in blocks.iter() {
+            if id == record.setting_id {
+                if record.state == PersistedEntryState::DeletedPendingCleanup {
+                    if !block.matches_record(record, Some(SavedEntryBlock::Delete)) {
+                        return Err(StorageError::LockConflict);
+                    }
+                    original = block.target.and_then(|target| target.secret_ref);
+                } else if block.target.is_some() {
+                    // 有明确任务时先由原操作结算，不能让其他种类的待办消耗证据。
+                    return Err(StorageError::LockConflict);
+                }
+            } else if let Some(reference) = block.target.and_then(|target| target.secret_ref) {
+                if pending_save_ref(record) == Some(reference)
+                    || record.pending_cleanup_refs.contains(&reference)
+                {
+                    return Err(StorageError::LockConflict);
+                }
+            }
+        }
+        Ok(original)
     }
 
     /// <summary>只处理核对过的待办。元数据写入成功后才向调用方发布缩短的清单和确认数。</summary>
@@ -1979,17 +2026,7 @@ where
             }
             // 收尾会抹去删除任务标识，空清单也是如此。条目写入权挡住同项重试，
             // 先按启动恢复的规则核对原操作，再释放表锁调用后端。清理不结算运行阻断。
-            if record.state == PersistedEntryState::DeletedPendingCleanup {
-                let blocks = self
-                    .unconfirmed_blocks
-                    .lock()
-                    .map_err(|_| StorageError::Unavailable)?;
-                if blocks.get(&setting_id).is_some_and(|block| {
-                    !block.matches_record(&record, Some(SavedEntryBlock::Delete))
-                }) {
-                    return Err(StorageError::LockConflict);
-                }
-            }
+            let original = self.check_cleanup_blocks(&record)?;
             // 批量快照归本次调用所有，可在核实后直接改写。未收到确认时由下次重读决定进度。
             let cleaned = if let Some(new_ref) = pending_save {
                 self.vault.delete_secret(new_ref)?;
@@ -1998,6 +2035,23 @@ where
             } else {
                 self.cleanup_into_snapshot(&mut record).cleaned
             };
+            if let Some(reference) = original {
+                // 只有本次确实收到精确删除确认才保留证据。即使随后写回丢失回执，
+                // 原任务仍可重读部分清单；旧清单则可按幂等接口再次清理。
+                if current.pending_cleanup_refs.contains(&reference)
+                    && !record.pending_cleanup_refs.contains(&reference)
+                {
+                    let mut blocks = self
+                        .unconfirmed_blocks
+                        .lock()
+                        .map_err(|_| StorageError::Unavailable)?;
+                    let target = blocks
+                        .get_mut(&setting_id)
+                        .and_then(|block| block.target.as_mut())
+                        .ok_or(StorageError::LockConflict)?;
+                    target.cleanup_confirmed = true;
+                }
+            }
             let settled = record.auto_recovery.is_none() && record.pending_intent.is_none();
             if record != current {
                 self.metadata.put_entry(record)?;
@@ -2783,13 +2837,13 @@ where
     /// <summary>来源后端展开时先阻断退场和当前配置，再继续传播原异常。</summary>
     /// <remarks>展开边界只含存储调用。预留、任务登记和范围读锁留在外层，
     /// 不在异常路径重读、补写或假定提交失败。正常返回仍按后端的提交语义处理。</remarks>
-    fn source_io<T>(
+    fn source_io<T, E>(
         &self,
         profile_id: &ProfileId,
         host_run_id: HostRunId,
-        operation: impl FnOnce() -> Result<T, StorageError>,
+        operation: impl FnOnce() -> Result<T, E>,
         block: impl FnOnce() -> Result<SourceIntentRecord, NexusError>,
-    ) -> Result<T, StorageError> {
+    ) -> Result<T, E> {
         match catch_unwind(AssertUnwindSafe(operation)) {
             Ok(result) => result,
             Err(payload) => {
@@ -2813,10 +2867,20 @@ where
         let _scope = self.scope.try_read().map_err(|_| NexusError::Busy)?;
         let snapshot = runtime.reserve_source_snapshot(profile_id)?;
         let host_run_id = runtime.host_run_id();
-        self.check_schema().map_err(|_| NexusError::Unavailable)?;
-        self.ensure_source_running_marker(host_run_id)?;
+        let block =
+            || snapshot.block_unconfirmed(BlockedConfirmationReason::CorruptedOrIncompleteIntent);
+        self.source_io(
+            profile_id,
+            host_run_id,
+            || {
+                self.check_schema().map_err(|_| NexusError::Unavailable)?;
+                self.ensure_source_running_marker(host_run_id)
+            },
+            block,
+        )?;
         let record = runtime.source_intent_record(profile_id)?;
         if unresolved_source_reason(&record.state).is_some() {
+            snapshot.set_write_required(true)?;
             self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }
@@ -2825,12 +2889,12 @@ where
             profile_id,
             host_run_id,
             || self.metadata.put_source_intent(initial),
-            || snapshot.block(BlockedConfirmationReason::CorruptedOrIncompleteIntent),
+            block,
         ) {
             if storage_error == StorageError::WriteOutcomeUnknown {
                 self.flag_unconfirmed_source(profile_id, host_run_id)
                     .map_err(|_| NexusError::Unavailable)?;
-                snapshot.block(BlockedConfirmationReason::CorruptedOrIncompleteIntent)?;
+                block()?;
             }
             return Err(NexusError::Unavailable);
         }
@@ -2840,6 +2904,7 @@ where
         ) {
             self.confirm_source_write(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
+            snapshot.set_write_required(false)?;
         }
         Ok(record)
     }
@@ -2879,13 +2944,13 @@ where
             profile_id,
             host_run_id,
             || self.metadata.put_source_intent(pending_record),
-            || runtime.mark_source_switch_unknown(handle.clone()),
+            || runtime.hold_interrupted_switch(handle.clone(), None, true),
         ) {
             return match storage_error {
                 StorageError::WriteOutcomeUnknown => {
                     self.flag_unconfirmed_source(profile_id, host_run_id)
                         .map_err(|_| NexusError::Unavailable)?;
-                    let blocked = runtime.mark_source_switch_unknown(handle)?;
+                    let blocked = runtime.hold_interrupted_switch(handle, None, true)?;
                     Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
                         record: blocked,
                         storage_error,
@@ -2908,7 +2973,7 @@ where
                 Ok(proposed) => proposed,
                 Err(error) => {
                     // 高层接口没有交还句柄。待办已持久化，不允许回到旧来源，也不能留下无法继续的切换。
-                    runtime.mark_source_switch_unknown(handle)?;
+                    runtime.hold_interrupted_switch(handle, None, true)?;
                     return Err(error);
                 }
             };
@@ -2920,11 +2985,11 @@ where
             profile_id,
             host_run_id,
             || self.metadata.put_source_intent(proposed_committed_record),
-            || runtime.hold_interrupted_switch(handle.clone(), Some(rev)),
+            || runtime.hold_interrupted_switch(handle.clone(), Some(rev), true),
         ) {
             // 终态回执丢失时该版本可能已写入。保留其编号以免下次提交复用，仍报告结果未知。
             let reserved_rev = (storage_error == StorageError::WriteOutcomeUnknown).then_some(rev);
-            let blocked = runtime.hold_interrupted_switch(handle, reserved_rev)?;
+            let blocked = runtime.hold_interrupted_switch(handle, reserved_rev, true)?;
             return Ok(DurableSourceSwitchOutcome::BlockedSwitchOutcomeUnknown {
                 record: blocked,
                 storage_error,
@@ -2941,7 +3006,7 @@ where
                 // 终态已确认，但锁外写入期间目标可能失效。保留该选择版本，等待新的明确决定；
                 // 未完成明确重试前，不记录完整退场。
                 let blocked_exit = self.flag_unconfirmed_source(profile_id, host_run_id);
-                runtime.hold_interrupted_switch(handle, Some(rev))?;
+                runtime.hold_interrupted_switch(handle, Some(rev), true)?;
                 blocked_exit.map_err(|_| NexusError::Unavailable)?;
                 Err(error)
             }
@@ -2982,7 +3047,7 @@ where
             return Err(NexusError::Conflict);
         }
         let reason = BlockedConfirmationReason::CorruptedOrIncompleteIntent;
-        let block = || snapshot.block(reason);
+        let block = || snapshot.block_unconfirmed(reason);
         let invalid = || {
             self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
@@ -3025,6 +3090,7 @@ where
         }
         let unresolved_reason = unresolved_source_reason(&saved.state);
         if unresolved_reason.is_some() {
+            snapshot.set_write_required(true)?;
             self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }
@@ -3048,6 +3114,7 @@ where
             result => result?,
         };
         if unresolved_reason.is_none() && unresolved_source_reason(&applied.state).is_some() {
+            snapshot.set_write_required(true)?;
             self.flag_unconfirmed_source(profile_id, host_run_id)
                 .map_err(|_| NexusError::Unavailable)?;
         }

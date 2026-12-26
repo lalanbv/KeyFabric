@@ -59,7 +59,7 @@ cargo test --manifest-path Cargo.toml --locked -p keynexus-host --all-features -
 | 路由急停 | `NoCurrentValue` | 满环测试后先恢复同一叶子，用单独尝试成功准入。另备新尝试再急停，核对版本推进、阻断与凭证版本移除 |
 | 租约到期、八项授权同时到期 | `NoCurrentValue` | 拨钟前有租约，采样后已阻断、版本推进且无凭证版本 |
 
-每次拒绝都要求可读输出为空。路由急停与租约到期的分配测量保留前一次成功输出供第一次拒绝清理。到期分配一行只在首次请求结算到期，其余请求测已阻断的重复拒绝。八项同时到期的时延每次重建夹具。拒绝检查在优化构建也生效，错场景时整次运行作废。
+每次拒绝都要求可读输出为空。路由急停与租约到期的分配测量保留前一次成功输出供第一次拒绝清理。到期分配一行只在首次请求结算到期，其余请求测已阻断的重复拒绝。八项同时到期的时延每次重建夹具。拨钟前核对八项授权在用，准入计时结束后、读取槽快照和停机前核对授权占用已归零，槽版本必须恰好前进一步。拒绝检查在优化构建也生效，错场景时整次运行作废。
 
 分配计数只在当前线程开启，嵌套进入会在重置计数前失败，正常返回和异常展开均关闭窗口。准备夹具、运行前置探针、检查状态快照和打印结果在单项计时及分配计数之外。新增核对会改变相邻操作间隔与调度，按源版本分开留样。这里只验证观测到的输出和状态，不能单凭输出为空推断后备存储清零。
 
@@ -93,7 +93,9 @@ for toolchain in stable 1.88.0; do
   cargo +"$toolchain" run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml \
     -p keynexus-host --all-features --example perf_nexus_latency -- --quick || exit 1
   cargo +"$toolchain" run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml \
-    -p keynexus-host --all-features --example perf_nexus_alloc --example perf_nexus_latency || exit 1
+    -p keynexus-host --all-features --example perf_nexus_alloc || exit 1
+  cargo +"$toolchain" run --locked --release --manifest-path KeyFabric/KeyNexus/Cargo.toml \
+    -p keynexus-host --all-features --example perf_nexus_latency || exit 1
 done
 ```
 
