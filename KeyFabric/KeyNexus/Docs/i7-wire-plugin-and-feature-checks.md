@@ -22,6 +22,8 @@
 - **控制连接生命周期时限、单调请求 `id` 与逐池峰值水位观测**
   - `keynexus-types::limits` 补齐 `CONTROL_HANDSHAKE_TIMEOUT_MS`（2 s）、`CONTROL_PREBIND_TIMEOUT_MS`（2 s）、`CONTROL_FRAME_READ_TIMEOUT_MS`（2 s）、`CONTROL_PROCESSING_TIMEOUT_MS`（2 s）、`CONTROL_FRAME_WRITE_TIMEOUT_MS`（2 s）、`CONTROL_BOUND_MAX_LIFETIME_MS`（60 s）、`CONTROL_BOUND_IDLE_TIMEOUT_MS`（30 s）、`MAX_REGISTRY_BYTES`（2 KiB）、`MAX_PAIRING_MATERIAL_BYTES`（8 KiB）与 `MAX_JSON_DEPTH`（6）。
   - `ControlRuntime` 跟踪 2 s 预绑定超时、30 s 滑动空闲超时、60 s 绝对连接上限与单连接严格递增请求 `id`（重放/倒退直接关闭，`u64::MAX` 应答后关闭），提供 `reap_expired_connections()` 回收连接名额而不撤销 grant 或 lease。
+  - 主动扫描在调用时钟前登记到宿主的控制组和当前控制期，直到扫描退出。任一登记满额即返回 `CapacityExhausted`（容量耗尽），调用方可稍后重试。取样时不持协调锁或提交许可。回调可以请求停止，同步等待自身排空则返回 `CallbackReentrancy`（回调重入）。取样异常展开时锁存本期失信并继续传播原异常。
+  - 在协调锁内复核可用性并依次取得宿主和控制期的短许可。停止先行时拒绝迟到的回收。逻辑连接移除后，传输仍持有的物理名额和登记随连接对象释放。扫描不能代替连接清理或最终排空。
   - `BoundedPool` 无锁跟踪 `peak_in_use` 与 `rejections`；`LocalNexusRuntime::resource_watermarks()` 与 `ControlRuntime::resource_watermarks()` 返回无秘密的 `HostResourceWatermarks` 与 `ControlResourceWatermarks`。
 
 ## KF-12 宿主传输交接
