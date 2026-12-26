@@ -759,3 +759,262 @@ fn closed_slot_remains_closed_through_repeated_shutdown_cleanup() {
         assert_eq!(slot.close_slot(), Err(NexusError::Closed));
     }
 }
+
+/// <summary>已观测的本地值能并行复制。组织停用与急停等待原读者退出，排队期间不占许可。</summary>
+#[test]
+fn repeated_admission_shares_until_exclusive_requests_queue() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let gate = RuntimeGate::new(8);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 2, 3, &gate);
+    let target = verified_for(&slot);
+    let rev = set_value(&slot, &reg, &BoundedPool::new(1), KEY_A);
+    assert!(slot.shared_admission_for_test().is_none());
+    let mut out = AuthBuffer::<64>::new();
+    slot.admit_auth_into(&reg, target, Some(rev), &mut out)
+        .unwrap();
+    let limit = Duration::from_secs(10);
+    thread::scope(|scope| {
+        // 超时或断言失败也先释放守卫，再由作用域回收线程。
+        let held = slot.shared_admission_for_test().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let slot_ref = &slot;
+        let gate_ref = &gate;
+        scope.spawn(move || {
+            let reg = gate_ref.register().unwrap();
+            let mut other = AuthBuffer::<64>::new();
+            let (_, changed) = slot_ref
+                .admit_auth_with_observation_into(&reg, None, target, Some(rev), &mut other)
+                .unwrap();
+            assert!(!changed && other.as_bytes() == KEY_A);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(limit).unwrap();
+        let policy = scope.spawn(|| slot.set_organization_allows(&reg, false));
+        let emergency = scope.spawn(|| slot.block_and_disarm());
+        let start = Instant::now();
+        while slot.pending_writers_for_test() != 2 {
+            assert!(start.elapsed() < limit);
+            thread::yield_now();
+        }
+        assert!(slot.shared_admission_for_test().is_none());
+        assert_eq!(gate.active_permits(), 0);
+        drop(held);
+        policy.join().unwrap().unwrap();
+        emergency.join().unwrap().unwrap();
+    });
+    assert_eq!(slot.pending_writers_for_test(), 0);
+    assert_eq!(gate.active_registrations(), 1);
+    assert_eq!(
+        slot.admit_auth_into(&reg, target, None, &mut out),
+        Err(NexusError::NoCurrentValue)
+    );
+    assert!(out.is_empty() && slot.secret_is_zeroed_for_test());
+    assert_eq!(gate.active_permits(), 0);
+}
+
+/// <summary>共享读取也须核对组织开关、授权依赖、截止、尝试与版本。拒绝路径清除整个脏缓冲。</summary>
+#[test]
+fn repeated_admission_rechecks_authority_and_clears_rejected_buffers() {
+    use crate::{AttemptAdmission, ControlAdmissionContext, ControlClockGuard, ManualClock};
+    use keynexus_types::{ControlRuntimeId, EpochId, InstanceId};
+
+    let gate = RuntimeGate::new(2);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 2, 3, &gate);
+    let pool = BoundedPool::new(1);
+    let rev = set_value(&slot, &reg, &pool, KEY_A);
+    let target = verified_for(&slot);
+    let mut out = AuthBuffer::<64>::new();
+    slot.admit_auth_into(&reg, target, Some(rev), &mut out)
+        .unwrap();
+    let before = slot.snapshot().unwrap();
+    let control = RuntimeGate::new(2);
+    let linked = control.register().unwrap();
+    let clock = ControlClockGuard::verify_and_new(ManualClock::new(100)).unwrap();
+    let ctx = ControlAdmissionContext {
+        control_registration: &linked,
+        control_runtime: ControlRuntimeId {
+            instance_id: InstanceId::from_bytes([4; 16]),
+            epoch: EpochId::from_bytes([5; 16]),
+        },
+        clock: &clock,
+        required_use_grant: Some(GrantId::from_bytes([6; 16])),
+    };
+    let attempt = AttemptAdmission::default();
+    let mut short = AuthBuffer::<8>::new();
+    short.dirty_for_test(DIRTY);
+    assert_eq!(
+        slot.admit_attempt_auth_into(&reg, None, target, Some(rev), &attempt, &mut short),
+        Err(NexusError::BufferTooSmall)
+    );
+    assert!(short.is_empty() && short.backing_for_test().iter().all(|&b| b == 0));
+    let mut reject = |ctx, expected, fence: &AttemptAdmission, err| {
+        out.dirty_for_test(DIRTY);
+        assert_eq!(
+            slot.admit_attempt_auth_into(&reg, ctx, target, expected, fence, &mut out),
+            Err(err)
+        );
+        assert!(out.is_empty() && out.backing_for_test().iter().all(|&b| b == 0));
+        assert_eq!((gate.active_permits(), control.active_permits()), (0, 0));
+    };
+    reject(Some(ctx), Some(rev), &attempt, NexusError::Forbidden);
+    control.request_stop();
+    reject(Some(ctx), Some(rev), &attempt, NexusError::RuntimeStopping);
+    reject(None, None, &attempt, NexusError::Conflict);
+    reject(None, Some(rev + 1), &attempt, NexusError::Conflict);
+    let expired = AttemptAdmission::with_deadline(std::time::Instant::now());
+    reject(None, Some(rev), &expired, NexusError::Busy);
+    slot.set_organization_allows(&reg, false).unwrap();
+    reject(None, Some(rev), &attempt, NexusError::Forbidden);
+    slot.set_organization_allows(&reg, true).unwrap();
+    assert_eq!(attempt.admitted_rev(), None);
+    assert_eq!(slot.snapshot().unwrap(), before);
+    let next = set_value(&slot, &reg, &pool, KEY_B);
+    reject(None, Some(rev), &attempt, NexusError::Conflict);
+    assert_eq!(
+        slot.snapshot().unwrap().last_admitted_credential_rev,
+        Some(rev)
+    );
+    let (record, changed) = slot
+        .admit_attempt_auth_with_observation_into(
+            &reg,
+            None,
+            target,
+            Some(next),
+            &attempt,
+            &mut out,
+        )
+        .unwrap();
+    assert!(changed && record.credential_rev == next && out.as_bytes() == KEY_B);
+    gate.request_stop();
+    assert_eq!(
+        slot.admit_auth_into(&reg, target, Some(next), &mut out),
+        Err(NexusError::RuntimeStopping)
+    );
+    assert!(out.is_empty());
+    slot.close_slot().unwrap();
+    assert_eq!(
+        slot.admit_auth_into(&reg, target, None, &mut out),
+        Err(NexusError::Closed)
+    );
+    assert_eq!(gate.active_permits(), 0);
+}
+
+/// <summary>每次换代只有一次首次观测。重复读者竞争同一次尝试时最多一个交付，取消后禁止重放。</summary>
+#[test]
+fn repeated_admission_orders_first_observation_replay_and_cancellation() {
+    use crate::AttemptAdmission;
+    use std::sync::{RwLock, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    const READERS: usize = 8;
+    let gate = RuntimeGate::new(READERS + 1);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 2, 3, &gate);
+    let pool = BoundedPool::new(1);
+    let target = verified_for(&slot);
+
+    for key in [KEY_A, KEY_A, KEY_B] {
+        let rev = set_value(&slot, &reg, &pool, key);
+        let before = slot.snapshot().unwrap();
+        for (single_use, cancel) in [(false, false), (true, false), (true, true)] {
+            let attempt = AttemptAdmission::default();
+            let start = RwLock::new(());
+            let (ready, arrivals) = mpsc::channel();
+            let (copies, changes) = thread::scope(|scope| {
+                // 启动或登记失败也会解锁，避免其余线程永久等待未到达的参与者。
+                let release = start.write().unwrap();
+                let mut readers = Vec::with_capacity(READERS);
+                for _ in 0..READERS {
+                    readers.push(scope.spawn(|| {
+                        let registration = gate.register().unwrap();
+                        let mut out = AuthBuffer::<64>::new();
+                        out.dirty_for_test(DIRTY);
+                        ready.send(()).unwrap();
+                        drop(start.read().unwrap());
+                        let result = if single_use {
+                            slot.admit_attempt_auth_with_observation_into(
+                                &registration,
+                                None,
+                                target,
+                                Some(rev),
+                                &attempt,
+                                &mut out,
+                            )
+                        } else {
+                            slot.admit_auth_with_observation_into(
+                                &registration,
+                                None,
+                                target,
+                                Some(rev),
+                                &mut out,
+                            )
+                        };
+                        match result {
+                            Ok((record, changed)) => {
+                                assert_eq!(record.credential_rev, rev);
+                                assert!(record.len == key.len() && out.as_bytes() == key);
+                                (1, usize::from(changed))
+                            }
+                            Err(err) => {
+                                assert!(single_use);
+                                assert!(
+                                    err == NexusError::AlreadyExists
+                                        || (cancel && err == NexusError::Forbidden)
+                                );
+                                assert!(
+                                    out.is_empty()
+                                        && out.backing_for_test().iter().all(|&b| b == 0)
+                                );
+                                (0, 0)
+                            }
+                        }
+                    }));
+                }
+                for _ in 0..READERS {
+                    arrivals.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                drop(release);
+                if cancel {
+                    attempt.cancel();
+                }
+                let (mut copies, mut changes) = (0, 0);
+                for reader in readers {
+                    let (copied, changed) = reader.join().unwrap();
+                    copies += copied;
+                    changes += changed;
+                }
+                (copies, changes)
+            });
+            if cancel {
+                assert!(copies <= 1 && attempt.is_cancelled());
+                let mut out = AuthBuffer::<64>::new();
+                assert_eq!(
+                    slot.admit_attempt_auth_into(&reg, None, target, Some(rev), &attempt, &mut out),
+                    Err(NexusError::Forbidden)
+                );
+            } else if single_use {
+                assert_eq!(copies, 1);
+                assert_eq!(attempt.admitted_rev(), Some(rev));
+            } else {
+                assert_eq!(copies, READERS);
+            }
+            assert_eq!(changes, usize::from(!single_use));
+            let after = slot.snapshot().unwrap();
+            assert_eq!(after.change_seq, before.change_seq + 1);
+            assert_eq!(after.last_admitted_credential_rev, Some(rev));
+            assert_eq!(after.rev, rev);
+            assert_eq!((gate.active_registrations(), gate.active_permits()), (1, 0));
+        }
+    }
+    assert_eq!(pool.in_use(), 0);
+    drop(reg);
+    gate.request_stop();
+    assert!(gate.is_sealed());
+    assert_eq!(gate.active_registrations(), 0);
+}
