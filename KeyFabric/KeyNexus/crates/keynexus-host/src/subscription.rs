@@ -67,6 +67,10 @@ impl SubscriptionHub {
         let Ok(mut state) = self.state.lock() else {
             return 0;
         };
+        // 宿主取消订阅后，迟到的控制期清理既不能发布新水位，也不能使最后的水位换代失效。
+        if state.closed {
+            return 0;
+        }
         let Some(generation) = state.generation else {
             return 0;
         };
@@ -84,9 +88,11 @@ impl SubscriptionHub {
         state.global_seq
     }
 
+    /// <summary>在发布锁下冻结代际与水位，取消全部登记并唤醒等待者。</summary>
     pub(crate) fn close_all(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
+            state.active = 0;
             self.changed.notify_all();
         }
     }
@@ -96,11 +102,13 @@ impl SubscriptionHub {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if state.generation == Some(generation) {
+        // 关闭也会批量归还名额，但保留代际供领取未读水位。
+        if !state.closed && state.generation == Some(generation) {
             state.active -= 1;
         }
     }
 
+    /// <summary>只统计仍能接收新发布的登记，不含已取消但尚未析构的句柄。</summary>
     pub(crate) fn active_count(&self) -> usize {
         self.state.lock().map(|state| state.active).unwrap_or(0)
     }
@@ -133,6 +141,7 @@ impl Subscription {
     ///   (caller MUST re-fetch authoritative snapshots and re-subscribe),
     /// - `Err(NexusError::RuntimeStopping)` when the host shuts down.
     /// <summary>每次醒来先复核代际，再领取最新水位。超时与停机同时发生时仍先复核状态。</summary>
+    /// 关闭前已发布的未读水位仍可领取一次。返回停止错误后不会再收到更新。
     pub fn wait_change(&mut self, timeout: Duration) -> Result<Option<u64>, NexusError> {
         let started = Instant::now();
         let mut state = self.hub.state.lock().map_err(|_| NexusError::Unavailable)?;
@@ -277,5 +286,81 @@ mod tests {
             Err(NexusError::CursorStale)
         );
         assert!(matches!(hub.subscribe(), Err(NexusError::RuntimeStopping)));
+    }
+
+    /// <summary>最终水位可各领取一次。晚到通知不能再推进、换代或改变已经返回的停止错误。</summary>
+    #[test]
+    fn shutdown_freezes_the_last_published_watermark() {
+        let hub = SubscriptionHub::new();
+        let mut stale = hub.subscribe().unwrap();
+        hub.state.lock().unwrap().global_seq = u64::MAX;
+        assert_eq!(hub.notify_change(), 0);
+
+        hub.state.lock().unwrap().global_seq = u64::MAX - 1;
+        let mut pending = hub.subscribe().unwrap();
+        assert_eq!(hub.notify_change(), u64::MAX);
+        let mut current = hub.subscribe().unwrap();
+        hub.close_all();
+        assert_eq!(
+            current.wait_change(Duration::ZERO),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(hub.notify_change(), 0);
+        assert_eq!(pending.wait_change(Duration::ZERO), Ok(Some(u64::MAX)));
+        assert_eq!(
+            pending.wait_change(Duration::ZERO),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(
+            current.wait_change(Duration::ZERO),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(
+            stale.wait_change(Duration::ZERO),
+            Err(NexusError::CursorStale)
+        );
+        assert_eq!(hub.active_count(), 0);
+        drop((pending, current, stale));
+        assert_eq!(hub.active_count(), 0);
+    }
+
+    /// <summary>确保全部等待者都进入同一个条件变量，关闭必须主动唤醒每个人。</summary>
+    #[test]
+    fn closure_wakes_all_parked_subscribers() {
+        let hub = SubscriptionHub::new();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let mut sub = hub.subscribe().unwrap();
+                let ready = ready.clone();
+                let hub = &hub;
+                scope.spawn(move || {
+                    // 锁内报到。关闭方只有在最后一名等待者原子释放锁后才能进入。
+                    let mut state = hub.state.lock().unwrap();
+                    ready.send(()).unwrap();
+                    let started = Instant::now();
+                    while !state.closed {
+                        let left = Duration::from_secs(10).saturating_sub(started.elapsed());
+                        let (next, timeout) = hub.changed.wait_timeout(state, left).unwrap();
+                        if timeout.timed_out() || left.is_zero() {
+                            drop(next);
+                            panic!("关闭未及时唤醒全部订阅者");
+                        }
+                        state = next;
+                    }
+                    drop(state);
+                    assert_eq!(
+                        sub.wait_change(Duration::ZERO),
+                        Err(NexusError::RuntimeStopping)
+                    );
+                });
+            }
+            drop(ready);
+            for _ in 0..4 {
+                waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            hub.close_all();
+        });
+        assert_eq!(hub.active_count(), 0);
     }
 }

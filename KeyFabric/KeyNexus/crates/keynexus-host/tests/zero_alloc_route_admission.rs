@@ -235,6 +235,107 @@ fn host_shutdown_drains_empty_and_full_directories_without_allocating() {
     }
 }
 
+/// <summary>关停时解除全部在册订阅，保留此前合并的最后水位。调用方迟到释放不得重复扣减。</summary>
+#[test]
+fn shutdown_releases_full_subscriptions_and_retains_pending_watermark_without_allocating() {
+    use keynexus_types::limits::MAX_LOCAL_SUBSCRIPTIONS;
+    use std::time::Duration;
+
+    let started = shutdown_host(1);
+    let host = started.runtime;
+    let admin = host
+        .local_admin(started.registered_settings[0].slot_id)
+        .unwrap();
+    let mut held: [_; MAX_LOCAL_SUBSCRIPTIONS] = std::array::from_fn(|_| host.subscribe().unwrap());
+    assert_eq!(
+        host.resource_watermarks().unwrap().subscriptions_active,
+        held.len()
+    );
+    assert!(matches!(
+        host.subscribe(),
+        Err(NexusError::CapacityExhausted)
+    ));
+    let key = SecretInput::from_bytes(b"synthetic-subscription").unwrap();
+    admin.set_local(0, key).unwrap();
+    admin.block_and_disarm().unwrap();
+    let last = host.register_external_callback_handle().unwrap();
+    let now = ShutdownDeadline::from_millis(0);
+    let count = measure_allocs(|| {
+        host.request_stop();
+        assert_eq!(host.stop(now), Err(NexusError::ShutdownTimeout));
+        assert!(matches!(host.subscribe(), Err(NexusError::RuntimeStopping)));
+    });
+    assert_eq!(count, 0);
+    assert_eq!(host.resource_watermarks().unwrap().subscriptions_active, 0);
+    assert_eq!(host.active_registrations(), 1);
+    drop(last);
+    let count = measure_allocs(|| {
+        host.stop(now).unwrap();
+        for sub in &mut held {
+            assert_eq!(sub.wait_change(Duration::ZERO), Ok(Some(2)));
+            assert_eq!(
+                sub.wait_change(Duration::ZERO),
+                Err(NexusError::RuntimeStopping)
+            );
+            assert_eq!(sub.last_seen_seq(), 2);
+        }
+        drop(held);
+        host.stop(now).unwrap();
+    });
+    assert_eq!(count, 0);
+    assert_eq!(host.resource_watermarks().unwrap().subscriptions_active, 0);
+}
+
+/// <summary>停控制仍通知本地订阅，停宿主则永久关闭。控制清理即使迟于超时也不能恢复通知。</summary>
+#[cfg(feature = "control")]
+#[test]
+fn control_cleanup_cannot_revive_closed_subscriptions() {
+    use keynexus_core::ManualClock;
+    use keynexus_host::ControlStartConfig;
+    use keynexus_types::{CertFingerprint, RuntimeLifecycleState};
+    use std::time::Duration;
+
+    let host = shutdown_host(1).runtime;
+    let now = ShutdownDeadline::from_millis(0);
+    let config = || ControlStartConfig {
+        clock: ManualClock::new(1_000),
+        server_ca_der: vec![0x30, 1],
+        server_leaf_sha256: CertFingerprint::from_bytes([2; 32]),
+        registry_label: None,
+    };
+    let mut sub = host.subscribe().unwrap();
+    let old = host.start_control(config()).unwrap();
+    host.stop_control(now).unwrap();
+    assert_eq!(old.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+    assert_eq!(sub.wait_change(Duration::ZERO), Ok(Some(1)));
+    assert_eq!(sub.wait_change(Duration::ZERO), Ok(None));
+    assert_eq!(host.resource_watermarks().unwrap().subscriptions_active, 1);
+
+    let next = host.start_control(config()).unwrap();
+    next.mark_listener_ready(next.control_runtime_id()).unwrap();
+    let wire = next.accept_wire_connection().unwrap();
+    let count = measure_allocs(|| {
+        host.request_stop();
+        assert_eq!(
+            sub.wait_change(Duration::ZERO),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(host.stop(now), Err(NexusError::ShutdownTimeout));
+        drop(wire);
+        host.stop(now).unwrap();
+        assert_eq!(next.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        assert_eq!(
+            sub.wait_change(Duration::ZERO),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert_eq!(sub.last_seen_seq(), 1);
+    });
+    assert_eq!(count, 0);
+    assert_eq!(host.resource_watermarks().unwrap().subscriptions_active, 0);
+}
+
 /// <summary>旧控制期失信时等待物理连接归还，保留本地基线。新期与宿主一起停止也无需临时清单。</summary>
 #[cfg(feature = "control")]
 #[test]
