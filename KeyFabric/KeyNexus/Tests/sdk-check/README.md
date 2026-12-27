@@ -20,6 +20,7 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 | `route_graph_limits` | `keynexus_host::compile_route_projection` | [11 号路由文档](../../Docs/11-routing.md) |
 | `route_fake_data_plane` | 路由审批与安装、`prepare_route_attempt`、`admit_route_attempt_into`；直接选择 `confirm_selection`、`prepare_selected_dispatch`、`admit_prepared_auth_into` | 11 号路由文档 §5“开工与验收” |
 | `route_admission_boundaries` | `LocalNexusRuntime` 的路由审批、安装、`prepare_route_attempt`、`admit_route_attempt_into`；`LocalSlotAdmin::block_and_disarm` | 同上 |
+| `turn_interleavings` | `LocalNexusRuntime` 的路由组、对话、回合、工具、同意与改选入口，以及 `admit_prepared_auth_into` | [21 号对话文档](../../Docs/21-conversation-continuity.md) §3、§4 |
 
 `crypto_reference` 的预期来源：
 
@@ -80,3 +81,18 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 | 源版本变化 | `routeRev` 前进，快照显示新版本，之后的投递证据带新代际 |
 
 假数据面不解析任何真实产品（CC Switch、magpie）的配置格式，映射直接写成路由草稿。真实产品的非秘密映射按 29 号文档放在 `keynexus-host::route_compat` 的约定文件中，该路径尚待登记。
+
+`turn_interleavings` 是 KF-16 的独立复核。它按 21 号文档另写一个小模型，与真实宿主执行同一串随机操作，每步对照是否获准、交出的 key 和对话状态。共 2000 个固定种子，各 250 步，三条对话（一条固定叶子、两条跟随组）共用三把合成 key。失败时给出种子与步数，可直接复现。
+
+| 规则 | 核对 |
+|---|---|
+| 固定目标 | 请求只来自开轮时的叶子，只带开轮时那一版 key。组改序后本轮仍走原成员，路由版本过时的准备须重新准备 |
+| 失去资格 | 换 key、移除成员后，原轮不再准备、登记工具或准入，并当场封闭。移除后重加不恢复旧轮 |
+| 取消与未知 | 封闭后不再有新工作，在途结清才转为阻断。结果未知优先于其他原因 |
+| 工具 | 每个动作只结算一次。旧轮的迟到回调无效，也不能结算到新轮 |
+| 同意与改选 | 换接收方须有匹配的同意，接收方、key、路由版本或成员任一变化即失效。未结清、已阻断或提议过时不得改选 |
+
+测试另外要求每类结果至少出现 100 次，避免没有走到某条路径却显示通过。
+
+- **按现状接受的一处：** 换 key 或移除成员后，若没有新工作触发复核，宿主仍允许完成该轮并推进历史。21 号文档没有明说是否允许。
+- **未覆盖：** 多线程竞争、条件票据、提议期限、停用设置或模型、外部授权与急停、真实 TLS 与流式响应。其中条件票据、提议期限和停用设置另有宿主自带的 `controlled_turns` 用例。
