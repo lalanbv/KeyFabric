@@ -173,6 +173,21 @@ impl BoundedHostAuditLog {
     /// configured sink (if any) before returning.
     pub(crate) fn record_best_effort(&self, event: HostAuditEvent) {
         self.push_event(event);
+        self.forward_event_best_effort(event);
+    }
+
+    /// <summary>为未持登记的本地提交保留本地事件，仅在可取得宿主登记时调用外部后端。</summary>
+    /// <remarks>登记失败不改变已提交结果，也不让外部后端或其析构越过停机边界。</remarks>
+    pub(crate) fn record_best_effort_after_unregistered_commit(&self, event: HostAuditEvent) {
+        self.push_event(event);
+        let Ok(_registration) = self.host_gate.register() else {
+            return;
+        };
+        self.forward_event_best_effort(event);
+    }
+
+    /// <summary>在调用方登记或新建登记的保护下，于配置锁外转发一次普通审计事件。</summary>
+    fn forward_event_best_effort(&self, event: HostAuditEvent) {
         let sink = self.sink.lock().ok().and_then(|g| g.clone());
         if let Some(sink) = sink {
             // 无后端时无需初始化回调栈。外接后端在锁外执行，析构同样受重入保护。

@@ -13,6 +13,7 @@
   - `LocalNexusRuntime` 新增 `begin_catalog_refresh`、`prepare_catalog_page_attempt`、`admit_catalog_page_auth_into`、`commit_catalog_refresh_page`、`cancel_catalog_refresh`、`catalog_snapshot`，以及 `begin_probe`、`prepare_probe_attempt`、`admit_probe_auth_into`、`commit_probe_evidence`、`probe_evidences`。
   - 完整隔离键 `(hostRunId, profileId, settingId, sourceId, bindingId, dispatchRev, authGeneration, refreshGeneration, queryScope)` 隔离同 Base URL、同模型名的不同配置；两阶段提交在 `ProfileDirectory → 单 SlotCore → CommitPermit(s)` 下复核精确代际、任务身份、`use` 与依赖 grant，拒绝换 Key、禁用、删配置或撤销 grant 后的迟到页。
   - 逐页重新核验 `VerifiedConnection` 并检测重复/循环上游分页 token；触达 8 页上限标 `PartialTruncated` 而非空目录；8 MiB 全局参考目录缓存仅按 LRU 驱逐非权威参考页，绝不驱逐手工模型定义或 ACL。
+  - 目录页与探测新增 `VerifiedConnection::verify_catalog_page_with_egress_policy` 与 `verify_probe_with_egress_policy`，与发送尝试共用同一出网校验路径：实际地址类别（含 IPv4 映射 IPv6）、TLS 边界、代理授权、重定向禁止、池策略纪元、目的地与服务器名，任一不符返回 `DestinationMismatch` 且不签发令牌。既有无策略入口仅为兼容保留，对重定向或私网证据仍会签发令牌；受管目录与探测请求应改用带策略入口。两项回归各覆盖合法直连准入、九类拒绝、显式批准代理隧道与旧入口对照，合成证据不替代实机、生产及发行验收。
   - `TestBaseUrl` 与 `PublicReference` 在空槽/`Blocked` 下可用且禁止取钥；`TestInference` 须显式确认计费并校验启用且未阻断的模型；401/403 不吊销活动 Key 或修改宿主选择；活动刷新/探测持有宿主登记直至释放或取消，排空停机等待其结束。
 
 ## 刷新时限和取消顺序

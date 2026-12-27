@@ -49,6 +49,13 @@ impl Dialect for Anthropic {
         let mut last_id = None;
         json::document(body, |r| {
             r.object(|r, name| match name {
+                // 空数组没有可辨认的模型字段，明确的外部列表标志优先于分页标志。
+                "object" => {
+                    if r.string_or_skip()?.as_deref() == Some("list") {
+                        return Err(Malformed);
+                    }
+                    Ok(())
+                }
                 "data" => {
                     r.array(|r| {
                         let (id, label) = parse_model(r)?;
@@ -157,6 +164,15 @@ mod tests {
     use super::*;
 
     const MESSAGES: OperationKind = OperationKind::AnthropicMessages;
+
+    /// <summary>带有其他方言列表标志的空结果不能覆盖现有目录。</summary>
+    #[test]
+    fn foreign_list_marker_is_not_an_empty_anthropic_catalog() {
+        let foreign = br#"{"object":"list","data":[],"has_more":false}"#;
+        assert_eq!(Anthropic.parse_models(foreign), Err(Malformed));
+        let valid = br#"{"data":[],"has_more":false,"extension":"new"}"#;
+        assert_eq!(Anthropic.parse_models(valid), Ok(ModelPage::default()));
+    }
 
     #[test]
     fn a_page_keeps_ids_and_names_and_continues_after_the_last() {

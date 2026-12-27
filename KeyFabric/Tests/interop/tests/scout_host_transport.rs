@@ -15,6 +15,8 @@
 mod nexus_host;
 #[path = "support/scout_controller.rs"]
 mod scout_controller;
+#[path = "scout_host_transport/settings.rs"]
+mod settings;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
@@ -56,6 +58,16 @@ use scout_controller::{ScoutClock, seq};
 
 const KEY: &[u8] = br#"kf-endpoint-"synthetic\key"#;
 const LIMIT: Duration = Duration::from_secs(20);
+
+/// 除设置方法外的全部能力。
+const ALL_BUT_SETTINGS: GrantCapabilities = GrantCapabilities {
+    inspect: true,
+    write: true,
+    renew: true,
+    get_key: true,
+    preview_config: false,
+    edit_own_settings: false,
+};
 
 /// 一个正在监听的宿主。
 struct Served {
@@ -194,7 +206,21 @@ impl Served {
         read: PairingOffer,
         get_key: bool,
     ) -> Result<ApprovedGrantMaterial, NexusError> {
+        let capabilities = GrantCapabilities {
+            get_key,
+            ..ALL_BUT_SETTINGS
+        };
         let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
+        self.try_grant_with(slot, read, owner, capabilities)
+    }
+
+    fn try_grant_with(
+        &self,
+        slot: SlotId,
+        read: PairingOffer,
+        owner: OwnerId,
+        capabilities: GrantCapabilities,
+    ) -> Result<ApprovedGrantMaterial, NexusError> {
         let disclosure = BindingDisclosureSpec {
             audience: "api.example.invalid".to_owned(),
             dialect: ProviderId::new("openai").unwrap(),
@@ -202,14 +228,6 @@ impl Served {
             auth_scheme: AuthScheme::Bearer,
             scope: None,
             tls_boundary: TlsBoundary::Direct,
-        };
-        let capabilities = GrantCapabilities {
-            inspect: true,
-            write: true,
-            renew: true,
-            get_key,
-            preview_config: false,
-            edit_own_settings: false,
         };
         let (control, profile) = (&self.control, &self.host.profile_id);
         let pending = control.import_pairing_offer(
@@ -1405,7 +1423,7 @@ fn unanswered_acquire(
 fn everything() {
     let _cleanup = Cleanup::new();
     let run = RunDirectory::open().unwrap();
-    let scenes: [fn(&RunDirectory); 7] = [
+    let scenes: [fn(&RunDirectory); 8] = [
         registration_comes_and_goes,
         two_controllers_work_side_by_side,
         everyone_gets_a_turn,
@@ -1413,6 +1431,7 @@ fn everything() {
         the_host_ends_what_it_no_longer_allows,
         stopping_midway_gives_everything_back,
         one_runtime_manages_three_settings,
+        settings::controllers_share_and_copy_settings,
     ];
     for scene in scenes {
         scene(&run);

@@ -2,17 +2,19 @@
 
 //! KF-14 宿主目录刷新和探测生命周期，默认构建也运行。
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
-    LocalNexusRuntime, LocalSettingSpec, NexusBuilder, RegisteredLocalSetting, VerifiedConnection,
+    DialedConnectionEvidence, LocalNexusRuntime, LocalSettingSpec, NexusBuilder,
+    RegisteredLocalSetting, VerifiedConnection,
 };
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination,
-    CatalogCompleteness, CatalogPageDraft, CatalogQueryScope, DisplayLabel, EndpointId, NexusError,
-    OperationKind, ProbeKind, ProbeResultCode, ProfileId, ProviderBinding, ProviderId,
-    ShutdownDeadline, SlotAccessPolicy, UpstreamPageToken,
+    CatalogCompleteness, CatalogPageDraft, CatalogQueryScope, DisplayLabel, EgressNetworkPolicy,
+    EndpointId, NexusError, OperationKind, ProbeKind, ProbeResultCode, ProfileId, ProviderBinding,
+    ProviderId, ShutdownDeadline, SlotAccessPolicy, TlsBoundary, UpstreamPageToken,
 };
 
 /// <summary>创建一条独立本地设置，所有请求只使用合成数据。</summary>
@@ -870,4 +872,235 @@ fn deleting_setting_forgets_cached_pages_and_evidence_even_after_eviction() {
         assert_eq!(runtime.catalog_active_operation_counts(profile), Ok((0, 0)));
         assert_eq!(prefix.items.len(), 1);
     }
+}
+
+/// <summary>构造一条与给定目的地匹配、经指定地址直连且池纪元一致的连接证据。</summary>
+fn direct_evidence(
+    destination: &CanonicalDestination,
+    resolved_ip: IpAddr,
+) -> DialedConnectionEvidence {
+    DialedConnectionEvidence {
+        dialed_destination: destination.clone(),
+        resolved_ip,
+        verified_tls_server_name: "catalog.example.test".to_string(),
+        tls_chain_verified: true,
+        tls_boundary: TlsBoundary::Direct,
+        proxy_authority: None,
+        followed_redirect: false,
+        reused_from_pool: true,
+        pool_policy_epoch: 3,
+        current_policy_epoch: 3,
+    }
+}
+
+/// <summary>生成九类与出网策略不符的连接证据，每一类都必须被带策略入口拒绝。</summary>
+fn unsafe_evidences(base: &DialedConnectionEvidence) -> Vec<DialedConnectionEvidence> {
+    let mut mapped_loopback = base.clone();
+    mapped_loopback.resolved_ip = IpAddr::V6("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap());
+    let mut mapped_private = base.clone();
+    mapped_private.resolved_ip = IpAddr::V6("::ffff:10.0.0.1".parse::<Ipv6Addr>().unwrap());
+    let mut link_local = base.clone();
+    link_local.resolved_ip = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+    let mut redirect = base.clone();
+    redirect.followed_redirect = true;
+    let mut stale_pool = base.clone();
+    stale_pool.pool_policy_epoch = 2;
+    let mut unapproved_proxy = base.clone();
+    unapproved_proxy.tls_boundary = TlsBoundary::ProxyTunnel;
+    unapproved_proxy.proxy_authority = Some("proxy.corp.test:8443".to_string());
+    let mut wrong_destination = base.clone();
+    wrong_destination.dialed_destination =
+        CanonicalDestination::parse_https("https://other.example.test/v1").unwrap();
+    let mut wrong_server_name = base.clone();
+    wrong_server_name.verified_tls_server_name = "other.example.test".to_string();
+    let mut unverified_chain = base.clone();
+    unverified_chain.tls_chain_verified = false;
+    Vec::from([
+        mapped_loopback,
+        mapped_private,
+        link_local,
+        redirect,
+        stale_pool,
+        unapproved_proxy,
+        wrong_destination,
+        wrong_server_name,
+        unverified_chain,
+    ])
+}
+
+/// <summary>目录页连接须同时满足出网策略；旧无策略入口对同一证据放行，证明缺口存在。</summary>
+#[test]
+fn catalog_page_egress_policy_rejects_unsafe_connection_evidence() {
+    let (runtime, setting) = fixture();
+    let ticket = runtime
+        .begin_catalog_refresh(
+            &setting.profile_id,
+            setting.setting_id,
+            CatalogQueryScope::authenticated(Some(OperationKind::OpenAiResponses)),
+        )
+        .unwrap();
+    let attempt = runtime.prepare_catalog_page_attempt(&ticket, None).unwrap();
+    let destination = ticket.destination().clone();
+    let strict_policy = EgressNetworkPolicy::public_direct();
+    let base_evidence = direct_evidence(&destination, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+
+    // 合法公共直连证据通过，并可用于本页准入取 Key。
+    let connection = VerifiedConnection::verify_catalog_page_with_egress_policy(
+        &attempt,
+        &base_evidence,
+        &strict_policy,
+    )
+    .unwrap();
+    let mut out = AuthBuffer::<64>::new();
+    runtime
+        .admit_catalog_page_auth_into(&attempt, &connection, &mut out)
+        .unwrap();
+    assert_eq!(out.as_bytes(), b"kf_synthetic_catalog");
+    out.clear();
+
+    // 九类不符证据全部拒绝，且不签发令牌。
+    for evidence in unsafe_evidences(&base_evidence) {
+        assert_eq!(
+            VerifiedConnection::verify_catalog_page_with_egress_policy(
+                &attempt,
+                &evidence,
+                &strict_policy
+            ),
+            Err(NexusError::DestinationMismatch)
+        );
+    }
+
+    // 显式批准的代理隧道通过。
+    let mut tunnel = base_evidence.clone();
+    tunnel.tls_boundary = TlsBoundary::ProxyTunnel;
+    tunnel.proxy_authority = Some("proxy.corp.test:8443".to_string());
+    let tunnel_policy = EgressNetworkPolicy {
+        tls_boundary: TlsBoundary::ProxyTunnel,
+        approved_proxy_authority: Some("proxy.corp.test:8443".to_string()),
+        ..EgressNetworkPolicy::public_direct()
+    };
+    assert!(
+        VerifiedConnection::verify_catalog_page_with_egress_policy(
+            &attempt,
+            &tunnel,
+            &tunnel_policy
+        )
+        .is_ok()
+    );
+
+    // 旧无策略入口对重定向与私网证据仍签发令牌；受管目录请求应改用带策略入口。
+    let mut redirect = base_evidence.clone();
+    redirect.followed_redirect = true;
+    assert!(
+        VerifiedConnection::verify_catalog_page(
+            &attempt,
+            redirect.dialed_destination.clone(),
+            "catalog.example.test",
+            true,
+        )
+        .is_ok()
+    );
+    let mut private = base_evidence.clone();
+    private.resolved_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    assert!(
+        VerifiedConnection::verify_catalog_page(
+            &attempt,
+            private.dialed_destination.clone(),
+            "catalog.example.test",
+            true,
+        )
+        .is_ok()
+    );
+
+    attempt.finish();
+    ticket.cancel();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>探测连接须同时满足出网策略；旧无策略入口对同一证据放行，证明缺口存在。</summary>
+#[test]
+fn probe_egress_policy_rejects_unsafe_connection_evidence() {
+    let (runtime, setting) = fixture();
+    let ticket = runtime
+        .begin_probe(
+            &setting.profile_id,
+            setting.setting_id,
+            ProbeKind::TestProtocol,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    let attempt = runtime.prepare_probe_attempt(&ticket).unwrap();
+    let destination = ticket.destination().clone();
+    let strict_policy = EgressNetworkPolicy::public_direct();
+    let base_evidence = direct_evidence(&destination, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+
+    // 合法公共直连证据通过，并可用于探测准入取 Key。
+    let connection = VerifiedConnection::verify_probe_with_egress_policy(
+        &attempt,
+        &base_evidence,
+        &strict_policy,
+    )
+    .unwrap();
+    let mut out = AuthBuffer::<64>::new();
+    runtime
+        .admit_probe_auth_into(&attempt, &connection, &mut out)
+        .unwrap();
+    assert_eq!(out.as_bytes(), b"kf_synthetic_catalog");
+    out.clear();
+
+    // 九类不符证据全部拒绝，且不签发令牌。
+    for evidence in unsafe_evidences(&base_evidence) {
+        assert_eq!(
+            VerifiedConnection::verify_probe_with_egress_policy(
+                &attempt,
+                &evidence,
+                &strict_policy
+            ),
+            Err(NexusError::DestinationMismatch)
+        );
+    }
+
+    // 显式批准的代理隧道通过。
+    let mut tunnel = base_evidence.clone();
+    tunnel.tls_boundary = TlsBoundary::ProxyTunnel;
+    tunnel.proxy_authority = Some("proxy.corp.test:8443".to_string());
+    let tunnel_policy = EgressNetworkPolicy {
+        tls_boundary: TlsBoundary::ProxyTunnel,
+        approved_proxy_authority: Some("proxy.corp.test:8443".to_string()),
+        ..EgressNetworkPolicy::public_direct()
+    };
+    assert!(
+        VerifiedConnection::verify_probe_with_egress_policy(&attempt, &tunnel, &tunnel_policy)
+            .is_ok()
+    );
+
+    // 旧无策略入口对重定向与私网证据仍签发令牌；受管探测请求应改用带策略入口。
+    let mut redirect = base_evidence.clone();
+    redirect.followed_redirect = true;
+    assert!(
+        VerifiedConnection::verify_probe(
+            &attempt,
+            redirect.dialed_destination.clone(),
+            "catalog.example.test",
+            true,
+        )
+        .is_ok()
+    );
+    let mut private = base_evidence.clone();
+    private.resolved_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    assert!(
+        VerifiedConnection::verify_probe(
+            &attempt,
+            private.dialed_destination.clone(),
+            "catalog.example.test",
+            true,
+        )
+        .is_ok()
+    );
+
+    attempt.finish();
+    ticket.cancel();
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }

@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keynexus_core::AuthBuffer;
-use keynexus_host::{CancellationProbe, LocalNexusRuntime, ProbeTicket, VerifiedConnection};
+use keynexus_host::{
+    CancellationProbe, DialedConnectionEvidence, LocalNexusRuntime, ProbeTicket, VerifiedConnection,
+};
 use keynexus_types::limits::{
     CATALOG_PAGE_TIMEOUT_MS, MAX_API_KEY_LEN, MAX_CATALOG_PAGE_ITEMS, MAX_CATALOG_PAGES_PER_ROUND,
 };
@@ -107,13 +109,17 @@ impl ProviderClient {
         self.probe(target, ProbeKind::TestBaseUrl, None, None, |ticket| {
             let cancelled = || cancel.is_cancelled();
             let budget = Budget {
+                runtime: target.runtime,
                 deadline: Instant::now() + PROBE_TIMEOUT,
                 cancelled: &cancelled,
             };
             Ok(self
                 .dialer
                 .dial(ticket.destination(), &budget)
-                .map(|connection| connection.close(&budget)))
+                .and_then(|connection| {
+                    connection.close(&budget);
+                    budget.step().map(|_| ())
+                }))
         })
     }
 
@@ -189,10 +195,7 @@ impl ProviderClient {
                     .check_inference(operation, &response.read_json()?)
                     .map_err(|_| ProbeResultCode::ProtocolIncompatible),
                 status @ (403 | 404) => {
-                    let blamed = response
-                        .read_json()
-                        .ok()
-                        .and_then(|body| dialect.blames_model(status, &body));
+                    let blamed = dialect.blames_model(status, &response.read_json()?);
                     Err(blamed.unwrap_or_else(|| refusal(status)))
                 }
                 status => Err(refusal(status)),
@@ -237,6 +240,7 @@ impl ProviderClient {
             let page_index = attempt.page_index();
             let cancelled = || cancel.is_cancelled() || attempt.is_cancelled();
             let budget = Budget {
+                runtime,
                 deadline: Instant::now() + attempt.remaining_budget(),
                 cancelled: &cancelled,
             };
@@ -245,13 +249,11 @@ impl ProviderClient {
                 attempt.destination(),
                 &budget,
                 Outgoing::list(dialect, &query),
-                |verified_name, auth| {
-                    let destination = attempt.destination().clone();
-                    let verified = VerifiedConnection::verify_catalog_page(
+                |evidence, auth| {
+                    let verified = VerifiedConnection::verify_catalog_page_with_egress_policy(
                         &attempt,
-                        destination,
-                        verified_name,
-                        true,
+                        evidence,
+                        &self.dialer.policy,
                     )?;
                     runtime
                         .admit_catalog_page_auth_into(&attempt, &verified, auth)
@@ -260,7 +262,6 @@ impl ProviderClient {
                 |response| read_models(dialect, response),
             )?;
             let (page, decoded_bytes) = result.map_err(FetchError::Upstream)?;
-            attempt.finish();
             if let Some(next) = &page.next {
                 // The host would refuse this too, but could not say that the upstream is at fault.
                 if seen.contains(next) {
@@ -269,6 +270,9 @@ impl ProviderClient {
                 seen.push(next.clone());
             }
             let is_final = page.next.is_none() || page_index + 1 >= MAX_CATALOG_PAGES_PER_ROUND;
+            // 在页解析与续页校验后复核。提前返回由票据封存已经发布的前缀。
+            budget.step().map_err(FetchError::Upstream)?;
+            attempt.finish();
             let snapshot = runtime.commit_catalog_refresh_page(
                 &mut ticket,
                 CatalogPageDraft {
@@ -345,6 +349,7 @@ impl ProviderClient {
         let attempt = runtime.prepare_probe_attempt(ticket)?;
         let cancelled = || cancel.is_cancelled() || attempt.is_cancelled();
         let budget = Budget {
+            runtime,
             deadline: Instant::now() + timeout,
             cancelled: &cancelled,
         };
@@ -352,10 +357,12 @@ impl ProviderClient {
             attempt.destination(),
             &budget,
             request,
-            |verified_name, auth| {
-                let destination = attempt.destination().clone();
-                let verified =
-                    VerifiedConnection::verify_probe(&attempt, destination, verified_name, true)?;
+            |evidence, auth| {
+                let verified = VerifiedConnection::verify_probe_with_egress_policy(
+                    &attempt,
+                    evidence,
+                    &self.dialer.policy,
+                )?;
                 runtime
                     .admit_probe_auth_into(&attempt, &verified, auth)
                     .map(|_| ())
@@ -371,7 +378,10 @@ impl ProviderClient {
         destination: &CanonicalDestination,
         budget: &Budget<'_>,
         outgoing: Outgoing<'_>,
-        admit: impl FnOnce(&str, &mut AuthBuffer<MAX_API_KEY_LEN>) -> Result<(), NexusError>,
+        admit: impl FnOnce(
+            &DialedConnectionEvidence,
+            &mut AuthBuffer<MAX_API_KEY_LEN>,
+        ) -> Result<(), NexusError>,
         read: impl FnOnce(Response<Reading<'_>>) -> Result<T, ProbeResultCode>,
     ) -> Result<Result<T, ProbeResultCode>, NexusError> {
         let request_target = destination.join_operation_path(outgoing.path)? + outgoing.query;
@@ -388,7 +398,7 @@ impl ProviderClient {
             return Ok(Err(code));
         }
         let mut auth = AuthBuffer::new();
-        admit(destination.tls_server_name(), &mut auth)?;
+        admit(&connection.evidence(destination), &mut auth)?;
         let encoded = Request {
             target: &request_target,
             authority: &authority,
@@ -401,7 +411,12 @@ impl ProviderClient {
         drop(encoded);
         Ok(sent
             .and_then(|()| Response::read_head(connection.reading(budget)))
-            .and_then(read))
+            .and_then(read)
+            .and_then(|value| {
+                // 解析缓冲中的完整响应也可能耗时，在交还成功结果前重查预算。
+                budget.step()?;
+                Ok(value)
+            }))
     }
 }
 
