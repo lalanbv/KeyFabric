@@ -9,6 +9,7 @@
   - 在 `keynexus-types::audit` 新增无秘密结构化事件 `HostAuditEvent`（`HostAuditActor`、`HostAuditAction`、`HostAuditOutcome`、`elapsed_us`），严禁出现 `readId`、密钥原文或长度、认证头或原始错误。
   - 在 `keynexus-host::audit` 新增 `HostAuditSink` trait 与固定上限 `BoundedHostAuditLog`（`MAX_HOST_AUDIT_EVENTS = 256`），所有审计记录严格发生在槽位锁之外，并在 `HostResourceWatermarks` 中报告 `audit_dropped_events` 与 `audit_sink_failures`。
   - 新增 `LocalNexusRuntime::set_host_audit_sink`、`set_require_durable_audit_for_get_key` 与 `drain_host_audit_events`。当组织策略要求持久化审计时，外部 `GetKey` 在 `approve_key_read` 与 `commit_get_key` 两阶段均拒绝依赖不可用的持久化后端。提交阶段持久化失败时拒绝返回明文并立即清零缓冲。
+  - 配置替换先进入宿主回调作用域并取得宿主登记，再交换配置及在锁外析构旧后端。停止先行时拒绝新配置，被拒绝的新后端析构仍受回调保护。旧后端析构中的同步停止返回 `CallbackReentrancy`，析构未结束时并发停止保持 `Draining`。三项 `audit_sink` 回归分别覆盖旧后端自停、停止后的新后端析构及阻塞析构期间的并发停止，不把这些合成线程结果作为实机或发行验收。
   - 本地 `BlockAndDisarm` 提交并释放槽锁后，只尝试写入预分配审计环，无需等待环锁或调用外部后端。环锁不可用时丢弃当前事件，环满时覆盖最早事件，两种情况均增加 `audit_dropped_events`。可信宿主可通过 `drain_host_audit_events` 取出事件，再交给独立归档流程。
   - 持续归档可用 `LocalNexusRuntime::drain_host_audit_events_into` 复用预留缓冲：按先入先出顺序追加，批大小不超过输出剩余容量，返回移出条数。满缓冲返回零，未取出的事件仍占用环容量并遵守覆盖规则。先完成排出，再在环锁外归档、清空输出并复用。此路径不扩容、不调用审计后端，不能替代外部取钥的强制持久审计；既有一次性排出入口仍可用。
   - 归档频率应结合事件量和环容量调整，尽量低频分批排出，避免空转轮询。若急停恰逢归档持有环锁，即使环有空位也会丢弃本次急停事件，已经提交的急停仍然生效。在同一宿主运行期内，对比 `LocalNexusRuntime::resource_watermarks` 成功返回的 `audit_dropped_events` 计数，发现增长时重新读取相关槽位的当前快照。计数本身无法区分锁争用与满环覆盖，归档中缺少急停记录也无法证明槽位仍然可用。

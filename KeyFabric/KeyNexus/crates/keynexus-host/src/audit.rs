@@ -54,13 +54,18 @@ impl BoundedHostAuditLog {
         })
     }
 
+    /// <summary>以宿主登记覆盖配置交换及旧后端析构，所有新旧引用析构都受回调保护。</summary>
+    /// <remarks>先进入回调作用域再登记。停止先行时，被拒绝的新引用也在作用域内析构。</remarks>
     pub(crate) fn set_sink(&self, sink: Option<Arc<dyn HostAuditSink>>) -> Result<(), NexusError> {
-        let prev = {
-            let mut guard = self.sink.lock().map_err(|_| NexusError::Unavailable)?;
-            core::mem::replace(&mut *guard, sink)
-        };
-        drop(prev);
-        Ok(())
+        self.host_gate.enter_callback_scope(|| {
+            let _registration = self.host_gate.register()?;
+            let prev = {
+                let mut guard = self.sink.lock().map_err(|_| NexusError::Unavailable)?;
+                core::mem::replace(&mut *guard, sink)
+            };
+            drop(prev);
+            Ok(())
+        })
     }
 
     pub(crate) fn set_require_durable_for_get_key(&self, required: bool) {
