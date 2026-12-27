@@ -11,6 +11,9 @@
 //! 「请求」交给按目标地址区分的假上游。组的成员由发送端按外部策略（这里取顺序策略
 //! 的首个可用成员）选定，KeyNexus 只复核所选叶子。只使用合成 key。
 
+#[path = "route_fake_data_plane/cc_switch.rs"]
+mod cc_switch;
+
 use std::collections::BTreeMap;
 
 use keynexus_core::{AuthBuffer, SecretInput};

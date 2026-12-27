@@ -20,6 +20,7 @@ pub mod dispatch;
 pub mod id_gen;
 pub mod persistence;
 pub mod plugin;
+pub mod route_compat;
 pub mod routing;
 pub mod runtime;
 mod shutdown;
