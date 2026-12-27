@@ -13,12 +13,15 @@
 
 #[path = "support/audit_sentinel.rs"]
 mod audit_sentinel;
+#[path = "support/blocking_audit_sink.rs"]
+mod blocking_audit_sink;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
+use blocking_audit_sink::BlockingRecordSink;
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     DialedConnectionEvidence, HostAuditSink, LocalNexusRuntime, LocalSettingSpec, ModelSpec,
@@ -335,6 +338,127 @@ fn audit_sink_drop_registration_keeps_concurrent_stop_draining() {
     assert!(!finished_during_drop);
     assert!(finished.load(Ordering::SeqCst));
     assert_eq!(runtime.active_registrations(), 0);
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
+}
+
+/// <summary>无登记急停关槽的审计写入未返回时，并发停止不得提前完成。</summary>
+#[test]
+fn direct_close_audit_registration_keeps_concurrent_stop_draining() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let (runtime, _, setting, _) =
+        setup_two_settings(b"synthetic-close-block-a", b"synthetic-close-block-b");
+    let runtime = Arc::new(runtime);
+    let baseline = runtime.active_registrations();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let sink = BlockingRecordSink::new(started_tx, release_rx);
+    runtime.set_host_audit_sink(Some(sink.clone())).unwrap();
+
+    let close_runtime = Arc::clone(&runtime);
+    let admin = close_runtime.local_admin(setting.slot_id).unwrap();
+    let closer = thread::spawn(move || admin.close_slot());
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let (stop_started_tx, stop_started_rx) = mpsc::channel();
+    let stopper_runtime = Arc::clone(&runtime);
+    let stopper = thread::spawn(move || {
+        stop_started_tx.send(()).unwrap();
+        stopper_runtime.stop(ShutdownDeadline::from_duration(Duration::from_secs(30)))
+    });
+    stop_started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while runtime.lifecycle_state() == RuntimeLifecycleState::Serving && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    let state_during_record = runtime.lifecycle_state();
+    let registrations_during_record = runtime.active_registrations();
+
+    release_tx.send(()).unwrap();
+    closer.join().unwrap().unwrap();
+    stopper.join().unwrap().unwrap();
+
+    assert_ne!(
+        state_during_record,
+        RuntimeLifecycleState::Serving,
+        "停止请求未被观察到"
+    );
+    assert_eq!(
+        state_during_record,
+        RuntimeLifecycleState::Draining,
+        "审计写入未返回时不得完成停机"
+    );
+    assert_eq!(
+        registrations_during_record,
+        baseline + 1,
+        "无登记关槽必须在审计回调前补宿主登记"
+    );
+    assert_eq!(sink.calls(), 1);
+    assert_eq!(runtime.active_registrations(), 0);
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
+}
+
+/// <summary>停止先行时急停关槽仍成功，但只写本地环，不再调用外部后端。</summary>
+#[test]
+fn direct_close_after_stop_only_buffers_local_audit_event() {
+    let (runtime, _, setting, _) =
+        setup_two_settings(b"synthetic-close-stopped-a", b"synthetic-close-stopped-b");
+    let sink = ToggleAuditSink::new(false, false);
+    runtime.set_host_audit_sink(Some(sink.clone())).unwrap();
+
+    runtime.request_stop();
+    runtime
+        .local_admin(setting.slot_id)
+        .unwrap()
+        .close_slot()
+        .unwrap();
+
+    assert_eq!(sink.calls.load(Ordering::SeqCst), 0);
+    let events = runtime.drain_host_audit_events().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.action == HostAuditAction::CloseSlot)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
+}
+
+/// <summary>目录关槽沿用目录登记，不在普通审计回调前重复占用宿主名额。</summary>
+#[test]
+fn canonical_close_audit_reuses_the_existing_registration() {
+    use std::thread;
+    use std::time::Duration;
+
+    let (runtime, profile, setting, _) = setup_two_settings(
+        b"synthetic-canonical-close-a",
+        b"synthetic-canonical-close-b",
+    );
+    let runtime = Arc::new(runtime);
+    let baseline = runtime.active_registrations();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let sink = BlockingRecordSink::new(started_tx, release_rx);
+    runtime.set_host_audit_sink(Some(sink.clone())).unwrap();
+
+    let close_runtime = Arc::clone(&runtime);
+    let close_profile = profile.clone();
+    let closer = thread::spawn(move || {
+        close_runtime.close_canonical_slot(&close_profile, setting.slot_id, true)
+    });
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let registrations_during_record = runtime.active_registrations();
+
+    release_tx.send(()).unwrap();
+    closer.join().unwrap().unwrap();
+
+    assert_eq!(registrations_during_record, baseline + 1);
+    assert_eq!(sink.calls(), 1);
+    assert_eq!(runtime.active_registrations(), 0);
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
     assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
 }
 

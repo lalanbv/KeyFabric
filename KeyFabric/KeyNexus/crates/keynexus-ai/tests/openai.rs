@@ -692,3 +692,127 @@ fn a_client_needs_roots_and_a_direct_policy() {
     assert_eq!(new(&[&ca], proxy), Some(NexusError::InvalidPolicy));
     assert_eq!(new(&[&ca], direct()), None);
 }
+
+/// <summary>取消后不可中断的系统解析仍由宿主排空，返回后不得再发起连接。</summary>
+#[test]
+fn cancelled_lookup_holds_runtime_until_resolver_returns() {
+    use keynexus_types::{RuntimeLifecycleState, ShutdownDeadline};
+    let upstream = Upstream::start(|_, _| Reply::Silent);
+    let stuck = Arc::new(Stuck::default());
+    let client = client(
+        &upstream.ca,
+        EgressNetworkPolicy::loopback_direct(),
+        stuck.clone(),
+    );
+    let host = Host::with_key(&upstream);
+    let cancel = Flag::default();
+    thread::scope(|scope| {
+        let call = scope.spawn(|| client.test_base_url(host.target(0), &cancel));
+        stuck.wait_for_call(1);
+        cancel.set();
+        assert_eq!(code(call.join().unwrap()), ProbeResultCode::Cancelled);
+    });
+    let stopping = host.runtime.stop(ShutdownDeadline::from_millis(0));
+    let state = host.runtime.lifecycle_state();
+    stuck.release();
+    host.runtime
+        .stop(ShutdownDeadline::from_millis(2_000))
+        .unwrap();
+    assert_eq!(stopping, Err(NexusError::ShutdownTimeout));
+    assert_eq!(state, RuntimeLifecycleState::Draining);
+    assert_eq!(
+        host.runtime.lifecycle_state(),
+        RuntimeLifecycleState::Stopped
+    );
+    assert_eq!(upstream.accepted(), 0);
+}
+
+/// <summary>错误正文在读取中被截断或超限时，不能依据状态码误判模型权限。</summary>
+#[test]
+fn inference_preserves_read_failure_for_error_body() {
+    for (length, expected) in [
+        (10, ProbeResultCode::TransportFailed),
+        (
+            MAX_CATALOG_PAGE_BYTES + 1,
+            ProbeResultCode::ResponseLimitExceeded,
+        ),
+    ] {
+        let upstream = Upstream::start(move |_, _| {
+            Reply::Send(format!("HTTP/1.1 403 X\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{{}}").into_bytes())
+        });
+        let host = Host::with_key(&upstream);
+        let model = host.settings[0].model_entry_ids[0];
+        assert_eq!(
+            code(
+                upstream
+                    .client()
+                    .test_inference(host.target(0), RESPONSES, model, true, &keep())
+            ),
+            expected
+        );
+        host.assert_idle();
+    }
+}
+
+/// <summary>解析器返回地址的同时取消，即使等待方尚未到轮询点也不得拨号。</summary>
+#[test]
+fn cancellation_during_resolution_precedes_dial() {
+    struct Cancelling(Arc<Flag>);
+    impl ResolveHost for Cancelling {
+        fn resolve(&self, _: &str) -> std::io::Result<Vec<IpAddr>> {
+            self.0.set();
+            Ok(vec![Ipv4Addr::LOCALHOST.into()])
+        }
+    }
+    let upstream = Upstream::start(|_, _| Reply::Silent);
+    let host = Host::with_key(&upstream);
+    let flag = Arc::new(Flag::default());
+    let client = client(
+        &upstream.ca,
+        EgressNetworkPolicy::loopback_direct(),
+        Arc::new(Cancelling(flag.clone())),
+    );
+    assert_eq!(
+        code(client.test_base_url(host.target(0), &*flag)),
+        ProbeResultCode::Cancelled
+    );
+    // 另一次正常握手使监听线程处理完此前排队的连接。
+    assert_eq!(
+        code(upstream.client().test_base_url(host.target(0), &keep())),
+        ProbeResultCode::Verified
+    );
+    assert_eq!(upstream.accepted(), 1);
+    host.assert_idle();
+}
+
+/// <summary>未主动取消时，停机同样应唤醒等待方，尚在阻塞的解析仍保持登记。</summary>
+#[test]
+fn shutdown_ends_wait_even_without_caller_cancellation() {
+    use keynexus_types::ShutdownDeadline;
+    let upstream = Upstream::start(|_, _| Reply::Silent);
+    let stuck = Arc::new(Stuck::default());
+    let client = client(
+        &upstream.ca,
+        EgressNetworkPolicy::loopback_direct(),
+        stuck.clone(),
+    );
+    let host = Host::with_key(&upstream);
+    thread::scope(|scope| {
+        let call = scope.spawn(|| client.test_base_url(host.target(0), &keep()));
+        stuck.wait_for_call(1);
+        assert_eq!(
+            host.runtime.stop(ShutdownDeadline::from_millis(0)),
+            Err(NexusError::ShutdownTimeout)
+        );
+        let start = Instant::now();
+        let result = call.join().unwrap();
+        stuck.release();
+        assert!(result.is_err() || code(result) == ProbeResultCode::Cancelled);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    });
+    host.runtime
+        .stop(ShutdownDeadline::from_millis(2_000))
+        .unwrap();
+    assert_eq!(host.runtime.active_registrations(), 0);
+    assert_eq!(upstream.accepted(), 0);
+}

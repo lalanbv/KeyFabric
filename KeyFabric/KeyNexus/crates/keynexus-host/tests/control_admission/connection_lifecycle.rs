@@ -1226,10 +1226,55 @@ fn check_bound_request_stop_at_expiry(sample_ms: u64) {
     host.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
-/// <summary>构造已绑定连接上的 GetSlot 线帧，只使用合成身份。</summary>
-fn bound_get_slot_frame(target: &TargetAddress, grant_id: GrantId, request_id: u64) -> Vec<u8> {
+/// <summary>停止后的操作只能清理自身暂存，旁观已绑定连接及其超时水位必须保持不变。</summary>
+fn assert_late_reap_preserved(
+    host: &LocalNexusRuntime,
+    ctrl: &ControlRuntime,
+    victim_id: u64,
+    deadlines_before: (u64, u64),
+    marks_before: &keynexus_types::ControlResourceWatermarks,
+) {
+    assert_eq!(
+        ctrl.bound_connection_deadlines(victim_id),
+        Some(deadlines_before),
+        "停止先行时不得回收旁观连接"
+    );
+    let marks_after = ctrl.resource_watermarks().unwrap();
+    assert_eq!(
+        marks_after.bound_timeouts_reaped, marks_before.bound_timeouts_reaped,
+        "停止后的旧读数不得增加绑定超时计数"
+    );
+    assert_eq!(
+        marks_after.prebind_timeouts_reaped, marks_before.prebind_timeouts_reaped,
+        "停止后的旧读数不得增加预绑定超时计数"
+    );
+    assert_eq!(marks_after.bound_connections.in_use, 1);
+    assert_eq!(
+        marks_after.in_flight_bound_requests,
+        marks_before.in_flight_bound_requests
+    );
+
+    host.stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(ctrl.active_registrations(), 0);
+    assert_eq!(
+        ctrl.resource_watermarks().unwrap().bound_connections.in_use,
+        0
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>构造已绑定连接上的合成线帧，不包含秘密数据。</summary>
+fn bound_request_frame(
+    target: &TargetAddress,
+    grant_id: GrantId,
+    request_id: u64,
+    method: &str,
+    params: &str,
+) -> Vec<u8> {
     let body = format!(
-        r#"{{"id":"{request_id}","method":"GetSlot","instanceId":"{}","epoch":"{}","profileId":"{}","slotId":"{}","grantId":"{}","params":{{}}}}"#,
+        r#"{{"id":"{request_id}","method":"{method}","instanceId":"{}","epoch":"{}","profileId":"{}","slotId":"{}","grantId":"{}","params":{params}}}"#,
         target.instance_id.to_base64url(),
         target.epoch.to_base64url(),
         target.profile_id.as_str(),
@@ -1237,6 +1282,105 @@ fn bound_get_slot_frame(target: &TargetAddress, grant_id: GrantId, request_id: u
         grant_id.to_base64url(),
     );
     keynexus_host::encode_frame_bytes(body.as_bytes()).unwrap()
+}
+
+/// <summary>直接接入的首次与提交取样都可能请求停止，两种位置均不得回收到期旁观连接。</summary>
+#[test]
+fn direct_accept_stop_at_expiry_rejects_late_reap() {
+    for sample_number in [1, 2] {
+        let clock = Arc::new(ConfigurableSampleClock::default());
+        let (host, ctrl, profile, managed, _) =
+            start_host_with_clock(public_full_policy(), clock.clone());
+        let (_, victim, _) = approve_and_bind(
+            &ctrl,
+            &profile,
+            managed.slot_id,
+            73,
+            74,
+            GrantCapabilities::empty(),
+            60_000,
+            false,
+        );
+        let deadlines_before = ctrl.bound_connection_deadlines(victim).unwrap();
+        let marks_before = ctrl.resource_watermarks().unwrap();
+        let epoch = ctrl.clone();
+        clock.on_nth_sample(
+            move || {
+                epoch.request_stop();
+            },
+            31_000,
+            sample_number,
+        );
+
+        let result = ctrl.accept_connection();
+
+        assert!(
+            matches!(
+                result,
+                Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+            ),
+            "sample_number={sample_number}，实际结果 {result:?}"
+        );
+        assert_late_reap_preserved(&host, &ctrl, victim, deadlines_before, &marks_before);
+    }
+}
+
+/// <summary>分别在绑定首次与槽授权取样中请求停止，核对旁观连接和两类超时水位。</summary>
+fn check_binding_stop_at_expiry(sample_number: usize) {
+    let clock = Arc::new(ConfigurableSampleClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (_, victim, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        75,
+        76,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let (peer, grant) = short_grant(&ctrl, &profile, managed.slot_id);
+    let candidate = ctrl.accept_connection().unwrap();
+    let deadlines_before = ctrl.bound_connection_deadlines(victim).unwrap();
+    let marks_before = ctrl.resource_watermarks().unwrap();
+    let epoch = ctrl.clone();
+    clock.on_nth_sample(
+        move || {
+            epoch.request_stop();
+        },
+        31_000,
+        sample_number,
+    );
+
+    let result = ctrl.bind_target(
+        candidate,
+        Some(peer),
+        target_for(&ctrl, &profile, managed.slot_id),
+        grant,
+    );
+
+    assert!(
+        matches!(
+            &result,
+            Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+        ),
+        "实际结果 {:?}",
+        result.err()
+    );
+    assert_late_reap_preserved(&host, &ctrl, victim, deadlines_before, &marks_before);
+}
+
+/// <summary>绑定首次取样请求停止时，不得先回收旁观连接或增加原预绑定超时计数。</summary>
+#[test]
+fn binding_stop_at_expiry_rejects_late_reap() {
+    check_binding_stop_at_expiry(1);
+}
+
+/// <summary>槽内预检返回带停止的旧读数时，宿主协调器也不得迟到回收。</summary>
+#[test]
+fn binding_authorization_stop_at_expiry_rejects_late_reap() {
+    check_binding_stop_at_expiry(2);
 }
 
 /// <summary>停止落在已收线帧的准入取时时，不得发布守卫、延长连接或执行请求。</summary>
@@ -1256,7 +1400,7 @@ fn wire_request_stop_during_admission_sample_rejects_dispatch() {
         false,
     );
     let target = target_for(&ctrl, &profile, managed.slot_id);
-    let frame = bound_get_slot_frame(&target, grant, 1);
+    let frame = bound_request_frame(&target, grant, 1, "GetSlot", "{}");
     let deadlines_before = ctrl.bound_connection_deadlines(id).unwrap();
     let epoch = ctrl.clone();
     // 直接派发先取收帧时刻；第二次取样才进入绑定请求准入。
@@ -1294,6 +1438,186 @@ fn wire_request_stop_during_admission_sample_rejects_dispatch() {
         .unwrap();
     assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
     host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>传输轮次取样请求停止时，只能关闭当前连接，不得回收另一条到期绑定。</summary>
+#[test]
+fn wire_turn_stop_at_expiry_rejects_late_reap() {
+    let clock = Arc::new(ConfigurableSampleClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (_, victim, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        77,
+        78,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let (peer, grant) = short_grant(&ctrl, &profile, managed.slot_id);
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let mut connection = ctrl.accept_wire_connection().unwrap();
+    connection.finish_handshake(peer).unwrap();
+    let bind = bound_request_frame(&target, grant, 1, "BindTarget", "{}");
+    connection.receive(&bind).unwrap();
+    let keynexus_host::WireDispatchAction::SendFrame(_) = connection.dispatch().unwrap() else {
+        panic!("合成绑定应返回普通应答");
+    };
+    connection.finish_write().unwrap();
+    let query = bound_request_frame(&target, grant, 2, "GetSlot", "{}");
+    connection.receive(&query).unwrap();
+    let deadlines_before = ctrl.bound_connection_deadlines(victim).unwrap();
+    let marks_before = ctrl.resource_watermarks().unwrap();
+    let epoch = ctrl.clone();
+    // 派发先检查传输窗口；第二次取样才进入线协议轮次。
+    clock.on_nth_sample(
+        move || {
+            epoch.request_stop();
+        },
+        31_000,
+        2,
+    );
+
+    let result = connection.dispatch();
+
+    assert!(
+        matches!(
+            &result,
+            Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+        ),
+        "实际结果 {:?}",
+        result.err()
+    );
+    drop(connection);
+    assert_late_reap_preserved(&host, &ctrl, victim, deadlines_before, &marks_before);
+}
+
+/// <summary>已有守卫的线协议提交取样请求停止时，不得回收旁观连接或改成关闭错误。</summary>
+#[test]
+fn guarded_claim_stop_at_expiry_rejects_late_reap() {
+    let clock = Arc::new(ConfigurableSampleClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (grant, victim, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        79,
+        80,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let deadlines_before = ctrl.bound_connection_deadlines(victim).unwrap();
+    let marks_before = ctrl.resource_watermarks().unwrap();
+    let guard = ctrl
+        .begin_bound_request(victim, target.clone(), grant, None)
+        .unwrap();
+    let request = keynexus_host::decode_wire_request_frame(&bound_request_frame(
+        &target, grant, 1, "GetSlot", "{}",
+    ))
+    .unwrap();
+    let epoch = ctrl.clone();
+    clock.on_sample(
+        move || {
+            epoch.request_stop();
+        },
+        31_000,
+    );
+
+    let action = ctrl.dispatch_wire_request_with_guard(&guard, request);
+
+    let keynexus_host::WireDispatchAction::SendFrame(reply) = action else {
+        panic!("停止错误不得改成因迟到回收而关闭");
+    };
+    assert!(
+        String::from_utf8_lossy(&reply[4..]).contains(r#""code":"UNAVAILABLE""#),
+        "实际应答 {}",
+        String::from_utf8_lossy(&reply)
+    );
+    drop(guard);
+    assert_late_reap_preserved(&host, &ctrl, victim, deadlines_before, &marks_before);
+}
+
+/// <summary>已有守卫通过提交取样后，方法内第二次取时请求停止，结果由已受理操作的后续栅栏与授权决定。</summary>
+fn check_guarded_claim_stop_during_method_sample(
+    capabilities: GrantCapabilities,
+    expected_reply: &str,
+) {
+    let clock = Arc::new(ConfigurableSampleClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (grant, victim, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        81,
+        82,
+        capabilities,
+        60_000,
+        false,
+    );
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let deadlines_before = ctrl.bound_connection_deadlines(victim).unwrap();
+    let marks_before = ctrl.resource_watermarks().unwrap();
+    let guard = ctrl
+        .begin_bound_request(victim, target.clone(), grant, None)
+        .unwrap();
+    let request = keynexus_host::decode_wire_request_frame(&bound_request_frame(
+        &target, grant, 1, "GetSlot", "{}",
+    ))
+    .unwrap();
+    let epoch = ctrl.clone();
+    clock.on_nth_sample(
+        move || {
+            epoch.request_stop();
+        },
+        31_000,
+        2,
+    );
+
+    let action = ctrl.dispatch_wire_request_with_guard(&guard, request);
+
+    let keynexus_host::WireDispatchAction::SendFrame(reply) = action else {
+        panic!("停止后的线帧不得关闭或交接为其他结果");
+    };
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(
+        reply.contains(expected_reply),
+        "预期应答包含 {expected_reply}，实际 {reply}"
+    );
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+    drop(guard);
+    assert!(matches!(
+        ctrl.begin_bound_request(victim, target, grant, None),
+        Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+    ));
+    assert_late_reap_preserved(&host, &ctrl, victim, deadlines_before, &marks_before);
+}
+
+/// <summary>停止落在方法内取时后，无 inspect 的授权仍返回 FORBIDDEN，不把授权拒绝误报成停机。</summary>
+#[test]
+fn guarded_claim_stop_during_method_sample_keeps_authorization_denial() {
+    check_guarded_claim_stop_during_method_sample(
+        GrantCapabilities::empty(),
+        r#""code":"FORBIDDEN""#,
+    );
+}
+
+/// <summary>停止落在已取得双许可的方法内取时后，当前只读操作可完成；后续新请求仍被停止封闭。</summary>
+#[test]
+fn guarded_claim_stop_during_method_sample_finishes_permitted_read() {
+    check_guarded_claim_stop_during_method_sample(
+        GrantCapabilities {
+            inspect: true,
+            ..GrantCapabilities::empty()
+        },
+        r#""result""#,
+    );
 }
 
 /// <summary>公平调度取时期间请求停止时，不得把守卫和载荷交给调用方，队列须保留到原期清理。</summary>
