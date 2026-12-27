@@ -1,0 +1,2 @@
+#204 zero-approval squash PR merge probe
+2026-12-27 synthetic fixture only
