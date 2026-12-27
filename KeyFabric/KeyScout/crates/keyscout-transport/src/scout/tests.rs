@@ -91,7 +91,11 @@ struct FakeStream {
     request: Vec<u8>,
     act: Option<Act>,
     fault: Arc<Mutex<Option<Fault>>>,
+    offered: Offered,
 }
+
+/// Every slice handed to a stream, with its connection, whether or not the call succeeded.
+type Offered = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
 
 fn member(body: &str, name: &str) -> Option<String> {
     let start = body.find(&format!("\"{name}\":\""))? + name.len() + 4;
@@ -139,6 +143,7 @@ impl TimedStream for FakeStream {
     }
 
     fn write_within(&mut self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
+        lock(&self.offered).push((self.connection, buf.to_vec()));
         let fault = lock(&self.fault).take_if(|fault| *fault != Fault::Flush);
         match fault {
             Some(Fault::Slow(needed)) => {
@@ -186,6 +191,7 @@ struct Bench {
     clock: Arc<Clock>,
     scout: Scout,
     connections: Arc<Mutex<HashMap<u8, usize>>>,
+    offered: Offered,
 }
 
 /// `unreachable` slots cannot be connected to.
@@ -201,6 +207,8 @@ fn bench_with(
     let counted = Arc::clone(&connections);
     let fault = Arc::new(Mutex::new(None));
     let next_fault = Arc::clone(&fault);
+    let offered = Offered::default();
+    let record = Arc::clone(&offered);
     let scout = ScoutBuilder::new(clock.clone())
         .runtime_limits(limits)
         .build_with(Arc::new(move |grant: &PairedGrant, _: &_, _| {
@@ -218,6 +226,7 @@ fn bench_with(
                 request: Vec::new(),
                 act: None,
                 fault: Arc::clone(&next_fault),
+                offered: Arc::clone(&record),
             }) as AnyStream)
         }))
         .unwrap();
@@ -226,6 +235,7 @@ fn bench_with(
         clock,
         scout,
         connections,
+        offered,
     }
 }
 
@@ -1476,6 +1486,77 @@ fn what_could_not_be_sent_is_not_sent_again_by_itself() {
         // GetSlot 已经在第二条连接上绑定并扣额，直接使用该次尝试。
         let asked = ("GetOperation".to_owned(), 2);
         assert_eq!(*lock(&seen), [asked, release_on(2)], "{fault:?}");
+    }
+}
+
+/// Seen from the sending side alone: however the reply gets lost, the stream was given the
+/// write once and nothing after it, not even a part or a try that failed. Neither the calls
+/// that follow nor the end of the session offer it again.
+#[test]
+fn a_write_without_a_reply_was_offered_to_the_stream_once() {
+    type Answer = fn(&Request) -> Act;
+    let limits = ScoutLimits {
+        exchange_timeout: Duration::from_millis(200),
+        ..ScoutLimits::default()
+    };
+    let answers: [(&str, Option<Fault>, Answer); 7] = [
+        ("lost", None, |_| Act::Lost),
+        ("silent", None, |_| Act::Silent),
+        ("cut short", None, |r| {
+            Act::Reply(revised(r.id, r.seq, 8)[..9].to_vec())
+        }),
+        ("bad prefix", None, |_| Act::Reply(vec![0; 4])),
+        ("another id", None, |r| {
+            Act::Reply(revised(r.id + 1, r.seq, 8))
+        }),
+        ("write timed out", Some(Fault::Write), |_| Act::Silent),
+        ("flush timed out", Some(Fault::Flush), |_| Act::Silent),
+    ];
+    for (name, fault, answer) in answers {
+        let bench = bench_with(limits, &[], move |request| match &*request.method {
+            "Release" => answer(request),
+            _ => Act::Reply(error(request.id, ErrorCode::Busy)),
+        });
+        let session = bench.pair(3);
+        let busy = Some(ScoutError::Refused(ErrorCode::Busy));
+        assert_eq!(session.get_slot().err(), busy, "{name}");
+        lock(&bench.offered).clear();
+
+        *lock(&bench.fault) = fault;
+        let unknown = Ok(WriteReport::Unknown { seq: seq(1) });
+        assert_eq!(session.write(release(7)), unknown, "{name}");
+        // One whole frame in a single call, on the connection that was there.
+        let offered = std::mem::take(&mut *lock(&bench.offered));
+        let [(1, bytes)] = &offered[..] else {
+            panic!("{name}: {} calls", offered.len());
+        };
+        let body = std::str::from_utf8(&bytes[4..]).unwrap();
+        assert_eq!(*bytes, frame(body), "{name}");
+        assert_eq!(member(body, "method").as_deref(), Some("Release"));
+        assert_eq!(member(body, "seq").as_deref(), Some("1"));
+
+        // Nothing of this connects or sends.
+        bench.scout.tidy();
+        assert!(session.write(release(7)).is_err(), "{name}");
+        assert!(lock(&bench.offered).is_empty(), "{name}");
+        assert_eq!(bench.connections(3), 1, "{name}");
+
+        // A read connects again and brings only itself.
+        assert_eq!(session.get_slot().err(), busy, "{name}");
+        let methods: Vec<_> = std::mem::take(&mut *lock(&bench.offered))
+            .into_iter()
+            .map(|(at, bytes)| {
+                let body = std::str::from_utf8(&bytes[4..]).unwrap();
+                (at, member(body, "method").unwrap())
+            })
+            .collect();
+        let read = ["BindTarget", "GetSlot"].map(|method| (2, method.to_owned()));
+        assert_eq!(methods, read, "{name}");
+
+        bench.scout.stop(LONG).unwrap();
+        drop(session);
+        assert!(lock(&bench.offered).is_empty(), "{name}");
+        assert_eq!(bench.connections(3), 2, "{name}");
     }
 }
 
