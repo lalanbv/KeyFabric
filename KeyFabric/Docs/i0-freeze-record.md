@@ -270,7 +270,18 @@ A 从 [`d9136fd3bc1e0740486271647f32f0aef9f977a2`](https://github.com/lalanbv/Ke
 
 [同源主线检查 52065766054](https://github.com/lalanbv/KeyFabric/actions/runs/52065766054)的 Ubuntu、Windows、Rust 1.88 三个作业均成功，检出上述完整提交。Ubuntu 和 Windows 的公共向量、六项 RT-02 回环交接及模型检查均通过，两个平台探针均为 0 项 `FAIL`。[CodeQL 52065765598](https://github.com/lalanbv/KeyFabric/actions/runs/52065765598)四项分析和 [RustSec 52065766053](https://github.com/lalanbv/KeyFabric/actions/runs/52065766053)均成功。托管平台的 TLS 1.3 观察与本机 TLS 1.2 分列，握手指标不代替实际交付。
 
-本次只交接 A 侧同源复跑输入，不办理冻结或发行。B 仍需从该 SHA 独立复跑并确认双方接口。实机时钟与恢复后首个决定继续按 [#5](https://github.com/lalanbv/KeyFabric/issues/5)、[#195](https://github.com/lalanbv/KeyFabric/issues/195)和 [#280](https://github.com/lalanbv/KeyFabric/issues/280)取证，双平台常驻与真实传输按 [#58](https://github.com/lalanbv/KeyFabric/issues/58)验收。目标原生、持续竞争和长时稳定继续由 [#134](https://github.com/lalanbv/KeyFabric/issues/134)、[#143](https://github.com/lalanbv/KeyFabric/issues/143)、[#177](https://github.com/lalanbv/KeyFabric/issues/177)跟踪。生产持久化后端和实际产品宿主仍未放行，对应 [#32](https://github.com/lalanbv/KeyFabric/issues/32)与 [#202](https://github.com/lalanbv/KeyFabric/issues/202)。
+B 随后从同一 `d9136fd3bc1e0740486271647f32f0aef9f977a2` 的干净主库克隆分别导出两套 SDK，在 [Windows 独立复跑](https://github.com/lalanbv/KeyFabric/issues/73#issuecomment-8115750775)中重算四棵源码树、六份公共制品摘要及 200、367、129 条向量，均与 A 的登记一致。环境为 Windows 11 x64、Rust 1.100.1、1.88.0、1.85.0、Python 3.12.10 和 .NET SDK 10.0.404。
+
+| B 侧独立复跑范围 | 实际观察 |
+|---|---|
+| 公共与模型 | 契约 36、运行时 99、宿主独立核对 26、本地槽 9、Loom 12 项在 Rust 1.100.1 和 1.85.0 均通过。 |
+| 两套独立 SDK | Rust 1.100.1 和 1.88.0 各通过 KeyNexus 全功能 646 项、KeyScout 全功能 209 项，另有互操作 20 项通过、2 项忽略。Windows 会编译平台传输测试，因此计数高于 macOS，不能把差值当作新增用例。 |
+| 交接与分配 | 六项 RT-02 回环 HTTPS 全部通过，交接后场景只收到一条 120 字节合成请求并回 `204`，成功场景均协商 TLS 1.3。核心分配 16 项、宿主分配 10 项通过，全量 `perf_nexus_alloc` 的生产准入路径均为零分配，故意分配对照均被检出。 |
+| 平台与手动项 | Windows 平台探针测试 5 项通过、1 项忽略，探针 0 项 `FAIL`。六项手动量测中五项通过，`g18_measure_resource_residency` 只支持 macOS 与 Linux，在 Windows 按设计拒绝并记为不适用。 |
+
+双方公共向量、两套编解码、配对、恢复、取钥和真实端点对照未发现 Nexus 与 Scout 解释不同。这是同源测试结论，接口的正式确认仍留在冻结决定。B 未重跑 TLC，两个模型文件相对 `cae3e5a` 未变，原结果保留原源，也未单独执行 KeyNexus 默认功能构建。
+
+本次只交接并交叉复跑 A、B 的同源输入，不办理冻结或发行。实机时钟与恢复后首个决定继续按 [#5](https://github.com/lalanbv/KeyFabric/issues/5)、[#195](https://github.com/lalanbv/KeyFabric/issues/195)和 [#280](https://github.com/lalanbv/KeyFabric/issues/280)取证，双平台常驻与真实传输按 [#58](https://github.com/lalanbv/KeyFabric/issues/58)验收。目标原生、持续竞争和长时稳定继续由 [#134](https://github.com/lalanbv/KeyFabric/issues/134)、[#143](https://github.com/lalanbv/KeyFabric/issues/143)、[#177](https://github.com/lalanbv/KeyFabric/issues/177)跟踪。生产持久化后端和实际产品宿主仍未放行，对应 [#32](https://github.com/lalanbv/KeyFabric/issues/32)与 [#202](https://github.com/lalanbv/KeyFabric/issues/202)。
 
 ## 冻结决定与下一阶段
 
