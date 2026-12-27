@@ -1542,6 +1542,84 @@ fn guarded_claim_stop_at_expiry_rejects_late_reap() {
     assert_late_reap_preserved(&host, &ctrl, victim, deadlines_before, &marks_before);
 }
 
+/// <summary>已有守卫通过提交取样后，方法内第二次取时请求停止，结果由已受理操作的后续栅栏与授权决定。</summary>
+fn check_guarded_claim_stop_during_method_sample(
+    capabilities: GrantCapabilities,
+    expected_reply: &str,
+) {
+    let clock = Arc::new(ConfigurableSampleClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (grant, victim, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        81,
+        82,
+        capabilities,
+        60_000,
+        false,
+    );
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let deadlines_before = ctrl.bound_connection_deadlines(victim).unwrap();
+    let marks_before = ctrl.resource_watermarks().unwrap();
+    let guard = ctrl
+        .begin_bound_request(victim, target.clone(), grant, None)
+        .unwrap();
+    let request = keynexus_host::decode_wire_request_frame(&bound_request_frame(
+        &target, grant, 1, "GetSlot", "{}",
+    ))
+    .unwrap();
+    let epoch = ctrl.clone();
+    clock.on_nth_sample(
+        move || {
+            epoch.request_stop();
+        },
+        31_000,
+        2,
+    );
+
+    let action = ctrl.dispatch_wire_request_with_guard(&guard, request);
+
+    let keynexus_host::WireDispatchAction::SendFrame(reply) = action else {
+        panic!("停止后的线帧不得关闭或交接为其他结果");
+    };
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(
+        reply.contains(expected_reply),
+        "预期应答包含 {expected_reply}，实际 {reply}"
+    );
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+    drop(guard);
+    assert!(matches!(
+        ctrl.begin_bound_request(victim, target, grant, None),
+        Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+    ));
+    assert_late_reap_preserved(&host, &ctrl, victim, deadlines_before, &marks_before);
+}
+
+/// <summary>停止落在方法内取时后，无 inspect 的授权仍返回 FORBIDDEN，不把授权拒绝误报成停机。</summary>
+#[test]
+fn guarded_claim_stop_during_method_sample_keeps_authorization_denial() {
+    check_guarded_claim_stop_during_method_sample(
+        GrantCapabilities::empty(),
+        r#""code":"FORBIDDEN""#,
+    );
+}
+
+/// <summary>停止落在已取得双许可的方法内取时后，当前只读操作可完成；后续新请求仍被停止封闭。</summary>
+#[test]
+fn guarded_claim_stop_during_method_sample_finishes_permitted_read() {
+    check_guarded_claim_stop_during_method_sample(
+        GrantCapabilities {
+            inspect: true,
+            ..GrantCapabilities::empty()
+        },
+        r#""result""#,
+    );
+}
+
 /// <summary>公平调度取时期间请求停止时，不得把守卫和载荷交给调用方，队列须保留到原期清理。</summary>
 #[test]
 fn scheduled_request_stop_during_sample_cannot_return_payload() {
