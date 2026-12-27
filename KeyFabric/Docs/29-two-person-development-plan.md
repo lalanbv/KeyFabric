@@ -6,7 +6,7 @@
 
 规划原以源提交 `5a8b186` 的代码制定。KF-01 在 `d0d7493` 完成首次 Windows x64 复跑后，主线又合入 KF-02 契约、KF-05 CI 与性能支架。本轮独立验收以 `dded979` 为基线，与 KF-03 候选 `ecee44d` 整合后在 Windows x64 复跑了契约、宿主运行时与平台探针。KF-01 的共同领工基线、契约待决清单及人员、排期和权限登记仍待确认。 [KF-01 复跑与登记](https://github.com/lalanbv/KeyFabric/issues/3)
 
-2026-12-25，A 线从 `113886d` 复验公共制品、两侧独立 SDK、宿主夹具及顺序模型，见 [KF-07 同源复验](i0-freeze-record.md#2026-12-25-同源复验)。B 线复跑输入以 [KF-07 工单](https://github.com/lalanbv/KeyFabric/issues/73)登记的完整提交为准。I0 仍待冻结。
+2026-12-27，A 线从 `d9136fd` 复验公共制品、两侧独立 SDK、宿主夹具及并发模型，见 [KF-07 同源复验](i0-freeze-record.md#2026-12-27-同源复验)。TLC 模型文件相对 `113886d` 未变，原模型结果保留原源。B 线复跑输入以 [KF-07 工单](https://github.com/lalanbv/KeyFabric/issues/73)登记的完整提交为准。I0 仍待冻结。
 
 2026-12-18 的[历史检查](i0-freeze-record.md#2026-12-18-同源复跑)曾发现同槽授权到期后的确认版本预期不一致。[后续跨侧验收](https://github.com/lalanbv/KeyFabric/issues/67#issuecomment-7848627476)已在 `8ca39e1` 确认，单纯因容量不足拒绝可保留原确认和截止，同槽授权到期结算推进版本后，旧确认失效。该项分歧已解除。
 
