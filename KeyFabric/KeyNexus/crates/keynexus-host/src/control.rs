@@ -1488,6 +1488,7 @@ impl ControlRuntime {
             .coordinator
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
+        self.inner.require_ready()?;
         // Lazily reap expired prebind/bound entries before enforcing the 4-slot pool (`04-protocol.md` §5 #2).
         coord.reap_expired(sample);
         // 首个采样区间已覆盖截止时不能发号。取时或等锁期间的停止先于本次提交。
@@ -1554,6 +1555,7 @@ impl ControlRuntime {
         let result = catch_unwind(AssertUnwindSafe(|| {
             // 取时覆盖等锁和节点分配。双许可只保护最终判定，不能跨越准备或失败清理。
             let sample = self.inner.clock_guard.sample_verified()?;
+            self.inner.require_ready()?;
             coord.reap_expired(sample);
             let entry = coord
                 .prebind_connections
@@ -1622,7 +1624,9 @@ impl ControlRuntime {
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
         self.inner.require_ready()?;
-        coord.reap_expired(self.inner.clock_guard.sample_verified()?);
+        let sample = self.inner.clock_guard.sample_verified()?;
+        self.inner.require_ready()?;
+        coord.reap_expired(sample);
         let first = coord
             .bound_connections
             .values()
@@ -1708,6 +1712,7 @@ impl ControlRuntime {
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.inner.require_ready()?;
             let initial = self.inner.clock_guard.sample_verified()?;
+            self.inner.require_ready()?;
             coord.reap_expired(initial);
             // This entry was removed before authorization and is no longer visible to reap_expired.
             if !initial.is_before(prebind.prebind_deadline_ms) {
@@ -3388,6 +3393,7 @@ impl ControlRuntime {
             .lock()
             .map_err(|_| NexusError::Unavailable)?;
         let sample = self.inner.clock_guard.sample_verified()?;
+        self.inner.require_ready()?;
         coord.reap_expired(sample);
         let entry = coord.advance_wire_id(guard.conn_id, request_id)?;
         if entry.request_state != RequestState::Reserved {
