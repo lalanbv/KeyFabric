@@ -1,5 +1,8 @@
 //! Loopback HTTPS upstream with a temporary CA, and a host with synthetic keys.
 
+// Every test file uses its own part of this.
+#![allow(dead_code)]
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -128,8 +131,12 @@ impl Upstream {
         self.accepted.load(Ordering::Acquire)
     }
 
+    pub fn origin(&self) -> String {
+        format!("https://{HOST}:{}", self.port)
+    }
+
     pub fn base_url(&self) -> String {
-        format!("https://{HOST}:{}/v1", self.port)
+        self.origin() + "/v1"
     }
 
     pub fn client(&self) -> ProviderClient {
@@ -362,6 +369,13 @@ impl Host {
         host
     }
 
+    /// The same for the Anthropic dialect, whose base URL has no version.
+    pub fn anthropic(upstream: &Upstream) -> Self {
+        let host = Self::new(&[&upstream.origin()], &[OperationKind::AnthropicMessages]);
+        host.set_key(0, 0, KEY);
+        host
+    }
+
     pub fn set_key(&self, setting: usize, if_rev: u64, key: &[u8]) -> u64 {
         self.runtime
             .local_admin(self.settings[setting].slot_id)
@@ -396,15 +410,14 @@ pub fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// The header lines that carry the key, and nothing else of the request may contain it.
-pub fn assert_key_only_in_authorization(request: &str, key: &[u8]) {
+/// The key stands in this one header, and nothing else of the request may contain it.
+pub fn assert_key_only_in(header: &str, request: &str, key: &[u8]) {
     let key = std::str::from_utf8(key).unwrap();
     assert_eq!(request.matches(key).count(), 1);
-    assert_eq!(
-        request
-            .lines()
-            .filter(|line| *line == format!("Authorization: Bearer {key}"))
-            .count(),
-        1
-    );
+    let expected = format!("{header}{key}");
+    assert_eq!(request.lines().filter(|line| *line == expected).count(), 1);
+}
+
+pub fn assert_key_only_in_authorization(request: &str, key: &[u8]) {
+    assert_key_only_in("Authorization: Bearer ", request, key);
 }

@@ -10,7 +10,9 @@
 //!
 //! Status: an unfrozen candidate, tested against synthetic loopback upstreams only.
 
+mod anthropic;
 mod client;
+mod dialect;
 mod http;
 mod json;
 mod net;
