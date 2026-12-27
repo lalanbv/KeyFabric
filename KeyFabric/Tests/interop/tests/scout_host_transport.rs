@@ -1,6 +1,6 @@
 //! KeyScout 与 KeyNexus 经真实端点的对照（KF-12）：真实的命名管道或 Unix socket、同用户核验、
 //! TLS 1.3 与双方证书核对，宿主一侧是真实的 `ControlRuntime`。
-//! 最后两个场景的宿主在另一个进程里，其余场景中两侧在同一进程的不同线程里运行。
+//! 最后三个场景的宿主在另一个进程里，其余场景中两侧在同一进程的不同线程里运行。
 //!
 //! 配对材料全部经双方公开的编解码函数交换，测试不改动其中任何字段。宿主证书在
 //! `start_control_with_identity` 的回调中按预留的实例生成；控制方的根证书在每次握手时经
@@ -38,7 +38,7 @@ use keynexus_transport::{
 use keynexus_types::{
     ApprovedGrantMaterial, AuthScheme, CertFingerprint, ControlResourceWatermarks,
     ControlRuntimeId, GrantCapabilities, GrantId, NexusError, OfferId, OwnerId, PairingOffer,
-    ProviderId, RuntimeLifecycleState, ShutdownDeadline, SlotId, TlsBoundary,
+    ProviderId, RuntimeLifecycleState, ShutdownDeadline, SlotAccessPolicy, SlotId, TlsBoundary,
 };
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
@@ -164,17 +164,36 @@ impl Served {
     }
 
     fn approve_on(&self, slot: SlotId, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
-        let material = self.grant(slot, decode_pairing_offer_json(offer).unwrap());
+        self.try_approve_on(slot, offer, true).unwrap()
+    }
+
+    /// 宿主可能拒绝批准：策略已关闭配对、不允许拟授予的取钥，或提议属于别的控制期。
+    fn try_approve_on(
+        &self,
+        slot: SlotId,
+        offer: &[u8],
+        get_key: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>, GrantId), NexusError> {
+        let material = self.try_grant(slot, decode_pairing_offer_json(offer).unwrap(), get_key)?;
         let binding = material.binding_confirmation.as_ref().unwrap();
-        (
+        Ok((
             encode_pairing_approval_json(&material.approval).unwrap(),
             encode_binding_confirmation_json(binding).unwrap(),
             material.approval.grant_id,
-        )
+        ))
     }
 
     /// 宿主一侧：导入已读出的提议并批准。
     fn grant(&self, slot: SlotId, read: PairingOffer) -> ApprovedGrantMaterial {
+        self.try_grant(slot, read, true).unwrap()
+    }
+
+    fn try_grant(
+        &self,
+        slot: SlotId,
+        read: PairingOffer,
+        get_key: bool,
+    ) -> Result<ApprovedGrantMaterial, NexusError> {
         let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
         let disclosure = BindingDisclosureSpec {
             audience: "api.example.invalid".to_owned(),
@@ -188,18 +207,21 @@ impl Served {
             inspect: true,
             write: true,
             renew: true,
-            get_key: true,
+            get_key,
             preview_config: false,
             edit_own_settings: false,
         };
         let (control, profile) = (&self.control, &self.host.profile_id);
-        let pending = control
-            .import_pairing_offer(profile, slot, read, capabilities, 600_000, Some(disclosure))
-            .unwrap();
-        let (_, material) = control
-            .approve_grant_with_owner(&pending, Some(owner))
-            .unwrap();
-        material
+        let pending = control.import_pairing_offer(
+            profile,
+            slot,
+            read,
+            capabilities,
+            600_000,
+            Some(disclosure),
+        )?;
+        let (_, material) = control.approve_grant_with_owner(&pending, Some(owner))?;
+        Ok(material)
     }
 
     /// 等到宿主的计数符合条件。
@@ -589,21 +611,34 @@ const MARK: &str = "KFHOST ";
 
 /// 独立进程中的宿主。从标准输入读命令：`offer <十六进制>` 批准一份提议，`revoke` 撤销最近一次
 /// 批准，`hold` 让下一条连接的第二个应答扣住不发，`release` 放开它（报告收到的请求，不发应答就
-/// 关闭连接），`status` 报告宿主自己看到的 `rev`、`credentialRev` 与接入过的连接数，`quit` 正常停机。
+/// 关闭连接），`status` 报告宿主自己看到的 `rev`、`credentialRev` 与接入过的连接数，`policy` 换成
+/// 只开启所列开关的私有策略，`reopen` 停止控制期后再开启一个并给出新的定向材料，`quit` 正常停机。
+///
+/// [`MODE`] 为 `private` 时唯一的 slot 从一开始就是私有的，宿主不发布登记，只给出定向材料。这时
+/// `offer` 的授权不含取钥，`offer-key` 则连同取钥一起批准，应被拒绝。
 #[test]
 #[ignore = "由 a_host_process_comes_and_goes 在另一进程中运行"]
 fn host_process() {
     let run = RunDirectory::open().unwrap();
     let mut served = Served::start(&run);
-    let candidate = served.control.discovery_candidate().unwrap();
-    let published = run.publish(&candidate).unwrap();
-    let locator = served.control.directed_target().unwrap();
-    println!(
-        "\n{MARK}{} {} {}",
-        hex::encode(encode_directed_target_json(&locator).unwrap()),
-        served.host.profile_id.as_str(),
-        hex::encode(served.host.slot_id.as_bytes())
-    );
+    let private = std::env::var(MODE).as_deref() == Ok("private");
+    if private {
+        set_private_policy(&served, &["pair", "inspect", "write"]);
+    }
+    // 没有公有可发现的 slot 时，宿主给不出登记内容。
+    let candidate = served.control.discovery_candidate();
+    assert_eq!(candidate.is_none(), private);
+    let published = candidate.map(|candidate| run.publish(&candidate).unwrap());
+    let introduce = |served: &Served| {
+        let locator = served.control.directed_target().unwrap();
+        println!(
+            "\n{MARK}{} {} {}",
+            hex::encode(encode_directed_target_json(&locator).unwrap()),
+            served.host.profile_id.as_str(),
+            hex::encode(served.host.slot_id.as_bytes())
+        );
+    };
+    introduce(&served);
     let (mut latest, mut release) = (None, None);
     for line in std::io::stdin().lines() {
         let line = line.unwrap();
@@ -639,26 +674,72 @@ fn host_process() {
                 println!("\n{MARK}{} {credential} {accepted}", slot.rev);
                 continue;
             }
+            "reopen" => {
+                let limit = ShutdownDeadline::from_millis(5_000);
+                served.host.runtime.stop_control(limit).unwrap();
+                served.close_listener();
+                let host = Arc::clone(&served.host);
+                served = Served::again(&run, &host);
+                assert_eq!(served.control.discovery_candidate().is_none(), private);
+                introduce(&served);
+                continue;
+            }
             _ => {}
         }
-        let Some(offer) = line.strip_prefix("offer ") else {
-            break;
+        if let Some(open) = line.strip_prefix("policy") {
+            let open: Vec<_> = open.split_whitespace().collect();
+            set_private_policy(&served, &open);
+            assert!(served.control.discovery_candidate().is_none());
+            println!("\n{MARK}changed");
+            continue;
+        }
+        let (offer, get_key) = match line.split_once(' ') {
+            Some(("offer", offer)) => (offer, !private),
+            Some(("offer-key", offer)) => (offer, true),
+            _ => break,
         };
-        let (approval, binding, grant) = served.approve(&hex::decode(offer).unwrap());
+        let offer = hex::decode(offer).unwrap();
+        let (approval, binding, grant) =
+            match served.try_approve_on(served.host.slot_id, &offer, get_key) {
+                Ok(approved) => approved,
+                Err(error) => {
+                    println!("\n{MARK}refused {error:?}");
+                    continue;
+                }
+            };
         latest = Some(grant);
         admin.allow_external(admin.snapshot().unwrap().rev).unwrap();
         println!("\n{MARK}{} {}", hex::encode(approval), hex::encode(binding));
     }
     // 仍扣着的连接先放开，停机才不会等它。
     drop(release);
-    published.withdraw().unwrap();
+    if let Some(published) = published {
+        published.withdraw().unwrap();
+    }
     let limit = ShutdownDeadline::from_millis(5_000);
     served.host.runtime.stop(limit).unwrap();
     served.close_listener();
     println!("\n{MARK}stopped");
 }
 
-/// 替身子进程的行为，经环境变量交给它。
+/// 把 slot 换成私有策略，只开启 `open` 列出的开关。私有策略不能开启发现与取钥。
+fn set_private_policy(served: &Served, open: &[&str]) {
+    let policy = SlotAccessPolicy {
+        pair: open.contains(&"pair"),
+        inspect: open.contains(&"inspect"),
+        write_credential: open.contains(&"write"),
+        ..SlotAccessPolicy::private()
+    };
+    let admin = served
+        .host
+        .runtime
+        .local_admin(served.host.slot_id)
+        .unwrap();
+    let rev = admin.snapshot().unwrap().rev;
+    admin.set_access_policy(rev, policy).unwrap();
+}
+
+/// 子进程的行为，经环境变量交给它。
 const MODE: &str = "KFHOST_MODE";
 
 /// 替身宿主，按 [`MODE`] 给出一种结局，用来核对回收：`exit` 一言不发就退出，`invalid` 给出
@@ -841,25 +922,58 @@ impl HostProcess {
         Self::from_child(HostChild::spawn("host_process", "host"))
     }
 
+    /// 唯一的 slot 是私有的，宿主从不发布登记。
+    fn start_private() -> Self {
+        Self::from_child(HostChild::spawn("host_process", "private"))
+    }
+
     /// 子进程已有人回收，首行缺失或有误时照样收回。
     fn from_child(child: HostChild) -> Self {
+        let target = Self::introduced(&child);
+        Self { child, target }
+    }
+
+    /// 宿主经可信渠道交来的定向材料，加上用户选定的配置与 slot。
+    fn introduced(child: &HostChild) -> TrustedTarget {
         let words = child.next_words(LIMIT);
         let [locator, profile, slot] = &words[..] else {
             panic!("宿主没有给出定向材料");
         };
         let slot: [u8; 16] = hex::decode(slot).unwrap().try_into().unwrap();
-        let target = TrustedTarget {
+        TrustedTarget {
             runtime: decode_directed_target(&hex::decode(locator).unwrap()).unwrap(),
             profile_id: ProfileId::new(profile).unwrap(),
             slot_id: Id16::from_bytes(slot),
-        };
-        Self { child, target }
+        }
+    }
+
+    /// 只保留私有策略中列出的开关。
+    fn only_allow(&mut self, open: &str) {
+        self.child.send(&format!("policy {open}"));
+        assert_eq!(self.child.next_words(LIMIT), ["changed"]);
+    }
+
+    /// 向 `target` 提议一次，宿主以 `command` 批准时须拒绝。
+    fn refuses(
+        &mut self,
+        runtime: &keyscout_transport::Scout,
+        command: &str,
+        target: TrustedTarget,
+    ) {
+        let pairing = runtime.begin_pairing(target).unwrap();
+        let offer = pairing.public_offer().unwrap();
+        self.child
+            .send(&format!("{command} {}", hex::encode(offer)));
+        // 不直接比较：批准若意外成功，应答里是材料，不能打印出来。
+        let words = self.child.next_words(LIMIT);
+        assert!(words == ["refused", "Forbidden"], "宿主没有按预期拒绝");
     }
 
     /// 宿主批准一份提议，交回批准与绑定确认。
     fn approve(&mut self, offer: &[u8]) -> [Vec<u8>; 2] {
         self.child.send(&format!("offer {}", hex::encode(offer)));
         let words = self.child.next_words(LIMIT);
+        assert_ne!(words[0], "refused", "宿主拒绝批准：{}", words[1]);
         [&words[0], &words[1]].map(|text| hex::decode(text).unwrap())
     }
 
@@ -1171,6 +1285,86 @@ fn a_write_in_flight_stays_unknown() {
     assert!(!first.is_listed());
 }
 
+/// 私有 slot 的完整双进程流程（#58）：宿主从不发布登记，控制方只凭宿主交来的定向材料配对。
+/// 配对与查询由各自的开关决定，带取钥的授权批不下来；换控制期后旧材料与旧授权都不能再用。
+fn a_private_slot_is_reached_only_by_directed_material() {
+    let runtime = ScoutBuilder::new(ScoutClock::at(100_000)).build().unwrap();
+    let mut host = HostProcess::start_private();
+    assert!(!host.is_listed());
+    // 私有 slot 不接受取钥。同样的提议去掉取钥就能批准，可见拒绝只因为它。
+    host.refuses(&runtime, "offer-key", host.target);
+    let session = host.pair_session(&runtime);
+    let slot = session.get_slot().unwrap();
+    assert_eq!(slot.credential_rev, None);
+    let Ok(WriteReport::Settled {
+        outcome: Outcome::Acquired { rev, .. },
+        ..
+    }) = session.write(acquire(slot.rev))
+    else {
+        panic!("私有 slot 开启写入后应受理");
+    };
+    let applied = host.status();
+    assert_eq!((applied.rev, applied.accepted), (rev, 1));
+
+    // 控制方照样请求取钥，宿主拒绝，缓冲保持为空。
+    let mut reveal = RevealBuffer::new();
+    let approval = KeyReadApproval {
+        read_id: Id16::from_bytes([9; 16]),
+        expected_credential_rev: session.get_slot().unwrap().credential_rev.unwrap(),
+    };
+    let view = NonZeroU32::new(5_000).unwrap();
+    assert_eq!(
+        session.get_key_into(approval, view, &KeyCancel::new(), &mut reveal),
+        Err(ScoutError::Refused(ErrorCode::Forbidden))
+    );
+    assert!(reveal.as_bytes().is_empty());
+
+    // 关闭配对只挡新的提议，已有授权照常查询。
+    let forbidden = Some(ScoutError::Refused(ErrorCode::Forbidden));
+    host.only_allow("inspect write");
+    host.refuses(&runtime, "offer", host.target);
+    assert!(session.get_slot().is_ok());
+    // 关闭查询立即生效，恢复后仍在原来的连接上继续，不必重新配对。
+    host.only_allow("pair");
+    assert_eq!(session.get_slot().err(), forbidden);
+    host.only_allow("pair inspect write");
+    assert!(session.get_slot().is_ok());
+    assert_eq!(host.status().accepted, 1);
+    assert!(!host.is_listed());
+
+    // 撤权后，已有连接的下一次请求被拒，它写入的外部值随之清除。
+    assert!(host.status().credential_rev.is_some());
+    host.child.send("revoke");
+    assert_eq!(host.child.next_words(LIMIT), ["revoked"]);
+    assert_eq!(session.get_slot().err(), forbidden);
+    assert_eq!(host.status().credential_rev, None);
+    let kept = host.pair_session(&runtime);
+    assert!(kept.get_slot().is_ok());
+
+    // 换一个控制期：仍不发布登记，旧材料、旧授权都失效，要靠新的定向材料。
+    // 先记下旧实例的文件名，停机后新旧两个实例都要核对。
+    let (old, old_files) = (host.target, Residue(host.file_name()));
+    host.child.send("reopen");
+    host.target = HostProcess::introduced(&host.child);
+    assert_ne!(host.target.runtime.instance_id, old.runtime.instance_id);
+    assert_ne!(host.target.runtime.epoch, old.runtime.epoch);
+    assert!(!host.is_listed());
+    assert!(kept.get_slot().is_err());
+    assert_eq!(
+        kept.get_slot().err(),
+        Some(ScoutError::Open(OpenError::Local(LocalError::NotFound)))
+    );
+    host.refuses(&runtime, "offer", old);
+    let fresh = host.pair_session(&runtime);
+    assert_eq!(fresh.get_slot().unwrap().credential_rev, None);
+    host.child.send("quit");
+    assert_eq!(host.child.next_words(LIMIT), ["stopped"]);
+    assert!(host.child.exit_within(LIMIT).success());
+    let new_files = Residue(host.file_name());
+    assert_ne!(old_files.0, new_files.0);
+    assert!(old_files.files().is_empty() && new_files.files().is_empty());
+}
+
 fn acquire(if_rev: u64) -> WriteIntent<'static> {
     WriteIntent::Acquire {
         if_rev: Rev(if_rev),
@@ -1234,12 +1428,13 @@ fn everything() {
     drop(run);
     a_host_process_comes_and_goes();
     a_write_in_flight_stays_unknown();
+    a_private_slot_is_reached_only_by_directed_material();
     // 直接写标准输出，让默认捕获成功用例输出的平台也保留这两组非秘密数值。
     writeln!(
         std::io::stdout().lock(),
         "\nKF176 stop_ns={stop_ns:?} drained_ns={drained_ns:?}\n\
          KeyScout over the real endpoint vs KeyNexus control runtime: \
-         {} scenes in one process, 2 with the host in another process, \
+         {} scenes in one process, 3 with the host in another process, \
          plus a clock fault, failure cleanup and {} stalled reply stops",
         scenes.len(),
         stop_ns.len()
