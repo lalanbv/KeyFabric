@@ -38,7 +38,7 @@ use keynexus_transport::{
 use keynexus_types::{
     ApprovedGrantMaterial, AuthScheme, CertFingerprint, ControlResourceWatermarks,
     ControlRuntimeId, GrantCapabilities, GrantId, NexusError, OfferId, OwnerId, PairingOffer,
-    ProviderId, ShutdownDeadline, SlotId, TlsBoundary,
+    ProviderId, RuntimeLifecycleState, ShutdownDeadline, SlotId, TlsBoundary,
 };
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
@@ -1223,6 +1223,7 @@ fn everything() {
     for scene in scenes {
         scene(&run);
     }
+    a_faulted_clock_ends_only_the_control_epoch(&run);
     a_scene_that_fails_midway_still_ends(&run);
     // 只保留整组通过的读数。每轮创建独立宿主，同时验证本轮的宿主能重开。
     let mut stop_ns = [0_u128; 8];
@@ -1239,7 +1240,7 @@ fn everything() {
         "\nKF176 stop_ns={stop_ns:?} drained_ns={drained_ns:?}\n\
          KeyScout over the real endpoint vs KeyNexus control runtime: \
          {} scenes in one process, 2 with the host in another process, \
-         plus failure cleanup and {} stalled reply stops",
+         plus a clock fault, failure cleanup and {} stalled reply stops",
         scenes.len(),
         stop_ns.len()
     )
@@ -1566,6 +1567,83 @@ fn stopping_midway_gives_everything_back(run: &RunDirectory) {
         served.control.control_runtime_id().instance_id
     );
     assert!(next.control.client_ca_der(&leaf).is_none());
+    let mut fresh = Scout::new(next.pair());
+    assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
+    assert_eq!(fresh.slot().credential_rev, None, "外部值没有留下");
+}
+
+/// 控制时钟失信（#195）：没有人请求停止，也没有新请求到来，宿主在下一次自行取时发现失信，
+/// 就结束已有连接并让这一控制期退场。时钟恢复后旧控制期不复活。宿主本身继续服务，可以再开启
+/// 新的控制期。
+fn a_faulted_clock_ends_only_the_control_epoch(run: &RunDirectory) {
+    let mut served = Served::start(run);
+    let (writer, reader) = (served.pair(), served.pair());
+    let leaf = CertFingerprint::from_bytes(*writer.1.pin().leaf_sha256());
+    let admin = served
+        .host
+        .runtime
+        .local_admin(served.host.slot_id)
+        .unwrap();
+    admin.allow_external(admin.snapshot().unwrap().rev).unwrap();
+    // 两条都等到绑定应答，此后宿主只在等下一次请求。
+    let (mut writer, mut reader) = (Scout::new(writer), Scout::new(reader));
+    assert!(matches!(writer.bind(), Ok(Reply::Bound)));
+    assert!(matches!(reader.bind(), Ok(Reply::Bound)));
+    let rev = writer.slot().rev;
+    assert!(matches!(writer.acquire(rev), Outcome::Acquired { .. }));
+    assert!(served.ended.lock().unwrap().is_empty());
+
+    let start = Instant::now();
+    served.host.clock.set_faulted(true);
+    let _ = served.last_end(2);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "退场用了 {took:?}");
+    // 结束原因由宿主给出，不是对端断开或等到超时。先发现的一条报告失信，另一条可能只看到停止。
+    let ended = served.ended.lock().unwrap().clone();
+    let by_host = |end: &Result<(), ServeError>| {
+        matches!(
+            end,
+            Err(ServeError::Host(
+                NexusError::ClockFault | NexusError::Unavailable
+            ))
+        )
+    };
+    assert!(ended.iter().all(by_host), "{ended:?}");
+    assert!(ended.contains(&Err(ServeError::Host(NexusError::ClockFault))));
+    for scout in [&mut writer, &mut reader] {
+        assert_eq!(scout.read_slot().err(), Some(ExchangeError::Lost));
+    }
+    assert!(served.control.is_clock_faulted());
+    assert_ne!(
+        served.control.lifecycle_state(),
+        RuntimeLifecycleState::Serving
+    );
+
+    // 宿主自己不受影响。时钟恢复后，旧控制期仍不接待任何人。
+    let serving = || served.host.runtime.lifecycle_state() == RuntimeLifecycleState::Serving;
+    assert!(serving() && admin.snapshot().is_ok());
+    served.host.clock.set_faulted(false);
+    assert!(!try_bind(&mut writer));
+    assert!(served.control.is_clock_faulted());
+
+    let limit = ShutdownDeadline::from_millis(5_000);
+    served.host.runtime.stop_control(limit).unwrap();
+    let left = served.control.resource_watermarks().unwrap();
+    assert_eq!(left.control_registrations, 0);
+    assert_eq!(left.prebind_connections.in_use, 0);
+    assert_eq!(left.bound_connections.in_use, 0);
+    assert_eq!(left.grants.in_use, 0);
+    assert_eq!(served.host.runtime.active_registrations(), 0);
+    assert!(served.control.client_ca_der(&leaf).is_none());
+    assert!(serving());
+    served.close_listener();
+
+    let next = Served::again(run, &served.host);
+    assert!(!next.control.is_clock_faulted());
+    assert_eq!(
+        open(&writer.grant, &writer.identity, LIMIT).err(),
+        Some(OpenError::Local(LocalError::NotFound))
+    );
     let mut fresh = Scout::new(next.pair());
     assert!(matches!(fresh.bind(), Ok(Reply::Bound)));
     assert_eq!(fresh.slot().credential_rev, None, "外部值没有留下");
