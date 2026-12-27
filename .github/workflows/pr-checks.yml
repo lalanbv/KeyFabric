@@ -6,7 +6,7 @@ name: PR checks
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, codex/204-gate-fixture-base]
   push:
     branches: [main]
   workflow_dispatch:
