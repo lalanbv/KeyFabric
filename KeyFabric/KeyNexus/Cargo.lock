@@ -42,6 +42,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "keynexus-ai"
+version = "0.0.0"
+dependencies = [
+ "keynexus-core",
+ "keynexus-host",
+ "keynexus-types",
+ "rcgen",
+ "rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "keynexus-core"
 version = "0.0.0"
 dependencies = [

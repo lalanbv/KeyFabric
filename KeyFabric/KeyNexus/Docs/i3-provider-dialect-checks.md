@@ -1,0 +1,73 @@
+# I3 · 供应商方言适配复跑说明（KF-14，B 线）
+
+本页说明可选 crate `keynexus-ai` 的实现范围、结果含义和复跑方法。票据、准入、并发、期限和目录提交由宿主决定，见 [目录提交与探测门禁](i3-catalog-and-probes-checks.md)。设计依据是 [Base URL、协议测试与模型目录](16-provider-catalog.md)。
+
+I0 尚未冻结，这里是候选实现。目前只有 OpenAI 方言，**只用回环假上游和合成 Key 验证过，没有连接过任何真实厂商**，不表示已支持 OpenAI 或任何兼容服务。
+
+## 用法
+
+```rust
+let client = ProviderClient::new(&[root_ca_der], EgressNetworkPolicy::public_direct(), Arc::new(SystemResolver))?;
+let target = SettingTarget { runtime: &runtime, profile_id: &profile_id, setting_id };
+
+client.test_base_url(target, &cancel)?;
+let evidence = client.test_model_list(target, OperationKind::OpenAiResponses, &cancel)?;
+let catalog = client.fetch_models(target, OperationKind::OpenAiResponses, &cancel)?;
+```
+
+- 信任根由宿主以 DER 传入，不读取系统证书库或环境变量。
+- 调用会阻塞当前线程，宿主应放在工作线程中。`cancel` 约每 50 毫秒检查一次。
+- 方言由传入的操作决定，不猜测。绑定不允许该操作时，宿主在联网前拒绝。其他方言的操作目前一律返回 `OperationNotAllowed`。
+- 策略要求代理时，构造即返回 `InvalidPolicy`。
+
+## 一次请求的顺序
+
+1. 解析名称，选第一个符合出网策略的地址，连接后再核对实际对端。不符合的地址不会拨号。
+2. 完成 TLS 1.3 证书链和名称校验，不复用连接或会话。
+3. 确认仍未取消、未超时，将实际对端地址、证书校验名称和直连证据交给宿主，按同一出网策略核准后才取 Key。交给 TLS 前、解析响应后及发布目录页前复核取消与期限。
+4. Key 只写入 `Authorization` 头，交给 TLS 后清除编码缓冲和认证缓冲。TLS 库内部的副本不在清除范围内。
+5. 读取有界响应并归类。不跟随重定向，不重试，不换地址。
+
+## 方法与结果
+
+| 方法 | 请求 | 成功含义 |
+|---|---|---|
+| `test_base_url` | 只握手，不发 HTTP 请求，不需要 Key | `Verified`：地址、证书和名称符合绑定 |
+| `test_authentication` | `GET models?limit=20` | 仅 `https://api.openai.com/v1` 记 `Verified`。其他地址可能不检查 Key，记 `AuthUnverified` |
+| `test_protocol` | 无 | 固定为 `Unsupported`。这两种操作没有免费的专用探测，也不会联网 |
+| `test_model_list` | `GET models?limit=20` | `Verified`：本次列表可读，不说明模型可用 |
+| `fetch_models` | `GET models?limit=256`，按 `after` 续页 | 发布目录。列表不说明模型支持哪些操作，候选操作留空 |
+| `test_inference` | `POST responses` 或 `chat/completions`，固定输入 `ping`，输出上限 16，不留存 | `Verified`：该 Key、模型和操作本次往返成功。可能计费，须由用户确认 |
+
+| 结果码 | 情形 |
+|---|---|
+| `BindingMismatch` | 地址不符合策略，或证书链、名称不符 |
+| `TransportFailed` | 解析、连接、超时、响应截断，以及上游 5xx（目前没有专用结果码） |
+| `UnexpectedRedirect` | 任何 3xx |
+| `ProtocolIncompatible` | 媒体类型、响应格式或必需字段不符，重复的续页令牌，其余状态码 |
+| `ResponseLimitExceeded` | 响应头超过 32 KiB，或正文超过 1 MiB |
+| `ModelNotFound` / `ModelPermissionDenied` | 推理返回 404 / 403，且错误码为 `model_not_found` |
+
+目录只在完整读完时标为完整。一页超过 256 项、含宿主不接受的模型 ID、说明还有下一页却给不出可用令牌，或到达 8 页上限时，都标 `PartialTruncated`。没有分页字段的兼容服务按单页处理。中途失败时，已发布的页保留并标为部分结果。
+
+探测限时 5 秒，推理 30 秒，目录按宿主给出的每页和整轮剩余时间。解析完成后必须由等待方再次检查取消与期限，才可发起一次连接。系统的名称解析无法中断，超时或取消后该线程可能仍在等待，但不会再发起连接。同一客户端最多保留 8 个解析或连接线程，用满后立即返回 `TransportFailed`。
+
+字段和限制取自 2026-12-27 查阅的官方页面：[模型列表](https://developers.openai.com/api/reference/resources/models/methods/list/)、[Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)、[Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 和 [错误码](https://developers.openai.com/api/docs/guides/error-codes)。
+
+## 复跑
+
+```bash
+# 在 KeyFabric/KeyNexus 目录执行（支持独立克隆）
+cargo fmt -p keynexus-ai --check
+cargo clippy -p keynexus-ai --locked --all-targets -- -D warnings
+cargo test -p keynexus-ai --locked
+```
+
+库可用 Rust 1.85 构建，测试的证书依赖要求 1.88。单元测试核对 JSON、HTTP 分帧和 OpenAI 字段。`tests/openai.rs` 用真实宿主运行期、临时 CA 和回环 HTTPS 上游，检查请求原文、连接数、结果码和宿主名额归还。
+
+## 未验证范围
+
+- 真实 OpenAI 端点、公网证书、真实 DNS，以及任何兼容服务。`test_authentication` 对官方地址的 `Verified` 判断只有单元测试。
+- 只支持 TLS 1.2 的服务、代理、HTTP/2、压缩响应和流式响应，目前均不支持。
+- 系统解析阻塞时间没有固定上界。停机时等待方停止交接，工作线程保留宿主登记直到退出，超时则宿主保持排空状态。回环测试覆盖阻塞解析的退出，不代表真实网络时延。
+- 挂起恢复，以及 Anthropic 与 Gemini 方言。

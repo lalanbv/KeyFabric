@@ -1,0 +1,17 @@
+[package]
+name = "keynexus-ai"
+description = "Optional KeyNexus provider adapters for host-admitted probes and model catalogs over verified HTTPS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+keynexus-core.workspace = true
+keynexus-host.workspace = true
+keynexus-types.workspace = true
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+zeroize = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "ring", "zeroize"] }
