@@ -16,6 +16,7 @@ mod audit_sentinel;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use keynexus_core::{AuthBuffer, SecretInput};
@@ -33,8 +34,8 @@ use keynexus_types::{
     HostAuditAction, HostAuditActor, HostAuditEvent, IntegrationLevel, MigrationContextPolicy,
     NexusError, OperationKind, ProbeKind, ProfileId, ProjectionApplyState, ProviderBinding,
     ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
-    RouteId, RouteLeafTarget, RouteMode, ShutdownDeadline, SlotAccessPolicy, TlsBoundary,
-    VersionLabel,
+    RouteId, RouteLeafTarget, RouteMode, RuntimeLifecycleState, ShutdownDeadline, SlotAccessPolicy,
+    TlsBoundary, VersionLabel,
 };
 
 struct ToggleAuditSink {
@@ -67,6 +68,65 @@ impl HostAuditSink for ToggleAuditSink {
         }
         self.events.lock().unwrap().push(*event);
         Ok(())
+    }
+}
+
+/// <summary>模拟旧审计后端在析构中同步等待当前宿主，并保留实际返回值。</summary>
+struct SelfStoppingDropSink {
+    runtime: Arc<LocalNexusRuntime>,
+    result: Arc<Mutex<Option<Result<(), NexusError>>>>,
+}
+
+impl HostAuditSink for SelfStoppingDropSink {
+    /// <summary>本夹具不参与强制持久审计。</summary>
+    fn is_durable(&self) -> bool {
+        false
+    }
+
+    /// <summary>本夹具只验证析构，不产生审计事件。</summary>
+    fn record(&self, _: &HostAuditEvent) -> Result<(), NexusError> {
+        Ok(())
+    }
+}
+
+impl Drop for SelfStoppingDropSink {
+    /// <summary>记录同步停止是否越过当前配置操作的回调保护。</summary>
+    fn drop(&mut self) {
+        let result = self.runtime.stop(ShutdownDeadline::from_millis(500));
+        *self.result.lock().unwrap() = Some(result);
+    }
+}
+
+/// <summary>模拟旧审计后端析构尚未结束，由测试线程显式放行。</summary>
+struct BlockingDropSink {
+    started: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+    finished: Arc<AtomicBool>,
+}
+
+impl HostAuditSink for BlockingDropSink {
+    /// <summary>本夹具不参与强制持久审计。</summary>
+    fn is_durable(&self) -> bool {
+        false
+    }
+
+    /// <summary>本夹具只验证析构，不产生审计事件。</summary>
+    fn record(&self, _: &HostAuditEvent) -> Result<(), NexusError> {
+        Ok(())
+    }
+}
+
+impl Drop for BlockingDropSink {
+    /// <summary>通知析构已开始，只有收到放行消息后才允许完成。</summary>
+    fn drop(&mut self) {
+        self.started.send(()).unwrap();
+        let released = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(30));
+        assert!(released.is_ok(), "测试未及时放行审计后端析构");
+        self.finished.store(true, Ordering::SeqCst);
     }
 }
 
@@ -150,6 +210,132 @@ fn setup_two_settings(
         .set_local(0, SecretInput::from_bytes(secret_b).unwrap())
         .unwrap();
     (rt, profile, reg_a, reg_b)
+}
+
+/// <summary>替换后端时，旧后端析构不得同步完成当前宿主的停机。</summary>
+#[test]
+fn replacing_audit_sink_rejects_self_stop_in_old_sink_drop() {
+    let (runtime, _, setting, _) = setup_two_settings(b"synthetic-drop-a", b"synthetic-drop-b");
+    let runtime = Arc::new(runtime);
+    let result = Arc::new(Mutex::new(None));
+    runtime
+        .set_host_audit_sink(Some(Arc::new(SelfStoppingDropSink {
+            runtime: Arc::clone(&runtime),
+            result: Arc::clone(&result),
+        })))
+        .unwrap();
+
+    runtime.set_host_audit_sink(None).unwrap();
+
+    assert_eq!(
+        *result.lock().unwrap(),
+        Some(Err(NexusError::CallbackReentrancy))
+    );
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Serving);
+    let admin = runtime.local_admin(setting.slot_id).unwrap();
+    let rev = admin
+        .set_local(
+            admin.snapshot().unwrap().rev,
+            SecretInput::from_bytes(b"synthetic-after-drop").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(admin.snapshot().unwrap().rev, rev);
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
+}
+
+/// <summary>停止先行时，被拒绝的新后端析构同样不得同步等待当前宿主。</summary>
+#[test]
+fn rejected_audit_sink_rejects_self_stop_while_dropping_new_sink() {
+    let (runtime, _, _, _) = setup_two_settings(b"synthetic-reject-a", b"synthetic-reject-b");
+    let runtime = Arc::new(runtime);
+    runtime.request_stop();
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Draining);
+    let result = Arc::new(Mutex::new(None));
+    let sink = Arc::new(SelfStoppingDropSink {
+        runtime: Arc::clone(&runtime),
+        result: Arc::clone(&result),
+    });
+
+    let install = runtime.set_host_audit_sink(Some(sink));
+    let after_install = *result.lock().unwrap();
+    let clear = runtime.set_host_audit_sink(None);
+    let after_clear = *result.lock().unwrap();
+
+    assert_eq!(install, Err(NexusError::RuntimeStopping));
+    assert_eq!(clear, Err(NexusError::RuntimeStopping));
+    assert_eq!(after_install, Some(Err(NexusError::CallbackReentrancy)));
+    assert_eq!(after_clear, after_install);
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(runtime.active_registrations(), 0);
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
+}
+
+/// <summary>旧后端析构未结束时，替换登记阻止并发停止提前进入 Stopped。</summary>
+#[test]
+fn audit_sink_drop_registration_keeps_concurrent_stop_draining() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let (runtime, _, _, _) = setup_two_settings(b"synthetic-block-a", b"synthetic-block-b");
+    let runtime = Arc::new(runtime);
+    let baseline = runtime.active_registrations();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let finished = Arc::new(AtomicBool::new(false));
+    runtime
+        .set_host_audit_sink(Some(Arc::new(BlockingDropSink {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+            finished: Arc::clone(&finished),
+        })))
+        .unwrap();
+
+    let setter_runtime = Arc::clone(&runtime);
+    let setter = thread::spawn(move || setter_runtime.set_host_audit_sink(None));
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let (stop_started_tx, stop_started_rx) = mpsc::channel();
+    let stopper_runtime = Arc::clone(&runtime);
+    let stopper = thread::spawn(move || {
+        stop_started_tx.send(()).unwrap();
+        stopper_runtime.stop(ShutdownDeadline::from_duration(Duration::from_secs(30)))
+    });
+    stop_started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while runtime.lifecycle_state() == RuntimeLifecycleState::Serving && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    let state_during_drop = runtime.lifecycle_state();
+    let registrations_during_drop = runtime.active_registrations();
+    let finished_during_drop = finished.load(Ordering::SeqCst);
+
+    release_tx.send(()).unwrap();
+    setter.join().unwrap().unwrap();
+    stopper.join().unwrap().unwrap();
+
+    assert_ne!(
+        state_during_drop,
+        RuntimeLifecycleState::Serving,
+        "停止请求未被观察到"
+    );
+    assert_eq!(
+        state_during_drop,
+        RuntimeLifecycleState::Draining,
+        "旧后端析构仍在执行时不得完成停机"
+    );
+    assert_eq!(
+        registrations_during_drop,
+        baseline + 1,
+        "被接受的替换必须由宿主登记覆盖旧后端析构"
+    );
+    assert!(!finished_during_drop);
+    assert!(finished.load(Ordering::SeqCst));
+    assert_eq!(runtime.active_registrations(), 0);
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
 }
 
 #[test]
