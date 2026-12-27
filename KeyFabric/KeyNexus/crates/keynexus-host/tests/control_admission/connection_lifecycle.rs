@@ -882,6 +882,43 @@ impl MonotonicClock for ReaperClock {
     }
 }
 
+/// <summary>一次性取时动作、指定读数和剩余取样次数。</summary>
+type ScheduledSample = (Box<dyn FnOnce() + Send>, u64, usize);
+
+/// <summary>只在指定的一次取时执行外部动作，并返回调用方指定的读数。</summary>
+#[derive(Default)]
+struct ConfigurableSampleClock(Mutex<Option<ScheduledSample>>);
+
+impl ConfigurableSampleClock {
+    /// <summary>安装一次性动作和读数，其余取样固定返回一秒。</summary>
+    fn on_sample(&self, action: impl FnOnce() + Send + 'static, sample_ms: u64) {
+        self.on_nth_sample(action, sample_ms, 1);
+    }
+
+    /// <summary>在第 N 次取样执行动作并返回指定读数，之前取样固定返回一秒。</summary>
+    fn on_nth_sample(&self, action: impl FnOnce() + Send + 'static, sample_ms: u64, sample: usize) {
+        assert!(sample > 0);
+        *self.0.lock().unwrap() = Some((Box::new(action), sample_ms, sample));
+    }
+}
+
+impl MonotonicClock for ConfigurableSampleClock {
+    /// <summary>调用前先归还夹具锁，再执行动作并返回指定读数。</summary>
+    fn sample(&self) -> Result<ClockSample, NexusError> {
+        let scheduled = self.0.lock().unwrap().take();
+        if let Some((action, sample_ms, mut remaining)) = scheduled {
+            if remaining > 1 {
+                remaining -= 1;
+                *self.0.lock().unwrap() = Some((action, sample_ms, remaining));
+                return Ok(ClockSample::exact(1_000));
+            }
+            action();
+            return Ok(ClockSample::exact(sample_ms));
+        }
+        Ok(ClockSample::exact(1_000))
+    }
+}
+
 /// <summary>只在下一次取时执行一次外部动作，其余读数固定为一秒，便于观察回调内的停机结果。</summary>
 #[derive(Default)]
 struct CallbackClock(Mutex<Option<Box<dyn FnOnce() + Send>>>);
@@ -1055,6 +1092,262 @@ fn clock_callback_may_request_stop_without_waiting() {
         (0, 0)
     );
     host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+}
+
+/// <summary>绑定请求取时期间请求停止时，不得发布守卫、延长空闲期限或留下请求占位。</summary>
+#[test]
+fn bound_request_stop_during_sample_rejects_guard_and_preserves_watermarks() {
+    let clock = Arc::new(ReaperClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (grant, id, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        65,
+        66,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let deadlines_before = ctrl.bound_connection_deadlines(id).unwrap();
+    let epoch = ctrl.clone();
+    *clock.0.lock().unwrap() = Some(Box::new(move || {
+        epoch.request_stop();
+    }));
+
+    let result = ctrl.begin_bound_request(
+        id,
+        target_for(&ctrl, &profile, managed.slot_id),
+        grant,
+        None,
+    );
+
+    match result {
+        Err(NexusError::RuntimeStopping | NexusError::Unavailable) => {}
+        Err(error) => panic!("预期停止错误，实际为 {error:?}"),
+        Ok(guard) => panic!(
+            "停止后仍返回守卫 conn_id={}，期限 {deadlines_before:?} -> {:?}",
+            guard.conn_id(),
+            ctrl.bound_connection_deadlines(id)
+        ),
+    }
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+    assert_eq!(ctrl.bound_connection_deadlines(id), Some(deadlines_before));
+    assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+    assert_eq!(ctrl.active_registrations(), 0);
+    assert_eq!(host.active_registrations(), 0);
+    let marks = ctrl.resource_watermarks().unwrap();
+    assert_eq!(marks.bound_connections.in_use, 1);
+    assert_eq!(marks.in_flight_bound_requests, 0);
+
+    host.stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(ctrl.active_registrations(), 0);
+    assert_eq!(
+        ctrl.resource_watermarks().unwrap().bound_connections.in_use,
+        0
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>停止与连接到期同时发生时，迟到的请求路径不得回收连接或改动资源水位。</summary>
+#[test]
+fn bound_request_stop_at_expiry_rejects_late_reap() {
+    check_bound_request_stop_at_expiry(31_000);
+    check_bound_request_stop_at_expiry(61_000);
+}
+
+/// <summary>分别在空闲期限和绝对期限边界复现停止先于回收，核对连接表、回收计数和池占用。</summary>
+fn check_bound_request_stop_at_expiry(sample_ms: u64) {
+    let clock = Arc::new(ConfigurableSampleClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (grant, id, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        69,
+        70,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let deadlines_before = ctrl.bound_connection_deadlines(id).unwrap();
+    assert_eq!(deadlines_before, (61_000, 31_000));
+    let marks_before = ctrl.resource_watermarks().unwrap();
+    let epoch = ctrl.clone();
+    clock.on_sample(
+        move || {
+            epoch.request_stop();
+        },
+        sample_ms,
+    );
+
+    let result = ctrl.begin_bound_request(
+        id,
+        target_for(&ctrl, &profile, managed.slot_id),
+        grant,
+        None,
+    );
+
+    match result {
+        Err(NexusError::RuntimeStopping | NexusError::Unavailable) => {}
+        Err(error) => panic!("sample_ms={sample_ms}，预期停止错误，实际为 {error:?}"),
+        Ok(guard) => panic!(
+            "sample_ms={sample_ms}，停止后仍返回守卫 conn_id={}",
+            guard.conn_id()
+        ),
+    }
+    assert_eq!(ctrl.bound_connection_deadlines(id), Some(deadlines_before));
+    let marks_after = ctrl.resource_watermarks().unwrap();
+    assert_eq!(
+        marks_after.bound_timeouts_reaped,
+        marks_before.bound_timeouts_reaped
+    );
+    assert_eq!(
+        marks_after.prebind_timeouts_reaped,
+        marks_before.prebind_timeouts_reaped
+    );
+    assert_eq!(marks_after.bound_connections.in_use, 1);
+    assert_eq!(marks_after.in_flight_bound_requests, 0);
+    assert_eq!(ctrl.active_registrations(), 0);
+    assert_eq!(host.active_registrations(), 0);
+
+    host.stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(
+        ctrl.resource_watermarks().unwrap().bound_connections.in_use,
+        0
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>构造已绑定连接上的 GetSlot 线帧，只使用合成身份。</summary>
+fn bound_get_slot_frame(target: &TargetAddress, grant_id: GrantId, request_id: u64) -> Vec<u8> {
+    let body = format!(
+        r#"{{"id":"{request_id}","method":"GetSlot","instanceId":"{}","epoch":"{}","profileId":"{}","slotId":"{}","grantId":"{}","params":{{}}}}"#,
+        target.instance_id.to_base64url(),
+        target.epoch.to_base64url(),
+        target.profile_id.as_str(),
+        target.slot_id.to_base64url(),
+        grant_id.to_base64url(),
+    );
+    keynexus_host::encode_frame_bytes(body.as_bytes()).unwrap()
+}
+
+/// <summary>停止落在已收线帧的准入取时时，不得发布守卫、延长连接或执行请求。</summary>
+#[test]
+fn wire_request_stop_during_admission_sample_rejects_dispatch() {
+    let clock = Arc::new(ConfigurableSampleClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (grant, id, offer) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        71,
+        72,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let frame = bound_get_slot_frame(&target, grant, 1);
+    let deadlines_before = ctrl.bound_connection_deadlines(id).unwrap();
+    let epoch = ctrl.clone();
+    // 直接派发先取收帧时刻；第二次取样才进入绑定请求准入。
+    clock.on_nth_sample(
+        move || {
+            epoch.request_stop();
+        },
+        31_000,
+        2,
+    );
+
+    let action = ctrl.dispatch_wire_frame(id, Some(peer_from_offer(&offer)), &frame);
+
+    let reply = match action {
+        keynexus_host::WireDispatchAction::SendFrame(reply) => reply,
+        keynexus_host::WireDispatchAction::SendFrameAndClose(_)
+        | keynexus_host::WireDispatchAction::PreparedGetKey { .. }
+        | keynexus_host::WireDispatchAction::CloseConnection => {
+            panic!("停止后的线帧不得执行、交接或关闭为其他结果")
+        }
+    };
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(
+        reply.contains(r#""code":"UNAVAILABLE""#),
+        "实际应答 {reply}"
+    );
+    assert_eq!(ctrl.bound_connection_deadlines(id), Some(deadlines_before));
+    assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+    assert_eq!(ctrl.active_registrations(), 0);
+    assert_eq!(host.active_registrations(), 0);
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+
+    host.stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>公平调度取时期间请求停止时，不得把守卫和载荷交给调用方，队列须保留到原期清理。</summary>
+#[test]
+fn scheduled_request_stop_during_sample_cannot_return_payload() {
+    let clock = Arc::new(ReaperClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let (grant, id, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        67,
+        68,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let target = target_for(&ctrl, &profile, managed.slot_id);
+    let mut scheduler = keynexus_host::ControlFairScheduler::new();
+    scheduler
+        .enqueue(&ctrl, id, target, grant, None, "synthetic-job")
+        .unwrap();
+    let deadlines_before = ctrl.bound_connection_deadlines(id).unwrap();
+    let epoch = ctrl.clone();
+    *clock.0.lock().unwrap() = Some(Box::new(move || {
+        epoch.request_stop();
+    }));
+
+    let result = scheduler.dequeue_next(&ctrl);
+
+    match result {
+        Err(NexusError::RuntimeStopping | NexusError::Unavailable) => {}
+        Err(error) => panic!("预期停止错误，实际为 {error:?}"),
+        Ok(Some((_guard, payload))) => panic!("停止后仍交出载荷 {payload:?}"),
+        Ok(None) => panic!("停止错误不得被吞掉或改成空队列"),
+    }
+    assert_eq!(scheduler.pending_len(), 1);
+    assert_eq!(ctrl.bound_connection_deadlines(id), Some(deadlines_before));
+    assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+    assert_eq!(ctrl.active_registrations(), 0);
+    assert_eq!(host.active_registrations(), 0);
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+
+    drop(scheduler);
+    host.stop_control(ShutdownDeadline::from_millis(500))
+        .unwrap();
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    assert_eq!(
+        ctrl.resource_watermarks().unwrap().bound_connections.in_use,
+        0
+    );
+    host.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
 /// <summary>取样回调不能同步等待自己。只请求停止则应成功，不能拿旧读数改动已封闭的连接表。</summary>

@@ -1881,8 +1881,29 @@ impl ControlRuntime {
 
         // Sample inside the lock to include time spent waiting for the coordinator.
         let sample = self.inner.clock_guard.sample_verified()?;
+        // 取时或等锁期间可能请求停止。先封闭后续决定，不能回收连接、延长空闲期或消费新的请求编号。
+        self.inner.require_ready()?;
         // Reap expired connections first; if this connection timed out, close it cleanly.
         coord.reap_expired(sample);
+        let (host_reg, control_reg) = match registrations {
+            Ok(registrations) => registrations,
+            Err(err) => {
+                // 仅已收线帧的容量拒绝会走到这里。沿用既有拒绝语义，先消费已接收的编号并
+                // 核对对端与目标，再返回 BUSY；不取得许可、不延长空闲期，也不发布守卫。
+                if let Some((id, peer)) = wire {
+                    let entry = coord.advance_wire_id(conn_id, id)?;
+                    if peer.is_some_and(|p| p != entry.peer) {
+                        return Err(NexusError::Forbidden);
+                    }
+                    entry.verified_peer(&target, grant_id)?;
+                }
+                return Err(err);
+            }
+        };
+        // 最终发布前按宿主到控制期取得短许可。停止先于许可时不改动连接、不消费新的请求编号，
+        // 也不发布守卫；许可先取得时，停止必须等本次有限提交及其原有登记完成排空。
+        let (_host_permit, _control_permit) = acquire_dual_permits(&host_reg, &control_reg)?;
+        self.inner.require_ready()?;
         let entry = if let Some((id, peer)) = wire {
             let entry = coord.advance_wire_id(conn_id, id)?;
             // Verify peer identity & target/grant BEFORE checking processing deadline (Priority 2/4 -> 5).
@@ -1897,7 +1918,6 @@ impl ControlRuntime {
                 .ok_or(NexusError::Forbidden)?
         };
         let peer = entry.verified_peer(&target, grant_id)?;
-        let (host_reg, control_reg) = registrations?;
         // Check processing deadline AFTER verifying bound connection & target/grant (Priority 2/4 -> 5).
         if processing_deadline_ms.is_some_and(|deadline| !sample.is_before(deadline))
             || entry.has_in_flight_request()
@@ -1917,6 +1937,8 @@ impl ControlRuntime {
             RequestState::Reserved
         };
         drop(coord);
+        drop(_host_permit);
+        drop(_control_permit);
         Ok(BoundRequestGuard {
             inner: Arc::clone(&self.inner),
             conn_id,
