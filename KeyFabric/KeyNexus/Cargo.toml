@@ -6,6 +6,7 @@ members = [
     "crates/keynexus-plugin-api",
     "crates/keynexus-host",
     "crates/keynexus-transport",
+    "crates/keynexus-ai",
 ]
 exclude = [
     "Tests/runtime",
@@ -22,4 +23,5 @@ publish = false
 keynexus-types = { path = "crates/keynexus-types" }
 keynexus-core = { path = "crates/keynexus-core" }
 keynexus-plugin-api = { path = "crates/keynexus-plugin-api" }
+keynexus-host = { path = "crates/keynexus-host", default-features = false }
 zeroize = { version = "1.8.1", default-features = false }
