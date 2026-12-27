@@ -882,6 +882,181 @@ impl MonotonicClock for ReaperClock {
     }
 }
 
+/// <summary>只在下一次取时执行一次外部动作，其余读数固定为一秒，便于观察回调内的停机结果。</summary>
+#[derive(Default)]
+struct CallbackClock(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl CallbackClock {
+    /// <summary>安装一次性取时动作。动作执行前释放夹具锁，避免回调查询同一夹具时自锁。</summary>
+    fn on_sample(&self, action: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(action));
+    }
+}
+
+impl MonotonicClock for CallbackClock {
+    /// <summary>取出并执行一次性动作，然后返回不影响普通截止判断的读数。</summary>
+    fn sample(&self) -> Result<ClockSample, NexusError> {
+        let action = self.0.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
+        Ok(ClockSample::exact(1_000))
+    }
+}
+
+/// <summary>在选定的下一次取时尝试三种同步停止。取时前后都不应改变外层操作的结果。</summary>
+fn check_clock_stop<T>(
+    clock: &CallbackClock,
+    host: &Arc<LocalNexusRuntime>,
+    ctrl: &ControlRuntime,
+    operation: impl FnOnce() -> T,
+) -> T {
+    let parent = Arc::clone(host);
+    let epoch = ctrl.clone();
+    let (tx, rx) = sync_channel(1);
+    clock.on_sample(move || {
+        let now = ShutdownDeadline::from_millis(0);
+        tx.send([epoch.stop(now), parent.stop_control(now), parent.stop(now)])
+            .unwrap();
+    });
+    let result = operation();
+    // 在锁外检查，漏调时钟也必须失败。避免断言展开污染被测协调锁或槽锁。
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        [Err(NexusError::CallbackReentrancy); 3]
+    );
+    assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Serving);
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Serving);
+    result
+}
+
+/// <summary>直接受理、线协议受理、查时限及协调锁内的握手复核须使用同一宿主回调保护。</summary>
+#[test]
+fn connection_clock_rejects_self_drain_before_and_during_commit() {
+    let clock = Arc::new(CallbackClock::default());
+    let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+    let host = Arc::new(host);
+    let id = check_clock_stop(&clock, &host, &ctrl, || ctrl.accept_connection()).unwrap();
+    ctrl.disconnect(id);
+    let mut wire =
+        check_clock_stop(&clock, &host, &ctrl, || ctrl.accept_wire_connection()).unwrap();
+    assert!(check_clock_stop(&clock, &host, &ctrl, || wire.remaining_ms()).unwrap() > 0);
+    let peer = peer_from_offer(&make_offer(ctrl.control_runtime_id(), 31, 32));
+    check_clock_stop(&clock, &host, &ctrl, || wire.finish_handshake(peer)).unwrap();
+    assert_eq!(wire.phase(), WirePhase::Reading);
+    drop(wire);
+    assert_eq!(
+        (host.active_registrations(), ctrl.active_registrations()),
+        (0, 0)
+    );
+    host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+}
+
+/// <summary>本地管理经核心槽位时钟查询授权也要拒绝自等，不能先关停再等待持有中的槽锁。</summary>
+#[test]
+fn slot_clock_rejects_self_drain_without_losing_grants() {
+    let clock = Arc::new(CallbackClock::default());
+    let (host, ctrl, profile, managed, _) =
+        start_host_with_clock(public_full_policy(), clock.clone());
+    let host = Arc::new(host);
+    let admin = host.local_admin(managed.slot_id).unwrap();
+    let (grant, id, _) = approve_and_bind(
+        &ctrl,
+        &profile,
+        managed.slot_id,
+        63,
+        64,
+        GrantCapabilities::empty(),
+        60_000,
+        false,
+    );
+    let grants = check_clock_stop(&clock, &host, &ctrl, || admin.list_grants()).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grant_id, grant);
+    ctrl.disconnect(id);
+    host.stop_control(ShutdownDeadline::from_millis(0)).unwrap();
+    assert!(admin.list_grants().unwrap().is_empty());
+    host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+}
+
+/// <summary>嵌套取时返回后外层宿主作用域仍生效，不能借内层操作同步等待自己。</summary>
+#[test]
+fn nested_clock_scopes_keep_outer_host_protected() {
+    let clock = Arc::new(CallbackClock::default());
+    let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+    let host = Arc::new(host);
+    let now = ShutdownDeadline::from_millis(0);
+    let inner = ctrl.clone();
+    let (tx, rx) = sync_channel(1);
+    clock.on_sample(move || {
+        let nested = inner.accept_connection().unwrap();
+        tx.send(nested).unwrap();
+        assert_eq!(inner.stop(now), Err(NexusError::CallbackReentrancy));
+    });
+    let outer = ctrl.accept_connection().unwrap();
+    let nested = rx.recv_timeout(WAIT).unwrap();
+    ctrl.disconnect(nested);
+    ctrl.disconnect(outer);
+    assert_eq!(
+        (host.active_registrations(), ctrl.active_registrations()),
+        (0, 0)
+    );
+    host.stop(now).unwrap();
+}
+
+/// <summary>回调可以停止无嵌套关系的另一宿主，但当前宿主仍受保护。</summary>
+#[test]
+fn clock_callback_can_stop_an_unrelated_host() {
+    let clock = Arc::new(CallbackClock::default());
+    let (outer, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+    let (inner, inner_ctrl, _, _, _) =
+        start_host_with_clock(public_full_policy(), ManualClock::new(1_000));
+    let outer = Arc::new(outer);
+    let inner = Arc::new(inner);
+    let now = ShutdownDeadline::from_millis(0);
+    let parent = Arc::clone(&outer);
+    let inner_check = Arc::clone(&inner);
+    clock.on_sample(move || {
+        inner.stop(now).unwrap();
+        assert_eq!(parent.stop(now), Err(NexusError::CallbackReentrancy));
+    });
+    let id = ctrl.accept_connection().unwrap();
+    ctrl.disconnect(id);
+    assert_eq!(
+        inner_check.lifecycle_state(),
+        RuntimeLifecycleState::Stopped
+    );
+    assert_eq!(outer.lifecycle_state(), RuntimeLifecycleState::Serving);
+    drop(inner_ctrl);
+    outer.stop(now).unwrap();
+}
+
+/// <summary>回调只请求停止时不等待排空，外层受理按既有停止语义拒绝并归还登记。</summary>
+#[test]
+fn clock_callback_may_request_stop_without_waiting() {
+    let clock = Arc::new(CallbackClock::default());
+    let (host, ctrl, _, _, _) = start_host_with_clock(public_full_policy(), clock.clone());
+    let host = Arc::new(host);
+    let epoch = ctrl.clone();
+    let (tx, rx) = sync_channel(1);
+    clock.on_sample(move || {
+        epoch.request_stop();
+        tx.send(()).unwrap();
+    });
+    let result = ctrl.accept_connection();
+    rx.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        result,
+        Err(NexusError::RuntimeStopping | NexusError::Unavailable)
+    ));
+    assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+    assert_eq!(
+        (host.active_registrations(), ctrl.active_registrations()),
+        (0, 0)
+    );
+    host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+}
+
 /// <summary>取样回调不能同步等待自己。只请求停止则应成功，不能拿旧读数改动已封闭的连接表。</summary>
 #[test]
 fn reaper_rejects_self_drain_and_respects_nonblocking_stop() {

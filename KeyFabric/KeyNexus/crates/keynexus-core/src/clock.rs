@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use keynexus_types::NexusError;
 
+use super::gate::RuntimeGate;
+
 mod notification;
 use notification::FaultNotification;
 
@@ -161,19 +163,35 @@ impl MonotonicClock for ManualClock {
 ///
 /// Once the clock reports any failure, invalid interval, or explicit fault injection,
 /// `faulted` is latched to `true` for the remainder of the control epoch and never cleared.
+/// 绑定宿主门控后，初始读数和后续取时都在该宿主回调作用域内执行，防止时钟回调同步等待自身排空。
 pub struct ControlClockGuard {
     clock: Arc<dyn MonotonicClock>,
     notification: FaultNotification,
+    host_gate: Option<Arc<RuntimeGate>>,
 }
 
 impl ControlClockGuard {
     /// Verifies that `clock` produces a valid initial sample before opening a control epoch.
     pub fn verify_and_new(clock: Arc<dyn MonotonicClock>) -> Result<Self, NexusError> {
-        let initial = clock.sample()?;
+        Self::verify_and_new_with_host_gate(clock, None)
+    }
+
+    /// <summary>用指定宿主门控验证初始读数。此后每次取时都在该宿主回调作用域内执行，回调中的同步停机会立即返回重入错误。</summary>
+    /// <remarks>未绑定宿主时保持独立时钟守卫的原有行为。初始读数也处于同一保护内，避免构造期回调提前排空宿主。</remarks>
+    pub fn verify_and_new_with_host_gate(
+        clock: Arc<dyn MonotonicClock>,
+        host_gate: Option<Arc<RuntimeGate>>,
+    ) -> Result<Self, NexusError> {
+        let initial = if let Some(gate) = &host_gate {
+            gate.enter_callback_scope(|| clock.sample())?
+        } else {
+            clock.sample()?
+        };
         ClockSample::interval(initial.earliest_ms(), initial.latest_ms())?;
         Ok(Self {
             clock,
             notification: FaultNotification::default(),
+            host_gate,
         })
     }
 
@@ -181,6 +199,15 @@ impl ControlClockGuard {
     ///
     /// Performs zero heap allocations on initialized clocks.
     pub fn sample_verified(&self) -> Result<ClockSample, NexusError> {
+        if let Some(gate) = &self.host_gate {
+            gate.enter_callback_scope(|| self.sample_verified_inner())
+        } else {
+            self.sample_verified_inner()
+        }
+    }
+
+    /// <summary>执行实际取时并维护一次性失信闩锁。外层方法负责在调用用户时钟前进入宿主回调作用域。</summary>
+    fn sample_verified_inner(&self) -> Result<ClockSample, NexusError> {
         if self.is_faulted() {
             return Err(NexusError::ClockFault);
         }
@@ -280,6 +307,36 @@ mod tests {
         // Even if the underlying clock stops reporting errors, the epoch latch stays tripped.
         clock.set_faulted(false);
         assert_eq!(guard.sample_verified(), Err(NexusError::ClockFault));
+    }
+
+    /// <summary>绑定宿主门控后，初始读数和后续读数都处于该门控的回调作用域。</summary>
+    #[test]
+    fn clock_guard_enters_the_bound_host_scope_for_every_sample() {
+        struct ScopeClock {
+            gate: Arc<crate::RuntimeGate>,
+            samples: Arc<AtomicUsize>,
+        }
+
+        impl MonotonicClock for ScopeClock {
+            fn sample(&self) -> Result<ClockSample, NexusError> {
+                assert!(self.gate.is_in_callback_scope());
+                self.samples.fetch_add(1, Ordering::Relaxed);
+                Ok(ClockSample::exact(100))
+            }
+        }
+
+        let gate = crate::RuntimeGate::new(1);
+        let samples = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ScopeClock {
+            gate: Arc::clone(&gate),
+            samples: Arc::clone(&samples),
+        });
+        let guard =
+            ControlClockGuard::verify_and_new_with_host_gate(clock, Some(Arc::clone(&gate)))
+                .unwrap();
+        assert_eq!(guard.sample_verified(), Ok(ClockSample::exact(100)));
+        assert_eq!(samples.load(Ordering::Relaxed), 2);
+        assert!(!gate.is_in_callback_scope());
     }
 
     #[test]
