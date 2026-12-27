@@ -7,7 +7,7 @@ use keynexus_types::{
 };
 
 use crate::json::Malformed;
-use crate::{anthropic, openai};
+use crate::{anthropic, gemini, openai};
 
 pub(crate) trait Dialect: Sync {
     /// Header that carries the key, and what stands before the key in it.
@@ -30,24 +30,28 @@ pub(crate) trait Dialect: Sync {
 
     fn parse_models(&self, body: &[u8]) -> Result<ModelPage, Malformed>;
 
+    /// <summary>默认方言只把模型放入正文。将模型放入路径的方言另行核查资源名。</summary>
+    fn valid_model(&self, _model: &ProviderModelId) -> bool {
+        true
+    }
+
     /// Path and body of one minimal, fixed, non-streaming request.
     fn inference(&self, operation: OperationKind, model: &ProviderModelId) -> (String, String);
 
     /// Checks that a `200` body is a finished answer to `operation`. The answer is dropped.
     fn check_inference(&self, operation: OperationKind, body: &[u8]) -> Result<(), Malformed>;
 
-    /// The result if a `403` or `404` to an inference request names the model as the reason.
-    fn blames_model(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode>;
+    /// The result where the body of a refusal says more than its status. Asked for any `400`,
+    /// and for a `403` or `404` to an inference request.
+    fn explain(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode>;
 }
 
-/// The dialect an operation belongs to, or `None` where it is not known yet.
-pub(crate) fn of(operation: OperationKind) -> Option<&'static dyn Dialect> {
+/// The dialect an operation belongs to.
+pub(crate) fn of(operation: OperationKind) -> &'static dyn Dialect {
     match operation {
-        OperationKind::OpenAiResponses | OperationKind::OpenAiChatCompletions => {
-            Some(&openai::OpenAi)
-        }
-        OperationKind::AnthropicMessages => Some(&anthropic::Anthropic),
-        OperationKind::GeminiGenerateContent | OperationKind::GeminiEmbedContent => None,
+        OperationKind::OpenAiResponses | OperationKind::OpenAiChatCompletions => &openai::OpenAi,
+        OperationKind::AnthropicMessages => &anthropic::Anthropic,
+        OperationKind::GeminiGenerateContent | OperationKind::GeminiEmbedContent => &gemini::Gemini,
     }
 }
 
@@ -60,14 +64,19 @@ pub(crate) struct ModelPage {
 }
 
 impl ModelPage {
-    /// Adds a model. The lists say nothing reliable about operations, so none is claimed.
-    pub(crate) fn push(&mut self, id: String, label: Option<String>) {
+    /// Adds a model. `operations` are the ones the list itself names, if it does that.
+    pub(crate) fn push(
+        &mut self,
+        id: String,
+        label: Option<String>,
+        operations: AllowedOperations,
+    ) {
         match ProviderModelId::new(id) {
             Ok(id) if self.items.len() < MAX_CATALOG_PAGE_ITEMS => {
                 // A label that does not fit is left out rather than cut.
                 let label = label.and_then(|label| DisplayLabel::new(label).ok());
-                let none = AllowedOperations::empty();
-                self.items.push(CatalogModelItem::new(id, label, none));
+                self.items
+                    .push(CatalogModelItem::new(id, label, operations));
             }
             // Over the page limit, or an identifier the host does not accept.
             _ => self.truncated = true,
@@ -87,7 +96,11 @@ pub(crate) fn push_query_value(query: &mut String, text: &str) {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             query.push(byte as char);
         } else {
-            query.push_str(&format!("%{byte:02X}"));
+            // 逐字节写入两个大写十六进制位，避免每个转义都分配格式化字符串。
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            query.push('%');
+            query.push(HEX[(byte >> 4) as usize] as char);
+            query.push(HEX[(byte & 15) as usize] as char);
         }
     }
 }
@@ -100,17 +113,25 @@ mod tests {
     fn a_page_keeps_what_fits_and_says_so() {
         let mut page = ModelPage::default();
         for i in 0..MAX_CATALOG_PAGE_ITEMS {
-            page.push(format!("m{i}"), None);
+            page.push(format!("m{i}"), None, AllowedOperations::empty());
         }
         assert!(!page.truncated);
-        page.push("one more".into(), None);
+        page.push("one more".into(), None, AllowedOperations::empty());
         assert_eq!((page.items.len(), page.truncated), (256, true));
 
         for id in ["", "a\0b", &"x".repeat(257)] {
             let mut page = ModelPage::default();
-            page.push(id.into(), None);
-            page.push("ok".into(), Some("x".repeat(65)));
-            page.push("ok2".into(), Some("Label".into()));
+            page.push(id.into(), None, AllowedOperations::empty());
+            page.push(
+                "ok".into(),
+                Some("x".repeat(65)),
+                AllowedOperations::empty(),
+            );
+            page.push(
+                "ok2".into(),
+                Some("Label".into()),
+                AllowedOperations::empty(),
+            );
             assert_eq!((page.items.len(), page.truncated), (2, true));
             assert_eq!(page.items[0].display_label, None);
             assert_eq!(
@@ -139,5 +160,44 @@ mod tests {
         let mut query = String::new();
         push_query_value(&mut query, "a&limit=1/ü#%2f");
         assert_eq!(query, "a%26limit%3D1%2F%C3%BC%23%252f");
+    }
+
+    /// <summary>禁止合并两组同名回答或提示反馈，即使其中一组为空也不能作成功证据。</summary>
+    #[test]
+    fn repeated_answer_containers_are_not_evidence() {
+        for body in [
+            r#"{"candidates":[{"finishReason":"STOP"}],"candidates":[]}"#,
+            r#"{"candidates":[],"candida\u0074es":[{"finishReason":"STOP"}]}"#,
+            r#"{"promptFeedback":{},"promptFeedback":{"blockReason":"SAFETY"}}"#,
+        ] {
+            assert_eq!(
+                gemini::Gemini
+                    .check_inference(OperationKind::GeminiGenerateContent, body.as_bytes()),
+                Err(Malformed),
+                "{body}"
+            );
+        }
+    }
+
+    /// <summary>只允许同一份错误提供分类依据，重复或拆开的对象沿用通用状态码。</summary>
+    #[test]
+    fn repeated_error_containers_do_not_classify_a_refusal() {
+        let answers = [
+            openai::OpenAi.explain(404, br#"{"error":{},"error":{"code":"model_not_found"}}"#),
+            anthropic::Anthropic.explain(404, br#"{"type":"error","error":{"type":"not_found_error"},"error":{}}"#),
+            gemini::Gemini.explain(400, br#"{"error":{"status":"INVALID_ARGUMENT"},"error":{"details":[{"reason":"API_KEY_INVALID"}]}}"#),
+            gemini::Gemini.explain(400, br#"{"error":{"status":"INVALID_ARGUMENT","details":[],"details":[{"reason":"API_KEY_INVALID"}]}}"#),
+        ];
+        assert_eq!(answers, [None; 4]);
+    }
+
+    /// <summary>用于鉴别方言的标记即使不是其他厂商的列表，也只能出现一次。</summary>
+    #[test]
+    fn ambiguous_list_marker_is_not_an_anthropic_catalog() {
+        assert_eq!(
+            anthropic::Anthropic
+                .parse_models(br#"{"object":"x","object":"y","data":[],"has_more":false}"#),
+            Err(Malformed)
+        );
     }
 }

@@ -260,6 +260,21 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// <summary>在原始文本上核对一个有限数字，复用语法扫描，不复制或保存整条向量。</summary>
+    pub(crate) fn finite_number(&mut self) -> Result<(), Malformed> {
+        self.peek();
+        let start = self.at;
+        self.number()?;
+        if self.text[start..self.at]
+            .parse::<f64>()
+            .is_ok_and(f64::is_finite)
+        {
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
+    }
+
     fn number(&mut self) -> Result<(), Malformed> {
         self.eat(b"-");
         let leading_zero = self.text.as_bytes().get(self.at) == Some(&b'0');

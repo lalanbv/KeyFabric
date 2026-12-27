@@ -4,7 +4,8 @@
 //! services answer with a subset, so only the fields that carry the result are required.
 
 use keynexus_types::{
-    CanonicalDestination, OperationKind, ProbeResultCode, ProviderModelId, UpstreamPageToken,
+    AllowedOperations, CanonicalDestination, OperationKind, ProbeResultCode, ProviderModelId,
+    UpstreamPageToken,
 };
 
 use crate::dialect::{Dialect, ModelPage, push_query_value};
@@ -51,7 +52,7 @@ impl Dialect for OpenAi {
                 "object" => once(&mut object, r.string()?),
                 "data" => {
                     r.array(|r| {
-                        page.push(parse_model_id(r)?, None);
+                        page.push(parse_model_id(r)?, None, AllowedOperations::empty());
                         Ok(())
                     })?;
                     once(&mut data, ())
@@ -93,7 +94,7 @@ impl Dialect for OpenAi {
         check_inference(operation, body)
     }
 
-    fn blames_model(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode> {
+    fn explain(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode> {
         match status {
             404 if is_model_not_found(body) => Some(ProbeResultCode::ModelNotFound),
             403 if is_model_not_found(body) => Some(ProbeResultCode::ModelPermissionDenied),
@@ -171,9 +172,11 @@ fn parse_choice(r: &mut Reader<'_>) -> Result<(), Malformed> {
 /// Whether an error body names the model as the reason.
 fn is_model_not_found(body: &[u8]) -> bool {
     let mut code = None;
+    let mut error_seen = None;
     let read = json::document(body, |r| {
         r.object(|r, name| match name {
             "error" => {
+                once(&mut error_seen, ())?;
                 r.object(|r, name| match name {
                     // Some services send a number here.
                     "code" => {

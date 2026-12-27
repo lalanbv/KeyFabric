@@ -376,6 +376,17 @@ impl Host {
         host
     }
 
+    /// The same for the Gemini dialect, whose base URL ends in another version.
+    pub fn gemini(upstream: &Upstream) -> Self {
+        let operations = [
+            OperationKind::GeminiGenerateContent,
+            OperationKind::GeminiEmbedContent,
+        ];
+        let host = Self::new(&[&(upstream.origin() + "/v1beta")], &operations);
+        host.set_key(0, 0, KEY);
+        host
+    }
+
     pub fn set_key(&self, setting: usize, if_rev: u64, key: &[u8]) -> u64 {
         self.runtime
             .local_admin(self.settings[setting].slot_id)

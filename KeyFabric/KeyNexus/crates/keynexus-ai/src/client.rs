@@ -53,7 +53,7 @@ impl From<NexusError> for FetchError {
 /// Runs single, host-admitted requests against the destination a setting is bound to.
 ///
 /// The dialect follows from the operation the caller names, and the host refuses operations
-/// the binding does not allow before anything is sent. Gemini operations are not known yet.
+/// the binding does not allow before anything is sent.
 pub struct ProviderClient {
     dialer: Dialer,
 }
@@ -131,7 +131,7 @@ impl ProviderClient {
         operation: OperationKind,
         cancel: &dyn CancellationProbe,
     ) -> Result<ProbeEvidence, NexusError> {
-        let dialect = known(operation)?;
+        let dialect = dialect::of(operation);
         let kind = ProbeKind::TestAuthentication;
         self.probe(target, kind, Some(operation), None, |ticket| {
             let listed = self.probe_list(dialect, target.runtime, ticket, cancel)?;
@@ -151,7 +151,6 @@ impl ProviderClient {
         target: SettingTarget<'_>,
         operation: OperationKind,
     ) -> Result<ProbeEvidence, NexusError> {
-        known(operation)?;
         let kind = ProbeKind::TestProtocol;
         self.probe(target, kind, Some(operation), None, |_| {
             Ok(Err(ProbeResultCode::Unsupported))
@@ -165,7 +164,7 @@ impl ProviderClient {
         operation: OperationKind,
         cancel: &dyn CancellationProbe,
     ) -> Result<ProbeEvidence, NexusError> {
-        let dialect = known(operation)?;
+        let dialect = dialect::of(operation);
         let kind = ProbeKind::FetchModels;
         self.probe(target, kind, Some(operation), None, |ticket| {
             self.probe_list(dialect, target.runtime, ticket, cancel)
@@ -182,23 +181,22 @@ impl ProviderClient {
         user_confirmed_billable: bool,
         cancel: &dyn CancellationProbe,
     ) -> Result<ProbeEvidence, NexusError> {
-        let dialect = known(operation)?;
+        let dialect = dialect::of(operation);
         let confirmed = Some((model, user_confirmed_billable));
         let kind = ProbeKind::TestInference;
         self.probe(target, kind, Some(operation), confirmed, |ticket| {
             let model = ticket
                 .provider_model_id()
                 .ok_or(NexusError::NoModelSelected)?;
+            if !dialect.valid_model(model) {
+                return Err(NexusError::InvalidArgument);
+            }
             let (path, body) = dialect.inference(operation, model);
             let read = |response: Response<Reading<'_>>| match response.status {
                 200 => dialect
                     .check_inference(operation, &response.read_json()?)
                     .map_err(|_| ProbeResultCode::ProtocolIncompatible),
-                status @ (403 | 404) => {
-                    let blamed = dialect.blames_model(status, &response.read_json()?);
-                    Err(blamed.unwrap_or_else(|| refusal(status)))
-                }
-                status => Err(refusal(status)),
+                _ => Err(refused(dialect, response, true)),
             };
             let request = Outgoing {
                 dialect,
@@ -225,7 +223,7 @@ impl ProviderClient {
         operation: OperationKind,
         cancel: &dyn CancellationProbe,
     ) -> Result<CatalogSnapshot, FetchError> {
-        let dialect = known(operation)?;
+        let dialect = dialect::of(operation);
         let runtime = target.runtime;
         // Dropping the ticket on any early return ends the round and marks its pages partial.
         let mut ticket = runtime.begin_catalog_refresh(
@@ -440,17 +438,12 @@ impl<'a> Outgoing<'a> {
     }
 }
 
-/// Refuses unknown dialects before the host is asked, so that no key can go out in a wrong form.
-fn known(operation: OperationKind) -> Result<&'static dyn Dialect, NexusError> {
-    dialect::of(operation).ok_or(NexusError::OperationNotAllowed)
-}
-
 fn read_models(
     dialect: &dyn Dialect,
     response: Response<Reading<'_>>,
 ) -> Result<(ModelPage, usize), ProbeResultCode> {
     if response.status != 200 {
-        return Err(refusal(response.status));
+        return Err(refused(dialect, response, false));
     }
     let body = response.read_json()?;
     dialect
@@ -459,7 +452,25 @@ fn read_models(
         .map_err(|_| ProbeResultCode::ProtocolIncompatible)
 }
 
-/// Result for a status other than `200`. The body is not looked at.
+/// Result for a status other than `200`. The body is read only where a dialect may use it.
+fn refused(
+    dialect: &dyn Dialect,
+    response: Response<Reading<'_>>,
+    inference: bool,
+) -> ProbeResultCode {
+    let status = response.status;
+    let explained = if status == 400 || (inference && matches!(status, 403 | 404)) {
+        // 仅完整响应可用于细分状态。不能把取消、截断或超限当成认证拒绝。
+        match response.read_json() {
+            Ok(body) => dialect.explain(status, &body),
+            Err(code) => return code,
+        }
+    } else {
+        None
+    };
+    explained.unwrap_or_else(|| refusal(status))
+}
+
 fn refusal(status: u16) -> ProbeResultCode {
     match status {
         300..=399 => ProbeResultCode::UnexpectedRedirect,
