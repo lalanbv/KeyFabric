@@ -80,7 +80,7 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 | 在途请求 | 已准入的一次带走当时的 key，轮换后下一次才拿新 key |
 | 源版本变化 | `routeRev` 前进，快照显示新版本，之后的投递证据带新代际 |
 
-假数据面不解析任何真实产品（CC Switch、magpie）的配置格式，映射直接写成路由草稿。真实产品的非秘密映射按 29 号文档放在 `keynexus-host::route_compat` 的约定文件中，该路径尚待登记。
+以上场景的映射直接写成路由草稿。`cc_switch` 子模块改用 `keynexus-host::route_compat::cc_switch` 生成草稿，并按公开源码另写一个假 CC Switch 来选路，逐个对照放行结果，见 [CC Switch 名字映射](../../Docs/i5-cc-switch-route-map-checks.md)。两者都不解析真实产品的配置文件。magpie 尚无映射。
 
 `turn_interleavings` 是 KF-16 的独立复核。它按 21 号文档另写一个小模型，与真实宿主执行同一串随机操作，每步对照是否获准、交出的 key 和对话状态。共 2000 个固定种子，各 250 步，三条对话（一条固定叶子、两条跟随组）共用三把合成 key。失败时给出种子与步数，可直接复现。
 
