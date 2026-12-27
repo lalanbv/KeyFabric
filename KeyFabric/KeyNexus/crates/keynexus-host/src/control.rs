@@ -541,7 +541,10 @@ impl ControlRuntimeInner {
         if config.server_ca_der.is_empty() || config.server_ca_der.len() > MAX_CA_DER_BYTES {
             return Err(NexusError::InvalidArgument);
         }
-        let clock_guard = Arc::new(ControlClockGuard::verify_and_new(config.clock)?);
+        let clock_guard = Arc::new(ControlClockGuard::verify_and_new_with_host_gate(
+            config.clock,
+            Some(Arc::clone(&host_gate)),
+        )?);
         let mut mac_bytes = [0u8; 32];
         if getrandom::getrandom(&mut mac_bytes).is_err() {
             mac_bytes.zeroize();
@@ -796,11 +799,8 @@ impl ControlRuntime {
         // 主动扫描没有连接对象代持登记。先登记再调用时钟，既不持协调锁也不占提交许可。
         let host = self.inner.host_gate.register_control_linked()?;
         let control = self.inner.control_gate.register()?;
-        // 宿主和控制期的同步停止都检查宿主回调作用域，禁止时钟等待本次扫描自身。
-        let sample = self
-            .inner
-            .host_gate
-            .enter_callback_scope(|| self.connection_sample())?;
+        // 时钟守卫在每次取时进入宿主回调作用域，禁止回调同步等待本次扫描自身。
+        let sample = self.connection_sample()?;
         let mut coord = self
             .inner
             .coordinator
