@@ -1,6 +1,6 @@
 # KF-07 · I0 冻结候选与放行记录
 
-**I0 / M0 待冻结。** 当前复跑输入以 [KF-07 工单](https://github.com/lalanbv/KeyFabric/issues/73) 最新明确登记的完整 SHA 为准，不跟随浮动的 `main`。本页最近的已复跑输入见 [KF-07 同源交接](#kf-07-同源交接)。以下历史候选和结果各自保留原源。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
+**I0 / M0 待冻结。** 当前复跑输入以 [KF-07 工单](https://github.com/lalanbv/KeyFabric/issues/73) 最新明确登记的完整 SHA 为准，不跟随浮动的 `main`。本页最近的已复跑输入见 [2026-12-27 同源复验](#2026-12-27-同源复验)。以下历史候选和结果各自保留原源。完成判据见 [两人计划](29-two-person-development-plan.md#i0--启动与冻结) 和 [M0 六类产物](24-implementation-contract-audit.md#m0-冻结产物)。
 
 ## 源版本与公共制品
 
@@ -251,6 +251,26 @@ A 从 [`113886d2ba9b6a9bd3e7adbf7724a7ff0aa71799`](https://github.com/lalanbv/Ke
 [主线三个作业](https://github.com/lalanbv/KeyFabric/actions/runs/51644134484/attempts/1)均检出上述完整提交。Ubuntu 和 Windows 稳定版均执行了向量命令及六项回环交接，最低版作业未执行这两组命令。平台探针在 Ubuntu 通过 6 项、略过 2 项，两个 Windows 作业各通过 5 项、略过 1 项。macOS 的平台测试为零项，不计通过。
 
 当前仅交接复跑输入。仍需 B 独立核对同一源和双方接口，补齐[实机时钟 #5](https://github.com/lalanbv/KeyFabric/issues/5)、[失信退场 #195](https://github.com/lalanbv/KeyFabric/issues/195)及[双进程 #58](https://github.com/lalanbv/KeyFabric/issues/58)对应阶段的证据。[同槽时延 #143](https://github.com/lalanbv/KeyFabric/issues/143#issuecomment-8042820160)仍有超限场次。[持久化交接 #247](https://github.com/lalanbv/KeyFabric/pull/247#issuecomment-8042797947)只验证临时整数记录。未放行生产性能、持久化或平台支持。
+
+### 2026-12-27 同源复验
+
+A 从 [`d9136fd3bc1e0740486271647f32f0aef9f977a2`](https://github.com/lalanbv/KeyFabric/commit/d9136fd3bc1e0740486271647f32f0aef9f977a2) 分别导出主库、KeyNexus 和 KeyScout，并逐文件比对主库与两棵独立子树。主库树为 `1c3ed10c980feca2c809040bf19cd5860d96a9fb`，KeyNexus 树为 `621a0ed5b171fd771ec011ae7bc871a67e6e9e1a`，KeyScout 树为 `7bbaef9d597b0abadbdade863f1a8c5872330794`，公共契约树为 `fa703e5be2e104d854de066dd07500f59158828b`。六份公共制品的 Git 原始字节 SHA-256 均与[摘要表](#公共制品与摘要)一致，`keyfabric/0`、`write-recovery-2` 和向量数 200、367、129 不变。
+
+环境为 macOS 27.3.1 ARM64、Apple M5 Pro、18 逻辑核心、64 GiB 内存，Rust 1.100.1、1.88.0、1.85.0，Python 3.11.18 和 .NET SDK 11.0.101。Rust 使用锁定依赖离线运行。首次以 `+1.100.1` 启动时，已安装别名因缺少工具链 manifest 而在执行测试前退出。随后核对 `+stable` 的实际版本为 1.100.1，本轮以该别名完成稳定版检查。未重装工具链，也未把启动失败计作测试结果。
+
+| 复验范围 | 工具链与观察 |
+|---|---|
+| 契约与跨端 | Rust 1.100.1 和 1.85.0 各通过请求 200 条、应答 367 条、配对 129 条及契约测试 36 项。Python 3.11 通过同三组向量，C# 通过请求 200 条。Rust 1.100.1 和 1.88.0 各通过跨 SDK 对照 17 项。 |
+| 运行时与模型 | Rust 1.100.1 和 1.85.0 各通过运行时 99 项、宿主独立核对 26 项、本地槽 9 项、Loom 12 项。Loom 包含独立关停 5 项、同源宿主门控 5 项和时钟通知 2 项。TLC 的两个模型文件相对 `113886d` 无差异，本轮未重跑 TLC，[原模型结果](#2026-12-25-同源复验)仍归属 `113886d`，不改记为本次实测。 |
+| 两套独立 SDK | Rust 1.100.1 和 1.88.0 各通过 KeyNexus 全功能 628 项、KeyScout 全功能 149 项，均无失败。KeyNexus 各有 6 项手动量测，已在同源优化构建中按完整名称分别另行通过，不计入 628 项。 |
+| RT-02 回环交接 | .NET 11 六项通过。交接后场景收到一条 120 字节合成请求并回 `204`，其余场景没有 HTTP 请求。本机成功场景协商 TLS 1.2。 |
+| 分配与时延 | 两版 Rust 各通过核心分配 16 项、宿主分配 10 项。两版全量 `perf_nexus_alloc` 的生产准入路径均为零分配，故意分配对照均被检出。两版全量 `perf_nexus_latency` 完成，八线程同槽最差 p99 分别为 2.250、2.292 微秒。该数值仅为本机合成观察，不替代目标平台、持续竞争或发行判定。 |
+
+执行手动量测时，首次门控量测的筛选器遗漏模块路径，命令虽退出 0 但实际执行 0 项，因此未计为通过。改用 `shutdown_phases::measure_gate_shutdown` 的完整名称后，两版各实际执行 1 项并通过。其余五项手动量测、两版分配示例和 .NET 11 的 HTTPS 交接均已核对实际用例或输出。
+
+[同源主线检查 52065766054](https://github.com/lalanbv/KeyFabric/actions/runs/52065766054)的 Ubuntu、Windows、Rust 1.88 三个作业均成功，检出上述完整提交。Ubuntu 和 Windows 的公共向量、六项 RT-02 回环交接及模型检查均通过，两个平台探针均为 0 项 `FAIL`。[CodeQL 52065765598](https://github.com/lalanbv/KeyFabric/actions/runs/52065765598)四项分析和 [RustSec 52065766053](https://github.com/lalanbv/KeyFabric/actions/runs/52065766053)均成功。托管平台的 TLS 1.3 观察与本机 TLS 1.2 分列，握手指标不代替实际交付。
+
+本次只交接 A 侧同源复跑输入，不办理冻结或发行。B 仍需从该 SHA 独立复跑并确认双方接口。实机时钟与恢复后首个决定继续按 [#5](https://github.com/lalanbv/KeyFabric/issues/5)、[#195](https://github.com/lalanbv/KeyFabric/issues/195)和 [#280](https://github.com/lalanbv/KeyFabric/issues/280)取证，双平台常驻与真实传输按 [#58](https://github.com/lalanbv/KeyFabric/issues/58)验收。目标原生、持续竞争和长时稳定继续由 [#134](https://github.com/lalanbv/KeyFabric/issues/134)、[#143](https://github.com/lalanbv/KeyFabric/issues/143)、[#177](https://github.com/lalanbv/KeyFabric/issues/177)跟踪。生产持久化后端和实际产品宿主仍未放行，对应 [#32](https://github.com/lalanbv/KeyFabric/issues/32)与 [#202](https://github.com/lalanbv/KeyFabric/issues/202)。
 
 ## 冻结决定与下一阶段
 
