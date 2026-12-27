@@ -111,17 +111,26 @@ impl Dialect for Gemini {
     /// has the same status, but the path is fixed here.
     fn explain(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode> {
         let mut code = None;
+        // 状态和详情必须来自同一个错误对象，不能跨多个同名字段拼接。
+        let mut error_seen = None;
+        let mut details_seen = None;
         let mut bad_key = false;
         json::document(body, |r| {
             r.object(|r, name| match name {
-                "error" => r.object(|r, name| match name {
-                    "status" => once(&mut code, r.string()?),
-                    "details" => r.array(|r| {
-                        bad_key |= is_bad_key(r)?;
-                        Ok(())
-                    }),
-                    _ => r.skip(),
-                }),
+                "error" => {
+                    once(&mut error_seen, ())?;
+                    r.object(|r, name| match name {
+                        "status" => once(&mut code, r.string()?),
+                        "details" => {
+                            once(&mut details_seen, ())?;
+                            r.array(|r| {
+                                bad_key |= is_bad_key(r)?;
+                                Ok(())
+                            })
+                        }
+                        _ => r.skip(),
+                    })
+                }
                 _ => r.skip(),
             })
         })
@@ -176,25 +185,34 @@ fn parse_model(r: &mut Reader<'_>, page: &mut ModelPage) -> Result<(), Malformed
 /// Whether there are candidates that all came to an end, or the prompt was blocked. Either way
 /// the request went through. Any reason will do, also ones added later.
 fn has_finished_answer(body: &[u8]) -> Result<bool, Malformed> {
+    // 空数组或空反馈同样算一次声明，不能用元素个数替代字段是否出现。
+    let mut candidates_seen = None;
+    let mut feedback_seen = None;
     let mut candidates = 0_usize;
     let mut finished = 0_usize;
     let mut blocked = None;
     json::document(body, |r| {
         r.object(|r, name| match name {
-            "candidates" => r.array(|r| {
-                let mut reason = None;
+            "candidates" => {
+                once(&mut candidates_seen, ())?;
+                r.array(|r| {
+                    let mut reason = None;
+                    r.object(|r, name| match name {
+                        "finishReason" => once(&mut reason, r.string()?),
+                        _ => r.skip(),
+                    })?;
+                    candidates += 1;
+                    finished += usize::from(reason.is_some_and(|reason| !reason.is_empty()));
+                    Ok(())
+                })
+            }
+            "promptFeedback" => {
+                once(&mut feedback_seen, ())?;
                 r.object(|r, name| match name {
-                    "finishReason" => once(&mut reason, r.string()?),
+                    "blockReason" => once(&mut blocked, r.string()?),
                     _ => r.skip(),
-                })?;
-                candidates += 1;
-                finished += usize::from(reason.is_some_and(|reason| !reason.is_empty()));
-                Ok(())
-            }),
-            "promptFeedback" => r.object(|r, name| match name {
-                "blockReason" => once(&mut blocked, r.string()?),
-                _ => r.skip(),
-            }),
+                })
+            }
             _ => r.skip(),
         })
     })?;

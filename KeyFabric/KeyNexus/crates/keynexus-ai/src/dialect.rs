@@ -161,4 +161,43 @@ mod tests {
         push_query_value(&mut query, "a&limit=1/ü#%2f");
         assert_eq!(query, "a%26limit%3D1%2F%C3%BC%23%252f");
     }
+
+    /// <summary>禁止合并两组同名回答或提示反馈，即使其中一组为空也不能作成功证据。</summary>
+    #[test]
+    fn repeated_answer_containers_are_not_evidence() {
+        for body in [
+            r#"{"candidates":[{"finishReason":"STOP"}],"candidates":[]}"#,
+            r#"{"candidates":[],"candida\u0074es":[{"finishReason":"STOP"}]}"#,
+            r#"{"promptFeedback":{},"promptFeedback":{"blockReason":"SAFETY"}}"#,
+        ] {
+            assert_eq!(
+                gemini::Gemini
+                    .check_inference(OperationKind::GeminiGenerateContent, body.as_bytes()),
+                Err(Malformed),
+                "{body}"
+            );
+        }
+    }
+
+    /// <summary>只允许同一份错误提供分类依据，重复或拆开的对象沿用通用状态码。</summary>
+    #[test]
+    fn repeated_error_containers_do_not_classify_a_refusal() {
+        let answers = [
+            openai::OpenAi.explain(404, br#"{"error":{},"error":{"code":"model_not_found"}}"#),
+            anthropic::Anthropic.explain(404, br#"{"type":"error","error":{"type":"not_found_error"},"error":{}}"#),
+            gemini::Gemini.explain(400, br#"{"error":{"status":"INVALID_ARGUMENT"},"error":{"details":[{"reason":"API_KEY_INVALID"}]}}"#),
+            gemini::Gemini.explain(400, br#"{"error":{"status":"INVALID_ARGUMENT","details":[],"details":[{"reason":"API_KEY_INVALID"}]}}"#),
+        ];
+        assert_eq!(answers, [None; 4]);
+    }
+
+    /// <summary>用于鉴别方言的标记即使不是其他厂商的列表，也只能出现一次。</summary>
+    #[test]
+    fn ambiguous_list_marker_is_not_an_anthropic_catalog() {
+        assert_eq!(
+            anthropic::Anthropic
+                .parse_models(br#"{"object":"x","object":"y","data":[],"has_more":false}"#),
+            Err(Malformed)
+        );
+    }
 }

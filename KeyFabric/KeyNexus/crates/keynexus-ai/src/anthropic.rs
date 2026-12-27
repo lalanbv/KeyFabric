@@ -45,6 +45,7 @@ impl Dialect for Anthropic {
 
     fn parse_models(&self, body: &[u8]) -> Result<ModelPage, Malformed> {
         let mut page = ModelPage::default();
+        let mut object_seen = None;
         let mut data = None;
         let mut has_more = None;
         let mut last_id = None;
@@ -52,6 +53,7 @@ impl Dialect for Anthropic {
             r.object(|r, name| match name {
                 // 空数组没有可辨认的模型字段，明确的外部列表标志优先于分页标志。
                 "object" => {
+                    once(&mut object_seen, ())?;
                     if r.string_or_skip()?.as_deref() == Some("list") {
                         return Err(Malformed);
                     }
@@ -124,14 +126,18 @@ impl Dialect for Anthropic {
     /// fixed here, so the model is the likely reason, unless the base URL has a wrong prefix.
     fn explain(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode> {
         let mut kind = None;
+        let mut error_seen = None;
         let mut error = None;
         json::document(body, |r| {
             r.object(|r, name| match name {
                 "type" => once(&mut kind, r.string()?),
-                "error" => r.object(|r, name| match name {
-                    "type" => once(&mut error, r.string()?),
-                    _ => r.skip(),
-                }),
+                "error" => {
+                    once(&mut error_seen, ())?;
+                    r.object(|r, name| match name {
+                        "type" => once(&mut error, r.string()?),
+                        _ => r.skip(),
+                    })
+                }
                 _ => r.skip(),
             })
         })

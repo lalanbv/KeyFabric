@@ -172,9 +172,11 @@ fn parse_choice(r: &mut Reader<'_>) -> Result<(), Malformed> {
 /// Whether an error body names the model as the reason.
 fn is_model_not_found(body: &[u8]) -> bool {
     let mut code = None;
+    let mut error_seen = None;
     let read = json::document(body, |r| {
         r.object(|r, name| match name {
             "error" => {
+                once(&mut error_seen, ())?;
                 r.object(|r, name| match name {
                     // Some services send a number here.
                     "code" => {

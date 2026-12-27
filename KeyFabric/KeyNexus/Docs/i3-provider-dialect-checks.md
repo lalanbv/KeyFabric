@@ -43,7 +43,7 @@ let catalog = client.fetch_models(target, OperationKind::OpenAiResponses, &cance
 | Key 无效 | 401 | 401 | **400**，且错误详情含 `API_KEY_INVALID` |
 | 模型不存在 | 404 且错误码为 `model_not_found` | 404 且错误类型为 `not_found_error` | 404 且错误状态为 `NOT_FOUND` |
 
-三种方言互不接受对方的列表和推理应答。
+三种方言互不接受对方的列表和推理应答。用于判定目录和推理成功的字段只接受一次，即使一次是空容器也不能重复。对错误响应，重复的错误对象或详情字段不能提供更具体的分类，仍按通用状态码处理。未知扩展字段继续跳过。
 
 Anthropic 的几点说明：
 
