@@ -14,7 +14,7 @@ use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
     CertFingerprint, ControlRuntimeId, DisplayLabel, EndpointId, GrantCapabilities, GrantId,
     OfferId, OperationKind, OwnerId, PairingOffer, ProfileId, ProviderBinding, ProviderId,
-    ProviderModelId, SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress,
+    ProviderModelId, SettingId, SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress,
     TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
 
@@ -26,6 +26,8 @@ pub struct Host {
     pub slot_id: SlotId,
     /// 全部 slot，第一个就是 `slot_id`。
     pub slot_ids: Vec<SlotId>,
+    /// 与 `slot_ids` 逐条对应。
+    pub setting_ids: Vec<SettingId>,
     pub target: TargetAddress,
     /// 允许外部写入之后的 slot `rev`。
     pub rev_after_allow: u64,
@@ -132,6 +134,11 @@ pub fn prepare_host_with<T>(
         .map(|setting| setting.slot_id)
         .collect();
     let slot_id = slot_ids[0];
+    let setting_ids = started
+        .registered_settings
+        .iter()
+        .map(|setting| setting.setting_id)
+        .collect();
     let clock = ManualClock::new(10_000);
     let (control, kept) = open_control(&runtime, &clock, identity);
     let id = control.control_runtime_id();
@@ -148,6 +155,7 @@ pub fn prepare_host_with<T>(
         profile_id,
         slot_id,
         slot_ids,
+        setting_ids,
         target,
         rev_after_allow: 0,
     };
