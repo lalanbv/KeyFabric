@@ -519,6 +519,9 @@ pub(crate) struct ControlRuntimeInner {
     coordinator: Mutex<PairingCoordinator>,
     cursors: Mutex<CursorTable>,
     next_conn_id: AtomicU64,
+    /// <summary>仅在单元测试观测最终双许可与就绪复核之间的宿主调用点。</summary>
+    #[cfg(test)]
+    final_bound_request_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ControlRuntimeInner {
@@ -591,6 +594,8 @@ impl ControlRuntimeInner {
             coordinator,
             cursors,
             next_conn_id: AtomicU64::new(1),
+            #[cfg(test)]
+            final_bound_request_probe: Mutex::new(None),
         });
         let weak_inner = Arc::downgrade(&inner);
         let installed = inner.clock_guard.set_fault_handler(Arc::new(move || {
@@ -620,6 +625,15 @@ impl ControlRuntimeInner {
             return Err(NexusError::Unavailable);
         }
         Ok(())
+    }
+
+    /// <summary>取出并执行一次性观测；正式构建不编译此入口，观测回调不跨退出保留。</summary>
+    #[cfg(test)]
+    fn observe_final_bound_request_permits(&self) {
+        let observer = self.final_bound_request_probe.lock().unwrap().take();
+        if let Some(observer) = observer {
+            observer();
+        }
     }
 
     pub(crate) fn request_stop(&self) {
@@ -1908,6 +1922,8 @@ impl ControlRuntime {
         // 最终发布前按宿主到控制期取得短许可。停止先于许可时不改动连接、不消费新的请求编号，
         // 也不发布守卫；许可先取得时，停止必须等本次有限提交及其原有登记完成排空。
         let (_host_permit, _control_permit) = acquire_dual_permits(&host_reg, &control_reg)?;
+        #[cfg(test)]
+        self.inner.observe_final_bound_request_permits();
         self.inner.require_ready()?;
         let entry = if let Some((id, peer)) = wire {
             let entry = coord.advance_wire_id(conn_id, id)?;
@@ -4343,4 +4359,254 @@ fn reaper_rejects_full_groups_before_sampling() {
     clock.advance(CONTROL_PREBIND_TIMEOUT_MS);
     assert_eq!(ctrl.reap_expired_connections(), Ok((1, 0)));
     host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+}
+
+/// <summary>覆盖最终双许可之后、就绪复核之前的确定性停止，不依赖线程调度。</summary>
+#[cfg(test)]
+mod bound_request_commit_tests {
+    use super::*;
+    use crate::{LocalSettingSpec, ModelSpec, NexusBuilder};
+    use keynexus_core::ManualClock;
+    use keynexus_types::{
+        AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, EndpointId,
+        OperationKind, ProviderModelId, SlotVisibility,
+    };
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::Duration;
+
+    /// <summary>建立带公开受管槽的宿主与已就绪控制期，不启动传输或真实端点。</summary>
+    fn fixture() -> (
+        Arc<crate::LocalNexusRuntime>,
+        ControlRuntime,
+        ProfileId,
+        SlotId,
+    ) {
+        let mut builder = NexusBuilder::new(ApplicationId::new("final-permit-host").unwrap());
+        let profile = builder
+            .register_profile(
+                ProfileId::new("main").unwrap(),
+                DisplayLabel::new("Main Profile").unwrap(),
+            )
+            .unwrap();
+        let managed = builder
+            .register_local_setting(
+                &profile,
+                LocalSettingSpec {
+                    label: DisplayLabel::new("Managed Slot").unwrap(),
+                    slot_label: Some(SlotLabel::new("managed-primary").unwrap()),
+                    binding: ProviderBinding {
+                        binding_id: BindingId::from_bytes([0x51; 16]),
+                        provider_id: ProviderId::new("openai").unwrap(),
+                        endpoint_id: EndpointId::new("primary").unwrap(),
+                        destination: CanonicalDestination::parse_https(
+                            "https://api.example.test/v1",
+                        )
+                        .unwrap(),
+                        auth_mode: AuthMode::ApiKey,
+                        allowed_operations: AllowedOperations::single(
+                            OperationKind::OpenAiChatCompletions,
+                        ),
+                    },
+                    access_policy: SlotAccessPolicy {
+                        visibility: SlotVisibility::Public,
+                        discover: true,
+                        pair: true,
+                        inspect: true,
+                        preview_config: true,
+                        get_key: true,
+                        write_credential: true,
+                        write_config: true,
+                    },
+                    initial_models: vec![ModelSpec {
+                        provider_model_id: ProviderModelId::new("gpt-synthetic-1").unwrap(),
+                        label: DisplayLabel::new("Synthetic 1").unwrap(),
+                        operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+                        enabled: true,
+                    }],
+                },
+            )
+            .unwrap();
+        let started = builder.start_local().unwrap();
+        let host = Arc::new(started.runtime);
+        let ctrl = host
+            .start_control(ControlStartConfig {
+                clock: ManualClock::new(1_000),
+                server_ca_der: vec![0x30, 0x82, 0x01, 0x55],
+                server_leaf_sha256: CertFingerprint::from_bytes([0x55; 32]),
+                registry_label: None,
+            })
+            .unwrap();
+        ctrl.mark_listener_ready(ctrl.control_runtime_id()).unwrap();
+        (host, ctrl, profile, managed.slot_id)
+    }
+
+    /// <summary>完成合成授权与绑定，返回后续请求所需的身份、目标和连接。</summary>
+    fn approve_bound(
+        ctrl: &ControlRuntime,
+        profile: &ProfileId,
+        slot: SlotId,
+    ) -> (GrantId, u64, VerifiedPeerIdentity, TargetAddress) {
+        let runtime = ctrl.control_runtime_id();
+        let offer = PairingOffer {
+            offer_id: OfferId::from_bytes([0x56; 16]),
+            instance_id: runtime.instance_id,
+            epoch: runtime.epoch,
+            client_ca_der: vec![0x30, 0x56],
+            client_leaf_sha256: CertFingerprint::from_bytes([0x57; 32]),
+        };
+        let pending = ctrl
+            .import_pairing_offer(
+                profile,
+                slot,
+                offer.clone(),
+                GrantCapabilities::empty(),
+                60_000,
+                None,
+            )
+            .unwrap();
+        let (_, material) = ctrl.approve_grant(&pending).unwrap();
+        let grant = material.approval.grant_id;
+        let conn = ctrl.accept_connection().unwrap();
+        let peer = VerifiedPeerIdentity {
+            instance_id: runtime.instance_id,
+            epoch: runtime.epoch,
+            client_leaf_sha256: offer.client_leaf_sha256,
+        };
+        let target = TargetAddress {
+            instance_id: runtime.instance_id,
+            epoch: runtime.epoch,
+            profile_id: profile.clone(),
+            slot_id: slot,
+        };
+        ctrl.bind_target(conn, Some(peer), target.clone(), grant)
+            .unwrap();
+        (grant, conn, peer, target)
+    }
+
+    /// <summary>构造不含秘密的合成线帧，编号用于验证拒绝路径不消费请求。</summary>
+    fn request_frame(target: &TargetAddress, grant: GrantId, request_id: u64) -> Vec<u8> {
+        let body = format!(
+            r#"{{"id":"{request_id}","method":"GetSlot","instanceId":"{}","epoch":"{}","profileId":"{}","slotId":"{}","grantId":"{}","params":{{}}}}"#,
+            target.instance_id.to_base64url(),
+            target.epoch.to_base64url(),
+            target.profile_id.as_str(),
+            target.slot_id.to_base64url(),
+            grant.to_base64url(),
+        );
+        crate::wire::encode_frame_bytes(body.as_bytes()).unwrap()
+    }
+
+    /// <summary>安装一次性观测，先回报两级许可计数，再按指定来源非阻塞请求停止。</summary>
+    fn install_probe(
+        ctrl: &ControlRuntime,
+        host: Arc<crate::LocalNexusRuntime>,
+        stop_host: bool,
+    ) -> Receiver<(usize, usize)> {
+        let (sender, receiver) = channel();
+        let epoch = ctrl.clone();
+        *ctrl.inner.final_bound_request_probe.lock().unwrap() = Some(Box::new(move || {
+            let permits = (
+                epoch.inner.host_gate.active_permits(),
+                epoch.inner.control_gate.active_permits(),
+            );
+            let _ = sender.send(permits);
+            if stop_host {
+                host.request_stop();
+            } else {
+                epoch.request_stop();
+            }
+        }));
+        receiver
+    }
+
+    /// <summary>读取非秘密绑定状态，供拒绝前后比较编号和请求占位。</summary>
+    fn request_snapshot(ctrl: &ControlRuntime, conn: u64) -> (u64, bool) {
+        let coord = ctrl.inner.coordinator.lock().unwrap();
+        let entry = coord.bound_connections.get(&conn).unwrap();
+        (entry.last_request_id, entry.has_in_flight_request())
+    }
+
+    /// <summary>先核对观测点的两级许可，再允许外层判断结果，避免错误码差异掩盖调用顺序。</summary>
+    fn assert_observed_after_dual_permits(observed: Receiver<(usize, usize)>) {
+        assert_eq!(
+            observed.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (1, 1),
+            "观测必须发生在宿主与控制期双许可均已取得之后"
+        );
+    }
+
+    /// <summary>验证最终提交栅栏：先取得双许可，再复核停止，失败后保持编号、水位并允许排空。</summary>
+    fn check_stop_after_dual_permits(stop_host: bool, wire: bool) {
+        let (host, ctrl, profile, slot) = fixture();
+        let (grant, conn, peer, target) = approve_bound(&ctrl, &profile, slot);
+        let deadlines_before = ctrl.bound_connection_deadlines(conn).unwrap();
+        let marks_before = ctrl.resource_watermarks().unwrap();
+        let request_before = request_snapshot(&ctrl, conn);
+        let observed = install_probe(&ctrl, Arc::clone(&host), stop_host);
+
+        if wire {
+            let frame = request_frame(&target, grant, 1);
+            let action = ctrl.dispatch_wire_frame(conn, Some(peer), &frame);
+            assert_observed_after_dual_permits(observed);
+            let crate::wire::WireDispatchAction::SendFrame(reply) = action else {
+                panic!("停止后的线帧不得发布守卫、载荷或改成其他关闭结果");
+            };
+            let reply = String::from_utf8_lossy(&reply);
+            assert!(
+                reply.contains(r#""code":"UNAVAILABLE""#),
+                "实际应答 {reply}"
+            );
+        } else {
+            let result = ctrl.begin_bound_request(conn, target, grant, None);
+            assert_observed_after_dual_permits(observed);
+            assert_eq!(result.err(), Some(NexusError::Unavailable));
+        }
+
+        assert_eq!(
+            ctrl.bound_connection_deadlines(conn),
+            Some(deadlines_before)
+        );
+        assert_eq!(request_snapshot(&ctrl, conn), request_before);
+        assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+        assert_eq!(ctrl.active_registrations(), 0);
+        assert_eq!(host.active_registrations(), 0);
+        assert_eq!(ctrl.inner.host_gate.active_permits(), 0);
+        assert_eq!(ctrl.inner.control_gate.active_permits(), 0);
+        assert_eq!(ctrl.resource_watermarks().unwrap(), marks_before);
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Draining);
+        assert_eq!(
+            host.lifecycle_state(),
+            if stop_host {
+                RuntimeLifecycleState::Draining
+            } else {
+                RuntimeLifecycleState::Serving
+            }
+        );
+
+        host.stop(ShutdownDeadline::from_millis(500)).unwrap();
+        assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        assert_eq!(host.lifecycle_state(), RuntimeLifecycleState::Stopped);
+        assert_eq!(ctrl.active_registrations(), 0);
+        assert_eq!(host.active_registrations(), 0);
+        assert_eq!(
+            ctrl.resource_watermarks().unwrap().bound_connections.in_use,
+            0
+        );
+    }
+
+    /// <summary>控制期停止落在最终双许可之后时，直接与线协议请求均不得发布。</summary>
+    #[test]
+    fn control_stop_after_dual_permits_rejects_direct_and_wire_publish() {
+        for wire in [false, true] {
+            check_stop_after_dual_permits(false, wire);
+        }
+    }
+
+    /// <summary>整体宿主停止落在最终双许可之后时，直接与线协议请求均不得发布。</summary>
+    #[test]
+    fn host_stop_after_dual_permits_rejects_direct_and_wire_publish() {
+        for wire in [false, true] {
+            check_stop_after_dual_permits(true, wire);
+        }
+    }
 }
