@@ -1,6 +1,6 @@
 //! KeyScout 与 KeyNexus 经真实端点的对照（KF-12）：真实的命名管道或 Unix socket、同用户核验、
 //! TLS 1.3 与双方证书核对，宿主一侧是真实的 `ControlRuntime`。
-//! 最后一个场景的宿主在另一个进程里，其余场景中两侧在同一进程的不同线程里运行。
+//! 最后两个场景的宿主在另一个进程里，其余场景中两侧在同一进程的不同线程里运行。
 //!
 //! 配对材料全部经双方公开的编解码函数交换，测试不改动其中任何字段。宿主证书在
 //! `start_control_with_identity` 的回调中按预留的实例生成；控制方的根证书在每次握手时经
@@ -27,12 +27,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use keynexus_host::wire::{
-    decode_pairing_offer_json, encode_binding_confirmation_json, encode_directed_target_json,
-    encode_pairing_approval_json,
+    MAX_WIRE_FRAME_BYTES, WireDispatchAction, WirePhase, decode_pairing_offer_json,
+    encode_binding_confirmation_json, encode_directed_target_json, encode_pairing_approval_json,
 };
 use keynexus_host::{BindingDisclosureSpec, ControlRuntime};
 use keynexus_transport::{
-    AcceptError, ConnectionError, EndpointError, Listener, RunDirectory, ServeError,
+    AcceptError, ConnectionError, EndpointError, Incoming, Listener, RunDirectory, ServeError,
     ServerIdentity, TlsAcceptor,
 };
 use keynexus_types::{
@@ -42,12 +42,13 @@ use keynexus_types::{
 };
 use keyscout_core::{
     ApiKeyRef, Connection, FrameBuffer, KeyReadApproval, KeyReply, LeaseView, Outcome, PairedGrant,
-    PendingOffer, ReadIntent, Reply, Request, RevealBuffer, RuntimeId, SlotSnapshot, TargetSession,
-    TrustedTarget, WriteIntent, WriteState, decode_directed_target, encode_request,
+    PendingOffer, ReadIntent, Reply, Request, RevealBuffer, RuntimeId, SessionError, SlotSnapshot,
+    TargetSession, TrustedTarget, WriteIntent, WriteState, decode_directed_target, encode_request,
 };
 use keyscout_transport::{
     BatchCancel, BatchItem, BatchOutcome, ClientIdentity, ExchangeError, FrameConnection,
-    KeyCancel, LocalError, OpenError, ScoutBuilder, ScoutError, SecureStream, discover, open,
+    KeyCancel, LocalError, OpenError, Recovered, ScoutBuilder, ScoutError, ScoutSession,
+    SecureStream, WriteReport, discover, open,
 };
 use keyscout_types::{AcquireMode, ErrorCode, Id16, LeaseTtl, ProfileId, RequestId, Rev, Target};
 use nexus_host::{Host, open_control, prepare_host, prepare_host_with};
@@ -64,8 +65,15 @@ struct Served {
     /// 每条已结束连接的结果。
     ended: Arc<Mutex<Vec<Result<(), ServeError>>>>,
     stop: Arc<AtomicBool>,
+    /// 放进去之后，下一条接入的连接由 [`serve_holding`] 接待，扣住它的第二个应答。
+    hold: Hold,
+    /// 端点至今接入的连接数，不论之后能否完成握手。
+    accepted: Arc<AtomicU64>,
     listening: Option<JoinHandle<()>>,
 }
+
+/// 等待放开被扣住的应答的一方。放开或发送方消失时，扣住的连接不发应答就关闭。
+type Hold = Arc<Mutex<Option<mpsc::Receiver<()>>>>;
 
 impl Served {
     fn start(run: &RunDirectory) -> Self {
@@ -95,15 +103,29 @@ impl Served {
         control.mark_listener_ready(runtime).unwrap();
         let ended = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let hold = Hold::default();
+        let accepted = Arc::new(AtomicU64::new(0));
         let listening = {
             let (control, ended, stop) = (control.clone(), Arc::clone(&ended), Arc::clone(&stop));
-            std::thread::spawn(move || listen(&mut listener, &acceptor, &control, &ended, &stop))
+            let (hold, accepted) = (Arc::clone(&hold), Arc::clone(&accepted));
+            std::thread::spawn(move || {
+                listen(
+                    &mut listener,
+                    &acceptor,
+                    &control,
+                    &ended,
+                    &stop,
+                    (&hold, &accepted),
+                );
+            })
         };
         Self {
             host,
             control,
             ended,
             stop,
+            hold,
+            accepted,
             listening: Some(listening),
         }
     }
@@ -275,13 +297,19 @@ fn listen(
     control: &ControlRuntime,
     ended: &Mutex<Vec<Result<(), ServeError>>>,
     stop: &AtomicBool,
+    (hold, accepted): (&Mutex<Option<mpsc::Receiver<()>>>, &AtomicU64),
 ) {
     std::thread::scope(|scope| {
         while !stop.load(Ordering::SeqCst) {
             match listener.accept(Duration::from_millis(50)) {
                 Ok(client) => {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let release = hold.lock().unwrap().take();
                     scope.spawn(move || {
-                        let result = acceptor.serve(control, client);
+                        let result = match release {
+                            Some(release) => serve_holding(acceptor, control, client, &release),
+                            None => acceptor.serve(control, client),
+                        };
                         ended.lock().unwrap().push(result);
                     });
                 }
@@ -290,6 +318,107 @@ fn listen(
             }
         }
     });
+}
+
+/// 与 `TlsAcceptor::serve` 步骤相同，经同样公开的 `WireConnection` 驱动，只是第二个应答扣住
+/// 不发：派发返回时宿主已受理并执行了这次请求，应答却没有离开宿主。报告 `held` 后等
+/// `release`，读完这条连接上余下的内容，报告总共收到了哪些请求，然后不发这个应答就关闭连接。
+/// 析构顺序同 `serve`：缓冲、连接，最后是宿主登记。
+fn serve_holding(
+    acceptor: &TlsAcceptor,
+    control: &ControlRuntime,
+    client: Incoming,
+    release: &mpsc::Receiver<()>,
+) -> Result<(), ServeError> {
+    fn time_left(wire: &mut keynexus_host::wire::WireConnection) -> Result<Duration, NexusError> {
+        Ok(Duration::from_millis(wire.remaining_ms()?.max(1)))
+    }
+    let mut wire = control.accept_wire_connection()?;
+    let left = time_left(&mut wire)?;
+    let mut link = acceptor.accept(client, left)?;
+    wire.finish_handshake(link.peer())?;
+    let (mut input, mut filled, mut sent) = (vec![0; MAX_WIRE_FRAME_BYTES], 0, 0);
+    let mut received = Received::default();
+    loop {
+        match wire.phase() {
+            WirePhase::Reading => {
+                if filled == 0 {
+                    let wait = time_left(&mut wire)?.min(Duration::from_millis(100));
+                    match link.read_within(&mut input, wait) {
+                        Ok(0) => return Ok(()),
+                        Ok(len) => {
+                            received.push(&input[..len]);
+                            filled = len;
+                        }
+                        Err(ConnectionError::TimedOut) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let used = wire.receive(&input[..filled])?;
+                input.copy_within(used..filled, 0);
+                filled -= used;
+            }
+            WirePhase::Ready => match wire.dispatch() {
+                Ok(WireDispatchAction::SendFrame(frame)) if sent == 1 => {
+                    drop(frame);
+                    println!("\n{MARK}held");
+                    let _ = release.recv();
+                    // 控制方还在等应答。连续安静 200 毫秒，才认为它没有再发。
+                    while let Ok(len @ 1..) =
+                        link.read_within(&mut input, Duration::from_millis(200))
+                    {
+                        received.push(&input[..len]);
+                    }
+                    println!(
+                        "\n{MARK}received {} {}",
+                        received.partial.len(),
+                        received.methods.join(" ")
+                    );
+                    return Ok(());
+                }
+                Ok(WireDispatchAction::SendFrame(frame)) => {
+                    link.write_all_within(&frame, time_left(&mut wire)?)?;
+                    wire.finish_write()?;
+                    sent += 1;
+                }
+                // 本场景不取钥，绑定和写入也不该让宿主关闭连接。
+                Ok(_) => return Err(NexusError::Unavailable.into()),
+                Err(NexusError::Busy) if wire.phase() == WirePhase::Ready => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error.into()),
+            },
+            WirePhase::Closed => return Ok(()),
+            WirePhase::Handshake | WirePhase::Writing => {
+                return Err(NexusError::Unavailable.into());
+            }
+        }
+    }
+}
+
+/// 宿主在一条连接上解密得到的全部字节，由测试按契约的 4 字节大端长度前缀自行拆帧，
+/// 不经 KeyNexus 的解码器。只记方法名。
+#[derive(Default)]
+struct Received {
+    /// 尚不足一帧的字节。
+    partial: Vec<u8>,
+    methods: Vec<String>,
+}
+
+impl Received {
+    fn push(&mut self, bytes: &[u8]) {
+        self.partial.extend_from_slice(bytes);
+        while let Some(prefix) = self.partial.first_chunk::<4>() {
+            let end = 4 + u32::from_be_bytes(*prefix) as usize;
+            let Some(body) = self.partial.get(4..end) else {
+                return;
+            };
+            let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+            self.methods
+                .push(request["method"].as_str().unwrap().to_owned());
+            self.partial.drain(..end);
+        }
+    }
 }
 
 /// 控制方一侧：新身份与新提议。
@@ -459,7 +588,8 @@ fn inner() {
 const MARK: &str = "KFHOST ";
 
 /// 独立进程中的宿主。从标准输入读命令：`offer <十六进制>` 批准一份提议，`revoke` 撤销最近一次
-/// 批准，`quit` 正常停机。
+/// 批准，`hold` 让下一条连接的第二个应答扣住不发，`release` 放开它（报告收到的请求，不发应答就
+/// 关闭连接），`status` 报告宿主自己看到的 `rev`、`credentialRev` 与接入过的连接数，`quit` 正常停机。
 #[test]
 #[ignore = "由 a_host_process_comes_and_goes 在另一进程中运行"]
 fn host_process() {
@@ -474,7 +604,7 @@ fn host_process() {
         served.host.profile_id.as_str(),
         hex::encode(served.host.slot_id.as_bytes())
     );
-    let mut latest = None;
+    let (mut latest, mut release) = (None, None);
     for line in std::io::stdin().lines() {
         let line = line.unwrap();
         let admin = served
@@ -482,10 +612,34 @@ fn host_process() {
             .runtime
             .local_admin(served.host.slot_id)
             .unwrap();
-        if line == "revoke" {
-            admin.remove_grant(latest.take().unwrap()).unwrap();
-            println!("\n{MARK}revoked");
-            continue;
+        match line.as_str() {
+            "revoke" => {
+                admin.remove_grant(latest.take().unwrap()).unwrap();
+                println!("\n{MARK}revoked");
+                continue;
+            }
+            "hold" => {
+                let (send, receive) = mpsc::channel();
+                *served.hold.lock().unwrap() = Some(receive);
+                release = Some(send);
+                println!("\n{MARK}holding");
+                continue;
+            }
+            "release" => {
+                // 由接待这条连接的线程报告。
+                drop(release.take().unwrap());
+                continue;
+            }
+            "status" => {
+                let slot = admin.snapshot().unwrap();
+                let credential = slot
+                    .credential_rev
+                    .map_or("none".to_owned(), |r| r.to_string());
+                let accepted = served.accepted.load(Ordering::SeqCst);
+                println!("\n{MARK}{} {credential} {accepted}", slot.rev);
+                continue;
+            }
+            _ => {}
         }
         let Some(offer) = line.strip_prefix("offer ") else {
             break;
@@ -495,6 +649,8 @@ fn host_process() {
         admin.allow_external(admin.snapshot().unwrap().rev).unwrap();
         println!("\n{MARK}{} {}", hex::encode(approval), hex::encode(binding));
     }
+    // 仍扣着的连接先放开，停机才不会等它。
+    drop(release);
     published.withdraw().unwrap();
     let limit = ShutdownDeadline::from_millis(5_000);
     served.host.runtime.stop(limit).unwrap();
@@ -667,6 +823,14 @@ impl HostChild {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostStatus {
+    rev: u64,
+    credential_rev: Option<u64>,
+    /// 端点接入过的连接数。
+    accepted: u64,
+}
+
 struct HostProcess {
     child: HostChild,
     target: TrustedTarget,
@@ -692,13 +856,38 @@ impl HostProcess {
         Self { child, target }
     }
 
+    /// 宿主批准一份提议，交回批准与绑定确认。
+    fn approve(&mut self, offer: &[u8]) -> [Vec<u8>; 2] {
+        self.child.send(&format!("offer {}", hex::encode(offer)));
+        let words = self.child.next_words(LIMIT);
+        [&words[0], &words[1]].map(|text| hex::decode(text).unwrap())
+    }
+
     fn pair(&mut self) -> Scout {
         let (offer, identity) = propose(self.target);
-        self.child
-            .send(&format!("offer {}", hex::encode(offer.encode())));
-        let words = self.child.next_words(LIMIT);
-        let [approval, binding] = [&words[0], &words[1]].map(|text| hex::decode(text).unwrap());
+        let [approval, binding] = self.approve(&offer.encode());
         Scout::with(offer.import(&approval, Some(&binding)).unwrap(), identity)
+    }
+
+    /// 经 KeyScout 的运行期配对，得到使用方实际拿到的会话。
+    fn pair_session(&mut self, runtime: &keyscout_transport::Scout) -> ScoutSession {
+        let pairing = runtime.begin_pairing(self.target).unwrap();
+        let [approval, binding] = self.approve(&pairing.public_offer().unwrap());
+        pairing.complete(&approval, Some(&binding)).unwrap()
+    }
+
+    /// 宿主自己看到的状态，不经控制方。
+    fn status(&mut self) -> HostStatus {
+        self.child.send("status");
+        let words = self.child.next_words(LIMIT);
+        let [rev, credential_rev, accepted] = &words[..] else {
+            panic!("宿主状态的格式不对");
+        };
+        HostStatus {
+            rev: rev.parse().unwrap(),
+            credential_rev: credential_rev.parse().ok(),
+            accepted: accepted.parse().unwrap(),
+        }
     }
 
     fn is_listed(&self) -> bool {
@@ -903,6 +1092,122 @@ fn a_host_process_comes_and_goes() {
     assert!(!first.is_listed());
 }
 
+/// 宿主已收到并执行写入、控制方没拿到应答（#188）。控制方是使用方实际拿到的
+/// `ScoutSession`，重连与重发都由它自己决定。宿主进程把这次写入的应答扣住不发；是否受理并
+/// 执行由宿主自己的快照核对，收到过几次写入由宿主端点另行拆帧记账，都不从控制方的错误倒推。
+/// 同一宿主还在时，按恢复合同查询得原回执；宿主换了新实例，新实例不能证明旧写入的结果。
+fn a_write_in_flight_stays_unknown() {
+    let runtime = ScoutBuilder::new(ScoutClock::at(100_000)).build().unwrap();
+    let unknown = WriteState::Unknown { seq: seq(1) };
+
+    // 同一宿主仍在：放开后，连接不带应答就关闭。
+    let mut host = HostProcess::start();
+    let session = host.pair_session(&runtime);
+    let applied = unanswered_acquire(&mut host, &session, |host| {
+        host.child.send("release");
+        // 整条连接上只有一次绑定、一次写入，没有多余的字节。
+        assert_eq!(
+            host.child.next_words(LIMIT),
+            ["received", "0", "BindTarget", "Acquire"]
+        );
+    });
+    assert_eq!(session.write_state(), Ok(unknown));
+    // 新写入被挡在连接之前。宿主没有接到新连接，也只执行过这一次。
+    assert!(matches!(
+        session.write(acquire(applied.rev)),
+        Err(ScoutError::Session(SessionError::WriteBlocked(_)))
+    ));
+    assert_eq!(host.status(), applied);
+
+    // 恢复由使用方发起：在一条新连接上查询原 seq，得到宿主当时的回执，不再执行第二次。
+    let Ok(Recovered::Settled {
+        seq: settled,
+        outcome: Outcome::Acquired { rev, .. },
+    }) = session.recover(true)
+    else {
+        panic!("查询应得原 Acquire 的回执");
+    };
+    assert_eq!((settled, rev), (seq(1), applied.rev));
+    assert_eq!(
+        session.write_state(),
+        Ok(WriteState::Ready { next: seq(2) })
+    );
+    let once_more = HostStatus {
+        accepted: applied.accepted + 1,
+        ..applied
+    };
+    assert_eq!(host.status(), once_more);
+    host.child.send("quit");
+    assert_eq!(host.child.next_words(LIMIT), ["stopped"]);
+    assert!(host.child.exit_within(LIMIT).success());
+
+    // 宿主扣着应答时被结束：控制方同样记为结果未知。
+    let mut first = HostProcess::start();
+    let residue = Residue(first.file_name());
+    let session = first.pair_session(&runtime);
+    unanswered_acquire(&mut first, &session, |host| {
+        host.child.kill();
+    });
+    assert_eq!(session.write_state(), Ok(unknown));
+
+    // 换了新宿主：旧授权只属于已结束的实例，连不上，恢复无从进行，结果仍是未知。
+    let mut second = HostProcess::start();
+    assert_ne!(second.target.runtime, first.target.runtime);
+    assert_eq!(
+        session.recover(true),
+        Err(ScoutError::Open(OpenError::Local(LocalError::NotFound)))
+    );
+    assert_eq!(session.write_state(), Ok(unknown));
+    // 新实例没有接到旧会话的连接，也没有旧的外部值。这只说明新实例本身，不是旧写入的结果。
+    let untouched = second.status();
+    assert_eq!((untouched.credential_rev, untouched.accepted), (None, 0));
+    let fresh = second.pair_session(&runtime);
+    assert_eq!(fresh.get_slot().unwrap().credential_rev, None);
+    assert_eq!(session.write_state(), Ok(unknown));
+    second.child.send("quit");
+    assert_eq!(second.child.next_words(LIMIT), ["stopped"]);
+    assert!(second.child.exit_within(LIMIT).success());
+    drop(residue);
+    assert!(!first.is_listed());
+}
+
+fn acquire(if_rev: u64) -> WriteIntent<'static> {
+    WriteIntent::Acquire {
+        if_rev: Rev(if_rev),
+        mode: AcquireMode::Unleased,
+        ttl: LeaseTtl::from_millis(60_000).unwrap(),
+        api_key: ApiKeyRef::new(KEY).unwrap(),
+    }
+}
+
+/// 会话在第一条连接上绑定（应答照常送达）后写入一次。宿主报告扣住应答时，控制方仍在等；
+/// 先由宿主自己的快照确认已执行，再由 `end` 放开或结束宿主。写入须报告为结果未知。
+/// 返回宿主执行这次写入后的状态。
+fn unanswered_acquire(
+    host: &mut HostProcess,
+    session: &ScoutSession,
+    end: impl FnOnce(&mut HostProcess),
+) -> HostStatus {
+    let before = host.status();
+    assert_eq!((before.credential_rev, before.accepted), (None, 0));
+    host.child.send("hold");
+    assert_eq!(host.child.next_words(LIMIT), ["holding"]);
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| session.write(acquire(before.rev)));
+        assert_eq!(host.child.next_words(LIMIT), ["held"]);
+        let applied = host.status();
+        assert_eq!((applied.rev, applied.accepted), (before.rev + 1, 1));
+        assert!(applied.credential_rev.is_some(), "宿主应已执行这次写入");
+        assert!(!waiting.is_finished(), "应答被扣住时控制方不该已有结果");
+        end(host);
+        assert_eq!(
+            waiting.join().unwrap(),
+            Ok(WriteReport::Unknown { seq: seq(1) })
+        );
+        applied
+    })
+}
+
 fn everything() {
     let _cleanup = Cleanup::new();
     let run = RunDirectory::open().unwrap();
@@ -927,12 +1232,13 @@ fn everything() {
     }
     drop(run);
     a_host_process_comes_and_goes();
+    a_write_in_flight_stays_unknown();
     // 直接写标准输出，让默认捕获成功用例输出的平台也保留这两组非秘密数值。
     writeln!(
         std::io::stdout().lock(),
         "\nKF176 stop_ns={stop_ns:?} drained_ns={drained_ns:?}\n\
          KeyScout over the real endpoint vs KeyNexus control runtime: \
-         {} scenes in one process, 1 with the host in another process, \
+         {} scenes in one process, 2 with the host in another process, \
          plus failure cleanup and {} stalled reply stops",
         scenes.len(),
         stop_ns.len()
