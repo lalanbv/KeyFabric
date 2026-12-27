@@ -10,10 +10,14 @@
 
 #[path = "support/audit_sentinel.rs"]
 mod audit_sentinel;
+#[path = "support/blocking_audit_sink.rs"]
+mod blocking_audit_sink;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
+use blocking_audit_sink::BlockingRecordSink;
 use keynexus_core::{ManualClock, RevealBuffer, SecretInput};
 use keynexus_host::{
     BindingDisclosureSpec, ControlRuntime, ControlStartConfig, HostAuditSink, LocalNexusRuntime,
@@ -24,9 +28,9 @@ use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId, CanonicalDestination,
     CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, GrantId, HostAuditAction,
     HostAuditActor, HostAuditEvent, HostAuditOutcome, NexusError, OfferId, OperationKind, OwnerId,
-    PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId, ShutdownDeadline,
-    SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress, TlsBoundary,
-    VerifiedPeerIdentity, VersionLabel,
+    PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId, RuntimeLifecycleState,
+    ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotVisibility, TargetAddress,
+    TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
 
 struct ConfigurableAuditSink {
@@ -294,6 +298,94 @@ fn emergency_disarm_buffers_commit_without_calling_the_sink() {
     runtime.set_host_audit_sink(None).unwrap();
     control.stop(ShutdownDeadline::from_millis(500)).unwrap();
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>无登记撤权的审计写入未返回时，并发停止只能保持排空。</summary>
+#[test]
+fn remove_grant_audit_registration_keeps_concurrent_stop_draining() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let (runtime, _, _, slot, _, grant, _, _, _) =
+        setup_get_key_env(b"synthetic-remove-grant-block");
+    let runtime = Arc::new(runtime);
+    let baseline = runtime.active_registrations();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let sink = BlockingRecordSink::new(started_tx, release_rx);
+    runtime.set_host_audit_sink(Some(sink.clone())).unwrap();
+
+    let revoke_runtime = Arc::clone(&runtime);
+    let admin = revoke_runtime.local_admin(slot).unwrap();
+    let revoker = thread::spawn(move || admin.remove_grant(grant));
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let (stop_started_tx, stop_started_rx) = mpsc::channel();
+    let stopper_runtime = Arc::clone(&runtime);
+    let stopper = thread::spawn(move || {
+        stop_started_tx.send(()).unwrap();
+        stopper_runtime.stop(ShutdownDeadline::from_duration(Duration::from_secs(30)))
+    });
+    stop_started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while runtime.lifecycle_state() == RuntimeLifecycleState::Serving && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    let state_during_record = runtime.lifecycle_state();
+    let registrations_during_record = runtime.active_registrations();
+
+    release_tx.send(()).unwrap();
+    assert!(revoker.join().unwrap().unwrap().1);
+    stopper.join().unwrap().unwrap();
+
+    assert_ne!(
+        state_during_record,
+        RuntimeLifecycleState::Serving,
+        "停止请求未被观察到"
+    );
+    assert_eq!(
+        state_during_record,
+        RuntimeLifecycleState::Draining,
+        "审计写入未返回时不得完成停机"
+    );
+    assert_eq!(
+        registrations_during_record,
+        baseline + 1,
+        "无登记撤权必须在审计回调前补宿主登记"
+    );
+    assert_eq!(sink.calls(), 1);
+    assert_eq!(runtime.active_registrations(), 0);
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
+}
+
+/// <summary>停止先行时无时钟撤权仍成功，但不再向外部后端写入新事件。</summary>
+#[test]
+fn remove_grant_after_stop_only_buffers_local_audit_event() {
+    let (runtime, _, _, slot, _, grant, _, _, _) =
+        setup_get_key_env(b"synthetic-remove-grant-stopped");
+    let sink = ConfigurableAuditSink::new(false, false);
+    runtime.set_host_audit_sink(Some(sink.clone())).unwrap();
+
+    runtime.request_stop();
+    let (rev, removed) = runtime
+        .local_admin(slot)
+        .unwrap()
+        .remove_grant(grant)
+        .unwrap();
+
+    assert!(removed);
+    assert!(rev > 0);
+    assert!(sink.events().is_empty());
+    let events = runtime.drain_host_audit_events().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.action == HostAuditAction::RemoveGrant)
+    );
+    runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    assert_eq!(runtime.lifecycle_state(), RuntimeLifecycleState::Stopped);
 }
 
 /// <summary>部分排出只归还实际移出的名额，保留前缀并与一次性排空共享队列。</summary>

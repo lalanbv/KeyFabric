@@ -10,7 +10,10 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use keynexus_types::{CanonicalDestination, EgressNetworkPolicy, ProbeResultCode};
+use keynexus_host::{DialedConnectionEvidence, LocalNexusRuntime};
+use keynexus_types::{
+    CanonicalDestination, EgressNetworkPolicy, ProbeResultCode, RuntimeLifecycleState, TlsBoundary,
+};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 
@@ -40,6 +43,7 @@ impl ResolveHost for SystemResolver {
 
 /// How long one attempt may take, and whether anyone still wants it.
 pub(crate) struct Budget<'a> {
+    pub(crate) runtime: &'a LocalNexusRuntime,
     pub(crate) deadline: Instant,
     pub(crate) cancelled: &'a dyn Fn() -> bool,
 }
@@ -47,7 +51,7 @@ pub(crate) struct Budget<'a> {
 impl Budget<'_> {
     /// Time to wait before asking again. Never zero.
     pub(crate) fn step(&self) -> Result<Duration, ProbeResultCode> {
-        if (self.cancelled)() {
+        if (self.cancelled)() || self.runtime.lifecycle_state() != RuntimeLifecycleState::Serving {
             return Err(ProbeResultCode::Cancelled);
         }
         let left = self.deadline.saturating_duration_since(Instant::now());
@@ -83,6 +87,12 @@ impl Drop for Abandon {
     }
 }
 
+/// <summary>解析完成后由等待方确认是否仍可拨号，工作线程不借用调用方的取消探针。</summary>
+enum DialProgress {
+    Resolved,
+    Finished(Result<TcpStream, ProbeResultCode>),
+}
+
 impl Dialer {
     /// Connects and completes certificate and name verification. Sends nothing else.
     pub(crate) fn dial(
@@ -104,7 +114,11 @@ impl Dialer {
         let _ = sock.set_nodelay(true);
         let tls = ClientConnection::new(Arc::clone(&self.tls), name)
             .map_err(|_| ProbeResultCode::TransportFailed)?;
-        let mut connection = Connection { tls, sock };
+        let mut connection = Connection {
+            tls,
+            sock,
+            peer_ip: peer.ip(),
+        };
         connection.handshake(budget)?;
         Ok(connection)
     }
@@ -120,6 +134,11 @@ impl Dialer {
             return Err(ProbeResultCode::TransportFailed);
         }
         let place = Place(Arc::clone(&self.running));
+        // 解析不可中断。即使调用方提前退出，最后的工作线程也必须持有宿主登记。
+        let registration = budget
+            .runtime
+            .register_external_callback_handle()
+            .map_err(|_| ProbeResultCode::Cancelled)?;
         let abandon = Abandon(Arc::default());
         let abandoned = Arc::clone(&abandon.0);
         let (host, port) = (
@@ -130,20 +149,44 @@ impl Dialer {
         let policy = self.policy.clone();
         let deadline = budget.deadline;
         let (send, receive) = mpsc::sync_channel(1);
+        let (approve, approval) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("keynexus-ai-dial".into())
             .spawn(move || {
+                let hold = registration;
                 let _place = place;
+                let resolver = resolver;
+                if hold.is_runtime_stopping() || abandoned.load(Ordering::Acquire) {
+                    let _ = send.send(DialProgress::Finished(Err(ProbeResultCode::Cancelled)));
+                    return;
+                }
                 let result = connect_blocking(&host, port, &*resolver, &policy, || {
+                    // 调用方只在解析完成、地址已获准并重新检查取消和期限后放行一次。
+                    send.send(DialProgress::Resolved).ok()?;
+                    approval
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .ok()?;
+                    if hold.is_runtime_stopping() {
+                        return None;
+                    }
                     let left = deadline.saturating_duration_since(Instant::now());
                     (!abandoned.load(Ordering::Acquire) && !left.is_zero()).then_some(left)
                 });
-                let _ = send.send(result);
+                let _ = send.send(DialProgress::Finished(result));
             })
             .map_err(|_| ProbeResultCode::TransportFailed)?;
         loop {
             match receive.recv_timeout(budget.step()?) {
-                Ok(result) => return result,
+                Ok(DialProgress::Resolved) => {
+                    budget.step()?;
+                    approve
+                        .send(())
+                        .map_err(|_| ProbeResultCode::TransportFailed)?;
+                }
+                Ok(DialProgress::Finished(result)) => {
+                    budget.step()?;
+                    return result;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(ProbeResultCode::TransportFailed);
@@ -181,9 +224,26 @@ fn connect_blocking(
 pub(crate) struct Connection {
     tls: ClientConnection,
     sock: TcpStream,
+    peer_ip: IpAddr,
 }
 
 impl Connection {
+    /// <summary>握手成功后提交实际对端、已核验的名称和直连边界。此处不复用连接，两个池纪元均不适用。</summary>
+    pub(crate) fn evidence(&self, destination: &CanonicalDestination) -> DialedConnectionEvidence {
+        DialedConnectionEvidence {
+            dialed_destination: destination.clone(),
+            resolved_ip: self.peer_ip,
+            verified_tls_server_name: destination.tls_server_name().to_owned(),
+            tls_chain_verified: true,
+            tls_boundary: TlsBoundary::Direct,
+            proxy_authority: None,
+            followed_redirect: false,
+            reused_from_pool: false,
+            pool_policy_epoch: 0,
+            current_policy_epoch: 0,
+        }
+    }
+
     fn handshake(&mut self, budget: &Budget<'_>) -> Result<(), ProbeResultCode> {
         while self.tls.is_handshaking() {
             self.flush(budget)?;
@@ -200,6 +260,8 @@ impl Connection {
         bytes: &[u8],
         budget: &Budget<'_>,
     ) -> Result<(), ProbeResultCode> {
+        // 准入与编码后、向传输层交接前的最后一次取消检查。交接开始后不重试。
+        budget.step()?;
         self.tls
             .writer()
             .write_all(bytes)

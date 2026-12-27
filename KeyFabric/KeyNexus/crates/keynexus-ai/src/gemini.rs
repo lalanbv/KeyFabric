@@ -71,6 +71,12 @@ impl Dialect for Gemini {
         Ok(page)
     }
 
+    /// <summary>手动配置可省略一次资源前缀，余下部分与目录采用相同的单段规则。</summary>
+    fn valid_model(&self, model: &ProviderModelId) -> bool {
+        let raw = model.as_str();
+        valid_segment(raw.strip_prefix(MODELS).unwrap_or(raw))
+    }
+
     fn inference(&self, operation: OperationKind, model: &ProviderModelId) -> (String, String) {
         let id = model.as_str();
         let id = id.strip_prefix(MODELS).unwrap_or(id);
@@ -128,6 +134,11 @@ impl Dialect for Gemini {
     }
 }
 
+/// <summary>模型名是单个非空路径段，拒绝再次解释为前缀、分隔符或编码序列的输入。</summary>
+fn valid_segment(id: &str) -> bool {
+    !id.is_empty() && !id.contains(['/', '\\', '?', '#', '%'])
+}
+
 fn parse_model(r: &mut Reader<'_>, page: &mut ModelPage) -> Result<(), Malformed> {
     let mut name = None;
     let mut label = None;
@@ -150,7 +161,7 @@ fn parse_model(r: &mut Reader<'_>, page: &mut ModelPage) -> Result<(), Malformed
         _ => r.skip(),
     })?;
     let name = name.ok_or(Malformed)?;
-    match name.strip_prefix(MODELS) {
+    match name.strip_prefix(MODELS).filter(|id| valid_segment(id)) {
         Some(id) => page.push(
             id.to_string(),
             label.flatten().map(String::from),
@@ -193,21 +204,31 @@ fn has_finished_answer(body: &[u8]) -> Result<bool, Malformed> {
     })
 }
 
+/// <summary>只接纳一个嵌入对象和一个非空数值数组，不为分量创建中间集合。</summary>
 fn has_embedding(body: &[u8]) -> Result<bool, Malformed> {
-    let mut values = 0_usize;
+    let mut embedding = None;
+    let mut values = None;
+    let mut nonempty = false;
     json::document(body, |r| {
         r.object(|r, name| match name {
-            "embedding" => r.object(|r, name| match name {
-                "values" => r.array(|r| {
-                    values += 1;
-                    r.skip()
-                }),
-                _ => r.skip(),
-            }),
+            "embedding" => {
+                once(&mut embedding, ())?;
+                r.object(|r, name| match name {
+                    "values" => {
+                        once(&mut values, ())?;
+                        r.array(|r| {
+                            r.finite_number()?;
+                            nonempty = true;
+                            Ok(())
+                        })
+                    }
+                    _ => r.skip(),
+                })
+            }
             _ => r.skip(),
         })
     })?;
-    Ok(values > 0)
+    Ok(nonempty)
 }
 
 /// Reads one entry of `error.details`.
@@ -226,6 +247,45 @@ mod tests {
 
     const GENERATE: OperationKind = OperationKind::GeminiGenerateContent;
     const EMBED: OperationKind = OperationKind::GeminiEmbedContent;
+
+    /// <summary>目录只移除一次前缀，混合页保留可用模型并明确标注缺项。</summary>
+    #[test]
+    fn catalog_rejects_ambiguous_model_paths() {
+        for id in ["a/b", "models/x", "a?key=b", "a#b", "a%2fb", "a\\b", ""] {
+            let mut body = String::from(r#"{"models":[{"name":"models/m:x"},{"name":"#);
+            json::push_string(&mut body, &format!("models/{id}"));
+            body.push_str("}]}");
+            let page = Gemini.parse_models(body.as_bytes()).unwrap();
+            let name = ProviderModelId::new(format!("models/{id}")).unwrap();
+            assert!(!Gemini.valid_model(&name));
+            assert!(page.truncated, "{id}");
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].provider_model_id.as_str(), "m:x");
+        }
+    }
+
+    /// <summary>嵌入证据只接受非空的有限数字数组，拒绝重复字段。</summary>
+    #[test]
+    fn embedding_requires_numeric_components() {
+        for values in ["null", "false", r#""1""#, "{}", "[]", "0,null", "1e5000"] {
+            let body = format!(r#"{{"embedding":{{"values":[{values}]}}}}"#);
+            assert!(
+                Gemini.check_inference(EMBED, body.as_bytes()).is_err(),
+                "{values}"
+            );
+        }
+        for body in [
+            r#"{"embedding":{"values":[1],"values":[2]}}"#,
+            r#"{"embedding":{"values":[1]},"embedding":{}}"#,
+        ] {
+            assert!(Gemini.check_inference(EMBED, body.as_bytes()).is_err());
+        }
+        assert!(
+            Gemini
+                .check_inference(EMBED, br#"{"embedding":{"values":[0, -1, 0.1, 2e-3]}}"#)
+                .is_ok()
+        );
+    }
 
     #[test]
     fn a_page_keeps_ids_names_and_known_operations() {
@@ -336,6 +396,7 @@ mod tests {
             ("a%2fb", None),
         ] {
             let model = ProviderModelId::new(id).unwrap();
+            assert_eq!(Gemini.valid_model(&model), joined.is_some(), "{id}");
             let path = Gemini.inference(GENERATE, &model).0;
             let path = base.join_operation_path(&path).ok();
             assert_eq!(path.as_deref(), joined, "{id}");

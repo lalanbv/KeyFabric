@@ -1033,7 +1033,7 @@ impl LocalNexusRuntime {
         let reg = self.host_gate.register()?;
         let (count, revoked) =
             profile.close_canonical_slot(&reg, &admin.slot, force_revoke_dependents)?;
-        admin.finish_close(started, revoked);
+        admin.finish_close(started, revoked, Some(&reg));
         Ok(count)
     }
 
@@ -5933,22 +5933,23 @@ impl LocalSlotAdmin {
     pub fn close_slot(&self) -> Result<(), NexusError> {
         let started = std::time::Instant::now();
         let revoked_grants = self.slot.close_slot_returning_grants()?;
-        self.finish_close(started, revoked_grants);
+        self.finish_close(started, revoked_grants, None);
         Ok(())
     }
 
-    /// <summary>两种关槽共用提交后的清理、通知和审计。此时已释放配置锁及槽锁。</summary>
+    /// <summary>两种关槽共用提交后的清理、通知和审计；已持目录登记时沿用，否则仅为外部审计尝试登记。</summary>
     fn finish_close(
         &self,
         started: std::time::Instant,
         revoked_grants: keynexus_core::slot::RevokedSlotGrants,
+        registration: Option<&Registration>,
     ) {
         #[cfg(feature = "control")]
         self.cleanup_revoked_grants_best_effort(&revoked_grants);
         #[cfg(not(feature = "control"))]
         let _ = revoked_grants;
         self.subscriptions.notify_change();
-        self.audit_log.record_best_effort(HostAuditEvent {
+        let event = HostAuditEvent {
             host_run_id: self.host_run_id,
             instance_id: None,
             slot_id: Some(self.slot.slot_id()),
@@ -5958,7 +5959,16 @@ impl LocalSlotAdmin {
             credential_rev: None,
             outcome: HostAuditOutcome::Ok,
             elapsed_us: started.elapsed().as_micros() as u64,
-        });
+        };
+        match registration {
+            Some(registration) => {
+                debug_assert!(registration.belongs_to(&self.host_gate));
+                self.audit_log.record_best_effort(event);
+            }
+            None => self
+                .audit_log
+                .record_best_effort_after_unregistered_commit(event),
+        }
     }
 
     #[cfg(feature = "control")]
@@ -6150,17 +6160,18 @@ impl LocalSlotAdmin {
                 }
             }
             self.subscriptions.notify_change();
-            self.audit_log.record_best_effort(HostAuditEvent {
-                host_run_id: self.host_run_id,
-                instance_id: None,
-                slot_id: Some(self.slot.slot_id()),
-                actor: HostAuditActor::Local,
-                action: HostAuditAction::RemoveGrant,
-                rev: Some(rev),
-                credential_rev: None,
-                outcome: HostAuditOutcome::Ok,
-                elapsed_us: started.elapsed().as_micros() as u64,
-            });
+            self.audit_log
+                .record_best_effort_after_unregistered_commit(HostAuditEvent {
+                    host_run_id: self.host_run_id,
+                    instance_id: None,
+                    slot_id: Some(self.slot.slot_id()),
+                    actor: HostAuditActor::Local,
+                    action: HostAuditAction::RemoveGrant,
+                    rev: Some(rev),
+                    credential_rev: None,
+                    outcome: HostAuditOutcome::Ok,
+                    elapsed_us: started.elapsed().as_micros() as u64,
+                });
         }
         Ok((rev, removed))
     }

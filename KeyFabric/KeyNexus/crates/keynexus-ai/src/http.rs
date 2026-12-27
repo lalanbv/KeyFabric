@@ -284,8 +284,12 @@ impl<S: Incoming> Buffered<S> {
     }
 
     fn head_line(&mut self, budget: &mut usize) -> Result<Vec<u8>, ProbeResultCode> {
-        let line = self.line(*budget)?;
-        *budget = budget.saturating_sub(line.len() + 2);
+        // 响应头和尾部字段共享同一规则，先为本行的回车换行保留两字节。
+        let remaining = budget
+            .checked_sub(2)
+            .ok_or(ProbeResultCode::ResponseLimitExceeded)?;
+        let line = self.line(remaining)?;
+        *budget = remaining - line.len();
         Ok(line)
     }
 
@@ -333,6 +337,22 @@ mod tests {
     }
 
     const JSON: &str = "Content-Type: application/json\r\n";
+
+    /// <summary>响应头上限包含最后一个空行，对分片和中间响应同样生效。</summary>
+    #[test]
+    fn header_limit_counts_both_final_line_endings() {
+        let start = format!("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n{JSON}X: ");
+        let fill = MAX_HEAD_BYTES - start.len() - 4;
+        for extra in 0..=2 {
+            let raw = format!("{start}{}\r\n\r\n[]", "a".repeat(fill + extra));
+            let expected = if extra == 0 {
+                Ok((200, b"[]".to_vec()))
+            } else {
+                Err(ResponseLimitExceeded)
+            };
+            assert_eq!(read(&raw, 257), expected);
+        }
+    }
 
     #[test]
     fn all_framings_give_the_same_body_however_it_is_split() {

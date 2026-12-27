@@ -30,6 +30,11 @@ pub(crate) trait Dialect: Sync {
 
     fn parse_models(&self, body: &[u8]) -> Result<ModelPage, Malformed>;
 
+    /// <summary>默认方言只把模型放入正文。将模型放入路径的方言另行核查资源名。</summary>
+    fn valid_model(&self, _model: &ProviderModelId) -> bool {
+        true
+    }
+
     /// Path and body of one minimal, fixed, non-streaming request.
     fn inference(&self, operation: OperationKind, model: &ProviderModelId) -> (String, String);
 
@@ -91,7 +96,11 @@ pub(crate) fn push_query_value(query: &mut String, text: &str) {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             query.push(byte as char);
         } else {
-            query.push_str(&format!("%{byte:02X}"));
+            // 逐字节写入两个大写十六进制位，避免每个转义都分配格式化字符串。
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            query.push('%');
+            query.push(HEX[(byte >> 4) as usize] as char);
+            query.push(HEX[(byte & 15) as usize] as char);
         }
     }
 }

@@ -24,7 +24,7 @@ let catalog = client.fetch_models(target, OperationKind::OpenAiResponses, &cance
 
 1. 解析名称，选第一个符合出网策略的地址，连接后再核对实际对端。不符合的地址不会拨号。
 2. 完成 TLS 1.3 证书链和名称校验，不复用连接或会话。
-3. 确认仍未取消、未超时，再由宿主核对这次连接并交出 Key。
+3. 确认仍未取消、未超时，将实际对端地址、证书校验名称和直连证据交给宿主，按同一出网策略核准后才取 Key。交给 TLS 前、解析响应后及发布目录页前复核取消与期限。
 4. Key 只写入该方言的认证头，交给 TLS 后清除编码缓冲和认证缓冲。TLS 库内部的副本不在清除范围内。
 5. 读取有界响应并归类。不跟随重定向，不重试，不换地址。
 
@@ -54,7 +54,8 @@ Anthropic 的几点说明：
 Gemini 的几点说明：
 
 - Key 不放在地址里。官方示例中的 `?key=` 写法不采用。
-- 目录中的模型 ID 去掉了 `models/` 前缀，推理时带不带前缀都可以。含 `/`、`?`、`#` 等字符的 ID 会在连接前被拒绝，因此不支持 `tunedModels/` 等其他资源，列表中遇到时标为部分结果。
+- 目录只移除一次 `models/` 前缀，手动推理允许省略该前缀。两条路径都要求余下部分为单个非空路径段。含 `/`、`?`、`#` 等字符的 ID 会在连接前被拒绝，因此不支持 `tunedModels/` 等其他资源，列表中遇到时标为部分结果。
+- 嵌入应答必须包含唯一的非空有限数值数组。缺项、重复字段或混入其他类型均拒绝。
 - 提示词被拦截时没有候选回答，但请求已经往返成功，仍记 `Verified`。
 - 所在地区不能用免费额度时，官方返回 400 `FAILED_PRECONDITION`，目前归为 `ProtocolIncompatible`。
 - 官方的 OpenAI 兼容入口（`/v1beta/openai`）属于 OpenAI 方言，须另建绑定。
@@ -84,7 +85,7 @@ Gemini 的几点说明：
 
 目录只在完整读完时标为完整。一页超过 256 项、含宿主不接受的模型 ID、说明还有下一页却给不出可用令牌，或到达 8 页上限时，都标 `PartialTruncated`。OpenAI 兼容服务没有分页字段时按单页处理。中途失败时，已发布的页保留并标为部分结果。
 
-探测限时 5 秒，推理 30 秒，目录按宿主给出的每页和整轮剩余时间。系统的名称解析无法中断，超时或取消后该线程可能仍在等待，但不会再发起连接。同一客户端最多保留 8 个解析或连接线程，用满后立即返回 `TransportFailed`。
+探测限时 5 秒，推理 30 秒，目录按宿主给出的每页和整轮剩余时间。解析完成后必须由等待方再次检查取消与期限，才可发起一次连接。系统的名称解析无法中断，超时或取消后该线程可能仍在等待，但不会再发起连接。同一客户端最多保留 8 个解析或连接线程，用满后立即返回 `TransportFailed`。
 
 字段和限制取自 2026-12-27 查阅的官方页面：[模型列表](https://developers.openai.com/api/reference/resources/models/methods/list/)、[Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)、[Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 和 [错误码](https://developers.openai.com/api/docs/guides/error-codes)，以及 Anthropic 的 [模型列表](https://platform.claude.com/docs/en/api/models/list)、[Messages](https://platform.claude.com/docs/en/api/messages/create)、[API 版本](https://platform.claude.com/docs/en/api/versioning)、[Key](https://platform.claude.com/docs/en/manage-claude/api-keys) 和 [错误](https://platform.claude.com/docs/en/api/errors)，以及 Gemini 的 [模型列表](https://aistudio.google.com/api-reference/models/list-models)、[generateContent](https://aistudio.google.com/api-reference/generate-content/generate-content)、[embedContent](https://aistudio.google.com/api-reference/embeddings/embed-content)、[API 版本](https://ai.google.dev/gemini-api/docs/api-versions)、[Key](https://ai.google.dev/gemini-api/docs/api-key) 和 [错误](https://aistudio.google.com/docs/api-errors?generate-content=true)。
 
@@ -103,5 +104,5 @@ cargo test -p keynexus-ai --locked
 
 - 真实的 OpenAI、Anthropic 与 Gemini 端点、公网证书、真实 DNS，以及任何兼容服务。`test_authentication` 对官方地址的 `Verified` 判断只有单元测试。
 - 只支持 TLS 1.2 的服务、代理、HTTP/2、压缩响应和流式响应，目前均不支持。
-- 宿主停机时正在等待的请求：停机要等该请求结束、超时或由调用方取消。
+- 系统解析阻塞时间没有固定上界。停机时等待方停止交接，工作线程保留宿主登记直到退出，超时则宿主保持排空状态。回环测试覆盖阻塞解析的退出，不代表真实网络时延。
 - 挂起恢复。
