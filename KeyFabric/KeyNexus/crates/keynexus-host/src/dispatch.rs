@@ -337,6 +337,22 @@ impl VerifiedConnection {
         )
     }
 
+    /// <summary>为一页目录尝试核验实际连接证据与出网策略后签发连接令牌。</summary>
+    /// <remarks>与发送尝试共用同一校验路径：解析地址类别、TLS 边界、代理授权、重定向禁止、池策略纪元、目的地与服务器名。无策略入口保留仅为兼容，受管请求应改用本入口。</remarks>
+    pub fn verify_catalog_page_with_egress_policy(
+        attempt: &CatalogPageAttempt,
+        evidence: &DialedConnectionEvidence,
+        policy: &EgressNetworkPolicy,
+    ) -> Result<Self, NexusError> {
+        Self::verify_egress(
+            attempt.host_run_id,
+            attempt.attempt_id,
+            &attempt.destination,
+            evidence,
+            policy,
+        )
+    }
+
     /// Constructs a verified connection token for one [`CatalogPageAttempt`].
     pub fn verify_catalog_page(
         attempt: &CatalogPageAttempt,
@@ -351,6 +367,22 @@ impl VerifiedConnection {
             dialed_destination,
             verified_tls_server_name,
             tls_chain_verified,
+        )
+    }
+
+    /// <summary>为一次探测尝试核验实际连接证据与出网策略后签发连接令牌。</summary>
+    /// <remarks>与发送尝试共用同一校验路径；证据或策略任一项不符时返回 `DestinationMismatch`，不签发令牌也不取 Key。</remarks>
+    pub fn verify_probe_with_egress_policy(
+        attempt: &ProbeAttempt,
+        evidence: &DialedConnectionEvidence,
+        policy: &EgressNetworkPolicy,
+    ) -> Result<Self, NexusError> {
+        Self::verify_egress(
+            attempt.host_run_id,
+            attempt.attempt_id,
+            &attempt.destination,
+            evidence,
+            policy,
         )
     }
 
