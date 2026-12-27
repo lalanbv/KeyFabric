@@ -20,6 +20,8 @@ pub(crate) struct Request<'a> {
     pub(crate) target: &'a str,
     /// Value of `Host`.
     pub(crate) authority: &'a str,
+    /// Further headers without secrets.
+    pub(crate) headers: &'a [(&'a str, &'a str)],
     /// Sent as JSON with `POST`. Without it the request is a `GET`.
     pub(crate) body: Option<&'a str>,
 }
@@ -38,6 +40,9 @@ impl Request<'_> {
         let mut after = String::from(
             "\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         );
+        for (name, value) in self.headers {
+            after.push_str(&format!("{name}: {value}\r\n"));
+        }
         if self.body.is_some() {
             after.push_str(&format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -430,6 +435,7 @@ mod tests {
         let request = Request {
             target: "/v1/models?limit=2",
             authority: "example.test:8443",
+            headers: &[],
             body: None,
         };
         let encoded = request.encode(("Authorization", "Bearer "), b"kf_synthetic");
@@ -441,12 +447,14 @@ mod tests {
              Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
         );
         let post = Request {
+            headers: &[("x-version", "1")],
             body: Some("{}"),
             ..request
         };
         let encoded = post.encode(("Authorization", "Bearer "), b"kf_synthetic");
         let text = std::str::from_utf8(&encoded).unwrap();
-        assert!(text.starts_with("POST ") && text.ends_with("Content-Length: 2\r\n\r\n{}"));
+        assert!(text.starts_with("POST ") && text.ends_with("\r\nContent-Length: 2\r\n\r\n{}"));
+        assert!(text.contains("\r\nx-version: 1\r\n"));
         assert_eq!(text.matches("kf_synthetic").count(), 1);
     }
 }

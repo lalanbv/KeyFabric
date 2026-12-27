@@ -615,10 +615,13 @@ fn what_cannot_be_tested_cheaply_or_is_not_allowed_makes_no_connection() {
         Err(NexusError::Forbidden)
     );
 
-    let other = Host::new(&[&upstream.base_url()], &[OperationKind::AnthropicMessages]);
+    let other = Host::new(
+        &[&upstream.base_url()],
+        &[OperationKind::GeminiGenerateContent],
+    );
     other.set_key(0, 0, KEY);
     // Refused by the host for the binding, and by the client for the unknown dialect.
-    for operation in [RESPONSES, OperationKind::AnthropicMessages] {
+    for operation in [RESPONSES, OperationKind::GeminiGenerateContent] {
         assert_eq!(
             client.fetch_models(other.target(0), operation, &keep()),
             Err(FetchError::Host(NexusError::OperationNotAllowed))

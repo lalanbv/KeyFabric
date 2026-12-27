@@ -3,97 +3,103 @@
 //! Field names and limits follow the public reference as read on 2026-12-27. Compatible
 //! services answer with a subset, so only the fields that carry the result are required.
 
-use keynexus_types::limits::MAX_CATALOG_PAGE_ITEMS;
 use keynexus_types::{
-    AllowedOperations, CanonicalDestination, CatalogModelItem, OperationKind, ProviderModelId,
-    UpstreamPageToken,
+    CanonicalDestination, OperationKind, ProbeResultCode, ProviderModelId, UpstreamPageToken,
 };
 
+use crate::dialect::{Dialect, ModelPage, push_query_value};
 use crate::json::{self, Malformed, Reader, once};
 
-pub(crate) const AUTH_HEADER: (&str, &str) = ("Authorization", "Bearer ");
+pub(crate) struct OpenAi;
 
-/// Whether `GET models` at this address is known to refuse requests without a valid key.
-///
-/// Compatible services may serve the list to anyone, or accept any key, and then a `200`
-/// proves nothing about the key.
-pub(crate) fn list_requires_key(destination: &CanonicalDestination) -> bool {
-    destination.host() == "api.openai.com"
-        && destination.port() == 443
-        && destination.path_prefix() == "/v1"
-}
+impl Dialect for OpenAi {
+    fn auth_header(&self) -> (&'static str, &'static str) {
+        ("Authorization", "Bearer ")
+    }
 
-pub(crate) fn list_query(limit: usize, after: Option<&UpstreamPageToken>) -> String {
-    let mut query = format!("?limit={limit}");
-    if let Some(after) = after {
-        query.push_str("&after=");
-        for &byte in after.as_str().as_bytes() {
-            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                query.push(byte as char);
-            } else {
-                query.push_str(&format!("%{byte:02X}"));
-            }
+    fn headers(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
+    fn list_path(&self) -> &'static str {
+        "models"
+    }
+
+    fn list_query(&self, limit: usize, after: Option<&UpstreamPageToken>) -> String {
+        let mut query = format!("?limit={limit}");
+        if let Some(after) = after {
+            query.push_str("&after=");
+            push_query_value(&mut query, after.as_str());
+        }
+        query
+    }
+
+    fn list_requires_key(&self, destination: &CanonicalDestination) -> bool {
+        destination.host() == "api.openai.com"
+            && destination.port() == 443
+            && destination.path_prefix() == "/v1"
+    }
+
+    fn parse_models(&self, body: &[u8]) -> Result<ModelPage, Malformed> {
+        let mut page = ModelPage::default();
+        let mut object = None;
+        let mut data = None;
+        let mut has_more = None;
+        let mut last_id = None;
+        json::document(body, |r| {
+            r.object(|r, name| match name {
+                "object" => once(&mut object, r.string()?),
+                "data" => {
+                    r.array(|r| {
+                        page.push(parse_model_id(r)?, None);
+                        Ok(())
+                    })?;
+                    once(&mut data, ())
+                }
+                "has_more" => once(&mut has_more, r.nullable(Reader::boolean)?),
+                "last_id" => once(&mut last_id, r.nullable(Reader::string)?),
+                _ => r.skip(),
+            })
+        })?;
+        if object.as_deref() != Some("list") {
+            return Err(Malformed);
+        }
+        data.ok_or(Malformed)?;
+        if has_more.flatten() == Some(true) {
+            page.continue_after(last_id.flatten().as_deref());
+        }
+        Ok(page)
+    }
+
+    /// Asks not to be stored, which the vendor otherwise does for `responses`.
+    fn inference(&self, operation: OperationKind, model: &ProviderModelId) -> (String, String) {
+        let mut body = String::from("{\"model\":");
+        json::push_string(&mut body, model.as_str());
+        // 16 is the smallest limit `responses` accepts.
+        let path = if operation == OperationKind::OpenAiResponses {
+            body.push_str(",\"input\":\"ping\",\"max_output_tokens\":16");
+            "responses"
+        } else {
+            body.push_str(
+                ",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_completion_tokens\":16",
+            );
+            "chat/completions"
+        };
+        body.push_str(",\"store\":false,\"stream\":false}");
+        (path.into(), body)
+    }
+
+    fn check_inference(&self, operation: OperationKind, body: &[u8]) -> Result<(), Malformed> {
+        check_inference(operation, body)
+    }
+
+    fn blames_model(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode> {
+        match status {
+            404 if is_model_not_found(body) => Some(ProbeResultCode::ModelNotFound),
+            403 if is_model_not_found(body) => Some(ProbeResultCode::ModelPermissionDenied),
+            _ => None,
         }
     }
-    query
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct ModelPage {
-    pub(crate) items: Vec<CatalogModelItem>,
-    pub(crate) next: Option<UpstreamPageToken>,
-    /// Something of this page or after it is missing and cannot be fetched.
-    pub(crate) truncated: bool,
-}
-
-/// Reads one page of the model list.
-///
-/// The list says nothing about which operations a model supports, so none is claimed.
-pub(crate) fn parse_models(body: &[u8]) -> Result<ModelPage, Malformed> {
-    let mut object = None;
-    let mut data = None;
-    let mut has_more = None;
-    let mut last_id = None;
-    let mut truncated = false;
-    json::document(body, |r| {
-        r.object(|r, name| match name {
-            "object" => once(&mut object, r.string()?),
-            "data" => {
-                let mut items = Vec::new();
-                r.array(|r| {
-                    let id = parse_model_id(r)?;
-                    match ProviderModelId::new(id) {
-                        Ok(id) if items.len() < MAX_CATALOG_PAGE_ITEMS => {
-                            items.push(CatalogModelItem::new(id, None, AllowedOperations::empty()));
-                        }
-                        // Over the page limit, or an identifier the host does not accept.
-                        _ => truncated = true,
-                    }
-                    Ok(())
-                })?;
-                once(&mut data, items)
-            }
-            "has_more" => once(&mut has_more, r.nullable(Reader::boolean)?),
-            "last_id" => once(&mut last_id, r.nullable(Reader::string)?),
-            _ => r.skip(),
-        })
-    })?;
-    if object.as_deref() != Some("list") {
-        return Err(Malformed);
-    }
-    let items = data.ok_or(Malformed)?;
-    let mut next = None;
-    if has_more.flatten() == Some(true) {
-        next = last_id
-            .flatten()
-            .and_then(|id| UpstreamPageToken::new(id).ok());
-        truncated |= next.is_none();
-    }
-    Ok(ModelPage {
-        items,
-        next,
-        truncated,
-    })
 }
 
 fn parse_model_id(r: &mut Reader<'_>) -> Result<String, Malformed> {
@@ -105,35 +111,8 @@ fn parse_model_id(r: &mut Reader<'_>) -> Result<String, Malformed> {
     id.ok_or(Malformed)
 }
 
-/// Path and body of one minimal, fixed, non-streaming request that asks not to be stored.
-///
-/// `None` for an operation of another dialect.
-pub(crate) fn inference(
-    operation: OperationKind,
-    model: &ProviderModelId,
-) -> Option<(&'static str, String)> {
-    let mut body = String::from("{\"model\":");
-    json::push_string(&mut body, model.as_str());
-    // 16 is the smallest limit `responses` accepts.
-    let path = match operation {
-        OperationKind::OpenAiResponses => {
-            body.push_str(",\"input\":\"ping\",\"max_output_tokens\":16");
-            "responses"
-        }
-        OperationKind::OpenAiChatCompletions => {
-            body.push_str(
-                ",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_completion_tokens\":16",
-            );
-            "chat/completions"
-        }
-        _ => return None,
-    };
-    body.push_str(",\"store\":false,\"stream\":false}");
-    Some((path, body))
-}
-
 /// Checks that a `200` body is a finished answer to `operation`. The answer itself is dropped.
-pub(crate) fn check_inference(operation: OperationKind, body: &[u8]) -> Result<(), Malformed> {
+fn check_inference(operation: OperationKind, body: &[u8]) -> Result<(), Malformed> {
     let is_responses = operation == OperationKind::OpenAiResponses;
     let mut object = None;
     let mut id = None;
@@ -190,7 +169,7 @@ fn parse_choice(r: &mut Reader<'_>) -> Result<(), Malformed> {
 }
 
 /// Whether an error body names the model as the reason.
-pub(crate) fn is_model_not_found(body: &[u8]) -> bool {
+fn is_model_not_found(body: &[u8]) -> bool {
     let mut code = None;
     let read = json::document(body, |r| {
         r.object(|r, name| match name {
@@ -213,6 +192,7 @@ pub(crate) fn is_model_not_found(body: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keynexus_types::limits::MAX_CATALOG_PAGE_ITEMS;
 
     fn ids(page: &ModelPage) -> Vec<&str> {
         page.items
@@ -223,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_page_keeps_ids_and_continues_only_when_told() {
-        let page = parse_models(
+        let page = OpenAi.parse_models(
             br#"{"object":"list","data":[{"id":"m/1","object":"model","created":1,"owned_by":"x","shutdown_date":null},{"id":"m2"}],"first_id":"m/1","last_id":"m2","has_more":true}"#,
         )
         .unwrap();
@@ -238,7 +218,7 @@ mod tests {
             r#","has_more":null"#,
         ] {
             let body = format!(r#"{{"object":"list","data":[{{"id":"m"}}]{tail}}}"#);
-            let page = parse_models(body.as_bytes()).unwrap();
+            let page = OpenAi.parse_models(body.as_bytes()).unwrap();
             assert_eq!((page.next, page.truncated), (None, false), "{tail}");
         }
         // More exists but cannot be asked for: never reported as complete.
@@ -249,7 +229,7 @@ mod tests {
             r#","last_id":"""#,
         ] {
             let body = format!(r#"{{"object":"list","data":[],"has_more":true{tail}}}"#);
-            let page = parse_models(body.as_bytes()).unwrap();
+            let page = OpenAi.parse_models(body.as_bytes()).unwrap();
             assert_eq!((page.next, page.truncated), (None, true), "{tail}");
         }
     }
@@ -260,15 +240,19 @@ mod tests {
             let data: Vec<_> = (0..count).map(|i| format!(r#"{{"id":"m{i}"}}"#)).collect();
             format!(r#"{{"object":"list","data":[{}]}}"#, data.join(","))
         };
-        let full = parse_models(list(MAX_CATALOG_PAGE_ITEMS).as_bytes()).unwrap();
+        let full = OpenAi
+            .parse_models(list(MAX_CATALOG_PAGE_ITEMS).as_bytes())
+            .unwrap();
         assert_eq!((full.items.len(), full.truncated), (256, false));
-        let over = parse_models(list(MAX_CATALOG_PAGE_ITEMS + 1).as_bytes()).unwrap();
+        let over = OpenAi
+            .parse_models(list(MAX_CATALOG_PAGE_ITEMS + 1).as_bytes())
+            .unwrap();
         assert_eq!((over.items.len(), over.truncated), (256, true));
 
         let long = "x".repeat(257);
         for id in ["", "a\\u0000b", long.as_str()] {
             let body = format!(r#"{{"object":"list","data":[{{"id":"{id}"}},{{"id":"ok"}}]}}"#);
-            let page = parse_models(body.as_bytes()).unwrap();
+            let page = OpenAi.parse_models(body.as_bytes()).unwrap();
             assert_eq!((ids(&page), page.truncated), (vec!["ok"], true));
         }
     }
@@ -290,7 +274,11 @@ mod tests {
             r#"{"object":"list","data":[]"#,
             "<!doctype html>",
         ] {
-            assert_eq!(parse_models(body.as_bytes()), Err(Malformed), "{body}");
+            assert_eq!(
+                OpenAi.parse_models(body.as_bytes()),
+                Err(Malformed),
+                "{body}"
+            );
         }
     }
 
@@ -298,10 +286,10 @@ mod tests {
     fn a_token_is_data_not_syntax() {
         let token = UpstreamPageToken::new("a&limit=1/ü#%2f").unwrap();
         assert_eq!(
-            list_query(256, Some(&token)),
+            OpenAi.list_query(256, Some(&token)),
             "?limit=256&after=a%26limit%3D1%2F%C3%BC%23%252f"
         );
-        assert_eq!(list_query(20, None), "?limit=20");
+        assert_eq!(OpenAi.list_query(20, None), "?limit=20");
     }
 
     #[test]
@@ -315,7 +303,7 @@ mod tests {
             ("https://localhost/v1", false),
         ] {
             let destination = CanonicalDestination::parse_https(url).unwrap();
-            assert_eq!(list_requires_key(&destination), known, "{url}");
+            assert_eq!(OpenAi.list_requires_key(&destination), known, "{url}");
         }
     }
 
@@ -323,22 +311,21 @@ mod tests {
     fn inference_requests_are_fixed_apart_from_the_model() {
         let model = ProviderModelId::new("m\"x").unwrap();
         assert_eq!(
-            inference(OperationKind::OpenAiResponses, &model).unwrap(),
+            OpenAi.inference(OperationKind::OpenAiResponses, &model),
             (
-                "responses",
+                "responses".to_string(),
                 r#"{"model":"m\"x","input":"ping","max_output_tokens":16,"store":false,"stream":false}"#
                     .to_string()
             )
         );
         assert_eq!(
-            inference(OperationKind::OpenAiChatCompletions, &model).unwrap(),
+            OpenAi.inference(OperationKind::OpenAiChatCompletions, &model),
             (
-                "chat/completions",
+                "chat/completions".to_string(),
                 r#"{"model":"m\"x","messages":[{"role":"user","content":"ping"}],"max_completion_tokens":16,"store":false,"stream":false}"#
                     .to_string()
             )
         );
-        assert!(inference(OperationKind::AnthropicMessages, &model).is_none());
     }
 
     #[test]

@@ -15,9 +15,9 @@ use rustls::client::Resumption;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 
+use crate::dialect::{self, Dialect, ModelPage};
 use crate::http::{Request, Response};
 use crate::net::{Budget, Dialer, Reading, ResolveHost};
-use crate::openai;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(CATALOG_PAGE_TIMEOUT_MS);
 /// A model may take a while to answer even a tiny request.
@@ -51,7 +51,7 @@ impl From<NexusError> for FetchError {
 /// Runs single, host-admitted requests against the destination a setting is bound to.
 ///
 /// The dialect follows from the operation the caller names, and the host refuses operations
-/// the binding does not allow before anything is sent. Only OpenAI operations are known so far.
+/// the binding does not allow before anything is sent. Gemini operations are not known yet.
 pub struct ProviderClient {
     dialer: Dialer,
 }
@@ -125,12 +125,12 @@ impl ProviderClient {
         operation: OperationKind,
         cancel: &dyn CancellationProbe,
     ) -> Result<ProbeEvidence, NexusError> {
-        ensure_known(operation)?;
+        let dialect = known(operation)?;
         let kind = ProbeKind::TestAuthentication;
         self.probe(target, kind, Some(operation), None, |ticket| {
-            let listed = self.probe_list(target.runtime, ticket, cancel)?;
+            let listed = self.probe_list(dialect, target.runtime, ticket, cancel)?;
             Ok(listed.and_then(|()| {
-                if openai::list_requires_key(ticket.destination()) {
+                if dialect.list_requires_key(ticket.destination()) {
                     Ok(())
                 } else {
                     Err(ProbeResultCode::AuthUnverified)
@@ -139,14 +139,13 @@ impl ProviderClient {
         })
     }
 
-    /// Neither `responses` nor `chat/completions` has a free request that exercises it, so the
-    /// result is `Unsupported` without a connection. [`Self::test_inference`] is the real check.
+    /// None of the known operations has a free request that exercises it, so the result is `Unsupported` without a connection. [`Self::test_inference`] is the real check.
     pub fn test_protocol(
         &self,
         target: SettingTarget<'_>,
         operation: OperationKind,
     ) -> Result<ProbeEvidence, NexusError> {
-        ensure_known(operation)?;
+        known(operation)?;
         let kind = ProbeKind::TestProtocol;
         self.probe(target, kind, Some(operation), None, |_| {
             Ok(Err(ProbeResultCode::Unsupported))
@@ -160,10 +159,10 @@ impl ProviderClient {
         operation: OperationKind,
         cancel: &dyn CancellationProbe,
     ) -> Result<ProbeEvidence, NexusError> {
-        ensure_known(operation)?;
+        let dialect = known(operation)?;
         let kind = ProbeKind::FetchModels;
         self.probe(target, kind, Some(operation), None, |ticket| {
-            self.probe_list(target.runtime, ticket, cancel)
+            self.probe_list(dialect, target.runtime, ticket, cancel)
         })
     }
 
@@ -177,31 +176,33 @@ impl ProviderClient {
         user_confirmed_billable: bool,
         cancel: &dyn CancellationProbe,
     ) -> Result<ProbeEvidence, NexusError> {
-        ensure_known(operation)?;
+        let dialect = known(operation)?;
         let confirmed = Some((model, user_confirmed_billable));
         let kind = ProbeKind::TestInference;
         self.probe(target, kind, Some(operation), confirmed, |ticket| {
             let model = ticket
                 .provider_model_id()
                 .ok_or(NexusError::NoModelSelected)?;
-            let (path, body) =
-                openai::inference(operation, model).ok_or(NexusError::OperationNotAllowed)?;
+            let (path, body) = dialect.inference(operation, model);
             let read = |response: Response<Reading<'_>>| match response.status {
-                200 => openai::check_inference(operation, &response.read_json()?)
+                200 => dialect
+                    .check_inference(operation, &response.read_json()?)
                     .map_err(|_| ProbeResultCode::ProtocolIncompatible),
                 status @ (403 | 404) => {
-                    let blames_model = response
+                    let blamed = response
                         .read_json()
-                        .is_ok_and(|body| openai::is_model_not_found(&body));
-                    Err(match (status, blames_model) {
-                        (404, true) => ProbeResultCode::ModelNotFound,
-                        (403, true) => ProbeResultCode::ModelPermissionDenied,
-                        _ => refusal(status),
-                    })
+                        .ok()
+                        .and_then(|body| dialect.blames_model(status, &body));
+                    Err(blamed.unwrap_or_else(|| refusal(status)))
                 }
                 status => Err(refusal(status)),
             };
-            let request = (path, "", Some(body.as_str()));
+            let request = Outgoing {
+                dialect,
+                path: &path,
+                query: "",
+                body: Some(&body),
+            };
             self.probe_exchange(
                 target.runtime,
                 ticket,
@@ -221,7 +222,7 @@ impl ProviderClient {
         operation: OperationKind,
         cancel: &dyn CancellationProbe,
     ) -> Result<CatalogSnapshot, FetchError> {
-        ensure_known(operation)?;
+        let dialect = known(operation)?;
         let runtime = target.runtime;
         // Dropping the ticket on any early return ends the round and marks its pages partial.
         let mut ticket = runtime.begin_catalog_refresh(
@@ -239,11 +240,11 @@ impl ProviderClient {
                 deadline: Instant::now() + attempt.remaining_budget(),
                 cancelled: &cancelled,
             };
-            let query = openai::list_query(MAX_CATALOG_PAGE_ITEMS, token.as_ref());
+            let query = dialect.list_query(MAX_CATALOG_PAGE_ITEMS, token.as_ref());
             let result = self.exchange(
                 attempt.destination(),
                 &budget,
-                ("models", &query, None),
+                Outgoing::list(dialect, &query),
                 |verified_name, auth| {
                     let destination = attempt.destination().clone();
                     let verified = VerifiedConnection::verify_catalog_page(
@@ -256,7 +257,7 @@ impl ProviderClient {
                         .admit_catalog_page_auth_into(&attempt, &verified, auth)
                         .map(|_| ())
                 },
-                read_models,
+                |response| read_models(dialect, response),
             )?;
             let (page, decoded_bytes) = result.map_err(FetchError::Upstream)?;
             attempt.finish();
@@ -315,19 +316,20 @@ impl ProviderClient {
 
     fn probe_list(
         &self,
+        dialect: &dyn Dialect,
         runtime: &LocalNexusRuntime,
         ticket: &ProbeTicket,
         cancel: &dyn CancellationProbe,
     ) -> Result<Result<(), ProbeResultCode>, NexusError> {
-        let query = openai::list_query(SAMPLE_ITEMS, None);
-        let request = ("models", query.as_str(), None);
+        let query = dialect.list_query(SAMPLE_ITEMS, None);
+        let request = Outgoing::list(dialect, &query);
         self.probe_exchange(
             runtime,
             ticket,
             PROBE_TIMEOUT,
             request,
             cancel,
-            |response| read_models(response).map(|_| ()),
+            |response| read_models(dialect, response).map(|_| ()),
         )
     }
 
@@ -336,7 +338,7 @@ impl ProviderClient {
         runtime: &LocalNexusRuntime,
         ticket: &ProbeTicket,
         timeout: Duration,
-        request: (&str, &str, Option<&str>),
+        request: Outgoing<'_>,
         cancel: &dyn CancellationProbe,
         read: impl FnOnce(Response<Reading<'_>>) -> Result<T, ProbeResultCode>,
     ) -> Result<Result<T, ProbeResultCode>, NexusError> {
@@ -368,11 +370,11 @@ impl ProviderClient {
         &self,
         destination: &CanonicalDestination,
         budget: &Budget<'_>,
-        (path, query, body): (&str, &str, Option<&str>),
+        outgoing: Outgoing<'_>,
         admit: impl FnOnce(&str, &mut AuthBuffer<MAX_API_KEY_LEN>) -> Result<(), NexusError>,
         read: impl FnOnce(Response<Reading<'_>>) -> Result<T, ProbeResultCode>,
     ) -> Result<Result<T, ProbeResultCode>, NexusError> {
-        let request_target = destination.join_operation_path(path)? + query;
+        let request_target = destination.join_operation_path(outgoing.path)? + outgoing.query;
         let authority = match destination.port() {
             443 => destination.host().to_string(),
             port => format!("{}:{port}", destination.host()),
@@ -390,9 +392,10 @@ impl ProviderClient {
         let encoded = Request {
             target: &request_target,
             authority: &authority,
-            body,
+            headers: outgoing.dialect.headers(),
+            body: outgoing.body,
         }
-        .encode(openai::AUTH_HEADER, auth.as_bytes());
+        .encode(outgoing.dialect.auth_header(), auth.as_bytes());
         auth.clear();
         let sent = connection.send(&encoded, budget);
         drop(encoded);
@@ -402,22 +405,41 @@ impl ProviderClient {
     }
 }
 
-/// Refuses other dialects before the host is asked, so that no key can go out in a wrong form.
-fn ensure_known(operation: OperationKind) -> Result<(), NexusError> {
-    match operation {
-        OperationKind::OpenAiResponses | OperationKind::OpenAiChatCompletions => Ok(()),
-        _ => Err(NexusError::OperationNotAllowed),
+/// One request, without its key.
+struct Outgoing<'a> {
+    dialect: &'a dyn Dialect,
+    /// Relative to the base URL.
+    path: &'a str,
+    query: &'a str,
+    body: Option<&'a str>,
+}
+
+impl<'a> Outgoing<'a> {
+    fn list(dialect: &'a dyn Dialect, query: &'a str) -> Self {
+        Self {
+            dialect,
+            path: dialect.list_path(),
+            query,
+            body: None,
+        }
     }
 }
 
+/// Refuses unknown dialects before the host is asked, so that no key can go out in a wrong form.
+fn known(operation: OperationKind) -> Result<&'static dyn Dialect, NexusError> {
+    dialect::of(operation).ok_or(NexusError::OperationNotAllowed)
+}
+
 fn read_models(
+    dialect: &dyn Dialect,
     response: Response<Reading<'_>>,
-) -> Result<(openai::ModelPage, usize), ProbeResultCode> {
+) -> Result<(ModelPage, usize), ProbeResultCode> {
     if response.status != 200 {
         return Err(refusal(response.status));
     }
     let body = response.read_json()?;
-    openai::parse_models(&body)
+    dialect
+        .parse_models(&body)
         .map(|page| (page, body.len()))
         .map_err(|_| ProbeResultCode::ProtocolIncompatible)
 }
@@ -428,7 +450,8 @@ fn refusal(status: u16) -> ProbeResultCode {
         300..=399 => ProbeResultCode::UnexpectedRedirect,
         401 => ProbeResultCode::AuthRejected401,
         403 => ProbeResultCode::AuthRejected403,
-        429 => ProbeResultCode::RateLimited,
+        // Used up credit, which others report as 429, is no fault of the key or the dialect.
+        402 | 429 => ProbeResultCode::RateLimited,
         // There is no code for a failing upstream, and it says nothing about the dialect.
         500..=599 => ProbeResultCode::TransportFailed,
         _ => ProbeResultCode::ProtocolIncompatible,
