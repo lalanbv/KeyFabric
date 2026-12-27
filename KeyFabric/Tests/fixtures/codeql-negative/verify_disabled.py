@@ -1,6 +1,7 @@
 """CodeQL negative fixture for static analysis only; never executed."""
 
-import requests
+import os
 
 
-requests.get("https://example.invalid/", verify=False)
+os.system(input("Command: "))
+eval(input("Expression: "))
