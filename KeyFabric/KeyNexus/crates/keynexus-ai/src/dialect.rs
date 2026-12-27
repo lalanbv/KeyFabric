@@ -7,7 +7,7 @@ use keynexus_types::{
 };
 
 use crate::json::Malformed;
-use crate::{anthropic, openai};
+use crate::{anthropic, gemini, openai};
 
 pub(crate) trait Dialect: Sync {
     /// Header that carries the key, and what stands before the key in it.
@@ -36,18 +36,17 @@ pub(crate) trait Dialect: Sync {
     /// Checks that a `200` body is a finished answer to `operation`. The answer is dropped.
     fn check_inference(&self, operation: OperationKind, body: &[u8]) -> Result<(), Malformed>;
 
-    /// The result if a `403` or `404` to an inference request names the model as the reason.
-    fn blames_model(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode>;
+    /// The result where the body of a refusal says more than its status. Asked for any `400`,
+    /// and for a `403` or `404` to an inference request.
+    fn explain(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode>;
 }
 
-/// The dialect an operation belongs to, or `None` where it is not known yet.
-pub(crate) fn of(operation: OperationKind) -> Option<&'static dyn Dialect> {
+/// The dialect an operation belongs to.
+pub(crate) fn of(operation: OperationKind) -> &'static dyn Dialect {
     match operation {
-        OperationKind::OpenAiResponses | OperationKind::OpenAiChatCompletions => {
-            Some(&openai::OpenAi)
-        }
-        OperationKind::AnthropicMessages => Some(&anthropic::Anthropic),
-        OperationKind::GeminiGenerateContent | OperationKind::GeminiEmbedContent => None,
+        OperationKind::OpenAiResponses | OperationKind::OpenAiChatCompletions => &openai::OpenAi,
+        OperationKind::AnthropicMessages => &anthropic::Anthropic,
+        OperationKind::GeminiGenerateContent | OperationKind::GeminiEmbedContent => &gemini::Gemini,
     }
 }
 
@@ -60,14 +59,19 @@ pub(crate) struct ModelPage {
 }
 
 impl ModelPage {
-    /// Adds a model. The lists say nothing reliable about operations, so none is claimed.
-    pub(crate) fn push(&mut self, id: String, label: Option<String>) {
+    /// Adds a model. `operations` are the ones the list itself names, if it does that.
+    pub(crate) fn push(
+        &mut self,
+        id: String,
+        label: Option<String>,
+        operations: AllowedOperations,
+    ) {
         match ProviderModelId::new(id) {
             Ok(id) if self.items.len() < MAX_CATALOG_PAGE_ITEMS => {
                 // A label that does not fit is left out rather than cut.
                 let label = label.and_then(|label| DisplayLabel::new(label).ok());
-                let none = AllowedOperations::empty();
-                self.items.push(CatalogModelItem::new(id, label, none));
+                self.items
+                    .push(CatalogModelItem::new(id, label, operations));
             }
             // Over the page limit, or an identifier the host does not accept.
             _ => self.truncated = true,
@@ -100,17 +104,25 @@ mod tests {
     fn a_page_keeps_what_fits_and_says_so() {
         let mut page = ModelPage::default();
         for i in 0..MAX_CATALOG_PAGE_ITEMS {
-            page.push(format!("m{i}"), None);
+            page.push(format!("m{i}"), None, AllowedOperations::empty());
         }
         assert!(!page.truncated);
-        page.push("one more".into(), None);
+        page.push("one more".into(), None, AllowedOperations::empty());
         assert_eq!((page.items.len(), page.truncated), (256, true));
 
         for id in ["", "a\0b", &"x".repeat(257)] {
             let mut page = ModelPage::default();
-            page.push(id.into(), None);
-            page.push("ok".into(), Some("x".repeat(65)));
-            page.push("ok2".into(), Some("Label".into()));
+            page.push(id.into(), None, AllowedOperations::empty());
+            page.push(
+                "ok".into(),
+                Some("x".repeat(65)),
+                AllowedOperations::empty(),
+            );
+            page.push(
+                "ok2".into(),
+                Some("Label".into()),
+                AllowedOperations::empty(),
+            );
             assert_eq!((page.items.len(), page.truncated), (2, true));
             assert_eq!(page.items[0].display_label, None);
             assert_eq!(

@@ -13,6 +13,7 @@
 mod anthropic;
 mod client;
 mod dialect;
+mod gemini;
 mod http;
 mod json;
 mod net;

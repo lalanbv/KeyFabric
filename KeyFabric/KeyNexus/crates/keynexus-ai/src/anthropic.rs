@@ -4,7 +4,8 @@
 //! Field names and limits follow the public reference as read on 2026-12-27.
 
 use keynexus_types::{
-    CanonicalDestination, OperationKind, ProbeResultCode, ProviderModelId, UpstreamPageToken,
+    AllowedOperations, CanonicalDestination, OperationKind, ProbeResultCode, ProviderModelId,
+    UpstreamPageToken,
 };
 
 use crate::dialect::{Dialect, ModelPage, push_query_value};
@@ -52,7 +53,7 @@ impl Dialect for Anthropic {
                 "data" => {
                     r.array(|r| {
                         let (id, label) = parse_model(r)?;
-                        page.push(id, label);
+                        page.push(id, label, AllowedOperations::empty());
                         Ok(())
                     })?;
                     once(&mut data, ())
@@ -114,7 +115,7 @@ impl Dialect for Anthropic {
 
     /// The vendor uses one error type for an unknown path and an unknown model. The path is
     /// fixed here, so the model is the likely reason, unless the base URL has a wrong prefix.
-    fn blames_model(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode> {
+    fn explain(&self, status: u16, body: &[u8]) -> Option<ProbeResultCode> {
         let mut kind = None;
         let mut error = None;
         json::document(body, |r| {
@@ -255,7 +256,7 @@ mod tests {
     fn only_a_404_in_the_error_shape_blames_the_model() {
         let missing =
             r#"{"type":"error","error":{"type":"not_found_error","message":"x"},"request_id":"r"}"#;
-        let blames = |status, body: &str| Anthropic.blames_model(status, body.as_bytes());
+        let blames = |status, body: &str| Anthropic.explain(status, body.as_bytes());
         assert_eq!(blames(404, missing), Some(ProbeResultCode::ModelNotFound));
         assert_eq!(blames(403, missing), None);
         for body in [
