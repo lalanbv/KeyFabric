@@ -162,6 +162,11 @@ fn other_thread_allocations_are_diagnostic_only() {
 
 /// <summary>建立全新槽目录。构建在窗口外，建好后不执行读写。</summary>
 fn shutdown_host(count: usize) -> keynexus_host::StartedLocalNexus {
+    host_with_policy(count, SlotAccessPolicy::private())
+}
+
+/// <summary>停机用例仍用私有槽。轮转用例只开放配对和查询。</summary>
+fn host_with_policy(count: usize, policy: SlotAccessPolicy) -> keynexus_host::StartedLocalNexus {
     let mut builder = NexusBuilder::new(ApplicationId::new("shutdown").unwrap());
     let profile = builder
         .register_profile(
@@ -190,13 +195,184 @@ fn shutdown_host(count: usize) -> keynexus_host::StartedLocalNexus {
                             OperationKind::OpenAiResponses,
                         ),
                     },
-                    access_policy: SlotAccessPolicy::private(),
+                    access_policy: policy,
                     initial_models: Vec::new(),
                 },
             )
             .unwrap();
     }
     builder.start_local().unwrap()
+}
+
+/// <summary>量测调度器首次使用、满载复用、满队清理和错误恢复，不把构造或配对计入窗口。</summary>
+#[cfg(feature = "control")]
+#[test]
+fn fair_scheduler_reuses_capacity_through_rotation_pruning_and_faults() {
+    use keynexus_core::ManualClock;
+    use keynexus_host::{ControlFairScheduler, ControlStartConfig};
+    use keynexus_types::{
+        CertFingerprint, GrantCapabilities, OfferId, PairingOffer, TargetAddress,
+        VerifiedPeerIdentity, limits::MAX_BOUND_CONNECTIONS,
+    };
+
+    let started = host_with_policy(
+        2,
+        SlotAccessPolicy {
+            pair: true,
+            inspect: true,
+            ..SlotAccessPolicy::private()
+        },
+    );
+    let host = started.runtime;
+    let clock = ManualClock::new(1_000);
+    let ctrl = host
+        .start_control(ControlStartConfig {
+            clock: clock.clone(),
+            server_ca_der: vec![0x30, 1],
+            server_leaf_sha256: CertFingerprint::from_bytes([2; 32]),
+            registry_label: None,
+        })
+        .unwrap();
+    let id = ctrl.control_runtime_id();
+    ctrl.mark_listener_ready(id).unwrap();
+    let bind = |index: usize| {
+        let setting = &started.registered_settings[index % 2];
+        let byte = u8::try_from(index + 1).unwrap();
+        let peer = VerifiedPeerIdentity {
+            instance_id: id.instance_id,
+            epoch: id.epoch,
+            client_leaf_sha256: CertFingerprint::from_bytes([byte; 32]),
+        };
+        let pending = ctrl
+            .import_pairing_offer(
+                &setting.profile_id,
+                setting.slot_id,
+                PairingOffer {
+                    offer_id: OfferId::from_bytes([byte; 16]),
+                    instance_id: id.instance_id,
+                    epoch: id.epoch,
+                    client_ca_der: vec![0x30, byte],
+                    client_leaf_sha256: peer.client_leaf_sha256,
+                },
+                GrantCapabilities {
+                    inspect: true,
+                    ..GrantCapabilities::empty()
+                },
+                60_000,
+                None,
+            )
+            .unwrap();
+        let grant = ctrl.approve_grant(&pending).unwrap().1.approval.grant_id;
+        let target = TargetAddress {
+            instance_id: id.instance_id,
+            epoch: id.epoch,
+            profile_id: setting.profile_id.clone(),
+            slot_id: setting.slot_id,
+        };
+        let conn = ctrl.accept_connection().unwrap();
+        ctrl.bind_target(conn, Some(peer), target.clone(), grant)
+            .unwrap();
+        (conn, target, grant)
+    };
+    let ready: [_; MAX_BOUND_CONNECTIONS] = std::array::from_fn(bind);
+    let mut queue = ControlFairScheduler::new();
+    let enqueue = |q: &mut ControlFairScheduler<usize>, i: usize| {
+        let (conn, target, grant) = &ready[i];
+        let deadline = if i == 1 { 1_001 } else { 5_000 };
+        q.enqueue(&ctrl, *conn, target.clone(), *grant, Some(deadline), i)
+    };
+    let first = measure_allocs(|| enqueue(&mut queue, 0).unwrap());
+    let fill = measure_allocs(|| {
+        for i in 1..ready.len() {
+            enqueue(&mut queue, i).unwrap();
+        }
+        assert_eq!(enqueue(&mut queue, 0), Err(NexusError::Busy));
+    });
+    let rotate = measure_allocs(|| {
+        for i in (0..ready.len()).cycle().take(64 * ready.len()) {
+            let (guard, job) = queue.dequeue_next(&ctrl).unwrap().unwrap();
+            assert_eq!(
+                (job, guard.conn_id(), guard.grant_id()),
+                (i, ready[i].0, ready[i].2)
+            );
+            assert_eq!(
+                ctrl.get_slot(guard.conn_id(), guard.target(), guard.grant_id())
+                    .unwrap()
+                    .slot_id,
+                ready[i].1.slot_id
+            );
+            guard.finish();
+            enqueue(&mut queue, i).unwrap();
+        }
+    });
+    let mut fault_queue = ControlFairScheduler::new();
+    for i in 0..ready.len() {
+        enqueue(&mut fault_queue, i).unwrap();
+    }
+    // 旧队首已断开，第二项恰好到期。新授权应在其余十项之后。
+    ctrl.disconnect(ready[0].0);
+    let (conn, target, grant) = bind(ready.len());
+    clock.set_exact(1_001);
+    let prune = measure_allocs(|| {
+        queue
+            .enqueue(&ctrl, conn, target.clone(), grant, None, ready.len())
+            .unwrap();
+        assert_eq!(queue.disconnected_dropped_count(), 1);
+        assert_eq!(queue.expired_dropped_count(), 1);
+        assert_eq!(queue.pending_len(), ready.len() - 1);
+        for i in 2..=ready.len() {
+            let (guard, job) = queue.dequeue_next(&ctrl).unwrap().unwrap();
+            assert_eq!(job, i);
+            drop(guard);
+        }
+    });
+    let busy = measure_allocs(|| {
+        let guard = ctrl
+            .begin_bound_request(conn, target.clone(), grant, None)
+            .unwrap();
+        queue
+            .enqueue(&ctrl, conn, target.clone(), grant, Some(5_000), 99)
+            .unwrap();
+        // 忙项必须让行。其余就绪项出队后，再扫描一圈也不能丢失或复制忙项。
+        enqueue(&mut queue, 2).unwrap();
+        enqueue(&mut queue, 3).unwrap();
+        let (next, job) = queue.dequeue_next(&ctrl).unwrap().unwrap();
+        assert_eq!(job, 2);
+        next.finish();
+        guard.finish();
+        let (next, job) = queue.dequeue_next(&ctrl).unwrap().unwrap();
+        assert_eq!(job, 3);
+        next.finish();
+        let guard = ctrl
+            .begin_bound_request(conn, target.clone(), grant, None)
+            .unwrap();
+        assert!(queue.dequeue_next(&ctrl).unwrap().is_none());
+        assert_eq!(queue.cancel_connection(conn), Some(99));
+        assert_eq!(queue.cancel_connection(conn), None);
+        guard.finish();
+    });
+    let fault = measure_allocs(|| {
+        // 第一项已标记断开，第二项取时失败。整批保持原状，调用方仍能逐一取回。
+        clock.set_faulted(true);
+        assert_eq!(
+            fault_queue.enqueue(&ctrl, conn, target, grant, None, ready.len()),
+            Err(NexusError::ClockFault)
+        );
+        assert_eq!(fault_queue.pending_len(), ready.len());
+        assert_eq!(fault_queue.disconnected_dropped_count(), 0);
+        assert_eq!(fault_queue.expired_dropped_count(), 0);
+        for (i, (connection, _, _)) in ready.iter().enumerate() {
+            assert_eq!(fault_queue.cancel_connection(*connection), Some(i));
+        }
+        assert_eq!(fault_queue.pending_len(), 0);
+        host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+    });
+    assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+    assert_eq!(
+        (host.active_registrations(), ctrl.active_registrations()),
+        (0, 0)
+    );
+    assert_eq!([first, fill, rotate, prune, busy, fault], [0; 6]);
 }
 
 /// <summary>首次停止、仍有登记时的超时和重试都不得分配。通过保留的管理句柄逐槽核对最终清理。</summary>

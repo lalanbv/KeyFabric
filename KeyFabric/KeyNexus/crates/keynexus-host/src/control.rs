@@ -3912,8 +3912,8 @@ struct QueuedControlRequest<T> {
 /// - Requests whose server processing deadline expires while queued are dropped cleanly without
 ///   entering admission or consuming write sequence numbers.
 pub struct ControlFairScheduler<T> {
-    ring: VecDeque<GrantId>,
-    by_grant: BTreeMap<GrantId, QueuedControlRequest<T>>,
+    // 最多十二项。按授权查找有界，队列本身是唯一的所有权和轮转次序来源。
+    ring: VecDeque<QueuedControlRequest<T>>,
     expired_dropped: u64,
     disconnected_dropped: u64,
 }
@@ -3925,18 +3925,30 @@ impl<T> Default for ControlFairScheduler<T> {
 }
 
 impl<T> ControlFairScheduler<T> {
+    /// <summary>构造时一次预留全部请求位置。载荷按值存放，大对象可由调用方传入句柄。</summary>
     #[must_use]
     pub fn new() -> Self {
         Self {
             ring: VecDeque::with_capacity(MAX_BOUND_CONNECTIONS),
-            by_grant: BTreeMap::new(),
             expired_dropped: 0,
             disconnected_dropped: 0,
         }
     }
 
+    /// <summary>调度器由调用方持有。只在调用外部时钟时借用两级登记，队列自身不占用在途名额。</summary>
+    fn sample(control: &ControlRuntime) -> Result<keynexus_core::ClockSample, NexusError> {
+        control.inner.require_ready()?;
+        let _host = control.inner.host_gate.register_control_linked()?;
+        let _control = control.inner.control_gate.register()?;
+        // 不持协调锁取时。展开时沿用连接时钟的失信处理，正常返回也须复核回调发出的停止。
+        let sample = control.connection_sample()?;
+        control.inner.require_ready()?;
+        Ok(sample)
+    }
+
     /// Enqueues a ready request for a bound `(conn_id, target, grant_id)` at the tail of the
     /// per-grant round-robin ring.
+    /// <summary>取时登记不足时返回容量错误。排队不是准入，取得守卫时仍核对绑定和期限。</summary>
     pub fn enqueue(
         &mut self,
         control: &ControlRuntime,
@@ -3947,78 +3959,93 @@ impl<T> ControlFairScheduler<T> {
         payload: T,
     ) -> Result<(), NexusError> {
         control.inner.require_ready()?;
-        control.verify_bound_connection(conn_id, &target, grant_id)?;
+        let existing = self.ring.iter().position(|req| req.grant_id == grant_id);
+        // 有取时、拒绝重复项或清理旧项的可能时，先核对调用方，避免错误目标触发这些操作。
+        // 普通无期限入队只需在最后决定处核对一次。
+        if processing_deadline_ms.is_some()
+            || existing.is_some()
+            || self.ring.len() >= MAX_BOUND_CONNECTIONS
+        {
+            control.verify_bound_connection(conn_id, &target, grant_id)?;
+        }
         if let Some(deadline_ms) = processing_deadline_ms {
-            let sample = control.inner.clock_guard.sample_verified()?;
+            let sample = Self::sample(control)?;
             if !sample.is_before(deadline_ms) {
                 self.expired_dropped = self.expired_dropped.saturating_add(1);
                 return Err(NexusError::Busy);
             }
         }
-        if let Some(existing) = self.by_grant.get(&grant_id) {
+        if let Some(index) = existing {
             // `verify_bound_connection` above proved `conn_id` is currently bound to `grant_id`.
             // Because each grant allows at most one bound connection, any queued entry from a
             // different `conn_id` belongs to a disconnected prior connection and can be pruned.
-            if existing.conn_id != conn_id {
-                self.by_grant.remove(&grant_id);
-                self.ring.retain(|gid| *gid != grant_id);
-                self.disconnected_dropped = self.disconnected_dropped.saturating_add(1);
-            } else {
+            if self.ring[index].conn_id == conn_id {
                 return Err(NexusError::Busy);
             }
-        }
-        if self.by_grant.len() >= MAX_BOUND_CONNECTIONS {
+            self.disconnected_dropped = self.disconnected_dropped.saturating_add(1);
+            self.ring.remove(index);
+        } else if self.ring.len() >= MAX_BOUND_CONNECTIONS {
             self.prune_inactive_entries(control)?;
-            if self.by_grant.len() >= MAX_BOUND_CONNECTIONS {
+            if self.ring.len() >= MAX_BOUND_CONNECTIONS {
                 return Err(NexusError::Busy);
             }
         }
-        self.by_grant.insert(
+        // 取时和旧载荷析构都能执行外部代码。锁外完成后，在同一连接快照上复核绑定和停止。
+        let coord = control
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| NexusError::Unavailable)?;
+        control.inner.require_ready()?;
+        coord.bound_peer(conn_id, &target, grant_id)?;
+        drop(coord);
+        self.ring.push_back(QueuedControlRequest {
+            conn_id,
+            target,
             grant_id,
-            QueuedControlRequest {
-                conn_id,
-                target,
-                grant_id,
-                processing_deadline_ms,
-                payload,
-            },
-        );
-        self.ring.push_back(grant_id);
+            processing_deadline_ms,
+            payload,
+        });
         Ok(())
     }
 
+    /// <summary>先标记再删除。复用同一读数，任何取时或协调错误都保留原队列和计数。</summary>
     fn prune_inactive_entries(&mut self, control: &ControlRuntime) -> Result<(), NexusError> {
-        let mut to_remove: Vec<(GrantId, bool)> = Vec::new();
+        // None 保留，Some(false) 表示已断开，Some(true) 表示到期。
+        let mut removals = [None; MAX_BOUND_CONNECTIONS];
         let mut cached_sample = None;
-        for (&gid, req) in &self.by_grant {
-            if control
-                .verify_bound_connection(req.conn_id, &req.target, req.grant_id)
-                .is_err()
-            {
-                to_remove.push((gid, false));
-                continue;
+        for (index, req) in self.ring.iter().enumerate() {
+            match control.verify_bound_connection(req.conn_id, &req.target, req.grant_id) {
+                Err(NexusError::Forbidden | NexusError::ConnectionClosed) => {
+                    removals[index] = Some(false);
+                    continue;
+                }
+                Err(err) => return Err(err),
+                Ok(_) => {}
             }
             if let Some(deadline_ms) = req.processing_deadline_ms {
                 let sample = match cached_sample {
                     Some(s) => s,
                     None => {
-                        let s = control.inner.clock_guard.sample_verified()?;
+                        let s = Self::sample(control)?;
                         cached_sample = Some(s);
                         s
                     }
                 };
                 if !sample.is_before(deadline_ms) {
-                    to_remove.push((gid, true));
+                    removals[index] = Some(true);
                 }
             }
         }
-        for (gid, is_expired) in to_remove {
-            self.by_grant.remove(&gid);
-            self.ring.retain(|id| *id != gid);
-            if is_expired {
-                self.expired_dropped = self.expired_dropped.saturating_add(1);
-            } else {
-                self.disconnected_dropped = self.disconnected_dropped.saturating_add(1);
+        // 倒序删除不改变尚未处理的下标，保留所有幸存者的轮转顺序。析构不持协调锁。
+        for index in (0..self.ring.len()).rev() {
+            if let Some(is_expired) = removals[index] {
+                if is_expired {
+                    self.expired_dropped = self.expired_dropped.saturating_add(1);
+                } else {
+                    self.disconnected_dropped = self.disconnected_dropped.saturating_add(1);
+                }
+                self.ring.remove(index);
             }
         }
         Ok(())
@@ -4029,30 +4056,19 @@ impl<T> ControlFairScheduler<T> {
     ///
     /// Expired or disconnected entries encountered during rotation are dropped and counted without
     /// starving subsequent ready grants.
+    /// <summary>每次至多一圈。失败时尚未交付的队首仍归队列，调用方可取消取回。</summary>
     pub fn dequeue_next(
         &mut self,
         control: &ControlRuntime,
     ) -> Result<Option<(BoundRequestGuard, T)>, NexusError> {
         control.inner.require_ready()?;
-        let attempts = self.ring.len();
-        for _ in 0..attempts {
-            let Some(grant_id) = self.ring.pop_front() else {
-                break;
-            };
-            let Some(req) = self.by_grant.remove(&grant_id) else {
-                continue;
-            };
+        for _ in 0..self.ring.len() {
+            // 仅借用队首。即使外部时钟展开，也无需分配、补插或重新构造载荷。
+            let req = &self.ring[0];
             if let Some(deadline_ms) = req.processing_deadline_ms {
-                let sample = match control.inner.clock_guard.sample_verified() {
-                    Ok(s) => s,
-                    Err(err) => {
-                        self.by_grant.insert(grant_id, req);
-                        self.ring.push_front(grant_id);
-                        return Err(err);
-                    }
-                };
-                if !sample.is_before(deadline_ms) {
+                if !Self::sample(control)?.is_before(deadline_ms) {
                     self.expired_dropped = self.expired_dropped.saturating_add(1);
+                    self.ring.pop_front();
                     continue;
                 }
             }
@@ -4062,36 +4078,28 @@ impl<T> ControlFairScheduler<T> {
                 req.grant_id,
                 req.processing_deadline_ms,
             ) {
-                Ok(guard) => return Ok(Some((guard, req.payload))),
+                Ok(guard) => return Ok(Some((guard, self.ring.pop_front().unwrap().payload))),
                 Err(NexusError::Forbidden | NexusError::ConnectionClosed) => {
                     self.disconnected_dropped = self.disconnected_dropped.saturating_add(1);
+                    self.ring.pop_front();
                 }
                 Err(NexusError::Busy) => {
                     // Either processing deadline elapsed right at the boundary, or the connection
                     // still has an active guard; re-check deadline before deciding to drop vs defer.
                     let expired = match req.processing_deadline_ms {
-                        Some(deadline_ms) => match control.inner.clock_guard.sample_verified() {
-                            Ok(sample) => !sample.is_before(deadline_ms),
-                            Err(err) => {
-                                self.by_grant.insert(grant_id, req);
-                                self.ring.push_front(grant_id);
-                                return Err(err);
-                            }
-                        },
+                        Some(deadline_ms) => !Self::sample(control)?.is_before(deadline_ms),
                         None => false,
                     };
                     if expired {
                         self.expired_dropped = self.expired_dropped.saturating_add(1);
+                        self.ring.pop_front();
                     } else {
-                        self.by_grant.insert(grant_id, req);
-                        self.ring.push_back(grant_id);
+                        self.ring.rotate_left(1);
                     }
                 }
                 Err(err) => {
                     // Runtime stopping, capacity exhaustion, or clock fault: preserve entry at
                     // the head of the ring before returning the error.
-                    self.by_grant.insert(grant_id, req);
-                    self.ring.push_front(grant_id);
                     return Err(err);
                 }
             }
@@ -4101,19 +4109,19 @@ impl<T> ControlFairScheduler<T> {
 
     /// Cancels and returns any queued request associated with `conn_id` (e.g. on disconnect).
     pub fn cancel_connection(&mut self, conn_id: u64) -> Option<T> {
-        let grant_id = self
-            .by_grant
+        // 跨控制期复用队列时连接编号可能相同，沿用原索引按授权编号取最小项的行为。
+        let (index, _) = self
+            .ring
             .iter()
-            .find(|(_, req)| req.conn_id == conn_id)
-            .map(|(gid, _)| *gid)?;
-        let req = self.by_grant.remove(&grant_id)?;
-        self.ring.retain(|gid| *gid != grant_id);
-        Some(req.payload)
+            .enumerate()
+            .filter(|(_, req)| req.conn_id == conn_id)
+            .min_by_key(|(_, req)| req.grant_id)?;
+        Some(self.ring.remove(index)?.payload)
     }
 
     #[must_use]
     pub fn pending_len(&self) -> usize {
-        self.by_grant.len()
+        self.ring.len()
     }
 
     #[must_use]
