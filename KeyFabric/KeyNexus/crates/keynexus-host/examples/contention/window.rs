@@ -1,5 +1,6 @@
 //! 八读同槽的实际采样区间。线程会合只说明可以开始，不代表已执行操作。
 
+use super::tails::Split;
 use std::fmt;
 use std::time::Instant;
 
@@ -14,6 +15,9 @@ pub(super) struct Progress {
     lower_ns: u128,
     upper_ns: u128,
     complete: [usize; READERS],
+    // 各读者的时刻单调，窗内完整项在原数组中必连续。仅在每人至少一项时使用首下标。
+    first: [usize; READERS],
+    max_ns: u64,
     slow_inside: usize,
     slow_outside: usize,
     // 对每个等长时间段取八个读者的最小完整操作数。只有全员有进展时才非零。
@@ -28,6 +32,21 @@ impl Progress {
     /// <summary>每个读者至少有一次完整操作，跨越交集的慢操作不能充当进展。</summary>
     fn observed(&self) -> bool {
         self.lower_ns < self.upper_ns && !self.complete.contains(&0)
+    }
+
+    /// <summary>任一读者缺证时保留原始计数，禁止以其他人的样本发布八方交集分位数。</summary>
+    pub(super) fn tails(&self, ns: &mut [u64]) -> Option<Split> {
+        if !self.observed() {
+            return None;
+        }
+        let ranges = self
+            .first
+            .iter()
+            .zip(self.complete)
+            .map(|(&start, count)| start..start + count);
+        let split = Split::measure(ns, ranges);
+        assert!(split.matches(self.complete.iter().sum(), ns.len(), self.max_ns));
+        Some(split)
     }
 }
 
@@ -77,6 +96,8 @@ pub(super) fn analyze(
         lower_ns: lower.checked_duration_since(origin).unwrap().as_nanos(),
         upper_ns: upper.checked_duration_since(origin).unwrap().as_nanos(),
         complete: [0; READERS],
+        first: [0; READERS],
+        max_ns: 0,
         slow_inside: 0,
         slow_outside: 0,
         min_per_slice: [usize::MAX; SLICES],
@@ -86,7 +107,7 @@ pub(super) fn analyze(
         max_gap_ns: 0,
     };
     let mut all = Vec::with_capacity(READERS * per_thread);
-    for (count, batch) in progress.complete.iter_mut().zip(batches) {
+    for (reader, (count, batch)) in progress.complete.iter_mut().zip(batches).enumerate() {
         let mut slices = [0; SLICES];
         // 首项不含起步偏移。项间空档含校验、记录、可能的会合与调度，不能归入准入时延。
         let mut prior = batch[0].0;
@@ -97,9 +118,13 @@ pub(super) fn analyze(
             progress.long_gaps += usize::from(gap_ns >= MILLIS_NS);
             prior = end;
             let ns = u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX);
+            progress.max_ns = progress.max_ns.max(ns);
             all.push(ns);
             // 左闭右开。与上界同刻的完成不能证明早于最早离场。低分辨率下允许零耗时。
             if lower <= start && end < upper {
+                if *count == 0 {
+                    progress.first[reader] = all.len() - 1;
+                }
                 *count += 1;
                 progress.slow_inside += usize::from(ns > LIMIT_NS);
                 progress.millis_inside += usize::from(u128::from(ns) >= MILLIS_NS);
@@ -160,6 +185,16 @@ mod tests {
         assert_eq!(all.len(), 24);
         assert_eq!(&all[9..12], &[0, 30_001, 39_999]);
         assert_eq!(all.iter().filter(|&&n| n > LIMIT_NS).count(), 16);
+        let mut reordered = all.clone();
+        let tails = p.tails(&mut reordered).unwrap();
+        assert_eq!(
+            tails.to_string(),
+            "有证项=9 p99=30001 最大=30001 其余项=15 p99=40001 最大=40001 峰值归属=其余"
+        );
+        reordered.sort_unstable();
+        let mut expected = all;
+        expected.sort_unstable();
+        assert_eq!(reordered, expected);
     }
 
     /// <summary>有正交集仍可能有读者在窗口内从未完整执行一次操作。</summary>
@@ -173,6 +208,7 @@ mod tests {
         assert_eq!(p.complete, [2, 0, 2, 2, 2, 2, 2, 2]);
         assert!(!p.observed());
         assert_eq!(all.len(), 24);
+        assert_eq!(p.tails(&mut all.clone()), None);
     }
 
     /// <summary>相接或错开的读者仍有完整合池数据，但都不能报告共同进展。</summary>
@@ -187,6 +223,7 @@ mod tests {
             assert!(!p.observed() && p.complete == [0; READERS]);
             assert_eq!(all.len(), 16);
             assert!(p.to_string().contains("共同进展=未证实"));
+            assert_eq!(p.tails(&mut all.clone()), None);
         }
     }
 

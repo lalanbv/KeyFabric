@@ -15,6 +15,8 @@ mod admission;
 mod contention;
 #[path = "contention/load.rs"]
 mod load;
+#[path = "contention/tails.rs"]
+mod tails;
 #[path = "contention/window.rs"]
 mod window;
 // 会合模块还供分配基准使用。写竞争仅在时延示例编译。
@@ -194,6 +196,11 @@ fn emit_rounds(
                 index + 1,
                 progress.coverage
             );
+            eprintln!(
+                "控制尾部（ns） 场景={name} 轮={} {}",
+                index + 1,
+                progress.coverage.tails
+            );
         }
         worst_p99 = worst_p99.max(summary.p99_ns);
         worst_max = worst_max.max(summary.max_ns);
@@ -323,13 +330,23 @@ fn bench_slot_8_thread_contention(
     round_index: usize,
     warmup: usize,
     per_thread: usize,
-) -> LatencySummary {
-    let (summary, progress) = sample_readers(key_bytes, warmup, per_thread, 1);
+) -> (LatencySummary, bool) {
+    let (summary, progress, tails) = sample_readers(key_bytes, warmup, per_thread, 1);
     // 诊断与原有标准输出分流，避免改变四次序和分轮报告的表格格式。
     eprintln!(
         "同槽采样（ns） 场次={round_index} 每线程预热={warmup} 每线程采样={per_thread} {progress}"
     );
-    summary
+    report_reader_tails("原始", round_index, tails);
+    (summary, tails.is_some())
+}
+
+/// <summary>对照与原始场次分别报告。未证实时不从计数非零的部分读者计算分位数。</summary>
+fn report_reader_tails(mode: &str, index: usize, tails: Option<tails::Split>) {
+    if let Some(tails) = tails {
+        eprintln!("同槽尾部（ns） 模式={mode} 场次={index} {tails}");
+    } else {
+        eprintln!("同槽尾部（ns） 模式={mode} 场次={index} 八方未证实，不报告分组");
+    }
 }
 
 /// <summary>每段开始前会合。连续场仅在起步时等待，不在单项计时中查段号或读取额外时钟。</summary>
@@ -338,7 +355,7 @@ fn sample_readers(
     warmup: usize,
     per_thread: usize,
     segments: usize,
-) -> (LatencySummary, window::Progress) {
+) -> (LatencySummary, window::Progress, Option<tails::Split>) {
     assert!(per_thread > 0 && segments > 0 && per_thread % segments == 0);
     let batch = per_thread / segments;
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
@@ -381,7 +398,8 @@ fn sample_readers(
     gate.request_stop();
     assert!(gate.is_drained());
     let (mut merged, progress) = window::analyze(samples, per_thread);
-    (summarize(&mut merged), progress)
+    let tails = progress.tails(&mut merged);
+    (summarize(&mut merged), progress, tails)
 }
 
 /// <summary>原表结束后固定执行。分段场验证交错，连续场独立观察自然进展，均不回填原轮。</summary>
@@ -389,11 +407,12 @@ fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
     // 四处理器的托管机曾在 100,000 项后仍未调度到全部读者。各平台固定用相同的延长量。
     for (mode, count, segments) in [("分段短场", 500, 4), ("连续长场", 800_000, 1)] {
         for index in 1..=rounds {
-            let (s, progress) = sample_readers(key, warmup, count, segments);
+            let (s, progress, tails) = sample_readers(key, warmup, count, segments);
             eprintln!(
                 "同槽对照（ns） 模式={mode} 场次={index} 每线程预热={warmup} 每线程采样={count} 分段={segments} 合计={} p50={} p95={} p99={} 最大={} {progress}",
                 s.samples, s.p50_ns, s.p95_ns, s.p99_ns, s.max_ns,
             );
+            report_reader_tails(mode, index, tails);
         }
     }
 }
@@ -921,7 +940,12 @@ impl ControlScenario {
             self,
             Self::Selection(ControlLoadMode::Overloaded) | Self::Disarm
         );
-        if summary.samples != samples || summary.load_progress.is_some() != overloaded {
+        if summary.samples != samples
+            || summary.load_progress.is_some() != overloaded
+            || summary
+                .load_progress
+                .is_some_and(|p| !p.coverage.matches(samples, summary.max_ns))
+        {
             return Err(BenchmarkError::IncompleteRound);
         }
         Ok(summary)
@@ -1143,7 +1167,7 @@ fn bench_host_selection_admission(
             .map(|started| load.finish_sampling(started))
             .transpose()?;
         if let Some(progress) = &mut load_progress {
-            progress.coverage.locate(&buf);
+            progress.coverage.locate(&mut buf);
         }
         let mut summary = summarize(&mut buf);
         summary.load_progress = load_progress;
@@ -1246,7 +1270,7 @@ fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, Ben
             }
         }
         let mut load_progress = load.finish_sampling(sample_window_start)?;
-        load_progress.coverage.locate(&buf);
+        load_progress.coverage.locate(&mut buf);
         let mut summary = summarize(&mut buf);
         summary.load_progress = Some(load_progress);
         Ok(summary)
@@ -1707,7 +1731,7 @@ fn report_contention_order(order: usize) {
     );
     for (position, index) in CONTENTION_ORDERS[order].into_iter().enumerate() {
         let (warmup, samples) = CONTENTION_CASES[index];
-        let timing = bench_slot_8_thread_contention(&key, position + 1, warmup, samples);
+        let (timing, _) = bench_slot_8_thread_contention(&key, position + 1, warmup, samples);
         assert_eq!(timing.samples, THREADS * samples);
         println!(
             "| {} | {warmup} | {samples} | {} | {} | {} | {} | {} |",
@@ -1780,9 +1804,14 @@ fn main() -> ExitCode {
     let _ = report_rounds("SlotCore 空槽拒绝", rounds, || {
         bench_slot_single_thread(None, warmup, samples)
     });
-    let contention: Vec<_> = (1..=rounds)
-        .map(|index| bench_slot_8_thread_contention(&key256, index, warmup, per_thread))
-        .collect();
+    let mut complete = 0;
+    let mut contention = Vec::with_capacity(rounds);
+    for index in 1..=rounds {
+        let (summary, observed) =
+            bench_slot_8_thread_contention(&key256, index, warmup, per_thread);
+        contention.push(summary);
+        complete += usize::from(observed);
+    }
     let contention_p99 = print_rounds("SlotCore 8 线程同槽竞争 256 B", &contention);
     let _ = report_rounds("SlotCore 8 Grant 同时到期结算", rounds, || {
         bench_8_grants_simultaneous_expiry(expiry_samples)
@@ -1829,6 +1858,9 @@ fn main() -> ExitCode {
         "- SlotCore 256 B 8 线程同槽竞争最差 p99: {}（候选门槛 ≤ 30.00 us）",
         fmt_us(contention_p99)
     );
+    println!(
+        "- 原始同槽八方共同进展 {complete}/{rounds} 轮。最差 p99 保留所有轮，缺证轮不能用于认定持续竞争达标。"
+    );
     for (members, delta_ns) in [(1, one_member), (MAX_MEMBERS_PER_ROUTE_GROUP, full_group)] {
         println!(
             "- {MAX_ROUTES_PER_PROFILE} 路由 x {members} 成员，同轮路由 p99 减同叶直连 p99 的最大值: {delta_ns:+} ns（候选门槛 ≤ 5000 ns）"
@@ -1859,7 +1891,7 @@ mod tests {
     fn reader_controls_do_not_truncate_or_extend_rounds() {
         let key = super::synthetic_key(256);
         for segments in [1, 4] {
-            let (summary, _) = super::sample_readers(&key, 2, 500, segments);
+            let (summary, _, _) = super::sample_readers(&key, 2, 500, segments);
             assert_eq!(summary.samples, 4_000);
         }
         for (count, segments) in [(0, 4), (500, 0), (501, 4)] {
@@ -2248,14 +2280,33 @@ mod tests {
         use super::{BenchmarkError, ControlLoadMode, ControlScenario, LoadWindowProgress};
 
         let unloaded = summarize(&mut [10, 20]);
+        let mut coverage = super::load::Coverage::default();
+        coverage.locate(&mut [10, 20]);
         let loaded = super::LatencySummary {
             load_progress: Some(LoadWindowProgress {
                 window_ns: 20,
                 witness_offsets_ns: [(1, 4), (6, 19)],
-                coverage: super::load::Coverage::default(),
+                coverage,
             }),
             ..unloaded
         };
+        let mut missing = loaded;
+        missing.load_progress.as_mut().unwrap().coverage = super::load::Coverage::default();
+        let mut mismatched = loaded;
+        mismatched.load_progress.as_mut().unwrap().coverage.masks = [u8::MAX; 2];
+        for bad in [
+            missing,
+            mismatched,
+            super::LatencySummary {
+                max_ns: 21,
+                ..loaded
+            },
+        ] {
+            assert!(matches!(
+                ControlScenario::Disarm.check_round(bad, 2),
+                Err(BenchmarkError::IncompleteRound)
+            ));
+        }
         for (scenario, expected, wrong) in [
             (
                 ControlScenario::Selection(ControlLoadMode::Disabled),
