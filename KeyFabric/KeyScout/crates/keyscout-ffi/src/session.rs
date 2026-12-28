@@ -11,7 +11,7 @@ use crate::guard::{Checked, Versioned, bytes, copy_out, free, kf_target_session_
 ///
 /// # Safety
 /// `session` is null or a living handle.
-unsafe fn with(
+pub(crate) unsafe fn with(
     session: *mut kf_target_session_t,
     panicked: kf_status_t,
     f: impl FnOnce(&ScoutSession) -> Checked<()>,
@@ -257,7 +257,7 @@ const fn decided(report: &kf_write_report_t) -> Checked<()> {
 ///
 /// # Safety
 /// `session` is null or a living handle, `out_report` is null or valid as in the header.
-unsafe fn write<'a>(
+pub(crate) unsafe fn write<'a>(
     session: *mut kf_target_session_t,
     out_report: *mut kf_write_report_t,
     intent: impl FnOnce() -> Checked<WriteIntent<'a>>,

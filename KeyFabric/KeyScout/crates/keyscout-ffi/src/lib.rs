@@ -15,10 +15,12 @@ mod clock;
 mod guard;
 mod scout;
 mod session;
+mod settings;
 mod view;
 
 pub use abi::*;
 pub use guard::{kf_pairing_t, kf_scout_t, kf_target_session_t};
 pub use scout::*;
 pub use session::*;
+pub use settings::*;
 pub use view::*;

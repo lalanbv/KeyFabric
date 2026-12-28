@@ -6,7 +6,7 @@ use core::mem::{offset_of, size_of};
 
 use keyscout_core::{PairingError, SessionError};
 use keyscout_transport::{ExchangeError, LocalError, OpenError, ScoutError};
-use keyscout_types::{DisplayText, ErrorCode, Id16, ProfileId, VersionLabel};
+use keyscout_types::{DisplayText, ErrorCode, Id16, ProfileId, SettingLabel, VersionLabel};
 
 /// Raised by any change that an existing caller would notice.
 pub const KF_SCOUT_ABI_VERSION: u32 = 0;
@@ -107,6 +107,23 @@ constants! {
     KF_BINDING_SCOPE = 6;
     KF_BINDING_TLS_BOUNDARY = 7;
 
+    KF_OWNER_SELF = 1;
+    KF_OWNER_SHARED = 2;
+
+    KF_CREDENTIAL_NONE = 0;
+    KF_CREDENTIAL_TARGET = 1;
+
+    KF_OP_OPENAI_RESPONSES = 1;
+    KF_OP_OPENAI_CHAT_COMPLETIONS = 2;
+    KF_OP_ANTHROPIC_MESSAGES = 4;
+    KF_OP_GEMINI_GENERATE_CONTENT = 8;
+    KF_OP_GEMINI_EMBED_CONTENT = 16;
+
+    KF_CATALOG_UNVERIFIED = 0;
+    KF_CATALOG_PUBLIC = 1;
+    KF_CATALOG_AUTHENTICATED = 2;
+
+    KF_MAX_PAGE_ITEMS = 16;
     KF_MAX_CANDIDATES = 256;
     KF_MAX_MATERIAL_BYTES = 8192;
     KF_MAX_KEY_BYTES = 4096;
@@ -144,6 +161,14 @@ pub struct kf_id16_t {
 pub struct kf_text64_t {
     pub len: u8,
     pub bytes: [u8; 64],
+}
+
+/// Text of up to 256 bytes, without a terminator.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct kf_text256_t {
+    pub len: u16,
+    pub bytes: [u8; 256],
 }
 
 #[repr(C)]
@@ -255,6 +280,34 @@ pub struct kf_session_state_t {
     pub reserved: [u8; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_setting_view_t {
+    pub setting_rev: u64,
+    pub setting_id: kf_id16_t,
+    pub binding_id: kf_id16_t,
+    pub owner: u32,
+    pub credential_relation: u32,
+    pub has_binding: u8,
+    pub label: kf_text64_t,
+    pub provider_id: kf_text64_t,
+    pub endpoint_id: kf_text64_t,
+    pub reserved: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_model_view_t {
+    pub model_entry_id: kf_id16_t,
+    pub operations: u32,
+    pub catalog_evidence: u32,
+    pub enabled: u8,
+    pub reserved: u8,
+    pub provider_model_id: kf_text256_t,
+    pub label: kf_text64_t,
+    pub reserved_tail: [u8; 3],
+}
+
 macro_rules! layout {
     ($($name:ident = $size:literal { $($field:ident = $offset:literal),* })*) => {
         $(const _: () = {
@@ -277,6 +330,7 @@ layout! {
     kf_reveal_buffer_t = 24 { capacity = 8, len = 16 }
     kf_id16_t = 16 { bytes = 0 }
     kf_text64_t = 65 { bytes = 1 }
+    kf_text256_t = 258 { bytes = 2 }
     kf_trusted_target_t = 113 { slot_id = 32, profile_id = 48 }
     kf_candidate_t = 98 { label = 32, has_label = 97 }
     kf_scout_limits_t = 24 { exchange_timeout_ms = 20 }
@@ -284,6 +338,8 @@ layout! {
     kf_slot_snapshot_t = 648 { rev = 8, state = 40, present = 56, lease_id = 64, profile_id = 128, slot_label = 583 }
     kf_write_report_t = 88 { kind = 8, seq = 24, rev = 32, lease_id = 40, model_entry_id = 72 }
     kf_session_state_t = 32 { seq = 8, state = 16, has_recovery = 24, input_retained = 27 }
+    kf_setting_view_t = 248 { setting_id = 8, owner = 40, has_binding = 48, label = 49, endpoint_id = 179 }
+    kf_model_view_t = 352 { operations = 16, enabled = 24, provider_model_id = 26, label = 284 }
 }
 
 /// A structure that starts with `size` and `version`, both set by the caller.
@@ -347,6 +403,32 @@ impl kf_text64_t {
 
     pub(crate) fn as_str(&self) -> Option<&str> {
         core::str::from_utf8(self.bytes.get(..usize::from(self.len))?).ok()
+    }
+}
+
+impl kf_text256_t {
+    pub(crate) const EMPTY: Self = Self {
+        len: 0,
+        bytes: [0; 256],
+    };
+
+    /// Every text of the protocol that goes in here has at most 256 bytes.
+    pub(crate) fn new(text: &str) -> Self {
+        let mut out = Self::EMPTY;
+        let len = text.len().min(256);
+        out.bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
+        out.len = len as u16;
+        out
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        core::str::from_utf8(self.bytes.get(..usize::from(self.len))?).ok()
+    }
+}
+
+impl From<&SettingLabel> for kf_text64_t {
+    fn from(text: &SettingLabel) -> Self {
+        Self::new(text.as_str())
     }
 }
 

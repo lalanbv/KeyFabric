@@ -514,3 +514,91 @@ fn a_directed_target_is_decoded() {
     }
     assert_eq!(kf_scout_abi_version(), KF_SCOUT_ABI_VERSION);
 }
+
+#[test]
+fn settings_check_their_input_before_anything_is_sent() {
+    let bench = Bench::paired();
+    let session = bench.session;
+    let (setting, entry) = (id(5), id(6));
+    let good = view(b"Label");
+    let long = [b'a'; 257];
+    let all = KF_OP_OPENAI_RESPONSES
+        | KF_OP_OPENAI_CHAT_COMPLETIONS
+        | KF_OP_ANTHROPIC_MESSAGES
+        | KF_OP_GEMINI_GENERATE_CONTENT
+        | KF_OP_GEMINI_EMBED_CONTENT;
+    let mut report = sized!(kf_write_report_t);
+    let out = &raw mut report;
+    let (none, top) = (null(), u64::MAX);
+    // SAFETY: valid pointers or null throughout.
+    let refused = unsafe {
+        [
+            kf_scout_create_setting(session, 1, view(b""), out),
+            kf_scout_create_setting(session, 1, view(&long[..65]), out),
+            kf_scout_create_setting(session, 1, view(b"\xff"), out),
+            kf_scout_create_setting(session, 1, view(b"a\nb"), out),
+            kf_scout_create_setting(session, 1, good, null_mut()),
+            kf_scout_create_setting(null_mut(), 1, good, out),
+            kf_scout_copy_setting(session, 1, none, 0, good, out),
+            kf_scout_copy_setting(session, 1, &setting, top, good, out),
+            kf_scout_rename_setting(session, 1, none, 0, good, out),
+            kf_scout_rename_setting(session, 1, &setting, 0, view(b""), out),
+            kf_scout_add_model(session, 1, &setting, 0, view(b""), good, all, out),
+            kf_scout_add_model(session, 1, &setting, 0, view(&long), good, all, out),
+            kf_scout_add_model(session, 1, &setting, 0, good, view(b""), all, out),
+            kf_scout_add_model(session, 1, &setting, 0, good, good, 0, out),
+            kf_scout_add_model(session, 1, &setting, 0, good, good, 32, out),
+            kf_scout_add_model(session, 1, &setting, 0, good, good, all | 32, out),
+            kf_scout_rename_model(session, 1, &setting, 0, none, good, out),
+            kf_scout_set_model_enabled(session, 1, &setting, 0, &entry, 2, out),
+            kf_scout_set_model_enabled(session, 1, &setting, 0, none, 1, out),
+            kf_scout_remove_model(session, 1, &setting, 0, none, out),
+        ]
+    };
+    for (nth, status) in refused.into_iter().enumerate() {
+        assert_eq!(status, KF_INVALID_ARGUMENT, "{nth}");
+    }
+    assert_eq!((report.kind, report.seq), (KF_WRITE_NOT_SENT, 0));
+
+    let mut items = [garbage::<kf_setting_view_t>(); 2];
+    let mut models = [garbage::<kf_model_view_t>(); 2];
+    let mut next = garbage::<kf_text256_t>();
+    let mut bad = garbage::<kf_text256_t>();
+    // Longer than the text can be, then not visible ASCII.
+    bad.len = 257;
+    let mut space = bad;
+    space.len = 1;
+    space.bytes[0] = b' ';
+    let mut count = 9;
+    // SAFETY: valid pointers or null, and a capacity within the arrays.
+    unsafe {
+        let mut list = |cursor, items, capacity| {
+            kf_scout_list_settings(session, cursor, items, capacity, &mut count, &mut next)
+        };
+        let first = items.as_mut_ptr();
+        assert_eq!(list(null(), first, 0), KF_INVALID_ARGUMENT);
+        assert_eq!(list(null(), null_mut(), 2), KF_INVALID_ARGUMENT);
+        assert_eq!(list(&bad, first, 2), KF_INVALID_ARGUMENT);
+        assert_eq!(list(&space, first, 2), KF_INVALID_ARGUMENT);
+        assert_eq!((count, next.len), (0, 0));
+        assert!(
+            items
+                .iter()
+                .all(|item| item.setting_rev == 0 && item.owner == 0)
+        );
+        let models = kf_scout_list_setting_models(
+            session,
+            null(),
+            null(),
+            models.as_mut_ptr(),
+            2,
+            &mut count,
+            &mut next,
+        );
+        assert_eq!(models, KF_INVALID_ARGUMENT);
+        let preview = kf_scout_preview_config(session, null(), &mut items[0]);
+        assert_eq!(preview, KF_INVALID_ARGUMENT);
+        let preview = kf_scout_preview_config(session, &setting, null_mut());
+        assert_eq!(preview, KF_INVALID_ARGUMENT);
+    }
+}
