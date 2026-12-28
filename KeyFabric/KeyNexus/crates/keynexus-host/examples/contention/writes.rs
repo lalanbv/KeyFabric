@@ -5,6 +5,10 @@ use super::{
 };
 use keynexus_types::RuntimeLifecycleState;
 
+#[path = "write_window.rs"]
+mod write_window;
+pub(super) use write_window::report_window;
+
 const READERS: usize = 8;
 const ROUNDS: usize = 5;
 const WARMUP: usize = 5_000;
@@ -34,6 +38,8 @@ struct Trace {
     first: u64,
     last: u64,
     ns: Vec<u64>,
+    // 只有独立诊断保存起止。原模式保留空向量，不分配时刻数组。
+    clock: Vec<(Instant, Instant)>,
 }
 
 impl Trace {
@@ -47,7 +53,7 @@ impl Trace {
     }
 
     /// <summary>会合前结束所有预热。首个计时样本不得回到预热结束的槽版本之前。</summary>
-    fn collect(
+    fn collect<const WINDOW: bool>(
         round: &contention::Round,
         writer: bool,
         warmup: usize,
@@ -55,6 +61,7 @@ impl Trace {
         mut operation: impl FnMut() -> u64,
     ) -> Option<Self> {
         let mut ns = Vec::with_capacity(samples);
+        let mut clock = Vec::with_capacity(if WINDOW { samples } else { 0 });
         let mut last = 1;
         let base = 1 + warmup as u64;
         for _ in 0..warmup {
@@ -69,19 +76,32 @@ impl Trace {
         for index in 0..samples {
             let start = Instant::now();
             let rev = operation();
-            ns.push(elapsed_ns(start));
+            // 两种模式都只读两次时钟。编译期选择记录方式，存储不进入计时区间。
+            if WINDOW {
+                let end = Instant::now();
+                let duration = end.checked_duration_since(start).expect("单项时钟倒退");
+                ns.push(u64::try_from(duration.as_nanos()).expect("单项时长溢出"));
+                clock.push((start, end));
+            } else {
+                ns.push(elapsed_ns(start));
+            }
             Self::check_step(last, rev, writer);
             if index == 0 {
                 first = rev;
             }
             last = rev;
         }
-        Some(Self { first, last, ns })
+        Some(Self {
+            first,
+            last,
+            ns,
+            clock,
+        })
     }
 }
 
 /// <summary>每轮新建一个槽和容量为一的写池。所有读写、清理和版本判定都使用实际宿主入口。</summary>
-fn measure(warmup: usize, samples: usize) -> Vec<Trace> {
+fn measure<const WINDOW: bool>(warmup: usize, samples: usize) -> Vec<Trace> {
     let (gate, slot, dest) = make_slot_core(Some(&value(1)));
     let pool = BoundedPool::new(1);
     let traces = contention::collect(READERS + 1, |index| {
@@ -90,7 +110,7 @@ fn measure(warmup: usize, samples: usize) -> Vec<Trace> {
             let reg = gate.register().unwrap();
             if index == READERS {
                 let mut rev = 1;
-                return Trace::collect(round, true, warmup, samples, || {
+                return Trace::collect::<WINDOW>(round, true, warmup, samples, || {
                     let next = value(rev + 1);
                     let pending = slot
                         .prepare_local_set(rev, SecretInput::from_bytes(&next).unwrap(), pool)
@@ -100,7 +120,7 @@ fn measure(warmup: usize, samples: usize) -> Vec<Trace> {
                 });
             }
             let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
-            Trace::collect(round, false, warmup, samples, || {
+            Trace::collect::<WINDOW>(round, false, warmup, samples, || {
                 let record = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
                 assert!(record.host_run_id == dest.host_run_id && record.slot_id == dest.slot_id);
                 check_read(record.credential_rev, record.len, out.as_bytes());
@@ -188,7 +208,7 @@ fn finish(mut traces: Vec<Trace>, warmup: usize, samples: usize) -> RoundResult 
 }
 
 /// <summary>先核对每轮，包括最后一轮。缺共同进展只保留诊断，禁止发布部分轮次分位数。</summary>
-fn publish(rounds: &[RoundResult], mut emit: impl FnMut(std::fmt::Arguments<'_>)) -> ExitCode {
+fn versions_valid(rounds: &[RoundResult]) -> bool {
     assert_eq!(rounds.len(), ROUNDS);
     let mut valid = true;
     for (index, result) in rounds.iter().enumerate() {
@@ -200,7 +220,12 @@ fn publish(rounds: &[RoundResult], mut emit: impl FnMut(std::fmt::Arguments<'_>)
             valid = false;
         }
     }
-    if !valid {
+    valid
+}
+
+/// <summary>所有样本均已回收。输出前检查整组的版本见证，保持原表格式。</summary>
+fn publish(rounds: &[RoundResult], mut emit: impl FnMut(std::fmt::Arguments<'_>)) -> ExitCode {
+    if !versions_valid(rounds) {
         return ExitCode::FAILURE;
     }
     emit(format_args!(
@@ -237,7 +262,7 @@ fn publish(rounds: &[RoundResult], mut emit: impl FnMut(std::fmt::Arguments<'_>)
 /// <summary>固定轮数和每线程工作量。先完成整组核验，再输出，不重试或补采。</summary>
 pub(super) fn report() -> ExitCode {
     let rounds: Vec<_> = (0..ROUNDS)
-        .map(|_| finish(measure(WARMUP, SAMPLES), WARMUP, SAMPLES))
+        .map(|_| finish(measure::<false>(WARMUP, SAMPLES), WARMUP, SAMPLES))
         .collect();
     publish(&rounds, super::print_report_row)
 }
@@ -254,6 +279,7 @@ mod tests {
                 first: 2,
                 last: 5,
                 ns: vec![id, id, id],
+                clock: Vec::new(),
             })
             .collect();
         traces[0].first = 3;
@@ -262,6 +288,7 @@ mod tests {
             first: 3,
             last: 5,
             ns: vec![101, 102, 103],
+            clock: Vec::new(),
         });
         traces
     }
@@ -351,7 +378,7 @@ mod tests {
                 contention::collect(1, |_| {
                     let mut revisions = revisions.into_iter();
                     move |round: &contention::Round| {
-                        Trace::collect(round, writer, 1, 4, || revisions.next().unwrap())
+                        Trace::collect::<false>(round, writer, 1, 4, || revisions.next().unwrap())
                     }
                 })
             });
@@ -374,7 +401,11 @@ mod tests {
     /// <summary>小样本只验证同槽真实操作、终态和回收，不依赖调度器提供交错。</summary>
     #[test]
     fn real_slot_reaches_final_revision_and_drains() {
-        let traces = measure(4, 16);
+        let traces = measure::<false>(4, 16);
+        assert!(traces.iter().all(|trace| trace.clock.capacity() == 0));
+        let _ = window(&traces, 4, 16);
+        let traces = measure::<true>(4, 16);
+        assert!(traces.iter().all(|trace| trace.clock.len() == 16));
         let _ = window(&traces, 4, 16);
     }
 
