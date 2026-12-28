@@ -324,6 +324,96 @@ mod tests {
         assert_eq!(hub.active_count(), 0);
     }
 
+    /// <summary>在发布锁内报到，发布方必须等最后一人进入条件等待并释放锁后才能推进水位。</summary>
+    fn publish_to_parked(hub: &SubscriptionHub, subscribers: &[Subscription]) -> u64 {
+        let (ready, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for sub in subscribers {
+                let ready = ready.clone();
+                scope.spawn(move || {
+                    let mut state = hub.state.lock().unwrap();
+                    ready.send(()).unwrap();
+                    let started = Instant::now();
+                    // 允许虚假唤醒。即使超时后发现水位已经改变，也不能把超时当作主动唤醒。
+                    while state.generation == Some(sub.generation())
+                        && state.global_seq == sub.last_seen_seq()
+                    {
+                        let left = Duration::from_secs(10).saturating_sub(started.elapsed());
+                        let (next, timeout) = hub.changed.wait_timeout(state, left).unwrap();
+                        if timeout.timed_out() || left.is_zero() {
+                            drop(next);
+                            panic!("发布未及时唤醒全部订阅者");
+                        }
+                        state = next;
+                    }
+                });
+            }
+            drop(ready);
+            for _ in subscribers {
+                waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            hub.notify_change()
+        })
+    }
+
+    /// <summary>无人时仍推进水位。新订阅者从当前水位起步，只能领取一次唤醒它的新发布。</summary>
+    #[test]
+    fn publication_wakes_parked_subscribers_after_empty_updates() {
+        let hub = SubscriptionHub::new();
+        assert_eq!(hub.notify_change(), 1);
+        assert_eq!(hub.notify_change(), 2);
+        let mut subscribers: [_; 4] = std::array::from_fn(|_| hub.subscribe().unwrap());
+        for sub in &mut subscribers {
+            assert_eq!(sub.last_seen_seq(), 2);
+            assert_eq!(sub.wait_change(Duration::ZERO), Ok(None));
+        }
+        assert_eq!(publish_to_parked(&hub, &subscribers), 3);
+        for sub in &mut subscribers {
+            assert_eq!(sub.wait_change(Duration::ZERO), Ok(Some(3)));
+            assert_eq!(sub.wait_change(Duration::ZERO), Ok(None));
+        }
+        drop(subscribers);
+        assert_eq!(hub.active_count(), 0);
+        assert_eq!(hub.notify_change(), 4);
+        assert_eq!(hub.subscribe().unwrap().last_seen_seq(), 4);
+    }
+
+    /// <summary>换代先归还全部名额，仍须唤醒旧等待者。旧句柄迟到析构不得取走新代名额。</summary>
+    #[test]
+    fn rollover_wakes_parked_subscribers_before_late_drop() {
+        let hub = SubscriptionHub::new();
+        hub.state.lock().unwrap().global_seq = u64::MAX - 1;
+        assert_eq!(hub.notify_change(), u64::MAX);
+        let mut old: [_; 4] = std::array::from_fn(|_| hub.subscribe().unwrap());
+        for sub in &old {
+            assert_eq!(sub.generation(), 1);
+            assert_eq!(sub.last_seen_seq(), u64::MAX);
+        }
+        assert_eq!(publish_to_parked(&hub, &old), 0);
+        assert_eq!(hub.active_count(), 0);
+        let mut fresh = hub.subscribe().unwrap();
+        assert_eq!(fresh.generation(), 2);
+        assert_eq!(fresh.last_seen_seq(), 0);
+        for sub in &mut old {
+            assert_eq!(
+                sub.wait_change(Duration::ZERO),
+                Err(NexusError::CursorStale)
+            );
+        }
+        drop(old);
+        assert_eq!(hub.active_count(), 1);
+        assert_eq!(hub.notify_change(), 1);
+        hub.close_all();
+        assert_eq!(hub.active_count(), 0);
+        assert_eq!(hub.notify_change(), 0);
+        assert_eq!(fresh.wait_change(Duration::ZERO), Ok(Some(1)));
+        assert_eq!(
+            fresh.wait_change(Duration::ZERO),
+            Err(NexusError::RuntimeStopping)
+        );
+        assert!(matches!(hub.subscribe(), Err(NexusError::RuntimeStopping)));
+    }
+
     /// <summary>确保全部等待者都进入同一个条件变量，关闭必须主动唤醒每个人。</summary>
     #[test]
     fn closure_wakes_all_parked_subscribers() {
