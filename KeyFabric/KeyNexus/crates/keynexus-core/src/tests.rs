@@ -954,6 +954,138 @@ fn repeated_admission_shares_until_exclusive_requests_queue() {
     assert_eq!(gate.active_permits(), 0);
 }
 
+/// <summary>在同一槽上固定一个已观测的读版本，等预备写和首个准入读都请求独占，再选择是否先封闭门控。</summary>
+fn exercise_queued_admissions(stop_before_unlock: bool) {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const READERS: usize = 8;
+    let gate = RuntimeGate::new(READERS + 1);
+    let writer = gate.register().unwrap();
+    let slot = make_slot(1, 2, 3, &gate);
+    let target = verified_for(&slot);
+    let pool = BoundedPool::new(1);
+    let rev = set_value(&slot, &writer, &pool, KEY_A);
+    let mut out = AuthBuffer::<64>::new();
+    slot.admit_auth_into(&writer, target, Some(rev), &mut out)
+        .unwrap();
+    out.clear();
+    let before = slot.snapshot().unwrap();
+    let pending = slot
+        .prepare_local_set(rev, SecretInput::from_bytes(KEY_B).unwrap(), &pool)
+        .unwrap();
+
+    thread::scope(|scope| {
+        // 守卫在作用域内声明，超时和断言展开也会先放行，再由作用域回收工作者。
+        let held = slot.shared_admission_for_test().unwrap();
+        let start = Instant::now();
+        let limit = Duration::from_secs(10);
+        let slot_ref = &slot;
+        let write = scope.spawn(move || slot_ref.set_local(&writer, pending));
+        while slot.pending_writers_for_test() != 1 {
+            assert!(!write.is_finished() && start.elapsed() < limit);
+            thread::yield_now();
+        }
+        let readers: [_; READERS] = std::array::from_fn(|_| {
+            scope.spawn(|| {
+                let reg = gate.register().unwrap();
+                let mut buf = AuthBuffer::<64>::new();
+                buf.dirty_for_test(DIRTY);
+                let result =
+                    slot.admit_auth_with_observation_into(&reg, None, target, None, &mut buf);
+                if stop_before_unlock {
+                    assert!(matches!(result, Err(NexusError::RuntimeStopping)));
+                    assert!(buf.is_empty() && buf.backing_for_test().iter().all(|&b| b == 0));
+                    return (false, false);
+                }
+                let (record, changed) = result.unwrap();
+                let updated = record.credential_rev == rev + 1;
+                assert!(record.credential_rev == rev || updated);
+                assert_eq!(buf.as_bytes(), if updated { KEY_B } else { KEY_A });
+                assert!(!changed || updated);
+                (updated, changed)
+            })
+        });
+
+        // 九个登记不表示九人同时执行。第二个独占请求和已占用的复核队列共同见证真实慢路。
+        while gate.active_registrations() != READERS + 1 || slot.pending_writers_for_test() != 2 {
+            assert!(slot.pending_writers_for_test() <= 2);
+            assert!(readers.iter().all(|r| !r.is_finished()));
+            assert!(start.elapsed() < limit);
+            thread::yield_now();
+        }
+        assert!(slot.observation_queued_for_test());
+        assert_eq!(pool.in_use(), 1);
+        assert_eq!(gate.active_permits(), 0);
+        if stop_before_unlock {
+            gate.request_stop();
+            assert!(gate.is_sealed() && !gate.is_drained());
+            assert_eq!(gate.active_registrations(), READERS + 1);
+            assert!(matches!(gate.register(), Err(NexusError::RuntimeStopping)));
+        }
+        drop(held);
+
+        // 不依赖读写线程的唤醒次序。仅当有读者读到新版时，首次观测才应恰好发生一次。
+        let committed = write.join().unwrap();
+        let mut observed = false;
+        let mut changes = 0;
+        for reader in readers {
+            let (updated, changed) = reader.join().unwrap();
+            observed |= updated;
+            changes += usize::from(changed);
+        }
+        assert_eq!(changes, usize::from(observed));
+        let after = slot.snapshot().unwrap();
+        if stop_before_unlock {
+            assert_eq!(committed, Err(NexusError::RuntimeStopping));
+            assert_eq!(after, before);
+            assert!(gate.is_drained());
+        } else {
+            assert_eq!(committed, Ok(rev + 1));
+            assert_eq!(after.rev, rev + 1);
+            assert_eq!(after.credential_rev, Some(rev + 1));
+            assert_eq!(
+                after.last_admitted_credential_rev,
+                Some(rev + u64::from(observed))
+            );
+            assert_eq!(
+                after.change_seq,
+                before.change_seq + 1 + u64::from(observed)
+            );
+            assert!(!gate.is_stop_requested());
+        }
+    });
+
+    assert_eq!(slot.pending_writers_for_test(), 0);
+    assert!(!slot.observation_queued_for_test());
+    assert_eq!(gate.active_registrations(), 0);
+    assert_eq!(gate.active_permits(), 0);
+    assert_eq!(pool.in_use(), 0);
+    // 准备只预留资源，不提交值。再预留一次才能同时证明每槽标志和宿主池均已归还。
+    let next = slot.snapshot().unwrap().rev;
+    drop(
+        slot.prepare_local_set(next, SecretInput::from_bytes(KEY_A).unwrap(), &pool)
+            .unwrap(),
+    );
+    assert_eq!(pool.in_use(), 0);
+    gate.request_stop();
+    assert!(gate.is_drained());
+    slot.close_slot().unwrap();
+    assert!(slot.secret_is_zeroed_for_test());
+}
+
+/// <summary>不请求停止时，排队的预备写正常提交，每名读者只能交付完整的旧版或新版。</summary>
+#[test]
+fn queued_admissions_preserve_committed_versions() {
+    exercise_queued_admissions(false);
+}
+
+/// <summary>先封闭时，已登记的排队读写也不得在唤醒后交付或提交，清理结束才排空。</summary>
+#[test]
+fn queued_admissions_reject_after_seal_and_drain_after_cleanup() {
+    exercise_queued_admissions(true);
+}
+
 /// <summary>共享读取也须核对组织开关、授权依赖、截止、尝试与版本。拒绝路径清除整个脏缓冲。</summary>
 #[test]
 fn repeated_admission_rechecks_authority_and_clears_rejected_buffers() {
