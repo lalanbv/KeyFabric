@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use keynexus_core::{AuthBuffer, ManualClock, RevealBuffer, SecretInput};
+use keynexus_core::{
+    AuthBuffer, ClockSample, ManualClock, MonotonicClock, RevealBuffer, SecretInput,
+};
 use keynexus_host::{
     BindingDisclosureSpec, ControlFairScheduler, ControlRuntime, ControlStartConfig,
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
@@ -98,6 +100,22 @@ fn start_g18_host(
     RegisteredLocalSetting,
     RegisteredLocalSetting,
 ) {
+    let clock = ManualClock::new(initial_ms);
+    let (host, ctrl, profile, a, b, local) = start_g18_with_clock(clock.clone());
+    (host, ctrl, clock, profile, a, b, local)
+}
+
+/// <summary>共用同一组宿主、设置和授权上限，允许在调度取时的确定位置触发停止。</summary>
+fn start_g18_with_clock(
+    clock: Arc<dyn MonotonicClock>,
+) -> (
+    LocalNexusRuntime,
+    ControlRuntime,
+    ProfileId,
+    RegisteredLocalSetting,
+    RegisteredLocalSetting,
+    RegisteredLocalSetting,
+) {
     let mut builder = NexusBuilder::new(ApplicationId::new("g18-host").unwrap())
         .display_name(DisplayLabel::new("G18 Overload Host").unwrap())
         .application_version(VersionLabel::new("0.3.0").unwrap())
@@ -164,11 +182,10 @@ fn start_g18_host(
         .unwrap();
 
     let started = builder.start_local().unwrap();
-    let clock = ManualClock::new(initial_ms);
     let ctrl = started
         .runtime
         .start_control(ControlStartConfig {
-            clock: clock.clone(),
+            clock,
             server_ca_der: vec![0x30, 0x82, 0x01, 0x05],
             server_leaf_sha256: CertFingerprint::from_bytes([0xf1; 32]),
             registry_label: Some(DisplayLabel::new("G18 Host").unwrap()),
@@ -178,7 +195,6 @@ fn start_g18_host(
     (
         started.runtime,
         ctrl,
-        clock,
         profile_id,
         managed_a,
         managed_b,
@@ -1408,4 +1424,189 @@ fn g18_scheduler_prunes_reconnected_grant_and_preserves_queue_on_clock_fault() {
     assert_eq!(sched.pending_len(), 0);
 
     runtime.stop(ShutdownDeadline::from_millis(2_000)).unwrap();
+}
+
+/// <summary>只在指定的一次取时执行动作，锁外调用以免展开影响后续断言。</summary>
+#[derive(Default)]
+struct SchedulerClock(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl MonotonicClock for SchedulerClock {
+    /// <summary>返回有效时间，区分停止、断开和时钟失信的结果。</summary>
+    fn sample(&self) -> Result<ClockSample, NexusError> {
+        let action = self.0.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
+        Ok(ClockSample::exact(1_000))
+    }
+}
+
+/// <summary>在已经绑定的合成控制连接上触发调度取时，省去传输和真实计时误差。</summary>
+fn with_scheduler_clock(
+    test: impl FnOnce(
+        Arc<LocalNexusRuntime>,
+        ControlRuntime,
+        Arc<SchedulerClock>,
+        u64,
+        TargetAddress,
+        GrantId,
+    ),
+) {
+    let clock = Arc::new(SchedulerClock::default());
+    let (host, ctrl, profile, a, _, _) = start_g18_with_clock(clock.clone());
+    let host = Arc::new(host);
+    let (grant, offer) = approve_grant(
+        &ctrl,
+        &profile,
+        a.slot_id,
+        61,
+        GrantCapabilities {
+            inspect: true,
+            ..GrantCapabilities::empty()
+        },
+    );
+    let conn = bind_grant(&ctrl, &profile, a.slot_id, grant, &offer).unwrap();
+    let target = target_for(&ctrl, &profile, a.slot_id);
+    test(host.clone(), ctrl.clone(), clock, conn, target, grant);
+    assert_eq!(ctrl.in_flight_bound_request_count(), 0);
+    host.stop(ShutdownDeadline::from_millis(0)).unwrap();
+    assert_eq!(
+        (host.active_registrations(), ctrl.active_registrations()),
+        (0, 0)
+    );
+}
+
+/// <summary>取时期间停止不能迟到接纳。两级登记只覆盖执行，不随排队的载荷保留。</summary>
+#[test]
+fn g18_scheduler_rejects_stop_during_enqueue_and_retains_head_on_dequeue() {
+    for stop_host in [false, true] {
+        for queued in [false, true] {
+            with_scheduler_clock(|host, ctrl, clock, conn, target, grant| {
+                let mut queue = ControlFairScheduler::new();
+                if queued {
+                    queue
+                        .enqueue(&ctrl, conn, target.clone(), grant, Some(2_000), 7)
+                        .unwrap();
+                }
+                let baseline = (host.active_registrations(), ctrl.active_registrations());
+                let observed = Arc::new(Mutex::new(None));
+                let capture = observed.clone();
+                let h = host.clone();
+                let c = ctrl.clone();
+                *clock.0.lock().unwrap() = Some(Box::new(move || {
+                    *capture.lock().unwrap() =
+                        Some((h.active_registrations(), c.active_registrations()));
+                    if stop_host {
+                        h.request_stop();
+                    } else {
+                        c.request_stop();
+                    }
+                }));
+                let result = if queued {
+                    queue.dequeue_next(&ctrl).map(drop)
+                } else {
+                    queue.enqueue(&ctrl, conn, target, grant, Some(2_000), 7)
+                };
+                assert_eq!(result, Err(NexusError::Unavailable));
+                assert_eq!(
+                    *observed.lock().unwrap(),
+                    Some((baseline.0 + 1, baseline.1 + 1))
+                );
+                assert_eq!(
+                    (host.active_registrations(), ctrl.active_registrations()),
+                    baseline
+                );
+                assert_eq!(queue.cancel_connection(conn), queued.then_some(7));
+                assert_eq!(queue.expired_dropped_count(), 0);
+                assert_eq!(queue.disconnected_dropped_count(), 0);
+            });
+        }
+    }
+}
+
+/// <summary>时钟在协调锁外断开连接后，即使返回正常读数也不能为旧连接发布请求。</summary>
+#[test]
+fn g18_scheduler_rechecks_binding_after_clock_callback() {
+    with_scheduler_clock(|_, ctrl, clock, conn, target, grant| {
+        let mut queue = ControlFairScheduler::new();
+        let c = ctrl.clone();
+        *clock.0.lock().unwrap() = Some(Box::new(move || c.disconnect(conn)));
+        assert_eq!(
+            queue.enqueue(&ctrl, conn, target, grant, Some(2_000), 42),
+            Err(NexusError::Forbidden)
+        );
+        assert_eq!(queue.pending_len(), 0);
+    });
+}
+
+/// <summary>调度取时异常展开封闭本控制期。调用者仍可取回原载荷一次，无丢失或重复交付。</summary>
+#[test]
+fn g18_scheduler_keeps_payload_on_clock_unwind() {
+    with_scheduler_clock(|_, ctrl, clock, conn, target, grant| {
+        let mut queue = ControlFairScheduler::new();
+        let payload = Arc::new(());
+        queue
+            .enqueue(&ctrl, conn, target, grant, Some(2_000), payload.clone())
+            .unwrap();
+        *clock.0.lock().unwrap() = Some(Box::new(|| panic!("合成调度时钟异常")));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.dequeue_next(&ctrl)));
+        assert!(result.is_err());
+        assert_eq!(queue.pending_len(), 1);
+        assert_eq!(
+            queue.dequeue_next(&ctrl).err(),
+            Some(NexusError::ClockFault)
+        );
+        assert!(Arc::ptr_eq(
+            &queue.cancel_connection(conn).unwrap(),
+            &payload
+        ));
+        assert!(queue.cancel_connection(conn).is_none());
+        assert_eq!(Arc::strong_count(&payload), 1);
+    });
+}
+
+/// <summary>挂住调度取时，另一线程不能提前完成停止。回调退出后无需先取消队列即可排空。</summary>
+#[test]
+fn g18_scheduler_clock_blocks_shutdown_until_return() {
+    use keynexus_types::RuntimeLifecycleState;
+    use std::sync::mpsc::sync_channel;
+
+    for stop_host in [false, true] {
+        with_scheduler_clock(|host, ctrl, clock, conn, target, grant| {
+            let mut queue = ControlFairScheduler::new();
+            queue
+                .enqueue(&ctrl, conn, target, grant, Some(2_000), 7)
+                .unwrap();
+            let (entered, started) = sync_channel(1);
+            let (release, wait) = sync_channel(1);
+            let timeout = Duration::from_secs(10);
+            *clock.0.lock().unwrap() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+            }));
+            thread::scope(|scope| {
+                let caller = scope.spawn(|| queue.dequeue_next(&ctrl).map(drop));
+                started.recv_timeout(timeout).unwrap();
+                let now = ShutdownDeadline::from_millis(0);
+                let stop = || {
+                    if stop_host {
+                        host.stop(now)
+                    } else {
+                        ctrl.stop(now)
+                    }
+                };
+                let first_stop = stop();
+                let during = ctrl.lifecycle_state();
+                release.send(()).unwrap();
+                let result = caller.join().unwrap();
+                assert_eq!(first_stop, Err(NexusError::ShutdownTimeout));
+                assert_eq!(during, RuntimeLifecycleState::Draining);
+                assert_eq!(result, Err(NexusError::Unavailable));
+                stop().unwrap();
+                assert_eq!(ctrl.lifecycle_state(), RuntimeLifecycleState::Stopped);
+            });
+            assert_eq!(queue.cancel_connection(conn), Some(7));
+        });
+    }
 }

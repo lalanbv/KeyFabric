@@ -210,6 +210,24 @@ done
 
 ## 双连接池满载时的轮转基线
 
+### 就绪队列的容量与退出
+
+[`ControlFairScheduler`](../crates/keynexus-host/src/control.rs) 构造时一次预留 `MAX_BOUND_CONNECTIONS` 个请求位置。目前最多 12 项，每项包含目标、授权、连接、可选期限和按值存放的载荷。按授权查找、取消和一次出队都至多检查一圈。忙项移到队尾，其他就绪项继续轮转。中间删除会移动元素，大载荷可传入已准备好的句柄。满队清理使用固定长度的标记数组，核对期间取时失败时保留原队列与计数，标记完成后从后往前删除，幸存项次序不变。
+
+队列由调用方持有，排队不授予请求处理权。调度器在协调锁外取时，单次取时占用一个宿主控制组登记和一个控制期登记。登记不足会拒绝本次取时。停止须等正在执行的时钟回调返回。入队在取时和旧载荷析构后重新核对运行期和绑定。出队借用队首，取得在途守卫后才交付载荷。时钟失信或取时展开后，原控制期退场，调用方可以用 `cancel_connection` 取回保留项。应用应按控制期分开持有队列，在断开时取消，退出时清空或释放，不跨代沿用连接编号。
+
+从本 SDK 根目录分别用稳定版和 `+1.88.0` 复跑。须启用 `control` 才会编译轮转用例。
+
+```sh
+cargo +stable test --manifest-path Cargo.toml --locked --release -p keynexus-host --features control \
+  --test control_overload_g18 --test zero_alloc_route_admission -- --test-threads=1
+```
+
+- [调度回归](../crates/keynexus-host/tests/control_overload_g18.rs)覆盖重复、重连、截止、回调内断开、停止和异常展开。分别在宿主与控制期同步停止时挂住取时，检查零等待超时、排空、重试和取消。
+- [分配回归](../crates/keynexus-host/tests/zero_alloc_route_admission.rs)在两个槽上绑定 12 个只读授权，分别统计首次入队、填满与拒绝重复、64 圈查询与重新排队、断开与到期混合清理、忙项让行与取消、满队清理取时失败与停机。六个窗口都要求调用线程堆分配为零。只使用整数载荷和合成时钟，不计构造、配对、其他线程或任意用户回调的开销。下方吞吐量测不启用分配计数器。
+
+### 轮转时延与公平性
+
 从 `KeyFabric/KeyNexus` 目录运行；复核最低支持工具链时用 `cargo +1.88.0`。报告随 [G18 工作单](https://github.com/lalanbv/KeyFabric/issues/123) 记录源 SHA、工具链、OS、CPU 和负载。此项不随普通测试运行，不以时延或吞吐设通过门槛。
 
 ```sh
