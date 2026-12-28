@@ -760,6 +760,144 @@ fn closed_slot_remains_closed_through_repeated_shutdown_cleanup() {
     }
 }
 
+/// <summary>快照和版本查询可以与读取并行。关槽请求到达后，两种查询都必须退出共享路径。</summary>
+#[test]
+fn slot_observers_share_reads_and_yield_to_pending_close() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let gate = RuntimeGate::new(4);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 2, 3, &gate);
+    let rev = set_value(&slot, &reg, &BoundedPool::new(1), KEY_A);
+    let mut out = AuthBuffer::<64>::new();
+    slot.admit_auth_into(&reg, verified_for(&slot), Some(rev), &mut out)
+        .unwrap();
+    out.clear();
+    let before = slot.snapshot().unwrap();
+    let live = (SlotStateKind::Baseline, Some(rev));
+    let closed = (SlotStateKind::Closed, None);
+    let limit = Duration::from_secs(10);
+    thread::scope(|scope| {
+        // 持有读锁时，独占查询必然登记并等待。先检测排队，避免靠短暂超时推断并行。
+        let held = slot.shared_admission_for_test().unwrap();
+        let snapshot = scope.spawn(|| slot.snapshot());
+        let version = scope.spawn(|| slot.state_and_credential_rev());
+        let start = Instant::now();
+        while !snapshot.is_finished() || !version.is_finished() {
+            assert_eq!(slot.pending_writers_for_test(), 0, "纯读取进入独占队列");
+            assert!(start.elapsed() < limit);
+            thread::yield_now();
+        }
+        assert_eq!(snapshot.join().unwrap(), Ok(before.clone()));
+        assert_eq!(version.join().unwrap(), Ok(live));
+
+        let close = scope.spawn(|| slot.close_slot());
+        while slot.pending_writers_for_test() != 1 {
+            assert!(start.elapsed() < limit);
+            thread::yield_now();
+        }
+        let snapshot = scope.spawn(|| slot.snapshot());
+        let version = scope.spawn(|| slot.state_and_credential_rev());
+        // 关槽占一项，普通读者共用准入排队入口，至多再有一项进入独占队列。
+        while slot.pending_writers_for_test() != 2 {
+            assert!(!snapshot.is_finished() && !version.is_finished());
+            assert!(slot.pending_writers_for_test() <= 2);
+            assert!(start.elapsed() < limit);
+            thread::yield_now();
+        }
+        assert!(slot.observation_queued_for_test());
+        assert_eq!(gate.active_permits(), 0);
+        drop(held);
+        close.join().unwrap().unwrap();
+        // 锁没有跨平台的唤醒顺序保证。每次查询只能对应一个完整的关槽前或关槽后状态。
+        let after = slot.snapshot().unwrap();
+        let observed = snapshot.join().unwrap().unwrap();
+        assert!(observed == before || observed == after);
+        assert_eq!(after.state, SlotStateKind::Closed);
+        assert_eq!(after.credential_rev, None);
+        assert!([live, closed].contains(&version.join().unwrap().unwrap()));
+    });
+    assert_eq!(slot.state_and_credential_rev(), Ok(closed));
+    assert_eq!(slot.pending_writers_for_test(), 0);
+    assert!(!slot.observation_queued_for_test());
+    assert!(slot.secret_is_zeroed_for_test());
+    reg.finish();
+    assert_eq!(gate.active_registrations(), 0);
+    assert_eq!(gate.active_permits(), 0);
+}
+
+/// <summary>独占提交异常展开后，两种读取都不得把锁失信解释为有效快照。</summary>
+#[test]
+fn slot_observations_refuse_poisoned_state() {
+    let gate = RuntimeGate::new(2);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 2, 3, &gate);
+    set_value(&slot, &reg, &BoundedPool::new(1), KEY_A);
+    let panic = std::panic::catch_unwind(|| {
+        let _guard = slot
+            .lock_for_turn_commit(&reg, None, verified_for(&slot))
+            .unwrap();
+        panic!("模拟独占提交展开");
+    })
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"模拟独占提交展开"));
+    assert_eq!(gate.active_permits(), 0);
+    assert_eq!(slot.snapshot(), Err(NexusError::Unavailable));
+    assert_eq!(
+        slot.state_and_credential_rev(),
+        Err(NexusError::Unavailable)
+    );
+    assert_eq!(slot.pending_writers_for_test(), 0);
+    assert!(!slot.observation_queued_for_test());
+}
+
+/// <summary>状态查询不能替代首次成功准入。轮换、清除与关槽各自公布完整版本。</summary>
+#[test]
+fn slot_observations_preserve_each_committed_generation() {
+    let gate = RuntimeGate::new(2);
+    let reg = gate.register().unwrap();
+    let slot = make_slot(1, 2, 3, &gate);
+    let pool = BoundedPool::new(1);
+    let mut out = AuthBuffer::<64>::new();
+    let mut last = None;
+    for key in [KEY_A, KEY_B] {
+        let rev = set_value(&slot, &reg, &pool, key);
+        let first = slot.snapshot().unwrap();
+        assert_eq!(
+            (first.state, first.credential_rev),
+            (SlotStateKind::Baseline, Some(rev))
+        );
+        assert_eq!(first.last_admitted_credential_rev, last);
+        assert_eq!(
+            slot.state_and_credential_rev(),
+            Ok((first.state, Some(rev)))
+        );
+        assert_eq!(slot.snapshot().unwrap(), first);
+        slot.admit_auth_into(&reg, verified_for(&slot), Some(rev), &mut out)
+            .unwrap();
+        assert_eq!(out.as_bytes(), key);
+        out.clear();
+        last = Some(rev);
+        let observed = slot.snapshot().unwrap();
+        assert_eq!(observed.last_admitted_credential_rev, last);
+        assert_eq!(observed.change_seq, first.change_seq + 1);
+        assert_eq!(slot.clear_local(&reg, rev), Ok(rev + 1));
+        let cleared = slot.snapshot().unwrap();
+        assert_eq!(
+            (cleared.state, cleared.credential_rev),
+            (SlotStateKind::Blocked, None)
+        );
+        assert_eq!(slot.state_and_credential_rev(), Ok((cleared.state, None)));
+    }
+    slot.close_slot().unwrap();
+    assert_eq!(slot.snapshot().unwrap().state, SlotStateKind::Closed);
+    assert_eq!(
+        slot.state_and_credential_rev(),
+        Ok((SlotStateKind::Closed, None))
+    );
+}
+
 /// <summary>已观测的本地值能并行复制。组织停用与急停等待原读者退出，排队期间不占许可。</summary>
 #[test]
 fn repeated_admission_shares_until_exclusive_requests_queue() {
