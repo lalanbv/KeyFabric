@@ -135,9 +135,8 @@ type controller struct {
 	session *C.kf_target_session_t
 }
 
-func (c *controller) pair(h *host, locator []byte, profile string, slot []byte) {
-	expect("创建", C.kf_scout_create(nil, &c.scout), C.KF_OK)
-
+// pair 以宿主命令 command 换取批准，建立会话。
+func (c *controller) pair(h *host, command string, locator []byte, profile string, slot []byte) {
 	target := C.kf_trusted_target_t{slot_id: id(slot)}
 	target.profile_id.len = C.uint8_t(len(profile))
 	for at := 0; at < len(profile); at++ {
@@ -154,7 +153,7 @@ func (c *controller) pair(h *host, locator []byte, profile string, slot []byte) 
 	offer := make([]byte, int(size))
 	expect("提议内容", C.kf_pairing_offer(pairing, (*C.uint8_t)(&offer[0]), size, &size), C.KF_OK)
 
-	answer := h.ask("offer "+hex.EncodeToString(offer), 2)
+	answer := h.ask(command+" "+hex.EncodeToString(offer), 2)
 	approval := borrow(unhex(answer[0]))
 	defer free(approval)
 	// 指向视图的指针要求视图本身也在 C 内存里。
@@ -232,8 +231,16 @@ func cancel(approval *C.kf_key_read_approval_t) bool {
 func run(h *host) {
 	check(C.kf_scout_abi_version() == C.KF_SCOUT_ABI_VERSION, "头文件与动态库不是同一版本")
 	first := h.words(3)
+	locator, profile, slotID := unhex(first[0]), first[1], unhex(first[2])
 	var c controller
-	c.pair(h, unhex(first[0]), first[1], unhex(first[2]))
+	expect("创建", C.kf_scout_create(nil, &c.scout), C.KF_OK)
+
+	// 同一运行期先后有两个会话。前一个只管设置，释放后宿主仍保留它的授权与草稿。
+	editor := controller{scout: c.scout}
+	editor.pair(h, "offer-settings", locator, profile, slotID)
+	draft := editor.editSettings()
+	expect("释放设置会话", C.kf_target_session_release(&editor.session), C.KF_OK)
+	c.pair(h, "offer", locator, profile, slotID)
 
 	// 宿主执行了写入，但扣住应答。等待期间由本 goroutine 查询，得到 KF_BUSY。
 	before := number(h.ask("status", 3)[0])
@@ -288,6 +295,8 @@ func run(h *host) {
 	check(!same, "取消后不应交付")
 	expect("释放批准", C.kf_key_read_approval_release(&approval), C.KF_OK)
 
+	c.refuseSettings(draft)
+
 	report = newReport()
 	expect("释放 lease", C.kf_scout_release_lease(c.session, slot.rev, &slot.lease_id, &report), C.KF_OK)
 	h.ask("revoke", 1)
@@ -333,5 +342,5 @@ func main() {
 	}()
 	h = startHost(os.Args[1])
 	run(h)
-	fmt.Println("Go 控制器经 C ABI 完成配对、未知写恢复、取钥、取消、撤销与停止")
+	fmt.Println("Go 控制器经 C ABI 完成配对、设置编辑、未知写恢复、取钥、取消、撤销与停止")
 }
