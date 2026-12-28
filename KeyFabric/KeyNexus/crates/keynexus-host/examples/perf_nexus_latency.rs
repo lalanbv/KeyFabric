@@ -337,6 +337,7 @@ fn bench_slot_8_thread_contention(
         "同槽采样（ns） 场次={round_index} 每线程预热={warmup} 每线程采样={per_thread} {progress}"
     );
     report_reader_tails("原始", round_index, tails);
+    progress.report_overlap("原始", round_index);
     (summary, tails.is_some())
 }
 
@@ -435,7 +436,8 @@ fn sample_reader_round(
 /// <summary>原表结束后固定执行。分段场验证交错，连续场独立观察自然进展，均不回填原轮。</summary>
 fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
     // 四处理器的托管机曾在 100,000 项后仍未调度到全部读者。各平台固定用相同的延长量。
-    for (mode, count, segments) in [("分段短场", 500, 4), ("连续长场", 800_000, 1)] {
+    for (mode, count, segments) in [("分段短场", SHORT_SAMPLES, 4), ("连续长场", 800_000, 1)]
+    {
         for index in 1..=rounds {
             let (s, progress, tails) = sample_readers(key, warmup, count, segments);
             eprintln!(
@@ -443,6 +445,7 @@ fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
                 s.samples, s.p50_ns, s.p95_ns, s.p99_ns, s.max_ns,
             );
             report_reader_tails(mode, index, tails);
+            progress.report_overlap(mode, index);
         }
     }
     // 旧场次已全部输出。另用独立行名，避免与原表、分段会合或连续长场配错。
@@ -459,6 +462,7 @@ fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
             Some(tail) => report(&tail),
             None => report(&"八方未证实，不报告分组"),
         }
+        progress.report_overlap("让行短场", index);
     }
 }
 
@@ -1814,7 +1818,7 @@ fn main() -> ExitCode {
     let rounds = if quick { 2 } else { 5 };
     let samples = if quick { 2_000 } else { 50_000 };
     let warmup = if quick { 200 } else { 5_000 };
-    let per_thread = if quick { 500 } else { 10_000 };
+    let per_thread = if quick { SHORT_SAMPLES } else { 10_000 };
     let expiry_samples = if quick { 20 } else { 100 };
 
     let key256 = synthetic_key(256);
