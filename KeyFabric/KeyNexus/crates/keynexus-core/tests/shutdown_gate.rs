@@ -155,6 +155,61 @@ fn callback_nesting_is_thread_local_and_survives_unwind() {
     }
 }
 
+/// <summary>内联刚满与后备已启用时，复入与异常均不应提前移除外层的登记。</summary>
+#[test]
+fn callback_reentry_unwind_preserves_inline_and_overflow_owners() {
+    let gates: [_; 6] = std::array::from_fn(|_| RuntimeGate::new(1));
+    let now = ShutdownDeadline::from_millis(0);
+    // 第六个门控只在内层存活。进入前活动的门控在捕获异常后仍必须拒绝同步自等。
+    let check = |active: usize| {
+        let error = std::panic::catch_unwind(|| {
+            gates[0].enter_callback_scope(|| {
+                gates[5].enter_callback_scope(|| {
+                    gates[active - 1].enter_callback_scope(|| {
+                        for gate in &gates[..active] {
+                            assert!(gate.is_in_callback_scope());
+                        }
+                        assert!(gates[5].is_in_callback_scope());
+                        panic!("展开交错复入");
+                    });
+                });
+            });
+        });
+        assert_eq!(
+            error.unwrap_err().downcast_ref::<&str>(),
+            Some(&"展开交错复入")
+        );
+        assert!(!gates[5].is_in_callback_scope());
+        for gate in &gates[..active] {
+            assert_eq!(gate.wait_sealed(now), Err(NexusError::CallbackReentrancy));
+            assert_eq!(gate.wait_drained(now), Err(NexusError::CallbackReentrancy));
+            assert!(!gate.is_stop_requested());
+        }
+        gates[5].enter_callback_scope(|| assert!(gates[5].is_in_callback_scope()));
+        assert!(!gates[5].is_in_callback_scope());
+    };
+    let [host, control, third, fourth, fifth, _] = &gates;
+    host.enter_callback_scope(|| {
+        control.enter_callback_scope(|| {
+            third.enter_callback_scope(|| {
+                fourth.enter_callback_scope(|| {
+                    check(4);
+                    assert!(!fifth.is_in_callback_scope());
+                    fifth.enter_callback_scope(|| check(5));
+                });
+                assert!(!fourth.is_in_callback_scope());
+                assert!(!fifth.is_in_callback_scope());
+                assert!(third.is_in_callback_scope());
+            });
+        });
+    });
+    for gate in gates {
+        assert!(!gate.is_in_callback_scope());
+        gate.wait_drained(now).unwrap();
+        assert_eq!(gate.lifecycle_state(), RuntimeLifecycleState::Stopped);
+    }
+}
+
 #[test]
 fn dual_permit_refusal_returns_host_permit_and_keeps_local_decisions_open() {
     let host = RuntimeGate::new(4);
