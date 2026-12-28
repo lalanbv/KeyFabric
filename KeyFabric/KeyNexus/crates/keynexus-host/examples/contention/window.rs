@@ -1,5 +1,8 @@
 //! 八读同槽的实际采样区间。线程会合只说明可以开始，不代表已执行操作。
 
+#[path = "progress.rs"]
+mod progress;
+
 use super::tails::Split;
 use std::fmt;
 use std::time::Instant;
@@ -26,6 +29,14 @@ pub(super) struct Progress {
     millis_outside: usize,
     long_gaps: usize,
     max_gap_ns: u128,
+    // 每人在共同窗内至少完成一项和五百项。两种要求都只看本轮已有样本。
+    one: Option<usize>,
+    five_hundred: Option<usize>,
+    // 下标为单次毫秒项内有完整操作的其他读者人数。两组沿用上面的全窗边界。
+    peers_inside: [usize; READERS],
+    peers_outside: [usize; READERS],
+    // 全轮最大项至少一毫秒时，保留并列最大项中的最少和最多见证人数。
+    peak_peers: Option<(usize, usize)>,
 }
 
 impl Progress {
@@ -71,7 +82,23 @@ impl fmt::Display for Progress {
             self.millis_outside,
             self.long_gaps,
             self.max_gap_ns,
-        )
+        )?;
+        for (target, required) in [(1, self.one), (500, self.five_hundred)] {
+            write!(f, " 前缀{target}=")?;
+            match required {
+                Some(n) => write!(f, "{n}")?,
+                None => write!(f, "—")?,
+            }
+        }
+        write!(
+            f,
+            " 毫秒项同伴（内/外）={:?}/{:?}",
+            self.peers_inside, self.peers_outside
+        )?;
+        match self.peak_peers {
+            Some((low, high)) => write!(f, " 毫秒峰同伴={low}..{high}"),
+            None => write!(f, " 毫秒峰同伴=—"),
+        }
     }
 }
 
@@ -105,23 +132,44 @@ pub(super) fn analyze(
         millis_outside: 0,
         long_gaps: 0,
         max_gap_ns: 0,
+        one: None,
+        five_hundred: None,
+        peers_inside: [0; READERS],
+        peers_outside: [0; READERS],
+        peak_peers: None,
     };
     let mut all = Vec::with_capacity(READERS * per_thread);
-    for (reader, (count, batch)) in progress.complete.iter_mut().zip(batches).enumerate() {
+    for (reader, (count, batch)) in progress.complete.iter_mut().zip(&batches).enumerate() {
         let mut slices = [0; SLICES];
         // 首项不含起步偏移。项间空档含校验、记录、可能的会合与调度，不能归入准入时延。
         let mut prior = batch[0].0;
-        for (start, end) in batch {
+        for &(start, end) in batch {
             assert!(start >= prior && end >= start, "同槽采样时钟回退");
             let gap_ns = start.duration_since(prior).as_nanos();
             progress.max_gap_ns = progress.max_gap_ns.max(gap_ns);
             progress.long_gaps += usize::from(gap_ns >= MILLIS_NS);
             prior = end;
             let ns = u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX);
-            progress.max_ns = progress.max_ns.max(ns);
             all.push(ns);
             // 左闭右开。与上界同刻的完成不能证明早于最早离场。低分辨率下允许零耗时。
-            if lower <= start && end < upper {
+            let inside = lower <= start && end < upper;
+            if u128::from(ns) >= MILLIS_NS {
+                let peers = progress::peers(&batches, reader, start, end);
+                if ns > progress.max_ns {
+                    progress.peak_peers = Some((peers, peers));
+                } else if ns == progress.max_ns {
+                    let (low, high) = progress.peak_peers.as_mut().expect("至少已有一个毫秒峰");
+                    *low = (*low).min(peers);
+                    *high = (*high).max(peers);
+                }
+                if inside {
+                    progress.peers_inside[peers] += 1;
+                } else {
+                    progress.peers_outside[peers] += 1;
+                }
+            }
+            progress.max_ns = progress.max_ns.max(ns);
+            if inside {
                 if *count == 0 {
                     progress.first[reader] = all.len() - 1;
                 }
@@ -145,6 +193,26 @@ pub(super) fn analyze(
             *minimum = (*minimum).min(n);
         }
     }
+    // 任一线程时刻失序会在上面的原始逐项检查中拒绝整轮。回收后才做统计，不补采。
+    progress.one = progress::shortest(&batches, lower, 1);
+    progress.five_hundred = progress::shortest(&batches, lower, 500);
+    assert_eq!(progress.one.is_some(), progress.observed());
+    assert_eq!(
+        progress.peak_peers.is_some(),
+        u128::from(progress.max_ns) >= MILLIS_NS
+    );
+    assert_eq!(
+        progress.five_hundred.is_some(),
+        progress.complete.iter().all(|&n| n >= 500)
+    );
+    assert_eq!(
+        progress.peers_inside.iter().sum::<usize>(),
+        progress.millis_inside
+    );
+    assert_eq!(
+        progress.peers_outside.iter().sum::<usize>(),
+        progress.millis_outside
+    );
     (all, progress)
 }
 
@@ -269,6 +337,8 @@ mod tests {
         let (all, p) = analyze(batches, 3);
         assert_eq!((p.millis_inside, p.millis_outside), (1, 15));
         assert_eq!((p.long_gaps, p.max_gap_ns), (1, MILLIS_NS));
+        // 后续三毫秒项取代早先的一毫秒峰。只有第一个读者在其间有完整操作。
+        assert_eq!(p.peak_peers, Some((1, 1)));
         assert_eq!(all.iter().filter(|&&ns| ns >= 1_000_000).count(), 16);
         assert_eq!(p.min_per_slice, [0; SLICES]);
     }
@@ -288,5 +358,73 @@ mod tests {
             batches[2] = invalid;
             assert!(catch_unwind(|| analyze(batches, 2)).is_err());
         }
+    }
+
+    /// <summary>五百项不等于五百项均落在共同窗内。跳过所有与右界同刻的操作后才足够。</summary>
+    #[test]
+    fn shortest_prefix_needs_a_strictly_later_end_for_every_reader() {
+        let base = Instant::now();
+        let mut pairs: Vec<_> = (0..=500).map(|i| (i, i)).collect();
+        pairs.extend([(500, 500), (501, 501), (502, 502)]);
+        let mut batches = vec![trace(base, &pairs); READERS];
+        batches[2][0] = (
+            base + Duration::from_nanos(1),
+            base + Duration::from_nanos(1),
+        );
+        for length in [500, 501, 502, 503, 504] {
+            let input = batches.iter().map(|b| b[..length].to_vec()).collect();
+            let (all, p) = analyze(input, length);
+            assert_eq!(p.one, Some(3));
+            assert_eq!(p.five_hundred, (length >= 503).then_some(503));
+            assert_eq!(all, vec![0; READERS * length]);
+            if length < 503 {
+                assert!(p.to_string().contains("前缀1=3 前缀500=—"));
+            } else {
+                assert!(p.to_string().contains("前缀1=3 前缀500=503"));
+            }
+        }
+    }
+
+    /// <summary>按单项左闭右开统计其他读者。跨左界、刚好抵达右界均无效，一人多项只计一次。</summary>
+    #[test]
+    fn millisecond_peers_separate_inside_outside_and_partial_progress() {
+        let base = Instant::now();
+        let mut batches =
+            vec![trace(base, &[(0, 1), (10, 11), (12, 13), (2_000_000, 2_000_001)]); READERS];
+        batches[0] = trace(
+            base,
+            &[
+                (0, 1),
+                (10, 1_000_010),
+                (1_000_020, 1_000_021),
+                (2_000_000, 3_000_000),
+            ],
+        );
+        let (_, p) = analyze(batches.clone(), 4);
+        assert_eq!(p.peers_inside, [0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(p.peers_outside, p.peers_inside);
+        batches[1] = trace(
+            base,
+            &[(0, 1), (9, 11), (12, 1_000_010), (3_000_000, 3_000_000)],
+        );
+        batches[2] = trace(
+            base,
+            &[
+                (0, 1),
+                (10, 10),
+                (1_000_010, 1_000_010),
+                (1_999_999, 2_000_001),
+            ],
+        );
+        let (_, p) = analyze(batches, 4);
+        assert_eq!(p.peers_inside, [0, 0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(p.peers_outside, [0, 0, 0, 0, 0, 1, 0, 0]);
+        assert_eq!((p.millis_inside, p.millis_outside), (1, 1));
+        assert_eq!(p.peak_peers, Some((5, 6)));
+        assert!(p.to_string().contains("毫秒峰同伴=5..6"));
+        let same = vec![trace(base, &[(0, 1_000_000)]); READERS];
+        let (_, p) = analyze(same, 1);
+        assert_eq!(p.peers_outside, [READERS, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(p.one, None);
     }
 }
