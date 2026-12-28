@@ -37,9 +37,21 @@ pub(super) struct Progress {
     peers_outside: [usize; READERS],
     // 全轮最大项至少一毫秒时，保留并列最大项中的最少和最多见证人数。
     peak_peers: Option<(usize, usize)>,
+    // 仅每人五百项的短场，包含共同窗口之外的操作，不参与原有进展和分位数判定。
+    short_overlap: Option<progress::Overlap>,
 }
 
 impl Progress {
+    /// <summary>独立行保留旧表和诊断格式，八方缺证时也能核对局部交叠。</summary>
+    pub(super) fn report_overlap(&self, mode: &str, index: usize) {
+        if let Some(s) = &self.short_overlap {
+            eprintln!(
+                "同槽短场交叠 模式={mode} 场次={index} 每人交叠项={:?} 最多同时在途={} 零时长项={}",
+                s.items, s.peak, s.zero
+            );
+        }
+    }
+
     /// <summary>每个读者至少有一次完整操作，跨越交集的慢操作不能充当进展。</summary>
     fn observed(&self) -> bool {
         self.lower_ns < self.upper_ns && !self.complete.contains(&0)
@@ -137,6 +149,7 @@ pub(super) fn analyze(
         peers_inside: [0; READERS],
         peers_outside: [0; READERS],
         peak_peers: None,
+        short_overlap: None,
     };
     let mut all = Vec::with_capacity(READERS * per_thread);
     for (reader, (count, batch)) in progress.complete.iter_mut().zip(&batches).enumerate() {
@@ -194,6 +207,9 @@ pub(super) fn analyze(
         }
     }
     // 任一线程时刻失序会在上面的原始逐项检查中拒绝整轮。回收后才做统计，不补采。
+    if per_thread == super::SHORT_SAMPLES {
+        progress.short_overlap = Some(progress::overlap(&batches));
+    }
     progress.one = progress::shortest(&batches, lower, 1);
     progress.five_hundred = progress::shortest(&batches, lower, 500);
     assert_eq!(progress.one.is_some(), progress.observed());
@@ -222,6 +238,43 @@ mod tests {
     use std::panic::catch_unwind;
     use std::time::Duration;
 
+    /// <summary>共同窗可包含全员的串行调用。错峰时也能有局部交叠，两种情形均不能改变原进展判定。</summary>
+    #[test]
+    fn short_overlap_and_common_progress_are_independent() {
+        const N: usize = super::super::SHORT_SAMPLES;
+        let base = Instant::now();
+        let item = |n: usize| {
+            let start = base + Duration::from_nanos(n as u64);
+            (start, start + Duration::from_nanos(1))
+        };
+        let mut serial = Vec::new();
+        for reader in 0..READERS {
+            let mut batch = vec![item(reader)];
+            let offset = READERS + reader * (N - 2);
+            batch.extend((offset..offset + N - 2).map(item));
+            batch.push(item(READERS * (N - 1) + reader));
+            serial.push(batch);
+        }
+        let (all, p) = analyze(serial, N);
+        assert!(p.observed());
+        assert_eq!(all, vec![1; N * READERS]);
+        let s = p.short_overlap.unwrap();
+        assert_eq!((s.items, s.peak, s.zero), ([0; READERS], 1, 0));
+
+        let shared: Vec<_> = (0..N).map(item).collect();
+        let mut batches = vec![shared; READERS];
+        let (_, p) = analyze(batches.clone(), N);
+        let s = p.short_overlap.unwrap();
+        assert_eq!((s.items, s.peak, s.zero), ([N; READERS], READERS, 0));
+        batches[0] = (N..2 * N).map(item).collect();
+        let (mut all, p) = analyze(batches, N);
+        assert!(p.tails(&mut all).is_none());
+        let s = p.short_overlap.unwrap();
+        assert_eq!(s.items, [0, N, N, N, N, N, N, N]);
+        assert_eq!(s.peak, READERS - 1);
+        assert_eq!(all.len(), N * READERS);
+    }
+
     /// <summary>同一单调原点构造确定时序，无需依赖真实线程调度。</summary>
     fn trace(base: Instant, pairs: &[(u64, u64)]) -> Vec<(Instant, Instant)> {
         pairs
@@ -246,6 +299,7 @@ mod tests {
             &[(40_000, 40_000), (40_000, 70_001), (70_001, 110_000)],
         );
         let (all, p) = analyze(batches, 3);
+        assert!(p.short_overlap.is_none());
         assert_eq!((p.lower_ns, p.upper_ns), (40_000, 110_000));
         assert!(p.observed());
         assert_eq!(p.complete, [1, 1, 1, 2, 1, 1, 1, 1]);
