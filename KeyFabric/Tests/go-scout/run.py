@@ -3,7 +3,8 @@
 
     python -B KeyFabric/Tests/go-scout/run.py
 
-构建结果放在临时目录，运行后删除。Linux 上使用私有的 XDG_RUNTIME_DIR。
+构建结果放在临时目录，运行后删除。Linux 上使用私有的 XDG_RUNTIME_DIR。Windows 上另以
+CGO_ENABLED=0 构建并运行一次。
 """
 
 import json
@@ -40,6 +41,15 @@ def only(found, what):
     return Path(found[0])
 
 
+def build(work, env, cgo):
+    """检查并构建 Go 程序，返回它的路径。动态库与它在同一目录。"""
+    program = work / f"go-scout-cgo{cgo}{'.exe' if os.name == 'nt' else ''}"
+    env = env | {"CGO_ENABLED": cgo}
+    subprocess.run(["go", "vet", "."], cwd=HERE, env=env, check=True)
+    subprocess.run(["go", "build", "-o", str(program), "."], cwd=HERE, env=env, check=True)
+    return program
+
+
 def main():
     library = only(
         [
@@ -71,27 +81,28 @@ def main():
         shutil.copy2(library, work / LIBRARY)
         # Go 只识别整个参数外的引号。
         env = os.environ | {
-            "CGO_ENABLED": "1",
             "CGO_CFLAGS": f'"-I{HEADER_DIR.as_posix()}"',
             "CGO_LDFLAGS": f'"-L{work.as_posix()}"',
             "GOFLAGS": "-mod=readonly",
             "GOTOOLCHAIN": "local",
         }
-        program = work / ("go-scout.exe" if os.name == "nt" else "go-scout")
         unformatted = subprocess.run(
             ["gofmt", "-l", "."], cwd=HERE, check=True, capture_output=True, encoding="utf-8"
         ).stdout.split()
         if os.name != "nt" and unformatted:
             sys.exit(f"gofmt：{unformatted}")
-        subprocess.run(["go", "vet", "."], cwd=HERE, env=env, check=True)
-        subprocess.run(["go", "build", "-o", str(program), "."], cwd=HERE, env=env, check=True)
+        programs = [build(work, env, "1")]
+        if os.name == "nt":
+            programs.append(build(work, env, "0"))
         if os.name != "nt":
             run_dir = work / "run"
             run_dir.mkdir(mode=0o700)
             env |= {"XDG_RUNTIME_DIR": str(run_dir), "LD_LIBRARY_PATH": str(work)}
         sys.stdout.flush()
-        done = subprocess.run([str(program), str(host)], env=env, timeout=120)
-    sys.exit(done.returncode)
+        for program in programs:
+            done = subprocess.run([str(program), str(host)], env=env, timeout=120)
+            if done.returncode:
+                sys.exit(done.returncode)
 
 
 if __name__ == "__main__":
