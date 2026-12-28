@@ -1,5 +1,6 @@
 //! 过载控制的分段诊断。每段按宿主样本序号划界，禁止用段号代替实际时刻。
 
+use super::tails::Split;
 use super::{LOAD_WORKER_LIMIT, LoadWitness};
 use std::fmt;
 use std::ops::Range;
@@ -53,11 +54,22 @@ pub(super) struct Coverage {
     peak: usize,
     millis: usize,
     millis_with_both: usize,
+    pub(super) tails: Split,
 }
 
 impl Coverage {
+    /// <summary>由两条原始位图重算完整段的样本数，拒绝未定位、分组总量或峰值不符的摘要。</summary>
+    pub(super) fn matches(&self, samples: usize, max_ns: u64) -> bool {
+        let both = self.masks[0] & self.masks[1];
+        let covered = (0..SEGMENTS)
+            .filter(|segment| both & (1 << segment) != 0)
+            .map(|segment| range(segment, samples).len())
+            .sum();
+        self.tails.matches(covered, samples, max_ns)
+    }
+
     /// <summary>同样的峰值取首次，分段缺证不剔除耗时，也不冒充每一项都有同步负载。</summary>
-    pub(super) fn locate(&mut self, ns: &[u64]) {
+    pub(super) fn locate(&mut self, ns: &mut [u64]) {
         let both = self.masks[0] & self.masks[1];
         let mut max = 0;
         for segment in 0..SEGMENTS {
@@ -78,6 +90,12 @@ impl Coverage {
                 }
             }
         }
+        // 首次峰值段和毫秒数依赖原顺序。全部定位后才允许原地分组。
+        let samples = ns.len();
+        let ranges = (0..SEGMENTS)
+            .filter(|segment| both & (1 << segment) != 0)
+            .map(|segment| range(segment, samples));
+        self.tails = Split::measure(ns, ranges);
     }
 }
 
@@ -140,18 +158,30 @@ mod tests {
             masks: [0b10000111, 0b00001101],
             ..Coverage::default()
         };
-        coverage.locate(&[0, 999_999, 2_000_000, 1_000_000, 4, 0, 1, 7, 2_000_000]);
+        coverage.locate(&mut [0, 999_999, 2_000_000, 1_000_000, 4, 0, 1, 7, 2_000_000]);
         assert_eq!(
             coverage.to_string(),
             "线程1=11100001 线程2=10110000 同段=10100000 峰值段=3 毫秒项=3 双见证段毫秒项=1"
+        );
+        assert_eq!(
+            coverage.tails.to_string(),
+            "有证项=2 p99=2000000 最大=2000000 其余项=7 p99=2000000 最大=2000000 峰值归属=两组"
         );
         let mut single = Coverage {
             masks: [u8::MAX; LOAD_WORKER_LIMIT],
             ..Coverage::default()
         };
-        single.locate(&[0]);
+        single.locate(&mut [0]);
+        assert!(single.matches(1, 0));
+        assert!(!single.matches(1, 1));
+        assert!(!single.matches(2, 0));
+        assert!(!Coverage::default().matches(1, 0));
         assert_eq!(single.masks, [128, 128]);
         assert_eq!(single.peak, 8);
+        assert_eq!(
+            single.tails.to_string(),
+            "有证项=1 p99=0 最大=0 其余项=0 p99=— 最大=— 峰值归属=有证"
+        );
         for total in [1, 7, 8, 9, 500, 16_384, 50_000] {
             assert!(
                 (0..SEGMENTS)
