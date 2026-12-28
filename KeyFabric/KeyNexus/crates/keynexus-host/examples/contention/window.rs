@@ -5,6 +5,8 @@ use std::time::Instant;
 
 pub(super) const READERS: usize = 8;
 const LIMIT_NS: u64 = 30_000;
+const SLICES: usize = 8;
+const MILLIS_NS: u128 = 1_000_000;
 
 /// <summary>边界均相对最早首项开始。没有交集时保留原始逆序边界。</summary>
 #[derive(Debug)]
@@ -14,6 +16,12 @@ pub(super) struct Progress {
     complete: [usize; READERS],
     slow_inside: usize,
     slow_outside: usize,
+    // 对每个等长时间段取八个读者的最小完整操作数。只有全员有进展时才非零。
+    min_per_slice: [usize; SLICES],
+    millis_inside: usize,
+    millis_outside: usize,
+    long_gaps: usize,
+    max_gap_ns: u128,
 }
 
 impl Progress {
@@ -33,8 +41,17 @@ impl fmt::Display for Progress {
         };
         write!(
             f,
-            "共同进展={state} 最晚开始={} 最早结束={} 窗内完整={:?} 超过{LIMIT_NS}ns（内/外）={}/{}",
-            self.lower_ns, self.upper_ns, self.complete, self.slow_inside, self.slow_outside,
+            "共同进展={state} 最晚开始={} 最早结束={} 窗内完整={:?} 超过{LIMIT_NS}ns（内/外）={}/{} 八段最少={:?} 毫秒项（内/外）={}/{} 毫秒空档={} 最大空档ns={}",
+            self.lower_ns,
+            self.upper_ns,
+            self.complete,
+            self.slow_inside,
+            self.slow_outside,
+            self.min_per_slice,
+            self.millis_inside,
+            self.millis_outside,
+            self.long_gaps,
+            self.max_gap_ns,
         )
     }
 }
@@ -52,18 +69,32 @@ pub(super) fn analyze(
     let origin = batches.iter().map(|b| b[0].0).min().unwrap();
     let lower = batches.iter().map(|b| b[0].0).max().unwrap();
     let upper = batches.iter().map(|b| b[per_thread - 1].1).min().unwrap();
+    let span_ns = upper
+        .checked_duration_since(lower)
+        .unwrap_or_default()
+        .as_nanos();
     let mut progress = Progress {
         lower_ns: lower.checked_duration_since(origin).unwrap().as_nanos(),
         upper_ns: upper.checked_duration_since(origin).unwrap().as_nanos(),
         complete: [0; READERS],
         slow_inside: 0,
         slow_outside: 0,
+        min_per_slice: [usize::MAX; SLICES],
+        millis_inside: 0,
+        millis_outside: 0,
+        long_gaps: 0,
+        max_gap_ns: 0,
     };
     let mut all = Vec::with_capacity(READERS * per_thread);
     for (count, batch) in progress.complete.iter_mut().zip(batches) {
-        let mut prior = origin;
+        let mut slices = [0; SLICES];
+        // 首项不含起步偏移。项间空档含校验、记录、可能的会合与调度，不能归入准入时延。
+        let mut prior = batch[0].0;
         for (start, end) in batch {
             assert!(start >= prior && end >= start, "同槽采样时钟回退");
+            let gap_ns = start.duration_since(prior).as_nanos();
+            progress.max_gap_ns = progress.max_gap_ns.max(gap_ns);
+            progress.long_gaps += usize::from(gap_ns >= MILLIS_NS);
             prior = end;
             let ns = u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX);
             all.push(ns);
@@ -71,9 +102,22 @@ pub(super) fn analyze(
             if lower <= start && end < upper {
                 *count += 1;
                 progress.slow_inside += usize::from(ns > LIMIT_NS);
+                progress.millis_inside += usize::from(u128::from(ns) >= MILLIS_NS);
+                // 有窗内完整操作才可能进入这里，跨度必为正。先乘再除保留不能整除的尾段。
+                let slice = |t: Instant| {
+                    (t.duration_since(lower).as_nanos() * SLICES as u128 / span_ns) as usize
+                };
+                let first = slice(start);
+                if first == slice(end) {
+                    slices[first] += 1;
+                }
             } else {
                 progress.slow_outside += usize::from(ns > LIMIT_NS);
+                progress.millis_outside += usize::from(u128::from(ns) >= MILLIS_NS);
             }
+        }
+        for (minimum, n) in progress.min_per_slice.iter_mut().zip(slices) {
+            *minimum = (*minimum).min(n);
         }
     }
     (all, progress)
@@ -144,6 +188,52 @@ mod tests {
             assert_eq!(all.len(), 16);
             assert!(p.to_string().contains("共同进展=未证实"));
         }
+    }
+
+    /// <summary>全窗有进展不代表每段都完整。横跨边界、恰好结束在上界的项只保留原时延。</summary>
+    #[test]
+    fn reader_slices_require_every_reader_inside_each_half_open_slice() {
+        let base = Instant::now();
+        let pairs = [
+            (0, 0),
+            (10, 19),
+            (20, 21),
+            (30, 31),
+            (40, 41),
+            (50, 51),
+            (60, 61),
+            (70, 79),
+            (79, 80),
+        ];
+        let mut batches = vec![trace(base, &pairs); READERS];
+        let (_, full) = analyze(batches.clone(), pairs.len());
+        assert_eq!(full.min_per_slice, [1; SLICES]);
+        batches[6][1].1 = batches[6][2].0;
+        let (all, partial) = analyze(batches, pairs.len());
+        assert!(partial.observed());
+        assert_eq!(partial.min_per_slice, [1, 0, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(all.len(), READERS * pairs.len());
+    }
+
+    /// <summary>首项起步偏移不算空档，整毫秒计入，跨界和离场项不能移入窗内。</summary>
+    #[test]
+    fn reader_millis_distinguish_item_gaps_and_startup() {
+        let base = Instant::now();
+        let mut batches =
+            vec![trace(base, &[(0, 1), (2, 3_000_000), (3_000_000, 6_000_000)]); READERS];
+        batches[0] = trace(
+            base,
+            &[
+                (2_000_000, 3_000_000),
+                (4_000_000, 4_999_999),
+                (5_000_000, 6_000_000),
+            ],
+        );
+        let (all, p) = analyze(batches, 3);
+        assert_eq!((p.millis_inside, p.millis_outside), (1, 15));
+        assert_eq!((p.long_gaps, p.max_gap_ns), (1, MILLIS_NS));
+        assert_eq!(all.iter().filter(|&&ns| ns >= 1_000_000).count(), 16);
+        assert_eq!(p.min_per_slice, [0; SLICES]);
     }
 
     /// <summary>缺线程、空批、短批、项内回退和相邻操作倒序均不产生可发布的分布。</summary>

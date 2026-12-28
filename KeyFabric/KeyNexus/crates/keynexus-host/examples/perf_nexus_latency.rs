@@ -313,6 +313,23 @@ fn bench_slot_8_thread_contention(
     warmup: usize,
     per_thread: usize,
 ) -> LatencySummary {
+    let (summary, progress) = sample_readers(key_bytes, warmup, per_thread, 1);
+    // 诊断与原有标准输出分流，避免改变四次序和分轮报告的表格格式。
+    eprintln!(
+        "同槽采样（ns） 场次={round_index} 每线程预热={warmup} 每线程采样={per_thread} {progress}"
+    );
+    summary
+}
+
+/// <summary>每段开始前会合。连续场仅在起步时等待，不在单项计时中查段号或读取额外时钟。</summary>
+fn sample_readers(
+    key_bytes: &[u8],
+    warmup: usize,
+    per_thread: usize,
+    segments: usize,
+) -> (LatencySummary, window::Progress) {
+    assert!(per_thread > 0 && segments > 0 && per_thread % segments == 0);
+    let batch = per_thread / segments;
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
     let expected = admission::expected(dest.host_run_id, dest.slot_id, 1, key_bytes.len());
     let samples = contention::collect(window::READERS, |_| {
@@ -330,27 +347,43 @@ fn bench_slot_8_thread_contention(
                 out.clear();
             }
             let mut local_buf = Vec::with_capacity(per_thread);
-            round.wait()?;
-            for _ in 0..per_thread {
-                let start = Instant::now();
-                let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
-                let written = black_box(out.as_bytes()).len();
-                black_box(rec);
-                out.clear();
-                // 保留既有两次读钟，回收所有读者后再换算时延与交集。
-                let end = Instant::now();
-                admission::check(Ok(rec), written, Ok(expected));
-                local_buf.push((start, end));
+            for _ in 0..segments {
+                round.wait()?;
+                for _ in 0..batch {
+                    let start = Instant::now();
+                    let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
+                    let written = black_box(out.as_bytes()).len();
+                    black_box(rec);
+                    out.clear();
+                    // 保留既有两次读钟，回收所有读者后再换算时延与交集。
+                    let end = Instant::now();
+                    admission::check(Ok(rec), written, Ok(expected));
+                    local_buf.push((start, end));
+                }
             }
             Some(local_buf)
         }
     });
+    // 所有读者已回收。不得等待或重试来掩盖登记、提交许可或最终封闭的泄漏。
+    assert_eq!(gate.active_registrations(), 0);
+    assert_eq!(gate.active_permits(), 0);
+    gate.request_stop();
+    assert!(gate.is_drained());
     let (mut merged, progress) = window::analyze(samples, per_thread);
-    // 诊断与原有标准输出分流，避免改变四次序和分轮报告的表格格式。
-    eprintln!(
-        "同槽采样（ns） 场次={round_index} 每线程预热={warmup} 每线程采样={per_thread} {progress}"
-    );
-    summarize(&mut merged)
+    (summarize(&mut merged), progress)
+}
+
+/// <summary>原表结束后固定执行。分段场验证交错，连续场独立观察自然进展，均不回填原轮。</summary>
+fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
+    for (mode, count, segments) in [("分段短场", 500, 4), ("连续长场", 100_000, 1)] {
+        for index in 1..=rounds {
+            let (s, progress) = sample_readers(key, warmup, count, segments);
+            eprintln!(
+                "同槽对照（ns） 模式={mode} 场次={index} 每线程预热={warmup} 每线程采样={count} 分段={segments} 合计={} p50={} p95={} p99={} 最大={} {progress}",
+                s.samples, s.p50_ns, s.p95_ns, s.p99_ns, s.max_ns,
+            );
+        }
+    }
 }
 
 /// <summary>确认采样前确有租约，采样后因到期拒绝且不保留输出。</summary>
@@ -1752,6 +1785,9 @@ fn main() -> ExitCode {
         );
     }
 
+    if quick {
+        report_reader_controls(&key256, rounds, warmup);
+    }
     ExitCode::SUCCESS
 }
 
@@ -1767,6 +1803,22 @@ mod tests {
     use std::sync::mpsc::sync_channel;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    /// <summary>分段与连续保持约定样本总数。无法等分时应在启动前拒绝，不截尾。</summary>
+    #[test]
+    fn reader_controls_do_not_truncate_or_extend_rounds() {
+        let key = super::synthetic_key(256);
+        for segments in [1, 4] {
+            let (summary, _) = super::sample_readers(&key, 2, 500, segments);
+            assert_eq!(summary.samples, 4_000);
+        }
+        for (count, segments) in [(0, 4), (500, 0), (501, 4)] {
+            assert!(
+                std::panic::catch_unwind(|| super::sample_readers(&key, 2, count, segments))
+                    .is_err()
+            );
+        }
+    }
 
     /// <summary>快速冒烟只能忽略缺见证，不能忽略后续真实操作失败；全量模式拒绝缺见证。</summary>
     #[test]
