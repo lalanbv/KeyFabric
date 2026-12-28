@@ -7,7 +7,7 @@
 //! Usage:
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
 //!     --features control --example perf_nexus_latency -- \
-//!     [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes]
+//!     [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes | --contention-writes-window]
 
 #[path = "contention/admission.rs"]
 mod admission;
@@ -1495,6 +1495,7 @@ enum BenchmarkMode {
     Contention(usize),
     ContentionLocks(usize),
     ContentionWrites,
+    ContentionWritesWindow,
 }
 
 /// <summary>一次进程只运行一种模式；拒绝模糊输入，避免误把全量或快速结果记为交叉实验。</summary>
@@ -1503,6 +1504,9 @@ fn parse_mode(args: &[OsString]) -> Option<BenchmarkMode> {
         [] => Some(BenchmarkMode::Full),
         [flag] if flag == "--quick" => Some(BenchmarkMode::Quick),
         [flag] if flag == "--contention-writes" => Some(BenchmarkMode::ContentionWrites),
+        [flag] if flag == "--contention-writes-window" => {
+            Some(BenchmarkMode::ContentionWritesWindow)
+        }
         [flag, order] if flag == "--contention-order" && order.len() == 1 => {
             let index = order.to_str()?.parse::<usize>().ok()?;
             (index < CONTENTION_ORDERS.len()).then_some(BenchmarkMode::Contention(index))
@@ -1730,9 +1734,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some(BenchmarkMode::ContentionWrites) => return writes::report(),
+        Some(BenchmarkMode::ContentionWritesWindow) => return writes::report_window(),
         None => {
             eprintln!(
-                "用法：perf_nexus_latency [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes]"
+                "用法：perf_nexus_latency [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes | --contention-writes-window]"
             );
             return ExitCode::FAILURE;
         }
@@ -2381,15 +2386,22 @@ mod tests {
             parse(&["--contention-writes"]),
             Some(BenchmarkMode::ContentionWrites)
         );
+        assert_eq!(
+            parse(&["--contention-writes-window"]),
+            Some(BenchmarkMode::ContentionWritesWindow)
+        );
         for extra in [
             "0",
             "--quick",
+            "--contention-writes-window",
             "--contention-writes",
             "--contention-locks",
             "--contention-order",
         ] {
             assert_eq!(parse(&["--contention-writes", extra]), None);
             assert_eq!(parse(&[extra, "--contention-writes"]), None);
+            assert_eq!(parse(&["--contention-writes-window", extra]), None);
+            assert_eq!(parse(&[extra, "--contention-writes-window"]), None);
         }
         for order in 0..4 {
             assert_eq!(
