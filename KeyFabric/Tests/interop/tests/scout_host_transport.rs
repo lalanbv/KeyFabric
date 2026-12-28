@@ -178,7 +178,7 @@ impl Served {
     }
 
     fn approve_on(&self, slot: SlotId, offer: &[u8]) -> (Vec<u8>, Vec<u8>, GrantId) {
-        self.try_approve_on(slot, offer, true).unwrap()
+        self.try_approve_on(slot, offer, ALL_BUT_SETTINGS).unwrap()
     }
 
     /// 宿主可能拒绝批准：策略已关闭配对、不允许拟授予的取钥，或提议属于别的控制期。
@@ -186,9 +186,10 @@ impl Served {
         &self,
         slot: SlotId,
         offer: &[u8],
-        get_key: bool,
+        capabilities: GrantCapabilities,
     ) -> Result<(Vec<u8>, Vec<u8>, GrantId), NexusError> {
-        let material = self.try_grant(slot, decode_pairing_offer_json(offer).unwrap(), get_key)?;
+        let read = decode_pairing_offer_json(offer).unwrap();
+        let material = self.try_grant(slot, read, capabilities)?;
         let binding = material.binding_confirmation.as_ref().unwrap();
         Ok((
             encode_pairing_approval_json(&material.approval).unwrap(),
@@ -199,19 +200,15 @@ impl Served {
 
     /// 宿主一侧：导入已读出的提议并批准。
     fn grant(&self, slot: SlotId, read: PairingOffer) -> ApprovedGrantMaterial {
-        self.try_grant(slot, read, true).unwrap()
+        self.try_grant(slot, read, ALL_BUT_SETTINGS).unwrap()
     }
 
     fn try_grant(
         &self,
         slot: SlotId,
         read: PairingOffer,
-        get_key: bool,
+        capabilities: GrantCapabilities,
     ) -> Result<ApprovedGrantMaterial, NexusError> {
-        let capabilities = GrantCapabilities {
-            get_key,
-            ..ALL_BUT_SETTINGS
-        };
         let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
         self.try_grant_with(slot, read, owner, capabilities)
     }
@@ -642,7 +639,8 @@ const MARK: &str = "KFHOST ";
 /// `credentialRev`，`reopen` 停止控制期后再开启一个并给出新的定向材料，`quit` 正常停机。
 ///
 /// [`MODE`] 为 `private` 时唯一的 slot 从一开始就是私有的，宿主不发布登记，只给出定向材料。这时
-/// `offer` 的授权不含取钥，`offer-key` 则连同取钥一起批准，应被拒绝。
+/// `offer` 的授权不含取钥，`offer-key` 则连同取钥一起批准，应被拒绝。`offer-settings` 比 `offer` 多出
+/// 两项设置能力。
 #[test]
 #[ignore = "由 a_host_process_comes_and_goes 在另一进程中运行"]
 fn host_process() {
@@ -739,14 +737,21 @@ fn host_process() {
             println!("\n{MARK}changed");
             continue;
         }
-        let (offer, get_key) = match line.split_once(' ') {
-            Some(("offer", offer)) => (offer, !private),
-            Some(("offer-key", offer)) => (offer, true),
+        let (offer, get_key, settings) = match line.split_once(' ') {
+            Some(("offer", offer)) => (offer, !private, false),
+            Some(("offer-key", offer)) => (offer, true, false),
+            Some(("offer-settings", offer)) => (offer, !private, true),
             _ => break,
+        };
+        let capabilities = GrantCapabilities {
+            get_key,
+            preview_config: settings,
+            edit_own_settings: settings,
+            ..ALL_BUT_SETTINGS
         };
         let offer = hex::decode(offer).unwrap();
         let (approval, binding, grant) =
-            match served.try_approve_on(served.host.slot_id, &offer, get_key) {
+            match served.try_approve_on(served.host.slot_id, &offer, capabilities) {
                 Ok(approved) => approved,
                 Err(error) => {
                     println!("\n{MARK}refused {error:?}");
