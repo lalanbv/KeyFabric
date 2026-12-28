@@ -21,6 +21,7 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 | `route_fake_data_plane` | 路由审批与安装、`prepare_route_attempt`、`admit_route_attempt_into`；直接选择 `confirm_selection`、`prepare_selected_dispatch`、`admit_prepared_auth_into` | 11 号路由文档 §5“开工与验收” |
 | `route_admission_boundaries` | `LocalNexusRuntime` 的路由审批、安装、`prepare_route_attempt`、`admit_route_attempt_into`；`LocalSlotAdmin::block_and_disarm` | 同上 |
 | `turn_interleavings` | `LocalNexusRuntime` 的路由组、对话、回合、工具、同意与改选入口，以及 `admit_prepared_auth_into` | [21 号对话文档](../../Docs/21-conversation-continuity.md) §3、§4 |
+| `egress_entries` | `VerifiedConnection` 的四个带出网策略入口与四个旧入口，以及目录页、探测的准入 | [16 号供应商文档](../../Docs/16-provider-catalog.md)“先固定传输，再附 Key” |
 
 `crypto_reference` 的预期来源：
 
@@ -94,5 +95,14 @@ cargo test --manifest-path Tests/sdk-check/Cargo.toml --locked
 
 测试另外要求每类结果至少出现 100 次，避免没有走到某条路径却显示通过。
 
-- **按现状接受的一处：** 换 key 或移除成员后，若没有新工作触发复核，宿主仍允许完成该轮并推进历史。21 号文档没有明说是否允许。
+- **不重新核权的一处：** 换 key 或移除成员后，若没有新工作触发复核，宿主仍允许完成该轮并推进历史。21 号文档 §4“完成原轮”已写明这一点。
 - **未覆盖：** 多线程竞争、条件票据、提议期限、停用设置或模型、外部授权与急停、真实 TLS 与流式响应。其中条件票据、提议期限和停用设置另有宿主自带的 `controlled_turns` 用例。
+
+`egress_entries` 对同一条设置同时持有发送、路由、目录页和探测四类尝试，把同一份连接证据交给四个入口。预期由测试自己的判定函数给出，地址类别直接写在表里。
+
+- **组合：** 14 个地址（含 IPv4 映射形式）、4 种连接池状态、3 种 TLS 边界、3 种代理、4 个目的地、3 个证书名、证书链是否已验证、是否重定向，全部组合各对 9 份策略。四个入口的判定须都等于预期。
+- **矛盾策略：** 直连却填了代理，或用代理却没有填地址，任何连接都不得通过。
+- **旧入口：** 只看目的地、证书名和证书链。两类入口都放行时，签发的令牌须相等。
+- **令牌归属：** 目录页与探测只接受为本次尝试签发的令牌。用别的尝试的令牌须拒绝且不留下 key，随后用自己的令牌仍可准入。
+
+未覆盖：证据是否如实。地址、重定向和池纪元由适配器填写，宿主只核对所填的值。

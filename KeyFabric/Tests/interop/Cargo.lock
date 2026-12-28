@@ -142,6 +142,7 @@ dependencies = [
  "keynexus-transport",
  "keynexus-types",
  "keyscout-core",
+ "keyscout-ffi",
  "keyscout-transport",
  "keyscout-types",
  "rcgen",
@@ -203,6 +204,18 @@ name = "keyscout-core"
 version = "0.0.0"
 dependencies = [
  "keyscout-types",
+ "zeroize",
+]
+
+[[package]]
+name = "keyscout-ffi"
+version = "0.0.0"
+dependencies = [
+ "keyscout-core",
+ "keyscout-transport",
+ "keyscout-types",
+ "libc",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

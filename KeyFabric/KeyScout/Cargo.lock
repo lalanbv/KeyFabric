@@ -50,6 +50,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyscout-ffi"
+version = "0.0.0"
+dependencies = [
+ "keyscout-core",
+ "keyscout-transport",
+ "keyscout-types",
+ "libc",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "keyscout-transport"
 version = "0.0.0"
 dependencies = [

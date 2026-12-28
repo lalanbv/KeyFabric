@@ -1,0 +1,24 @@
+[package]
+name = "keyscout-ffi"
+description = "KeyScout C ABI: opaque handles, fixed-layout values and explicit release over the controller runtime."
+version.workspace = true
+edition.workspace = true
+# Same as keyscout-transport, which it wraps.
+rust-version = "1.88"
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Without a local endpoint there is nothing to wrap; the crate is empty on other systems.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+keyscout-core.workspace = true
+keyscout-transport.workspace = true
+keyscout-types.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_WindowsProgramming"] }

@@ -145,6 +145,13 @@ jobs:
       - name: KeyNexus and KeyScout wire vs public vectors
         run: cargo test --manifest-path "$INTEROP" --locked
 
+      - name: KeyScout C ABI from Go
+        # 使用托管 runner 自带的 Go 与 gcc，不下载依赖。
+        run: |
+          go version
+          gcc --version | head -n 1
+          ${{ matrix.python }} -B KeyFabric/Tests/go-scout/run.py
+
       - name: Host runtime fixtures
         working-directory: KeyFabric/KeyNexus
         run: |
@@ -211,7 +218,7 @@ jobs:
           cargo +1.85.0 test --manifest-path "$LOOM_MODEL" --locked
           cargo +1.85.0 test --manifest-path "$SDK_CHECK" --locked
           cargo +1.85.0 check --manifest-path "$NEXUS_SDK" --workspace --exclude keynexus-transport --lib --all-features --locked
-          cargo +1.85.0 check --manifest-path "$SCOUT_SDK" --workspace --exclude keyscout-transport --lib --all-features --locked
+          cargo +1.85.0 check --manifest-path "$SCOUT_SDK" --workspace --exclude keyscout-transport --exclude keyscout-ffi --lib --all-features --locked
 
       - name: Build and test with Rust 1.88
         run: |

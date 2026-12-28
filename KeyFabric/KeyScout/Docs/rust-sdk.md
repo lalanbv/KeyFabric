@@ -161,6 +161,35 @@ scout.stop(Duration::from_secs(10))?;
 - **批次。** `run_batch` 以最多 4 个线程执行至多 32 项写入，一个 slot 只能出现一次，即使授权不同也不行。数量超限时不逐项检查，直接拒绝。每项返回目标、`ifRev` 和“已决定、被拒、未知、未尝试”之一，不含 Key。取消或停止只阻止尚未开始的项，不回滚、不重试；未知项经各自的会话恢复。整批登记保留到线程全部回收、结果整理完成。
 - **数量上限。** 默认并且最多 32 份提议、128 个会话。
 
+## C ABI 当前实现
+
+`keyscout-ffi` 把上文的 `Scout` 包装成 C 函数，生成动态库与静态库。头文件 [keyscout.h](../crates/keyscout-ffi/include/keyscout.h) 手写，是调用方的依据，每个函数的状态与释放规则都写在其中。支持 Windows x64 与 Linux x64。**ABI 未冻结**，任何构建都可能改变，先比较 `kf_scout_abi_version()`。CI 在这两个平台上用一个 Go 程序经动态库对照（[Tests/go-scout](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/go-scout)），其他语言尚未验证。
+
+```c
+kf_scout_create(NULL, &scout);
+kf_pairing_begin(scout, &target, &pairing);
+kf_pairing_offer(pairing, offer, sizeof offer, &len);              /* 交可信宿主 */
+kf_pairing_complete(pairing, approval, &binding, &session);
+kf_pairing_release(&pairing);
+
+kf_scout_get_slot(session, &slot);
+if (kf_scout_acquire(session, slot.rev, KF_ACQUIRE_UNLEASED, 60000, key, &report) == KF_UNKNOWN_RESULT)
+    kf_scout_recover(session, still_wanted, &report);
+
+kf_scout_stop(scout, 10000);                                       /* KF_BUSY：再次等待 */
+kf_target_session_release(&session);
+kf_scout_destroy(&scout);
+```
+
+- **范围。** 已有发现、定向材料解码、配对、快照、四种凭证写入、恢复、取钥、设置方法、停止与销毁。批次尚未提供。
+- **句柄。** 运行期、配对、会话和一次取钥批准各有不透明句柄。释放函数接收句柄变量的地址，成功后置空，重复释放空变量不出错。有调用正在执行，或运行期未停止、尚有配对与会话未释放时，返回 `KF_BUSY`，不释放任何东西。
+- **内存。** 结构只含整数与字节数组，布局在头文件与 Rust 两侧用同一组数字核对。文本、材料与 Key 都写入调用方的缓冲，库不返回需要释放的内存。
+- **时钟。** 内置单调且计入睡眠的系统时钟，不由调用方提供：Windows 为 `QueryInterruptTimePrecise`，Linux 为 `CLOCK_BOOTTIME`。
+- **取钥。** 每次批准建一个句柄，只能用一次，可从其他线程取消。缓冲不足 4096 字节时不发请求。任何错误之后缓冲都为空。
+- **设置。** 分页读取设置与模型，单页条数取数组容量，至多 16。游标是定长结构，可以同时作输入与输出，出错后为空。创建、复制和五种修改各有一个函数，与凭证写入共用序号、报告和恢复，也共用宿主的结果保留额度：宿主返回 `KF_BUSY` 时该次写入未被受理。
+- **取消。** 取消只保证不交付，不打断等待。调用仍在收到应答、断线或到达时限后返回。
+- **panic。** 不越过边界。之后该运行期拒绝新调用，仍可停止、释放和销毁。以 `panic=abort` 构建时进程直接结束。
+
 同一 Scout 可用本地 `ManagedApplication` 汇总一个已验证运行实例的多个目标。`ConfigDraft` 和每条 `PairingOffer` 交可信宿主逐项审批；只有对应批准已核对并完成认证，才将该 `TargetSession` 加入管理视图。凭证写针对明确绑定的会话，模型写同时携带该会话所管理的 `settingId` 和 `ifSettingRev`。关闭分组只是释放这些会话，不自动撤销其他控制方或宿主选择。[多配置流程](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/17-multi-config-catalog.md#3-从新增到可用)
 
 若宿主同时装载两个 SDK，各用独立运行句柄、配对身份和秘密缓冲区；KeyNexus 本地管理句柄不能用于 KeyScout 目标会话，也不把入站 Key 用作出站默认值。两个运行期可分别停用，同进程不视为隔离沙箱。[双角色设计](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/14-existing-app-integration.md#5-同一个产品可同时做宿主和控制器)

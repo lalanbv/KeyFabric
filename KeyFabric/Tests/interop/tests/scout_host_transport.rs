@@ -11,6 +11,8 @@
 
 #![cfg(any(windows, target_os = "linux"))]
 
+#[path = "scout_host_transport/ffi.rs"]
+mod ffi;
 #[path = "support/nexus_host.rs"]
 mod nexus_host;
 #[path = "support/scout_controller.rs"]
@@ -421,7 +423,13 @@ fn serve_holding(
                     wire.finish_write()?;
                     sent += 1;
                 }
-                // 本场景不取钥，绑定和写入也不该让宿主关闭连接。
+                // 取钥停在交付之前，直到放开；不交付就关闭连接。
+                Ok(prepared @ WireDispatchAction::PreparedGetKey { .. }) if sent == 1 => {
+                    let _ = release.recv();
+                    drop(prepared);
+                    return Ok(());
+                }
+                // 绑定和写入不该让宿主关闭连接。
                 Ok(_) => return Err(NexusError::Unavailable.into()),
                 Err(NexusError::Busy) if wire.phase() == WirePhase::Ready => {
                     std::thread::sleep(Duration::from_millis(1));
@@ -630,7 +638,8 @@ const MARK: &str = "KFHOST ";
 /// 独立进程中的宿主。从标准输入读命令：`offer <十六进制>` 批准一份提议，`revoke` 撤销最近一次
 /// 批准，`hold` 让下一条连接的第二个应答扣住不发，`release` 放开它（报告收到的请求，不发应答就
 /// 关闭连接），`status` 报告宿主自己看到的 `rev`、`credentialRev` 与接入过的连接数，`policy` 换成
-/// 只开启所列开关的私有策略，`reopen` 停止控制期后再开启一个并给出新的定向材料，`quit` 正常停机。
+/// 只开启所列开关的私有策略，`read` 为最近一次批准的控制方批准一次取钥，并给出 `readId` 与
+/// `credentialRev`，`reopen` 停止控制期后再开启一个并给出新的定向材料，`quit` 正常停机。
 ///
 /// [`MODE`] 为 `private` 时唯一的 slot 从一开始就是私有的，宿主不发布登记，只给出定向材料。这时
 /// `offer` 的授权不含取钥，`offer-key` 则连同取钥一起批准，应被拒绝。
@@ -690,6 +699,25 @@ fn host_process() {
                     .map_or("none".to_owned(), |r| r.to_string());
                 let accepted = served.accepted.load(Ordering::SeqCst);
                 println!("\n{MARK}{} {credential} {accepted}", slot.rev);
+                continue;
+            }
+            "read" => {
+                let slot = admin.snapshot().unwrap();
+                let token = served
+                    .control
+                    .approve_key_read(
+                        &served.host.profile_id,
+                        served.host.slot_id,
+                        latest.unwrap(),
+                        slot.policy_rev,
+                        slot.credential_rev.unwrap(),
+                    )
+                    .unwrap();
+                println!(
+                    "\n{MARK}{} {}",
+                    hex::encode(token.read_id.as_bytes()),
+                    slot.credential_rev.unwrap()
+                );
                 continue;
             }
             "reopen" => {
@@ -1423,7 +1451,7 @@ fn unanswered_acquire(
 fn everything() {
     let _cleanup = Cleanup::new();
     let run = RunDirectory::open().unwrap();
-    let scenes: [fn(&RunDirectory); 8] = [
+    let scenes: [fn(&RunDirectory); 12] = [
         registration_comes_and_goes,
         two_controllers_work_side_by_side,
         everyone_gets_a_turn,
@@ -1432,6 +1460,10 @@ fn everything() {
         stopping_midway_gives_everything_back,
         one_runtime_manages_three_settings,
         settings::controllers_share_and_copy_settings,
+        ffi::a_c_caller_manages_one_setting,
+        ffi::a_c_caller_recovers_an_unknown_write,
+        ffi::a_c_caller_cancels_a_waiting_read,
+        ffi::a_c_caller_edits_its_own_settings,
     ];
     for scene in scenes {
         scene(&run);
