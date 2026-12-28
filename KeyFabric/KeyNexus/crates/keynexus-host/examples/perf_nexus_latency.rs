@@ -375,7 +375,8 @@ fn sample_readers(
 
 /// <summary>原表结束后固定执行。分段场验证交错，连续场独立观察自然进展，均不回填原轮。</summary>
 fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
-    for (mode, count, segments) in [("分段短场", 500, 4), ("连续长场", 100_000, 1)] {
+    // 四处理器的托管机曾在 100,000 项后仍未调度到全部读者。各平台固定用相同的延长量。
+    for (mode, count, segments) in [("分段短场", 500, 4), ("连续长场", 800_000, 1)] {
         for index in 1..=rounds {
             let (s, progress) = sample_readers(key, warmup, count, segments);
             eprintln!(
