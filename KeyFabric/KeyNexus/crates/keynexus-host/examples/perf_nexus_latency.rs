@@ -356,11 +356,39 @@ fn sample_readers(
     per_thread: usize,
     segments: usize,
 ) -> (LatencySummary, window::Progress, Option<tails::Split>) {
+    sample_reader_round(key_bytes, warmup, per_thread, segments, |_, _| {})
+}
+
+const SHORT_SAMPLES: usize = 500;
+const YIELD_INTERVAL: usize = 5;
+
+/// <summary>只在起步会合一次。上一组完整结束且还有下一项时才请求让行，不以对方进度为条件。</summary>
+fn sample_yielding_readers(
+    key_bytes: &[u8],
+    warmup: usize,
+    request: impl Fn(usize, usize) + Sync,
+) -> (LatencySummary, window::Progress, Option<tails::Split>) {
+    sample_reader_round(key_bytes, warmup, SHORT_SAMPLES, 1, |id, done| {
+        if done != 0 && done % YIELD_INTERVAL == 0 {
+            request(id, done);
+        }
+    })
+}
+
+/// <summary>所有对照复用同一准入与清理顺序。普通场使用空操作，按静态类型分别编译。</summary>
+fn sample_reader_round(
+    key_bytes: &[u8],
+    warmup: usize,
+    per_thread: usize,
+    segments: usize,
+    before_sample: impl Fn(usize, usize) + Sync,
+) -> (LatencySummary, window::Progress, Option<tails::Split>) {
     assert!(per_thread > 0 && segments > 0 && per_thread % segments == 0);
     let batch = per_thread / segments;
     let (gate, slot, dest) = make_slot_core(Some(key_bytes));
     let expected = admission::expected(dest.host_run_id, dest.slot_id, 1, key_bytes.len());
-    let samples = contention::collect(window::READERS, |_| {
+    let before_sample = &before_sample;
+    let samples = contention::collect(window::READERS, |id| {
         let gate = Arc::clone(&gate);
         let slot = Arc::clone(&slot);
         move |round: &contention::Round| {
@@ -378,6 +406,8 @@ fn sample_readers(
             for _ in 0..segments {
                 round.wait()?;
                 for _ in 0..batch {
+                    // 已存项都经过结果核对。此处不持槽锁或短许可，让行耗时只进入项间空档。
+                    before_sample(id, local_buf.len());
                     let start = Instant::now();
                     let rec = slot.admit_auth_into(&reg, dest, None, &mut out).unwrap();
                     let written = black_box(out.as_bytes()).len();
@@ -413,6 +443,21 @@ fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
                 s.samples, s.p50_ns, s.p95_ns, s.p99_ns, s.max_ns,
             );
             report_reader_tails(mode, index, tails);
+        }
+    }
+    // 旧场次已全部输出。另用独立行名，避免与原表、分段会合或连续长场配错。
+    for index in 1..=rounds {
+        let (s, progress, tails) = sample_yielding_readers(key, warmup, |_, _| thread::yield_now());
+        let requests = (SHORT_SAMPLES - 1) / YIELD_INTERVAL;
+        let report = |tail: &dyn std::fmt::Display| {
+            eprintln!(
+                "同槽让行（ns） 场次={index} 每线程预热={warmup} 每线程采样={SHORT_SAMPLES} 每组={YIELD_INTERVAL} 每线程请求={requests} 合计={} p50={} p95={} p99={} 最大={} {progress} {tail}",
+                s.samples, s.p50_ns, s.p95_ns, s.p99_ns, s.max_ns,
+            );
+        };
+        match tails {
+            Some(tail) => report(&tail),
+            None => report(&"八方未证实，不报告分组"),
         }
     }
 }
@@ -1900,6 +1945,39 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// <summary>根据已经入表的真实样本逐一检查请求。预热、第一项之前和末项之后都不得请求。</summary>
+    #[test]
+    fn yielding_readers_request_only_between_complete_groups() {
+        let calls = [const { AtomicUsize::new(0) }; 8];
+        let key = super::synthetic_key(256);
+        let (summary, _, _) = super::sample_yielding_readers(&key, 13, |id, done| {
+            let count = calls[id].fetch_add(1, Ordering::Relaxed) + 1;
+            assert_eq!(done, 5 * count);
+        });
+        assert_eq!(summary.samples, 4_000);
+        for count in calls {
+            assert_eq!(count.into_inner(), 99);
+        }
+    }
+
+    /// <summary>一名读者异常时不发布部分结果。其余读者无需等它完成下一段，全部回收后才返回。</summary>
+    #[test]
+    fn yielding_reader_failure_joins_peers_without_another_barrier() {
+        let finished = AtomicUsize::new(0);
+        let result = std::panic::catch_unwind(|| {
+            super::sample_yielding_readers(&super::synthetic_key(256), 2, |id, done| {
+                if id == 0 && done == 5 {
+                    panic!("中止让行对照");
+                }
+                if done == 495 {
+                    finished.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(finished.into_inner(), 7);
     }
 
     /// <summary>快速冒烟只能忽略缺见证，不能忽略后续真实操作失败；全量模式拒绝缺见证。</summary>
