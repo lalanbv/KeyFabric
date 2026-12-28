@@ -11,6 +11,8 @@
 
 #![cfg(any(windows, target_os = "linux"))]
 
+#[path = "scout_host_transport/ffi.rs"]
+mod ffi;
 #[path = "support/nexus_host.rs"]
 mod nexus_host;
 #[path = "support/scout_controller.rs"]
@@ -421,7 +423,13 @@ fn serve_holding(
                     wire.finish_write()?;
                     sent += 1;
                 }
-                // 本场景不取钥，绑定和写入也不该让宿主关闭连接。
+                // 取钥停在交付之前，直到放开；不交付就关闭连接。
+                Ok(prepared @ WireDispatchAction::PreparedGetKey { .. }) if sent == 1 => {
+                    let _ = release.recv();
+                    drop(prepared);
+                    return Ok(());
+                }
+                // 绑定和写入不该让宿主关闭连接。
                 Ok(_) => return Err(NexusError::Unavailable.into()),
                 Err(NexusError::Busy) if wire.phase() == WirePhase::Ready => {
                     std::thread::sleep(Duration::from_millis(1));
@@ -1423,7 +1431,7 @@ fn unanswered_acquire(
 fn everything() {
     let _cleanup = Cleanup::new();
     let run = RunDirectory::open().unwrap();
-    let scenes: [fn(&RunDirectory); 8] = [
+    let scenes: [fn(&RunDirectory); 11] = [
         registration_comes_and_goes,
         two_controllers_work_side_by_side,
         everyone_gets_a_turn,
@@ -1432,6 +1440,9 @@ fn everything() {
         stopping_midway_gives_everything_back,
         one_runtime_manages_three_settings,
         settings::controllers_share_and_copy_settings,
+        ffi::a_c_caller_manages_one_setting,
+        ffi::a_c_caller_recovers_an_unknown_write,
+        ffi::a_c_caller_cancels_a_waiting_read,
     ];
     for scene in scenes {
         scene(&run);
