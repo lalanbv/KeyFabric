@@ -446,7 +446,7 @@ mod tests {
             "HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_HEAD_BYTES / 25 + 1),
         ];
         for raw in &over {
-            assert_eq!(read(raw, 8192), Err(ResponseLimitExceeded), "{:.60}", raw);
+            assert_eq!(read(raw, 8192), Err(ResponseLimitExceeded), "{raw:.60}");
         }
     }
 
