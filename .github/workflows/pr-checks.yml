@@ -211,7 +211,7 @@ jobs:
           cargo +1.85.0 test --manifest-path "$LOOM_MODEL" --locked
           cargo +1.85.0 test --manifest-path "$SDK_CHECK" --locked
           cargo +1.85.0 check --manifest-path "$NEXUS_SDK" --workspace --exclude keynexus-transport --lib --all-features --locked
-          cargo +1.85.0 check --manifest-path "$SCOUT_SDK" --workspace --exclude keyscout-transport --lib --all-features --locked
+          cargo +1.85.0 check --manifest-path "$SCOUT_SDK" --workspace --exclude keyscout-transport --exclude keyscout-ffi --lib --all-features --locked
 
       - name: Build and test with Rust 1.88
         run: |

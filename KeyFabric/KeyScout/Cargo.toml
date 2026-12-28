@@ -4,6 +4,7 @@ members = [
     "crates/keyscout-types",
     "crates/keyscout-core",
     "crates/keyscout-transport",
+    "crates/keyscout-ffi",
 ]
 
 [workspace.package]
@@ -15,6 +16,7 @@ publish = false
 
 [workspace.dependencies]
 keyscout-core = { path = "crates/keyscout-core" }
+keyscout-transport = { path = "crates/keyscout-transport" }
 keyscout-types = { path = "crates/keyscout-types" }
 libc = { version = "0.2.191", default-features = false }
 rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "ring", "zeroize"] }
