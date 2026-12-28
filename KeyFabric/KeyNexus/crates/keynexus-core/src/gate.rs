@@ -17,10 +17,10 @@ const PERMIT_ONE: u64 = 1 << PERMIT_SHIFT;
 
 static NEXT_GATE_ID: GateIdCounter = GateIdCounter::new(1);
 
-// 宿主和控制门控各嵌套两次仍无需堆空间。此容量不限制回调深度。
+// 同时活动的不同门控不超过四个时，宿主和控制门控反复嵌套仍无需堆空间。此容量不限制回调深度。
 const INLINE_CALLBACKS: usize = 4;
 
-/// <summary>每个线程独立记录活动回调。低层始终留在数组内，只有更深的层使用向量。</summary>
+/// <summary>每个线程独立记录活动回调。前四个不同门控留在数组内，更多门控使用后备向量。</summary>
 struct CallbackStack {
     inline: [Cell<u64>; INLINE_CALLBACKS],
     depth: Cell<usize>,
@@ -28,11 +28,14 @@ struct CallbackStack {
 }
 
 impl CallbackStack {
-    /// <summary>同一门控复入也独占一层，确保内层退出时外层仍可拒绝同步等待。</summary>
-    /// <remarks>只有超过固定空间才借用后备向量。登记成功后才更新深度。返回进入前的深度。</remarks>
+    /// <summary>内联期间同步复入沿用外层标记。后备层活动时仍逐层记录，不扫描后备向量去重。</summary>
+    /// <remarks>总是返回原深度。只有新增登记成功才更新深度，复入不改变外层的等待判定。</remarks>
     #[inline]
     fn push(&self, gate_id: u64) -> usize {
         let depth = self.depth.get();
+        if depth <= INLINE_CALLBACKS && self.contains_inline(depth, gate_id) {
+            return depth;
+        }
         if depth < INLINE_CALLBACKS {
             self.inline[depth].set(gate_id);
         } else {
@@ -45,6 +48,11 @@ impl CallbackStack {
     /// <summary>按进入的逆序归还。正常返回与异常展开均由同一作用域守卫调用。</summary>
     #[inline]
     fn leave(&self, depth: usize, gate_id: u64) {
+        // 守卫不交给调用者。所有内层已逆序退出，深度未变只可能是本层复用了外层标记。
+        if self.depth.get() == depth {
+            debug_assert!(self.contains_inline(depth, gate_id));
+            return;
+        }
         debug_assert_eq!(self.depth.get(), depth + 1);
         if depth >= INLINE_CALLBACKS {
             let last = self.overflow.borrow_mut().pop();
@@ -64,6 +72,12 @@ impl CallbackStack {
         {
             return true;
         }
+        self.contains_inline(depth, gate_id)
+    }
+
+    /// <summary>仅查活动的内联项。后备层仍逐层登记，进入操作最多比较四个编号。</summary>
+    #[inline]
+    fn contains_inline(&self, depth: usize, gate_id: u64) -> bool {
         self.inline[..depth.min(INLINE_CALLBACKS)]
             .iter()
             .rev()
@@ -410,6 +424,8 @@ impl RuntimeGate {
     {
         // 调用用户代码前结束线程局部访问，允许同线程再次进入或查询。
         let depth = ACTIVE_CALLBACK_GATES.with(|stack| stack.push(self.gate_id));
+        // f 在本线程同步执行，复入时外层守卫必然覆盖整个内层，包括异常展开。
+        // 只复用自等检查的标记，不合并调用方持有的登记、短许可或实际回调。
         let _guard = CallbackScopeGuard {
             depth,
             gate_id: self.gate_id,

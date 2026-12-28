@@ -66,6 +66,51 @@ fn callback_tracking_needs_no_heap_on_first_entry_or_reuse() {
     .unwrap();
 }
 
+/// <summary>在引入下一个门控前先复入第一个，随后交错调用，逐层核对退出前后的归属。</summary>
+fn reenter_callbacks(gates: &[Arc<RuntimeGate>], level: usize) {
+    if level == 64 {
+        for gate in gates {
+            assert!(gate.is_in_callback_scope());
+            let now = keynexus_types::ShutdownDeadline::from_millis(0);
+            assert_eq!(gate.wait_sealed(now), Err(NexusError::CallbackReentrancy));
+            assert_eq!(gate.wait_drained(now), Err(NexusError::CallbackReentrancy));
+        }
+        return;
+    }
+    let gate = &gates[level.saturating_sub(1) % gates.len()];
+    gate.enter_callback_scope(|| {
+        assert!(gate.is_in_callback_scope());
+        reenter_callbacks(gates, level + 1);
+        assert!(gate.is_in_callback_scope());
+    });
+}
+
+/// <summary>每组用新线程计数，首次与复用分开，避免后备向量预热掩盖首次扩容。</summary>
+#[test]
+fn callback_reentry_up_to_four_distinct_gates_needs_no_heap() {
+    for distinct in 1..=4 {
+        let counts = thread::spawn(move || {
+            let gates: [_; 4] = std::array::from_fn(|_| RuntimeGate::new(1));
+            calibrate();
+            let mut counts = [AllocCounts::default(); 2];
+            for count in &mut counts {
+                let ((), observed) = count_window(|| reenter_callbacks(&gates[..distinct], 0));
+                *count = observed;
+                for gate in &gates {
+                    assert!(!gate.is_in_callback_scope());
+                    assert!(!gate.is_stop_requested());
+                    assert_eq!(gate.active_registrations(), 0);
+                    assert_eq!(gate.active_permits(), 0);
+                }
+            }
+            counts
+        })
+        .join()
+        .unwrap();
+        assert_eq!(counts, [AllocCounts::default(); 2], "门控数 {distinct}");
+    }
+}
+
 /// <summary>预先构造时钟和无分配回调，分别核对正常采样、首次失信与迟到安装的交接。</summary>
 #[test]
 fn initialized_clock_notification_needs_no_heap_staging() {
