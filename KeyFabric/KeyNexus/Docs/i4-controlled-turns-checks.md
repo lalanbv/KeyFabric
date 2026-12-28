@@ -13,8 +13,8 @@
   - `LocalNexusRuntime` 新增路由组管理（`register_route_group`、`reorder_route_group_preferences`、`remove_route_group_member`、`add_route_group_member`）与可控回合管理（`create_conversation`、`open_conversation_turn`、`prepare_turn_step`、`register_turn_tool_action`、`settle_turn_tool_action`、`cancel_conversation_turn`、`mark_turn_delivery_unknown`、`complete_conversation_turn`、`acknowledge_blocked_turn_checkpoint`、`approve_next_turn_recipient_consent`、`propose_conversation_switch`、`cancel_conversation_switch`、`apply_conversation_switch`）。
   - 严格锁序 `ConversationManager → ProfileDirectory → 单 SlotCore → CommitPermit(s)`：
     - `FixedLeaf` 对话跨多轮保持固定叶子，不受工作区默认切换与显示名修改影响。
-    - `FollowRouteGroup` 在纯偏好重排时保留 `RouteMemberUseId`，当前回合（含工具往返与后续模型调用）继续留在原叶子，下一新用户回合在获得明确数据迁移同意后才切向新首选成员；移除后重加成员签发全新 `RouteMemberUseId`，旧回合立即阻断。
-    - 回合内换 Key 立即阻断后续模型步骤与工具登记（含已准备但未准入的步骤），进入 `Blocked(KeyRotated)`，下一回合须经宿主明确确认。
+    - `FollowRouteGroup` 在纯偏好重排时保留 `RouteMemberUseId`，当前回合（含工具往返与后续模型调用）继续留在原叶子，下一新用户回合在获得明确数据迁移同意后才切向新首选成员。移除后重加成员签发全新 `RouteMemberUseId`，旧成员资格立即失效，后续核权发现变化时封闭旧轮。
+    - 回合内换钥立即禁止后续模型步骤与工具登记（含已准备但未准入的步骤）。后续核权发现换钥时封闭原轮，排空后进入 `Blocked(KeyRotated)`，下一回合须经宿主明确确认。
     - 取消与投递未知先封闭入口进入 `Draining`，仅结算已登记工具且拒绝重复结算，完成后落入 `Blocked(Cancelled | DeliveryUnknown)` 而非已完成或可迁移检查点。
 
 ## 工作区默认与固定对话
@@ -73,7 +73,10 @@ cargo test --manifest-path Cargo.toml --locked --release -p keynexus-host --lib 
 
 `complete_conversation_turn`（完成回合）是提交历史，不是归还在途登记。必须在对话锁内取得宿主提交许可后才能推进历史。停止先关闭许可时，即使原轮尚未被排空逻辑封闭，或完成调用已登记，也返回 `RuntimeStopping`（运行期正在停止），不改变历史、回合及票据；这些票据由关停路径清退。登记满额返回 `CapacityExhausted`（容量耗尽），回合保持原状。已经登记的工具仍可向原轮结算，不需要新的提交许可。
 
-在 `KeyFabric/KeyNexus/` 下运行 `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib turn_completion_cannot_advance_history_after_host_gate_stops`，确定性检查两种顺序：先完成只推进一次历史；先停止宿主门控则保留回合和票据，随后关停清退票据而不提交第二轮。
+在 `KeyFabric/KeyNexus/` 下分别复跑两组提交顺序。
+
+- `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --test controlled_turns settled_turn_records_original_recipient_once_without_renewing_authority`。A 已收到请求，随后换钥或移除 A，期间没有新准备、工具登记或最终准入触发封闭。尚有在途步骤时完成返回 `Busy`（忙）。原步骤结清后，原轮按原目标和原凭证版本提交一次，重复完成、旧轮准备和工具登记均被拒绝。下一轮遇到同一目标换钥时以版本冲突阻断，改投 B 而未获同意时以等待迁移确认阻断。历史版本保持为 1。
+- `cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib turn_completion_cannot_advance_history_after_host_gate_stops`。先完成只推进一次历史。先停止宿主门控则保留回合和票据，随后关停清退票据而不提交第二轮。
 
 停止已关闭宿主许可但尚未封闭对话时，先前已登记的步骤准备、工具登记与票据签发若收到 `RuntimeStopping`，不会把原轮误记为撤权或提前清退其未过期票据。由宿主关停统一通知原尝试和清退票据，已登记的工具仍按原回合结算。仅控制代际停止不适用此规则。复跑命令：`cargo test --manifest-path Cargo.toml --locked -p keynexus-host --lib turn_rechecks_leave_sealing_to_host_shutdown`。
 
@@ -129,7 +132,7 @@ cargo test --manifest-path ../../Cargo.toml --locked --test controlled_turns tic
 | 同槽换钥 | 旧准备返回版本冲突，两版凭证都没有发出。 | 工具登记先发现版本冲突并封闭回合，客户端停止交接。 | A 只收到一次使用原版本的请求，后续动作受阻，排空后以 `KeyRotated`（已换钥）阻断。 |
 | 取消回合 | 已准备的请求被拒绝。 | 客户端观察到回合取消并清空认证缓冲，A 收到零应用字节。 | A 收到的请求无法撤回。原尝试清理后以 `Cancelled`（已取消）阻断。 |
 
-准入拒绝和已准入后取消分别断言错误码和成功准入的凭证版本。两种情况都由客户端核对认证缓冲为空并正常关闭 TLS。上游确认没有读到应用数据后回送关闭通知，客户端读到对端关闭后才释放连接。双方都拒绝把超时、连接中止或应用数据当作正常关闭。握手已发生。流中移除、换钥或取消时，测试故意让旧流返回完整尾段，核对它只能结算原尝试，不能派生新工具、推进历史或直接开新轮。B 在这三类场景中均无收件。
+准入拒绝和已准入后取消分别断言错误码和成功准入的凭证版本。两种情况都由客户端核对认证缓冲为空并正常关闭 TLS。上游确认没有读到应用数据后回送关闭通知，客户端读到对端关闭后才释放连接。双方都拒绝把超时、连接中止或应用数据当作正常关闭。握手已发生。流中移除或换钥的用例先由工具登记复核并封闭原轮，取消用例由宿主直接封闭。测试随后故意让旧流返回完整尾段，核对它只能结算原尝试，不能派生新工具、推进已封闭回合的历史或直接开新轮。B 在这三类场景中均无收件。
 
 ### 交接前的取消信号
 

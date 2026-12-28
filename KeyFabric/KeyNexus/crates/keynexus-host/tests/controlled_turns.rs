@@ -1480,7 +1480,8 @@ fn follow_route_group_pins_active_turn_across_preference_reorder_and_gates_next_
     assert_eq!(up_b.count(), 1);
 
     // Removing member B and re-adding the SAME leaf B mints a new RouteMemberUseId ->
-    // active Turn 2 pinned to old `member_b_id` is IMMEDIATELY blocked and NOT revived by name!
+    // Turn 2 loses authority immediately. The next preparation seals it on recheck;
+    // reusing the leaf name never revives the old `member_b_id`.
     runtime
         .remove_route_group_member(&profile, group.group_id, member_b_id)
         .unwrap();
@@ -1502,6 +1503,91 @@ fn follow_route_group_pins_active_turn_across_preference_reorder_and_gates_next_
     assert_eq!(up_b.count(), 1);
 
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+}
+
+/// <summary>原轮尚未封闭时，已交接的结果只能按原接收方结算一次，不能为下一轮续权。</summary>
+#[test]
+fn settled_turn_records_original_recipient_once_without_renewing_authority() {
+    for rotate_key in [true, false] {
+        let (runtime, profile, reg_a, _reg_b, leaf_a, leaf_b) = setup_two_model_runtime();
+        let up_a = FakeUpstream::new(
+            "https://up-a.example.test/v1",
+            b"synthetic-key-a-v1",
+            "model-a",
+        );
+        let group = runtime
+            .register_route_group(&profile, vec![leaf_a, leaf_b])
+            .unwrap();
+        let conv = runtime
+            .create_conversation(
+                &profile,
+                ConversationTargetMode::FollowRouteGroup {
+                    group_id: group.group_id,
+                },
+            )
+            .unwrap();
+        let turn = runtime.open_conversation_turn(conv).unwrap();
+        assert_eq!(turn.setting_id, reg_a.setting_id);
+        let step = runtime.prepare_turn_step(conv, turn.turn_id).unwrap();
+        assert_eq!(up_a.execute_turn_step(&runtime, &step), Ok(1));
+
+        // 只改变下一次核权的依据，不登记工具或准备新步骤，以免提前封闭原轮。
+        let (next_error, reason) = if rotate_key {
+            runtime
+                .local_admin(reg_a.slot_id)
+                .unwrap()
+                .set_local(1, SecretInput::from_bytes(b"synthetic-key-a-v2").unwrap())
+                .unwrap();
+            (NexusError::Conflict, TurnBlockedReason::KeyRotated)
+        } else {
+            runtime
+                .remove_route_group_member(&profile, group.group_id, group.members[0].member_use_id)
+                .unwrap();
+            (
+                NexusError::Forbidden,
+                TurnBlockedReason::MigrationPendingConfirmation,
+            )
+        };
+
+        assert_eq!(
+            runtime.complete_conversation_turn(conv, turn.turn_id),
+            Err(NexusError::Busy)
+        );
+        let active = runtime.conversation_state(conv).unwrap();
+        assert_eq!(active.settled_history_rev, 0);
+        assert_eq!(active.active_turn.as_ref(), Some(&turn));
+        step.finish();
+        assert_eq!(
+            runtime.complete_conversation_turn(conv, turn.turn_id),
+            Ok(1)
+        );
+        let settled = runtime.conversation_state(conv).unwrap();
+        assert_eq!(settled.turn_state, TurnState::Idle);
+        assert_eq!(settled.settled_history_rev, 1);
+        assert!(settled.active_turn.is_none());
+        assert_eq!(
+            runtime.complete_conversation_turn(conv, turn.turn_id),
+            Err(NexusError::Forbidden)
+        );
+        assert_eq!(
+            runtime.prepare_turn_step(conv, turn.turn_id).err(),
+            Some(NexusError::Forbidden)
+        );
+        assert_eq!(
+            runtime.register_turn_tool_action(conv, turn.turn_id),
+            Err(NexusError::Forbidden)
+        );
+        assert_eq!(runtime.conversation_state(conv).unwrap(), settled);
+
+        // 若完成时写入新版本或当前首选 B，下一轮就会误用本应重新确认的上下文。
+        assert_eq!(runtime.open_conversation_turn(conv), Err(next_error));
+        let blocked = runtime.conversation_state(conv).unwrap();
+        assert_eq!(blocked.turn_state, TurnState::Blocked { reason });
+        assert_eq!(blocked.settled_history_rev, 1);
+        assert!(blocked.active_turn.is_none());
+        assert_eq!(up_a.count(), 1);
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
 }
 
 #[test]
