@@ -13,6 +13,8 @@
 mod admission;
 #[path = "../../../Tests/support/contention.rs"]
 mod contention;
+#[path = "contention/load.rs"]
+mod load;
 #[path = "contention/window.rs"]
 mod window;
 // 会合模块还供分配基准使用。写竞争仅在时延示例编译。
@@ -55,12 +57,13 @@ const LOAD_WORKER_LIMIT: usize = 2;
 const LOAD_START_TIMEOUT: Duration = Duration::from_secs(5);
 const LOAD_WARMING: u8 = 0;
 const LOAD_SAMPLING: u8 = 1;
-const LOAD_STOPPED: u8 = 2;
+const LOAD_STOPPED: u8 = LOAD_SAMPLING + load::SEGMENTS as u8;
 
 #[derive(Clone, Copy, Debug)]
 struct LoadWindowProgress {
     window_ns: u128,
     witness_offsets_ns: [(u128, u128); LOAD_WORKER_LIMIT],
+    coverage: load::Coverage,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -184,6 +187,14 @@ fn emit_rounds(
     let mut worst_max = 0u64;
     for (index, summary) in summaries.into_iter().enumerate() {
         emit_load_witness(name, index + 1, summary.load_progress, &mut emit);
+        // 只为整组有效的数据报告峰值段。缺证组保留原始见证，不输出时延诊断。
+        if let Some(progress) = summary.load_progress {
+            eprintln!(
+                "控制分段 场景={name} 轮={} {}",
+                index + 1,
+                progress.coverage
+            );
+        }
         worst_p99 = worst_p99.max(summary.p99_ns);
         worst_max = worst_max.max(summary.max_ns);
         emit(format_args!(
@@ -595,12 +606,13 @@ impl LoadWitness {
 
 struct LoadWorker {
     ready: Receiver<Instant>,
-    handle: thread::JoinHandle<Result<Option<LoadWitness>, LoadWorkerError>>,
+    handle: thread::JoinHandle<Result<Option<load::Trace>, LoadWorkerError>>,
 }
 
 /// <summary>过载测量只观察两个固定工作线程的启动及结果，不在操作循环中分配。</summary>
 struct LoadWorkers {
     phase: Arc<AtomicU8>,
+    cuts: load::Cuts,
     workers: [Option<LoadWorker>; LOAD_WORKER_LIMIT],
 }
 
@@ -608,6 +620,7 @@ impl Default for LoadWorkers {
     fn default() -> Self {
         Self {
             phase: Arc::new(AtomicU8::new(LOAD_WARMING)),
+            cuts: [None; load::SEGMENTS - 1],
             workers: std::array::from_fn(|_| None),
         }
     }
@@ -625,7 +638,7 @@ impl LoadWorkers {
         self.wait_until_ready(LOAD_START_TIMEOUT)
     }
 
-    /// <summary>每线程先正确完成一次实际操作才报告就绪，采样期额外记录一项操作的时戳。</summary>
+    /// <summary>每线程先正确完成一次实际操作才报告就绪，采样期每个新阶段额外记录一项操作的时戳。</summary>
     fn spawn(
         &mut self,
         operation: impl FnMut() -> bool + Send + 'static,
@@ -654,6 +667,7 @@ impl LoadWorkers {
         self.spawn_inner(before_ready, after_ready, operation)
     }
 
+    /// <summary>阶段单向推进。就绪通知、各段操作结果和停止回收分别验证，不等待主线程消费见证。</summary>
     fn spawn_inner(
         &mut self,
         before_ready: impl FnOnce() + Send + 'static,
@@ -681,19 +695,22 @@ impl LoadWorkers {
                 }
                 drop(ready_sender);
                 after_ready();
-                let mut witness = None;
+                let mut trace = [None; load::SEGMENTS];
+                let mut seen = LOAD_WARMING;
                 loop {
                     match phase.load(Ordering::Acquire) {
-                        LOAD_STOPPED => return Ok(witness),
-                        LOAD_SAMPLING if witness.is_none() => {
+                        LOAD_STOPPED => return Ok(Some(trace)),
+                        current if current != seen => {
+                            // 不追补跳过的阶段。只在实际通过操作检查后记录一次。
                             let started = Instant::now();
                             if !operation() {
                                 return Err(LoadWorkerError::WorkerFailed);
                             }
-                            witness = Some(LoadWitness {
+                            trace[usize::from(current - LOAD_SAMPLING)] = Some(LoadWitness {
                                 started,
                                 finished: Instant::now(),
                             });
+                            seen = current;
                         }
                         _ => {
                             if !operation() {
@@ -738,12 +755,22 @@ impl LoadWorkers {
         started
     }
 
+    /// <summary>仅宿主线程在单项计时外推进阶段。工作线程不等待，回收后按真实边界复核。</summary>
+    fn enter_segment(&mut self, segment: usize) {
+        if segment > 0 {
+            self.cuts[segment - 1] = Some(Instant::now());
+            self.phase
+                .store(LOAD_SAMPLING + segment as u8, Ordering::Release);
+        }
+    }
+
     /// <summary>先关闭采样窗口再逐个 join，并验证每线程的完整操作严格位于窗口内。</summary>
     fn finish_sampling(&mut self, started: Instant) -> Result<LoadWindowProgress, LoadWorkerError> {
         let finished = self.close_sampling();
         self.join(Some((started, finished)))
     }
 
+    /// <summary>先取整窗右边界，再通知最后阶段的工作线程停止。</summary>
     fn close_sampling(&self) -> Instant {
         let finished = Instant::now();
         self.phase.store(LOAD_STOPPED, Ordering::Release);
@@ -756,6 +783,7 @@ impl LoadWorkers {
         self.join(None).map(|_| ())
     }
 
+    /// <summary>检查每个已回收线程的实际操作，完整回收后优先上报异常或操作失败。</summary>
     fn join(
         &mut self,
         window: Option<(Instant, Instant)>,
@@ -765,6 +793,7 @@ impl LoadWorkers {
                 finished.duration_since(started).as_nanos()
             }),
             witness_offsets_ns: [(0, 0); LOAD_WORKER_LIMIT],
+            coverage: load::Coverage::default(),
         };
         let mut worker_error = None;
         let mut panicked = false;
@@ -774,8 +803,11 @@ impl LoadWorkers {
                 match worker.handle.join() {
                     Ok(Ok(witness)) => {
                         if let Some((started, finished)) = window {
-                            match witness.filter(|item| item.is_within(started, finished)) {
-                                Some(witness) => {
+                            match witness.and_then(|trace| {
+                                load::inspect(trace, &self.cuts, started, finished)
+                            }) {
+                                Some((witness, mask)) => {
+                                    progress.coverage.masks[index] = mask;
                                     progress.witness_offsets_ns[index] = (
                                         witness.started.duration_since(started).as_nanos(),
                                         witness.finished.duration_since(started).as_nanos(),
@@ -1082,29 +1114,37 @@ fn bench_host_selection_admission(
         let mut buf = Vec::with_capacity(samples);
         let sample_window_start =
             matches!(mode, ControlLoadMode::Overloaded).then(|| load.begin_sampling());
-        for _ in 0..samples {
-            let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
-            let vconn = VerifiedConnection::verify(
-                &attempt,
-                b_local.destination.clone(),
-                "local.lat.test",
-                true,
-            )
-            .unwrap();
-            let start = Instant::now();
-            let adm = runtime
-                .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
+        for segment in 0..load::SEGMENTS {
+            if sample_window_start.is_some() {
+                load.enter_segment(segment);
+            }
+            for _ in load::range(segment, samples) {
+                let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
+                let vconn = VerifiedConnection::verify(
+                    &attempt,
+                    b_local.destination.clone(),
+                    "local.lat.test",
+                    true,
+                )
                 .unwrap();
-            let written = black_box(out.as_bytes()).len();
-            black_box(adm);
-            out.clear();
-            let elapsed = elapsed_ns(start);
-            admission::check(Ok(adm), written, Ok(expected));
-            buf.push(elapsed);
+                let start = Instant::now();
+                let adm = runtime
+                    .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
+                    .unwrap();
+                let written = black_box(out.as_bytes()).len();
+                black_box(adm);
+                out.clear();
+                let elapsed = elapsed_ns(start);
+                admission::check(Ok(adm), written, Ok(expected));
+                buf.push(elapsed);
+            }
         }
-        let load_progress = sample_window_start
+        let mut load_progress = sample_window_start
             .map(|started| load.finish_sampling(started))
             .transpose()?;
+        if let Some(progress) = &mut load_progress {
+            progress.coverage.locate(&buf);
+        }
         let mut summary = summarize(&mut buf);
         summary.load_progress = load_progress;
         Ok(summary)
@@ -1181,28 +1221,32 @@ fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, Ben
         let admin = runtime.local_admin(reg.slot_id).unwrap();
         let mut buf = Vec::with_capacity(samples);
         let sample_window_start = load.begin_sampling();
-        for _ in 0..samples {
-            let rev = admin.snapshot().unwrap().rev;
-            admin
-                .set_local(rev, SecretInput::from_bytes(&key).unwrap())
-                .unwrap();
-            let armed_rev = admin.snapshot().unwrap().rev;
-            let start = Instant::now();
-            let disarmed_rev = admin
-                .block_and_disarm()
-                .map_err(|_| BenchmarkError::ControlOperation)?;
-            black_box(disarmed_rev);
-            let sample_ns = elapsed_ns(start);
-            let snapshot = admin.snapshot().unwrap();
-            if disarmed_rev <= armed_rev
-                || snapshot.rev != disarmed_rev
-                || snapshot.state != SlotStateKind::Blocked
-            {
-                return Err(BenchmarkError::ControlOperation);
+        for segment in 0..load::SEGMENTS {
+            load.enter_segment(segment);
+            for _ in load::range(segment, samples) {
+                let rev = admin.snapshot().unwrap().rev;
+                admin
+                    .set_local(rev, SecretInput::from_bytes(&key).unwrap())
+                    .unwrap();
+                let armed_rev = admin.snapshot().unwrap().rev;
+                let start = Instant::now();
+                let disarmed_rev = admin
+                    .block_and_disarm()
+                    .map_err(|_| BenchmarkError::ControlOperation)?;
+                black_box(disarmed_rev);
+                let sample_ns = elapsed_ns(start);
+                let snapshot = admin.snapshot().unwrap();
+                if disarmed_rev <= armed_rev
+                    || snapshot.rev != disarmed_rev
+                    || snapshot.state != SlotStateKind::Blocked
+                {
+                    return Err(BenchmarkError::ControlOperation);
+                }
+                buf.push(sample_ns);
             }
-            buf.push(sample_ns);
         }
-        let load_progress = load.finish_sampling(sample_window_start)?;
+        let mut load_progress = load.finish_sampling(sample_window_start)?;
+        load_progress.coverage.locate(&buf);
         let mut summary = summarize(&mut buf);
         summary.load_progress = Some(load_progress);
         Ok(summary)
@@ -1870,6 +1914,7 @@ mod tests {
             summary.load_progress = Some(super::LoadWindowProgress {
                 window_ns: 12,
                 witness_offsets_ns: [(1, 4), (5, 11)],
+                coverage: super::load::Coverage::default(),
             });
             Ok(summary)
         };
@@ -2117,7 +2162,11 @@ mod tests {
                 let (_sender, ready) = sync_channel(1);
                 *slot = Some(super::LoadWorker {
                     ready,
-                    handle: thread::spawn(move || Ok(observed)),
+                    handle: thread::spawn(move || {
+                        let mut trace = [None; super::load::SEGMENTS];
+                        trace[0] = observed;
+                        Ok(Some(trace))
+                    }),
                 });
             }
             let progress = load.join(Some((tick(10), tick(20))));
@@ -2133,6 +2182,35 @@ mod tests {
             }
             assert!(load.workers.iter().all(Option::is_none));
         }
+    }
+
+    /// <summary>完整首项不能替另一段补证，两个工作线程的记录必须按创建顺序独立核对。</summary>
+    #[test]
+    fn joined_workers_keep_distinct_segments_and_first_witnesses() {
+        let mut load = LoadWorkers::default();
+        let start = Instant::now();
+        let tick = |n| start + Duration::from_nanos(n);
+        load.cuts = std::array::from_fn(|i| Some(tick((i as u64 + 1) * 10)));
+        for (index, slot) in load.workers.iter_mut().enumerate() {
+            let (_sender, ready) = sync_channel(1);
+            let mut trace = [None; super::load::SEGMENTS];
+            trace[index] = Some(super::LoadWitness {
+                started: tick(index as u64 * 10),
+                finished: tick(index as u64 * 10 + 8),
+            });
+            trace[7] = Some(super::LoadWitness {
+                started: tick(70),
+                finished: tick(79 + index as u64),
+            });
+            *slot = Some(super::LoadWorker {
+                ready,
+                handle: thread::spawn(move || Ok(Some(trace))),
+            });
+        }
+        let progress = load.join(Some((start, tick(80)))).unwrap();
+        assert_eq!(progress.witness_offsets_ns, [(0, 8), (10, 18)]);
+        assert_eq!(progress.coverage.masks, [0b10000001, 0b00000010]);
+        assert!(load.workers.iter().all(Option::is_none));
     }
 
     /// <summary>同一轮缺见证不能遮蔽另一条线程的操作错误或异常退出。</summary>
@@ -2169,6 +2247,7 @@ mod tests {
             load_progress: Some(LoadWindowProgress {
                 window_ns: 20,
                 witness_offsets_ns: [(1, 4), (6, 19)],
+                coverage: super::load::Coverage::default(),
             }),
             ..unloaded
         };
