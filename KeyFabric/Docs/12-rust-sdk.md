@@ -124,6 +124,12 @@ void kf_reveal_buffer_clear(kf_reveal_buffer_t *buffer);
 void kf_slot_release(kf_slot_t **owner);
 ```
 
+64 位环境的[公共契约测试](../Tests/contract/tests/scout_header.rs)需要可通过 `gcc` 调用的 C11 编译器。[编译单元](../Tools/check_scout_contract.c)直接包含[控制器头文件](../KeyScout/crates/keyscout-ffi/include/keyscout.h)，核对共享状态码 0 到 6、字节视图和查看缓冲的类型与布局、批准借用、清空以及释放和停止的函数签名。控制器新增状态值仍待单独确认。此检查不链接库，动态调用和宿主互通另见 [Go 控制器对照](../Tests/go-scout/README.md)。可在主库根目录单独复验。
+
+```sh
+gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only KeyFabric/Tools/check_scout_contract.c
+```
+
 ABI 规则：
 
 1. 使用 opaque handle 和 `repr(C)` POD。示例中的字节视图、缓冲和准入结果是固定布局，变更布局需换 ABI。可附加字段的参数表从 `size` / `version` 开始。不得跨边界传 Rust 容器、slice 或 allocator 所有权；状态值用固定宽度整数。
