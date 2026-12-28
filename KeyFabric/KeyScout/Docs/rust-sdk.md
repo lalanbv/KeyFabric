@@ -163,7 +163,7 @@ scout.stop(Duration::from_secs(10))?;
 
 ## C ABI 当前实现
 
-`keyscout-ffi` 把上文的 `Scout` 包装成 C 函数，生成动态库与静态库。头文件 [keyscout.h](../crates/keyscout-ffi/include/keyscout.h) 手写，是调用方的依据，每个函数的状态与释放规则都写在其中。支持 Windows x64 与 Linux x64。**ABI 未冻结**，任何构建都可能改变，先比较 `kf_scout_abi_version()`。Go 等其他语言尚未验证。
+`keyscout-ffi` 把上文的 `Scout` 包装成 C 函数，生成动态库与静态库。头文件 [keyscout.h](../crates/keyscout-ffi/include/keyscout.h) 手写，是调用方的依据，每个函数的状态与释放规则都写在其中。支持 Windows x64 与 Linux x64。**ABI 未冻结**，任何构建都可能改变，先比较 `kf_scout_abi_version()`。CI 在这两个平台上用一个 Go 程序经动态库对照（[Tests/go-scout](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/go-scout)），其他语言尚未验证。
 
 ```c
 kf_scout_create(NULL, &scout);
