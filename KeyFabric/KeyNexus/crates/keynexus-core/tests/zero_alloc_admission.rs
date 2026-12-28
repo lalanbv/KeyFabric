@@ -340,6 +340,67 @@ fn check_same_slot_readers(gate: &Arc<RuntimeGate>) {
     assert_eq!(write_pool.in_use(), 0);
 }
 
+/// <summary>带非空标签的槽在八个新线程中首次及连续查询都不分配，计入快照归还和另一线程轮换。</summary>
+#[test]
+fn slot_observations_on_eight_threads_are_allocation_free() {
+    let gate = RuntimeGate::new(8);
+    let mut spec = make_slot(&gate).spec().clone();
+    spec.slot_label = Some(keynexus_types::SlotLabel::new("本地合成槽").unwrap());
+    let slot = SlotCore::new(
+        HostRunId::from_bytes([1; 16]),
+        SlotId::from_bytes([2; 16]),
+        spec,
+        Arc::clone(&gate),
+    )
+    .unwrap();
+    let reg = gate.register().unwrap();
+    let pool = BoundedPool::new(1);
+    let input = SecretInput::from_bytes(b"synthetic-slot-value").unwrap();
+    let prepared = slot.prepare_local_set(0, input.reborrow(), &pool).unwrap();
+    assert_eq!(slot.set_local(&reg, prepared), Ok(1));
+    let slot = &slot;
+    let workers = contention::collect(9, |index| {
+        let (reg, pool, input) = (&reg, &pool, &input);
+        move |round: &contention::Round| {
+            calibrate();
+            round.wait()?;
+            let ((), counts) = count_window(|| {
+                if index == 8 {
+                    for rev in 1..=1_000 {
+                        let prepared = slot.prepare_local_set(rev, input.reborrow(), pool).unwrap();
+                        assert_eq!(slot.set_local(reg, prepared), Ok(rev + 1));
+                    }
+                    return;
+                }
+                let mut previous = 1;
+                for _ in 0..1_000 {
+                    let snapshot = black_box(slot.snapshot().unwrap());
+                    assert!(snapshot.rev >= previous);
+                    assert_eq!(snapshot.state, keynexus_types::SlotStateKind::Baseline);
+                    assert_eq!(snapshot.credential_rev, Some(snapshot.rev));
+                    assert_eq!(snapshot.last_admitted_credential_rev, None);
+                    assert_eq!(snapshot.slot_label, slot.spec().slot_label);
+                    // 两次查询间可以再次轮换，分别核对整份状态与版本单调性。
+                    let (state, rev) = slot.state_and_credential_rev().unwrap();
+                    assert_eq!(state, keynexus_types::SlotStateKind::Baseline);
+                    previous = rev.unwrap();
+                    assert!((snapshot.rev..=1_001).contains(&previous));
+                }
+            });
+            Some(counts)
+        }
+    });
+    reg.finish();
+    assert_eq!(workers.len(), 9);
+    for counts in workers {
+        assert_eq!(counts, AllocCounts::default());
+    }
+    assert_eq!(slot.snapshot().unwrap().credential_rev, Some(1_001));
+    assert_eq!(gate.active_registrations(), 0);
+    assert_eq!(gate.active_permits(), 0);
+    assert_eq!(pool.in_use(), 0);
+}
+
 /// <summary>八名读者均完成全部窗口，返回时没有遗留的登记或提交许可。</summary>
 #[test]
 fn admit_auth_into_is_zero_allocation_under_8_thread_same_slot_contention() {

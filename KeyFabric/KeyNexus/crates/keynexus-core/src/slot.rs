@@ -449,7 +449,7 @@ impl SlotInner {
 /// zero heap allocation.
 pub type RevokedSlotGrants = [Option<(ControlRuntimeId, GrantId)>; MAX_GRANTS_PER_SLOT];
 
-/// <summary>槽状态只存一份。除已观测的本地准入外，各入口仍按原有顺序独占访问。</summary>
+/// <summary>槽状态只存一份。普通只读查询和已观测的本地准入可共享读取，变更仍独占提交。</summary>
 struct SlotLock {
     state: RwLock<SlotInner>,
     pending_writers: AtomicUsize,
@@ -481,12 +481,32 @@ impl SlotLock {
         guard
     }
 
-    /// <summary>仅共享已成功观测过的当前本地版本。看到独占请求就让行，状态判定始终以槽锁为准。</summary>
-    fn try_repeated_admission(&self) -> Option<RwLockReadGuard<'_, SlotInner>> {
+    /// <summary>看到独占请求就让行。只尝试一次，状态判定始终以槽锁为准。</summary>
+    fn try_shared(&self) -> Option<RwLockReadGuard<'_, SlotInner>> {
         if self.pending_writers.load(Ordering::Acquire) != 0 {
             return None;
         }
-        let inner = self.state.try_read().ok()?;
+        self.state.try_read().ok()
+    }
+
+    /// <summary>只在锁内复制普通查询的值字段。遇到竞争或锁失信时沿用原独占入口及错误。</summary>
+    fn inspect<T>(&self, fields: fn(&SlotInner) -> T) -> Result<T, NexusError> {
+        if let Some(inner) = self.try_shared() {
+            return Ok(fields(&inner));
+        }
+        // 与普通准入共用排队入口，避免每名读者都登记独占意图。等待时不持有槽锁或短许可。
+        // 排到后只复核一次。已有写者时仍走独占顺序，写入和急停不经过此队列。
+        let _queue = self.admission.lock().map_err(|_| NexusError::Unavailable)?;
+        if let Some(inner) = self.try_shared() {
+            return Ok(fields(&inner));
+        }
+        let inner = self.lock().map_err(|_| NexusError::Unavailable)?;
+        Ok(fields(&inner))
+    }
+
+    /// <summary>仅共享已成功观测过的当前本地版本。看到独占请求就让行，状态判定始终以槽锁为准。</summary>
+    fn try_repeated_admission(&self) -> Option<RwLockReadGuard<'_, SlotInner>> {
+        let inner = self.try_shared()?;
         // 首次观测与轮换会修改观测版本或变更序号，只能在独占路径提交。
         if inner.state == SlotStateKind::Baseline
             && inner.rev != CLOSED_REV
@@ -3537,12 +3557,14 @@ impl SlotCore {
     }
 
     /// Returns the slot's current `(state, credential_rev)` without cloning snapshot metadata.
+    /// <summary>两项取自同一份槽状态，不结算到期或记录首次准入。</summary>
     pub fn state_and_credential_rev(&self) -> Result<(SlotStateKind, Option<u64>), NexusError> {
-        let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        Ok((inner.state, inner.credential_rev))
+        self.inner
+            .inspect(|inner| (inner.state, inner.credential_rev))
     }
 
     /// Returns a non-secret public snapshot of this slot's current authoritative state.
+    /// <summary>同一次持锁复制全部动态字段，解锁后再取得不可变标签引用。快照不授予发送资格。</summary>
     pub fn snapshot(&self) -> Result<SlotSnapshot, NexusError> {
         let (
             state,
@@ -3553,8 +3575,7 @@ impl SlotCore {
             external_writes_allowed,
             access_policy,
             change_seq,
-        ) = {
-            let inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
+        ) = self.inner.inspect(|inner| {
             (
                 inner.state,
                 inner.rev,
@@ -3565,7 +3586,7 @@ impl SlotCore {
                 inner.access_policy,
                 inner.change_seq,
             )
-        };
+        })?;
         Ok(SlotSnapshot {
             host_run_id: self.host_run_id,
             profile_id: self.spec.profile_id.clone(),
@@ -3596,6 +3617,15 @@ impl SlotCore {
     #[cfg(test)]
     pub(crate) fn pending_writers_for_test(&self) -> usize {
         self.inner.pending_writers.load(Ordering::Acquire)
+    }
+
+    /// <summary>测试时核对查询已经过准入排队入口，锁失信不算排队。</summary>
+    #[cfg(test)]
+    pub(crate) fn observation_queued_for_test(&self) -> bool {
+        matches!(
+            self.inner.admission.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     /// <summary>测试时非阻塞检查提交守卫是否仍持有槽锁，不需要延迟或安排线程竞争。</summary>
