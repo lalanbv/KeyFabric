@@ -7,9 +7,10 @@ use std::collections::BTreeSet;
 use keyscout_ffi::{CONSTANTS, KF_SCOUT_ABI_VERSION, KF_STRUCT_VERSION, OFFSETS, SIZES};
 
 const HEADER: &str = include_str!("../include/keyscout.h");
-const SOURCES: [&str; 3] = [
+const SOURCES: [&str; 4] = [
     include_str!("../src/scout.rs"),
     include_str!("../src/session.rs"),
+    include_str!("../src/settings.rs"),
     include_str!("../src/view.rs"),
 ];
 

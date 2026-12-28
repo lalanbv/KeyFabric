@@ -158,7 +158,26 @@ enum {
     KF_BINDING_TLS_BOUNDARY = 7
 };
 
+/* kf_setting_view_t.owner */
+enum { KF_OWNER_SELF = 1, KF_OWNER_SHARED = 2 };
+
+/* kf_setting_view_t.credential_relation. TARGET: the setting uses the credential of this slot. */
+enum { KF_CREDENTIAL_NONE = 0, KF_CREDENTIAL_TARGET = 1 };
+
+/* Operations of a model, as bits. */
 enum {
+    KF_OP_OPENAI_RESPONSES = 1,
+    KF_OP_OPENAI_CHAT_COMPLETIONS = 2,
+    KF_OP_ANTHROPIC_MESSAGES = 4,
+    KF_OP_GEMINI_GENERATE_CONTENT = 8,
+    KF_OP_GEMINI_EMBED_CONTENT = 16
+};
+
+/* kf_model_view_t.catalog_evidence. It grants nothing. */
+enum { KF_CATALOG_UNVERIFIED = 0, KF_CATALOG_PUBLIC = 1, KF_CATALOG_AUTHENTICATED = 2 };
+
+enum {
+    KF_MAX_PAGE_ITEMS = 16,
     KF_MAX_CANDIDATES = 256,
     KF_MAX_MATERIAL_BYTES = 8192, /* room for any offer or binding text */
     KF_MAX_KEY_BYTES = 4096
@@ -190,6 +209,12 @@ typedef struct {
     uint8_t len;
     uint8_t bytes[64];
 } kf_text64_t;
+
+/* `len` is 0 if there is no text. */
+typedef struct {
+    uint16_t len;
+    uint8_t bytes[256];
+} kf_text256_t;
 
 /* The slot the user picked through the trusted host channel. */
 typedef struct {
@@ -288,6 +313,31 @@ typedef struct {
     uint8_t reserved[4];
 } kf_session_state_t;
 
+/* A setting this controller may see. */
+typedef struct {
+    uint64_t setting_rev;
+    kf_id16_t setting_id;
+    kf_id16_t binding_id; /* if has_binding, like provider_id and endpoint_id */
+    uint32_t owner;
+    uint32_t credential_relation;
+    uint8_t has_binding;
+    kf_text64_t label;
+    kf_text64_t provider_id;
+    kf_text64_t endpoint_id;
+    uint8_t reserved[4];
+} kf_setting_view_t;
+
+typedef struct {
+    kf_id16_t model_entry_id;
+    uint32_t operations;
+    uint32_t catalog_evidence;
+    uint8_t enabled;
+    uint8_t reserved;
+    kf_text256_t provider_model_id;
+    kf_text64_t label;
+    uint8_t reserved_tail[3];
+} kf_model_view_t;
+
 KF_STATIC_ASSERT(sizeof(kf_bytes_view_t) == 16, "layout");
 KF_STATIC_ASSERT(offsetof(kf_bytes_view_t, len) == 8, "layout");
 KF_STATIC_ASSERT(sizeof(kf_reveal_buffer_t) == 24, "layout");
@@ -328,6 +378,19 @@ KF_STATIC_ASSERT(offsetof(kf_session_state_t, seq) == 8, "layout");
 KF_STATIC_ASSERT(offsetof(kf_session_state_t, state) == 16, "layout");
 KF_STATIC_ASSERT(offsetof(kf_session_state_t, has_recovery) == 24, "layout");
 KF_STATIC_ASSERT(offsetof(kf_session_state_t, input_retained) == 27, "layout");
+KF_STATIC_ASSERT(sizeof(kf_text256_t) == 258, "layout");
+KF_STATIC_ASSERT(offsetof(kf_text256_t, bytes) == 2, "layout");
+KF_STATIC_ASSERT(sizeof(kf_setting_view_t) == 248, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_view_t, setting_id) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_view_t, owner) == 40, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_view_t, has_binding) == 48, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_view_t, label) == 49, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_view_t, endpoint_id) == 179, "layout");
+KF_STATIC_ASSERT(sizeof(kf_model_view_t) == 352, "layout");
+KF_STATIC_ASSERT(offsetof(kf_model_view_t, operations) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_model_view_t, enabled) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_model_view_t, provider_model_id) == 26, "layout");
+KF_STATIC_ASSERT(offsetof(kf_model_view_t, label) == 284, "layout");
 
 uint32_t kf_scout_abi_version(void);
 
@@ -429,6 +492,58 @@ kf_status_t kf_scout_confirm_new_intent(kf_target_session_t *session, uint8_t *o
 kf_status_t kf_target_session_close(kf_target_session_t *session);
 
 kf_status_t kf_target_session_release(kf_target_session_t **owner);
+
+/* ---- Settings ---- */
+
+/* One page. The page has at most `capacity` items, and never more than KF_MAX_PAGE_ITEMS;
+ * `capacity` must not be 0. Pass NULL or an empty cursor for the first page. *out_next_cursor is
+ * empty after the last page. It may be the same object as `cursor`, but is empty after an error,
+ * so keep a copy to try the same page again. KF_EXPIRED: the list has changed or the cursor is
+ * too old, start again. */
+kf_status_t kf_scout_list_settings(kf_target_session_t *session, const kf_text256_t *cursor,
+                                   kf_setting_view_t *items, size_t capacity, size_t *out_count,
+                                   kf_text256_t *out_next_cursor);
+kf_status_t kf_scout_list_setting_models(kf_target_session_t *session,
+                                         const kf_id16_t *setting_id, const kf_text256_t *cursor,
+                                         kf_model_view_t *items, size_t capacity,
+                                         size_t *out_count, kf_text256_t *out_next_cursor);
+
+/* KF_FORBIDDEN also if there is no such setting. */
+kf_status_t kf_scout_preview_config(kf_target_session_t *session, const kf_id16_t *setting_id,
+                                    kf_setting_view_t *out_setting);
+
+/* Writes like those above: same sequence, same report, same recovery. `if_rev` is the slot's rev,
+ * which these writes do not change, and `if_setting_rev` the setting's. Labels are 1 to 64
+ * bytes, model ids 1 to 256 bytes, both without control characters.
+ *
+ * Creating and copying make a draft of this controller at setting_rev 0. The trusted host must
+ * approve it before it is used. */
+kf_status_t kf_scout_create_setting(kf_target_session_t *session, uint64_t if_rev,
+                                    kf_bytes_view_t new_label, kf_write_report_t *out_report);
+kf_status_t kf_scout_copy_setting(kf_target_session_t *session, uint64_t if_rev,
+                                  const kf_id16_t *setting_id, uint64_t if_setting_rev,
+                                  kf_bytes_view_t new_label, kf_write_report_t *out_report);
+
+/* Changes to a setting of this controller. */
+kf_status_t kf_scout_rename_setting(kf_target_session_t *session, uint64_t if_rev,
+                                    const kf_id16_t *setting_id, uint64_t if_setting_rev,
+                                    kf_bytes_view_t new_label, kf_write_report_t *out_report);
+kf_status_t kf_scout_add_model(kf_target_session_t *session, uint64_t if_rev,
+                               const kf_id16_t *setting_id, uint64_t if_setting_rev,
+                               kf_bytes_view_t provider_model_id, kf_bytes_view_t new_label,
+                               uint32_t operation_bits, kf_write_report_t *out_report);
+kf_status_t kf_scout_rename_model(kf_target_session_t *session, uint64_t if_rev,
+                                  const kf_id16_t *setting_id, uint64_t if_setting_rev,
+                                  const kf_id16_t *model_entry_id, kf_bytes_view_t new_label,
+                                  kf_write_report_t *out_report);
+kf_status_t kf_scout_set_model_enabled(kf_target_session_t *session, uint64_t if_rev,
+                                       const kf_id16_t *setting_id, uint64_t if_setting_rev,
+                                       const kf_id16_t *model_entry_id, uint8_t enabled,
+                                       kf_write_report_t *out_report);
+kf_status_t kf_scout_remove_model(kf_target_session_t *session, uint64_t if_rev,
+                                  const kf_id16_t *setting_id, uint64_t if_setting_rev,
+                                  const kf_id16_t *model_entry_id,
+                                  kf_write_report_t *out_report);
 
 /* ---- One look at the key ---- */
 

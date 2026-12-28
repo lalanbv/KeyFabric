@@ -21,6 +21,6 @@ python -B KeyFabric/Tests/go-scout/run.py
 
 ## 未覆盖
 
-- 发现、换钥、续期与绑定说明，由跨 SDK 对照中的 C ABI 场景核对，但那里的调用方是 Rust。
+- 发现、换钥、续期、绑定说明与设置方法，由跨 SDK 对照中的 C ABI 场景核对，但那里的调用方是 Rust。
 - 静态库、卸载动态库、不经 cgo 的加载方式。
 - magpie 本身的接入。

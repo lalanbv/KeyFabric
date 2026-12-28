@@ -66,6 +66,37 @@ impl Drop for Controller {
 impl Controller {
     /// 发现、配对，直到得到会话。提议与批准都经 C 缓冲交换。
     fn pair(served: &Served) -> (Self, GrantId) {
+        Self::pair_with(served, |offer| served.approve(offer))
+    }
+
+    /// 授权另含预览与编辑自己的设置。
+    fn pair_for_settings(served: &Served) -> Self {
+        let slot = served.host.slot_id;
+        let approve = |offer: &[u8]| {
+            let read = decode_pairing_offer_json(offer).unwrap();
+            let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
+            let capabilities = GrantCapabilities {
+                preview_config: true,
+                edit_own_settings: true,
+                ..ALL_BUT_SETTINGS
+            };
+            let material = served
+                .try_grant_with(slot, read, owner, capabilities)
+                .unwrap();
+            let binding = material.binding_confirmation.as_ref().unwrap();
+            (
+                encode_pairing_approval_json(&material.approval).unwrap(),
+                encode_binding_confirmation_json(binding).unwrap(),
+                material.approval.grant_id,
+            )
+        };
+        Self::pair_with(served, approve).0
+    }
+
+    fn pair_with(
+        served: &Served,
+        approve: impl FnOnce(&[u8]) -> (Vec<u8>, Vec<u8>, GrantId),
+    ) -> (Self, GrantId) {
         let mut this = Self {
             scout: null_mut(),
             session: null_mut(),
@@ -100,7 +131,7 @@ impl Controller {
                 kf_pairing_offer(pairing, offer.as_mut_ptr(), offer.len(), &mut len),
                 KF_OK
             );
-            let (approval, binding, grant) = served.approve(&offer[..len]);
+            let (approval, binding, grant) = approve(&offer[..len]);
             let binding = view(&binding);
             assert_eq!(
                 kf_pairing_complete(pairing, view(&approval), &binding, &mut this.session),
@@ -476,4 +507,212 @@ pub fn a_c_caller_cancels_a_waiting_read(run: &RunDirectory) {
     assert_eq!((status, key), (KF_UNAVAILABLE, 0));
     // 会话仍可使用，凭证没有变化。
     assert_eq!(reader.slot().credential_rev, writer.slot().credential_rev);
+}
+
+type Written = (kf_status_t, kf_write_report_t);
+
+/// 发一次写入，返回状态与报告。
+fn written(send: impl FnOnce(*mut kf_write_report_t) -> kf_status_t) -> Written {
+    let mut report = sized!(kf_write_report_t);
+    (send(&mut report), report)
+}
+
+/// 预期编辑成功，返回报告。
+fn edited((status, report): Written, setting: kf_id16_t, rev: u64) -> kf_write_report_t {
+    assert_eq!((status, report.kind), (KF_OK, KF_WRITE_SETTLED));
+    assert_eq!(report.outcome, KF_OUTCOME_SETTING_UPDATED);
+    assert_eq!((report.setting_id, report.rev), (setting, rev));
+    report
+}
+
+fn text256(value: &str) -> kf_text256_t {
+    let mut out: kf_text256_t = blank();
+    out.bytes[..value.len()].copy_from_slice(value.as_bytes());
+    out.len = value.len().try_into().unwrap();
+    out
+}
+
+impl Controller {
+    fn preview(&self, setting: &kf_id16_t) -> (kf_status_t, kf_setting_view_t) {
+        let mut view = blank();
+        // SAFETY: 指针有效。
+        let status = unsafe { kf_scout_preview_config(self.session, setting, &mut view) };
+        (status, view)
+    }
+
+    /// 逐页读完全部设置。同一个结构既作游标输入也作输出。
+    fn settings(&self, per_page: usize) -> Vec<kf_setting_view_t> {
+        let (mut all, mut cursor) = (Vec::new(), blank::<kf_text256_t>());
+        loop {
+            let mut page = vec![blank::<kf_setting_view_t>(); per_page];
+            let (mut count, next) = (0, &raw mut cursor);
+            // SAFETY: 指针有效，容量与数组一致。
+            let status = unsafe {
+                kf_scout_list_settings(
+                    self.session,
+                    next,
+                    page.as_mut_ptr(),
+                    page.len(),
+                    &mut count,
+                    next,
+                )
+            };
+            assert_eq!(status, KF_OK);
+            all.extend_from_slice(&page[..count]);
+            if cursor.len == 0 {
+                return all;
+            }
+            assert!(count > 0, "非尾页不应为空");
+        }
+    }
+
+    /// 逐页读完一条设置的模型。
+    fn models(&self, setting: &kf_id16_t, per_page: usize) -> Vec<kf_model_view_t> {
+        let (mut all, mut cursor) = (Vec::new(), blank::<kf_text256_t>());
+        loop {
+            let mut page = vec![blank::<kf_model_view_t>(); per_page];
+            let (mut count, next) = (0, &raw mut cursor);
+            // SAFETY: 指针有效，容量与数组一致。
+            let status = unsafe {
+                kf_scout_list_setting_models(
+                    self.session,
+                    setting,
+                    next,
+                    page.as_mut_ptr(),
+                    page.len(),
+                    &mut count,
+                    next,
+                )
+            };
+            assert_eq!(status, KF_OK);
+            all.extend_from_slice(&page[..count]);
+            if cursor.len == 0 {
+                return all;
+            }
+            assert!(count > 0, "非尾页不应为空");
+        }
+    }
+}
+
+/// 设置方法：建草稿、五种修改、复制、预览与分页。预期取自设置契约。
+pub fn a_c_caller_edits_its_own_settings(run: &RunDirectory) {
+    let served = Served::start(run);
+    let c = Controller::pair_for_settings(&served);
+    let (guest, _) = Controller::pair(&served);
+    let session = c.session;
+    let rev = c.slot().rev;
+    assert!(c.settings(1).is_empty());
+
+    // SAFETY: 以下闭包中的指针在调用期间都有效。
+    let create = |name: &str| {
+        written(|out| unsafe { kf_scout_create_setting(session, rev, view(name.as_bytes()), out) })
+    };
+    let (status, report) = create("草稿");
+    assert_eq!(
+        (status, report.outcome),
+        (KF_OK, KF_OUTCOME_SETTING_CREATED)
+    );
+    let draft = report.setting_id;
+    let (status, shown) = c.preview(&draft);
+    assert_eq!((status, shown.setting_id), (KF_OK, draft));
+    assert_eq!((shown.setting_rev, shown.owner), (0, KF_OWNER_SELF));
+    assert_eq!((shown.has_binding, shown.label), (0, text("草稿")));
+    assert_eq!(shown.credential_relation, KF_CREDENTIAL_NONE);
+
+    // 两个模型，操作集合各不相同。
+    let add = |at, model: &str, operations| {
+        written(|out| unsafe {
+            let (model, label) = (view(model.as_bytes()), view(b"Model"));
+            kf_scout_add_model(session, rev, &draft, at, model, label, operations, out)
+        })
+    };
+    let both = KF_OP_OPENAI_RESPONSES | KF_OP_OPENAI_CHAT_COMPLETIONS;
+    let one = edited(add(0, "vendor/model-one", both), draft, 1).model_entry_id;
+    let two = edited(add(1, "model-two", KF_OP_ANTHROPIC_MESSAGES), draft, 2).model_entry_id;
+    assert!(one != two && one != blank());
+    let models = c.models(&draft, 1);
+    assert_eq!(models.len(), 2);
+    let find = |models: &[kf_model_view_t], entry| {
+        *models
+            .iter()
+            .find(|model| model.model_entry_id == entry)
+            .expect("应有这个模型")
+    };
+    let first = find(&models, one);
+    assert_eq!(first.provider_model_id, text256("vendor/model-one"));
+    assert_eq!((first.operations, first.label), (both, text("Model")));
+    assert_eq!(first.catalog_evidence, KF_CATALOG_UNVERIFIED);
+    assert_eq!(find(&models, two).operations, KF_OP_ANTHROPIC_MESSAGES);
+
+    // 其余四种修改。
+    let renamed = written(|out| unsafe {
+        kf_scout_rename_model(session, rev, &draft, 2, &one, view(b"Renamed"), out)
+    });
+    edited(renamed, draft, 3);
+    let enabled = 1 - first.enabled;
+    let switched = written(|out| unsafe {
+        kf_scout_set_model_enabled(session, rev, &draft, 3, &one, enabled, out)
+    });
+    edited(switched, draft, 4);
+    let first = find(&c.models(&draft, 16), one);
+    assert_eq!((first.label, first.enabled), (text("Renamed"), enabled));
+    let removed =
+        written(|out| unsafe { kf_scout_remove_model(session, rev, &draft, 4, &two, out) });
+    edited(removed, draft, 5);
+    assert_eq!(c.models(&draft, 100).len(), 1);
+    let rename = |at, name: &str| {
+        let name = view(name.as_bytes());
+        written(|out| unsafe { kf_scout_rename_setting(session, rev, &draft, at, name, out) })
+    };
+    edited(rename(5, "Final"), draft, 6);
+    // 旧的设置版本只得到冲突。
+    let (status, stale) = rename(5, "Stale");
+    assert_eq!((status, stale.outcome), (KF_CONFLICT, KF_OUTCOME_CONFLICT));
+
+    // 至此已有 8 条结果，保留期内不再受理新的写入，也不消耗序号。
+    let copy_it = || {
+        written(|out| unsafe { kf_scout_copy_setting(session, rev, &draft, 6, view(b"Copy"), out) })
+    };
+    let (status, full) = copy_it();
+    assert_eq!((status, full.kind), (KF_BUSY, KF_WRITE_REFUSED));
+    assert_eq!((full.host_error, stale.seq), (KF_HOST_BUSY, 8));
+    // 时间推进也越过了连接的空闲期，丢失一次读取后自动重连。
+    served.host.clock.advance(60_000);
+    let mut lost = sized!(kf_slot_snapshot_t);
+    let status = unsafe { kf_scout_get_slot(session, &mut lost) };
+    assert_eq!(status, KF_UNAVAILABLE);
+
+    // 副本是新的草稿，模型相同而条目另编。
+    let (status, copy) = copy_it();
+    assert_eq!(copy.seq, 9);
+    assert_eq!((status, copy.outcome), (KF_OK, KF_OUTCOME_SETTING_CREATED));
+    let copied = c.models(&copy.setting_id, 16);
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied[0].provider_model_id, first.provider_model_id);
+    assert_ne!(copied[0].model_entry_id, one);
+    for per_page in [1, 16, 40] {
+        let labels: Vec<_> = c.settings(per_page).iter().map(|s| s.label).collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&text("Final")) && labels.contains(&text("Copy")));
+    }
+    // 设置写入不改变 slot 的版本。
+    assert_eq!(c.slot().rev, rev);
+
+    // 授权不含预览的控制方看不到，也写不了。
+    assert_eq!(guest.preview(&draft).0, KF_FORBIDDEN);
+    let (status, report) =
+        written(|out| unsafe { kf_scout_create_setting(guest.session, rev, view(b"Guest"), out) });
+    assert_eq!((status, report.kind), (KF_FORBIDDEN, KF_WRITE_REFUSED));
+
+    // 列表变化后，旧游标不再可用。
+    let (mut page, mut count) = ([blank::<kf_setting_view_t>()], 0);
+    let (mut cursor, mut next) = (blank::<kf_text256_t>(), blank::<kf_text256_t>());
+    let mut list = |cursor: *const kf_text256_t, next: *mut kf_text256_t| unsafe {
+        kf_scout_list_settings(session, cursor, page.as_mut_ptr(), 1, &mut count, next)
+    };
+    assert_eq!(list(null(), &mut cursor), KF_OK);
+    assert_ne!(cursor.len, 0);
+    assert_eq!(create("Third").0, KF_OK);
+    assert_eq!(list(&cursor, &mut next), KF_EXPIRED);
+    assert_eq!((next.len, count), (0, 0));
 }
