@@ -1,6 +1,6 @@
 # Go 控制器对照
 
-一个 Go 程序只按 [keyscout.h](../../KeyScout/crates/keyscout-ffi/include/keyscout.h) 调用 `keyscout-ffi` 的动态库，管理另一进程里的 KeyNexus 宿主。属于 KF-18（[#333](https://github.com/lalanbv/KeyFabric/issues/333)），ABI 未冻结。
+一个 Go 程序只按 [keyscout.h](../../KeyScout/crates/keyscout-ffi/include/keyscout.h) 调用 `keyscout-ffi` 的动态库，管理另一进程里的 KeyNexus 宿主。属于 KF-18（[#333](https://github.com/lalanbv/KeyFabric/issues/333)、[#346](https://github.com/lalanbv/KeyFabric/issues/346)），ABI 未冻结。
 
 在仓库根目录执行，需要 Rust、Go 1.22 以上与 gcc（Windows 为 MinGW-w64）：
 
@@ -9,6 +9,13 @@ python -B KeyFabric/Tests/go-scout/run.py
 ```
 
 `run.py` 构建动态库与宿主，把动态库单独复制到临时目录，再检查并构建 Go 程序。宿主是 [跨 SDK 对照](../interop/README.md) 的 `host_process` 子进程，经真实的命名管道或 Unix socket 通信。会使用本用户的运行目录，不要与真实端点对照同时运行。
+
+同一个程序有两种构建：
+
+| 构建 | 平台 | 说明 |
+|---|---|---|
+| `CGO_ENABLED=1` | Windows x64、Linux x64 | 编译器按头文件核对类型与函数。 |
+| `CGO_ENABLED=0` | Windows x64 | 自行声明布局，按绝对路径装载动态库。供以这种方式发行的 Go 程序参考，例如 magpie 的 Windows 版。 |
 
 ## 覆盖
 
@@ -20,8 +27,11 @@ python -B KeyFabric/Tests/go-scout/run.py
 6. 释放 lease。宿主撤销授权后读取失败。
 7. 未停止或会话未释放时销毁得到 `KF_BUSY`，之后按次序停止、释放、销毁，句柄为空。
 
+不经 cgo 的构建只建立一个会话，不含第 2 项，另核对取钥缓冲不足时不发请求、批准仍可使用。
+
 ## 未覆盖
 
 - 发现、换钥、续期与绑定说明，由跨 SDK 对照中的 C ABI 场景核对，但那里的调用方是 Rust。
-- 静态库、卸载动态库、不经 cgo 的加载方式。
+- Linux 上不经 cgo 的装载，这需要第三方包。
+- 静态库与卸载动态库。
 - magpie 本身的接入。
