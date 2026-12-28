@@ -238,19 +238,17 @@ pub(crate) fn give<T>(owner: *mut *mut T, handle: T) {
     unsafe { *owner = Box::into_raw(Box::new(handle)) };
 }
 
-fn usable<T>(pointer: *const T) -> bool {
-    !pointer.is_null() && pointer.is_aligned()
-}
-
 /// # Safety
 /// `pointer` is null or valid for reads during `'a`.
 pub(crate) unsafe fn shared<'a, T>(pointer: *const T) -> Checked<&'a T> {
-    if usable(pointer) {
-        // SAFETY: by the caller.
-        Ok(unsafe { &*pointer })
-    } else {
-        Err(KF_INVALID_ARGUMENT)
+    if pointer.is_null() {
+        return Err(KF_INVALID_ARGUMENT);
     }
+    if !pointer.is_aligned() {
+        return Err(KF_INVALID_ARGUMENT);
+    }
+    // SAFETY: by the caller.
+    Ok(unsafe { &*pointer })
 }
 
 /// Only checks; the memory may be uninitialised.
@@ -258,11 +256,13 @@ pub(crate) unsafe fn shared<'a, T>(pointer: *const T) -> Checked<&'a T> {
 /// # Safety
 /// `pointer` is null or valid for writes.
 pub(crate) unsafe fn out<T>(pointer: *mut T) -> Checked<*mut T> {
-    if usable(pointer) {
-        Ok(pointer)
-    } else {
-        Err(KF_INVALID_ARGUMENT)
+    if pointer.is_null() {
+        return Err(KF_INVALID_ARGUMENT);
     }
+    if !pointer.is_aligned() {
+        return Err(KF_INVALID_ARGUMENT);
+    }
+    Ok(pointer)
 }
 
 /// Empties the place for a new handle, so that it never keeps an old value after an error.
@@ -323,7 +323,10 @@ impl<T: Sized32> Versioned<T> {
 /// # Safety
 /// `pointer` is null or valid for reading `size` bytes.
 pub(crate) unsafe fn versioned<T: Sized32>(pointer: *const T) -> Checked<T> {
-    if !usable(pointer) {
+    if pointer.is_null() {
+        return Err(KF_INVALID_ARGUMENT);
+    }
+    if !pointer.is_aligned() {
         return Err(KF_INVALID_ARGUMENT);
     }
     // SAFETY: by the caller.
