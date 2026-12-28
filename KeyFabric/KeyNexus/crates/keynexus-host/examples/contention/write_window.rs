@@ -292,7 +292,7 @@ mod tests {
     /// <summary>损坏轨迹是实现错误，不能按普通的调度缺证处理。</summary>
     #[test]
     fn write_window_rejects_damaged_or_reordered_traces() {
-        for fault in 0..5 {
+        for fault in 0..6 {
             let mut t = fixture();
             match fault {
                 0 => {
@@ -305,7 +305,15 @@ mod tests {
                     t[2].ns[2] += 1;
                 }
                 3 => {
+                    // 耗时仍逐项匹配，只破坏同一线程的顺序。
                     t[3].clock.swap(1, 2);
+                    t[3].ns.swap(1, 2);
+                }
+                4 => {
+                    // 逆序时饱和时长也可能为零，需要独立核对起止关系。
+                    let (start, end) = t[4].clock[2];
+                    t[4].clock[2] = (end, start);
+                    t[4].ns[2] = 0;
                 }
                 _ => {
                     t.pop();
