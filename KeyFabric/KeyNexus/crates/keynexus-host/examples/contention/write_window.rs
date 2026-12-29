@@ -24,6 +24,13 @@ struct Window {
 
 type Observation = Result<Window, &'static str>;
 
+/// <summary>成功分组与缺证诊断共用九方边界。保留相等或逆序的原时刻。</summary>
+fn intersection(traces: &[Trace], samples: usize) -> (super::Instant, super::Instant) {
+    let lo = traces.iter().map(|t| t.clock[0].0).max().unwrap();
+    let hi = traces.iter().map(|t| t.clock[samples - 1].1).min().unwrap();
+    (lo, hi)
+}
+
 /// <summary>九方均已退出。禁止在分位数排序后再把时刻与耗时配对。</summary>
 fn observe(traces: &[Trace], samples: usize) -> Observation {
     assert_eq!(traces.len(), READERS + 1);
@@ -38,8 +45,7 @@ fn observe(traces: &[Trace], samples: usize) -> Observation {
             previous = end;
         }
     }
-    let lo = traces.iter().map(|t| t.clock[0].0).max().unwrap();
-    let hi = traces.iter().map(|t| t.clock[samples - 1].1).min().unwrap();
+    let (lo, hi) = intersection(traces, samples);
     if lo >= hi {
         return Err("九方时间无正交集");
     }
@@ -190,17 +196,97 @@ fn publish_window(
     ExitCode::SUCCESS
 }
 
+/// <summary>缺证轮的单线程边界。只保存相对时刻、版本和计数，不能由它重建或发布时延分位数。</summary>
+struct Progress {
+    start_ns: u128,
+    end_ns: u128,
+    first: u64,
+    last: u64,
+    starts_before_left: usize,
+    ends_before_right: usize,
+}
+
+/// <summary>全部轨迹通过顺序和耗时核对后才进入。即使首个读者已经缺证，仍检查余下读者和写者。</summary>
+fn progress(traces: &[Trace], samples: usize) -> [Progress; READERS + 1] {
+    let origin = traces.iter().map(|t| t.clock[0].0).min().unwrap();
+    let (left, right) = intersection(traces, samples);
+    std::array::from_fn(|id| {
+        let trace = &traces[id];
+        Progress {
+            start_ns: trace.clock[0].0.duration_since(origin).as_nanos(),
+            end_ns: trace.clock[samples - 1].1.duration_since(origin).as_nanos(),
+            first: trace.first,
+            last: trace.last,
+            starts_before_left: trace.clock.partition_point(|&(s, _)| s < left),
+            ends_before_right: trace.clock.partition_point(|&(_, e)| e < right),
+        }
+    })
+}
+
+impl Progress {
+    /// <summary>只有开始不早于左界、结束严格早于右界才计入。交集为空或跨过两界时不能反向相减。</summary>
+    fn complete(&self) -> usize {
+        self.ends_before_right
+            .saturating_sub(self.starts_before_left)
+    }
+}
+
+/// <summary>固定轮数全部完成后才输出诊断。失去版本见证的轮次即使九方时间都有证也要保留。</summary>
+fn run_group(
+    warmup: usize,
+    samples: usize,
+    mut collect: impl FnMut() -> Vec<Trace>,
+    emit: impl FnMut(std::fmt::Arguments<'_>),
+    mut diagnostic: impl FnMut(std::fmt::Arguments<'_>),
+) -> ExitCode {
+    let mut rounds = Vec::with_capacity(ROUNDS);
+    let mut windows = Vec::with_capacity(ROUNDS);
+    let mut failures = [const { None }; ROUNDS];
+    for failure in &mut failures {
+        let traces = collect();
+        let observation = observe(&traces, samples);
+        // finish 会消耗原始轨迹。先用原版本判据决定是否需要保留九方边界。
+        let (lower, upper) = super::window(&traces, warmup, samples);
+        if observation.is_err() || lower >= upper {
+            *failure = Some(progress(&traces, samples));
+        }
+        windows.push(observation);
+        rounds.push(finish(traces, warmup, samples));
+    }
+
+    let status = publish_window(&rounds, &windows, emit);
+    for (index, failure) in failures.iter().enumerate() {
+        if let Some(rows) = failure {
+            for (id, p) in rows.iter().enumerate() {
+                let role = if id == READERS { "写" } else { "读" };
+                diagnostic(format_args!(
+                    "九方缺证（ns） 轮={} 序={} 角色={role} 首起={} 末止={} 首版={} 末版={} 左前起={} 右前止={} 完整={}",
+                    index + 1,
+                    id + 1,
+                    p.start_ns,
+                    p.end_ns,
+                    p.first,
+                    p.last,
+                    p.starts_before_left,
+                    p.ends_before_right,
+                    p.complete()
+                ));
+            }
+        }
+    }
+    status
+}
+
 /// <summary>沿用原负载、会合、状态复核和清理。每轮只保留摘要，不补采缺证轮。</summary>
 pub(crate) fn report_window() -> ExitCode {
     eprintln!("九方时间交集对照，含额外时刻存储，不判定发行");
-    let mut rounds = Vec::with_capacity(ROUNDS);
-    let mut windows = Vec::with_capacity(ROUNDS);
-    for _ in 0..ROUNDS {
-        let traces = measure::<true>(WARMUP, SAMPLES);
-        windows.push(observe(&traces, SAMPLES));
-        rounds.push(finish(traces, WARMUP, SAMPLES));
-    }
-    publish_window(&rounds, &windows, super::super::print_report_row)
+    run_group(
+        WARMUP,
+        SAMPLES,
+        || measure::<true>(WARMUP, SAMPLES),
+        super::super::print_report_row,
+        |line| eprintln!("{line}"),
+    )
 }
 
 #[cfg(test)]
@@ -439,5 +525,138 @@ mod tests {
             }
             assert!(catch_unwind(|| observe(&t, 5)).is_err());
         }
+    }
+
+    /// <summary>时间失败、仅版本失败、两者都失败及成功轮交错。最后一轮也保留九方，整组不许发布时延。</summary>
+    #[test]
+    fn failed_rounds_keep_all_nine_boundaries_after_collection() {
+        let collected = std::cell::Cell::new(0);
+        let mut lines = Vec::new();
+        let status = run_group(
+            1,
+            5,
+            || {
+                let n = collected.get() + 1;
+                collected.set(n);
+                let mut t = fixture();
+                if n == 1 || n == ROUNDS {
+                    let base = t[0].clock[0].0;
+                    // 左界 10，右界 30。两个读者跨过两界，写者在右界才完成首项。
+                    for id in [0, READERS - 1, READERS] {
+                        let times = if id == READERS {
+                            [(10, 30), (31, 32), (32, 33), (33, 34), (34, 35)]
+                        } else {
+                            [(0, 1), (4, 8), (9, 31), (31, 39), (43, 50)]
+                        };
+                        t[id].clock = times
+                            .map(|(s, e)| {
+                                (
+                                    base + Duration::from_nanos(s),
+                                    base + Duration::from_nanos(e),
+                                )
+                            })
+                            .to_vec();
+                        t[id].ns = times.map(|(s, e)| e - s).to_vec();
+                    }
+                    // 一名旁观读者决定右界，末项与右界相等不计入。
+                    t[1].clock[4] = (
+                        base + Duration::from_nanos(30),
+                        base + Duration::from_nanos(30),
+                    );
+                    t[1].ns[4] = 0;
+                }
+                if n == 3 || n == ROUNDS {
+                    t[2].first = 5;
+                    t[3].last = 5;
+                }
+                t
+            },
+            |_| panic!("不得发布成功轮或失败轮的分位数"),
+            |line| {
+                assert_eq!(collected.get(), ROUNDS);
+                lines.push(line.to_string());
+            },
+        );
+        assert_eq!(status, ExitCode::FAILURE);
+        assert_eq!(lines.len(), 3 * (READERS + 1));
+        for (batch, n) in lines.chunks_exact(READERS + 1).zip([1, 3, ROUNDS]) {
+            for (id, line) in batch.iter().enumerate() {
+                let role = if id == READERS { "写" } else { "读" };
+                assert!(
+                    line.starts_with(&format!("九方缺证（ns） 轮={n} 序={} 角色={role} ", id + 1))
+                );
+                let expected = match (n, id) {
+                    (3, READERS) => 4,
+                    (3, _) => 2,
+                    (_, 0 | READERS) => 0,
+                    _ if id == READERS - 1 => 0,
+                    _ => 2,
+                };
+                assert!(line.ends_with(&format!(" 完整={expected}")), "{line}");
+            }
+        }
+        assert!(lines[0].ends_with("首起=0 末止=50 首版=2 末版=7 左前起=3 右前止=2 完整=0"));
+        assert!(lines[READERS].ends_with("首起=10 末止=35 首版=3 末版=7 左前起=0 右前止=0 完整=0"));
+        assert!(lines[READERS + 3].contains("首版=5 末版=7"));
+        assert!(lines[READERS + 4].contains("首版=2 末版=5"));
+    }
+
+    /// <summary>逐项枚举交集内的完整操作，涵盖两界相等、相离、停顿、同刻零时长及跨界。</summary>
+    #[test]
+    fn failed_progress_matches_direct_clock_filter() {
+        let mut t = fixture();
+        let base = t[0].clock[0].0;
+        for id in 0..=READERS {
+            let original = t[id].clock.clone();
+            for shift in 0..=60 {
+                let delta = Duration::from_nanos(shift);
+                for (item, &(s, e)) in t[id].clock.iter_mut().zip(&original) {
+                    *item = (s + delta, e + delta);
+                }
+                let lo = t.iter().map(|r| r.clock.first().unwrap().0).max().unwrap();
+                let hi = t.iter().map(|r| r.clock.last().unwrap().1).min().unwrap();
+                let rows = progress(&t, 5);
+                for (r, p) in t.iter().zip(&rows) {
+                    let count = r.clock.iter().filter(|&&(s, e)| lo <= s && e < hi).count();
+                    assert_eq!(p.complete(), count);
+                    assert_eq!(p.start_ns, r.clock[0].0.duration_since(base).as_nanos());
+                    assert_eq!(p.end_ns, r.clock[4].1.duration_since(base).as_nanos());
+                }
+                assert_eq!(
+                    observe(&t, 5).is_ok(),
+                    rows.iter().all(|row| row.complete() != 0)
+                );
+            }
+            t[id].clock = original;
+        }
+    }
+
+    /// <summary>成功时原表逐行一致，标准错误不增加缺证行。</summary>
+    #[test]
+    fn successful_group_preserves_tables_without_failure_rows() {
+        let mut rounds = Vec::new();
+        let mut windows = Vec::new();
+        for _ in 0..ROUNDS {
+            let t = fixture();
+            windows.push(observe(&t, 5));
+            rounds.push(finish(t, 1, 5));
+        }
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        assert_eq!(
+            publish_window(&rounds, &windows, |r| expected.push(r.to_string())),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_group(
+                1,
+                5,
+                fixture,
+                |r| actual.push(r.to_string()),
+                |_| panic!("成功轮不输出缺证行")
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(actual, expected);
     }
 }
