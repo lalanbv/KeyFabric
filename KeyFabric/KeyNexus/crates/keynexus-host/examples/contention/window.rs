@@ -25,6 +25,9 @@ pub(super) struct Progress {
     slow_outside: usize,
     // 对每个等长时间段取八个读者的最小完整操作数。只有全员有进展时才非零。
     min_per_slice: [usize; SLICES],
+    // 仅在交集为正时有定义。各人不足目标数的最长子窗可跨越上述固定分段。
+    below_one_ns: [u128; READERS],
+    below_500_ns: [u128; READERS],
     millis_inside: usize,
     millis_outside: usize,
     long_gaps: usize,
@@ -43,12 +46,22 @@ pub(super) struct Progress {
 
 impl Progress {
     /// <summary>独立行保留旧表和诊断格式，八方缺证时也能核对局部交叠。</summary>
-    pub(super) fn report_overlap(&self, mode: &str, index: usize) {
+    pub(super) fn report_windows(&self, mode: &str, index: usize) {
         if let Some(s) = &self.short_overlap {
             eprintln!(
                 "同槽短场交叠 模式={mode} 场次={index} 每人交叠项={:?} 最多同时在途={} 零时长项={}",
                 s.items, s.peak, s.zero
             );
+        }
+        if self.lower_ns < self.upper_ns {
+            eprintln!(
+                "同槽缺证（ns） 模式={mode} 场次={index} 交集={} 不足1项最长={:?} 不足500项最长={:?}",
+                self.upper_ns - self.lower_ns,
+                self.below_one_ns,
+                self.below_500_ns
+            );
+        } else {
+            eprintln!("同槽缺证（ns） 模式={mode} 场次={index} 无正交集");
         }
     }
 
@@ -140,6 +153,8 @@ pub(super) fn analyze(
         slow_inside: 0,
         slow_outside: 0,
         min_per_slice: [usize::MAX; SLICES],
+        below_one_ns: [0; READERS],
+        below_500_ns: [0; READERS],
         millis_inside: 0,
         millis_outside: 0,
         long_gaps: 0,
@@ -201,6 +216,22 @@ pub(super) fn analyze(
                 progress.slow_outside += usize::from(ns > LIMIT_NS);
                 progress.millis_outside += usize::from(u128::from(ns) >= MILLIS_NS);
             }
+        }
+        if span_ns > 0 {
+            // 本人全部时刻已核对，复用交集分位数的同一段完整项。零项时没有首下标。
+            let first = if *count == 0 {
+                0
+            } else {
+                progress.first[reader] - reader * per_thread
+            };
+            let items = &batch[first..first + *count];
+            let one = progress::longest_shortfall(items, lower, upper, 1);
+            let many = progress::longest_shortfall(items, lower, upper, 500);
+            assert!(one <= many && many <= span_ns);
+            assert_eq!(one == span_ns, *count == 0);
+            assert_eq!(many == span_ns, *count < 500);
+            progress.below_one_ns[reader] = one;
+            progress.below_500_ns[reader] = many;
         }
         for (minimum, n) in progress.min_per_slice.iter_mut().zip(slices) {
             *minimum = (*minimum).min(n);
@@ -288,6 +319,51 @@ mod tests {
             .collect()
     }
 
+    /// <summary>固定八段全部有证，仍可有比一段更长的跨段缺证窗。共同窗外的两端不计入。</summary>
+    #[test]
+    fn shortfall_crosses_certified_slices() {
+        let base = Instant::now();
+        let mut batches = vec![
+            trace(
+                base,
+                &[
+                    (10, 10),
+                    (11, 11),
+                    (20, 20),
+                    (39, 39),
+                    (40, 40),
+                    (50, 50),
+                    (60, 60),
+                    (70, 70),
+                    (80, 80),
+                    (89, 90),
+                ]
+            );
+            READERS
+        ];
+        batches[3] = trace(
+            base,
+            &[
+                (0, 10),
+                (10, 11),
+                (20, 20),
+                (30, 30),
+                (40, 40),
+                (50, 50),
+                (60, 60),
+                (70, 70),
+                (80, 80),
+                (90, 120),
+            ],
+        );
+        let (all, p) = analyze(batches, 10);
+        assert_eq!(all.len(), 80);
+        assert_eq!(p.min_per_slice, [1; SLICES]);
+        assert_eq!(p.below_one_ns, [18, 18, 18, 9, 18, 18, 18, 18]);
+        assert_eq!(p.below_500_ns, [80; READERS]);
+        assert!(p.observed());
+    }
+
     /// <summary>包含左边界与零耗时，排除右边界和跨界项，仍逐项保留慢样本及恰好达标项。</summary>
     #[test]
     fn half_open_window_preserves_all_durations() {
@@ -328,6 +404,8 @@ mod tests {
         let (all, p) = analyze(batches, 3);
         assert_eq!((p.lower_ns, p.upper_ns), (10, 20));
         assert_eq!(p.complete, [2, 0, 2, 2, 2, 2, 2, 2]);
+        assert_eq!(p.below_one_ns, [7, 10, 7, 7, 7, 7, 7, 7]);
+        assert_eq!(p.below_500_ns, [10; READERS]);
         assert!(!p.observed());
         assert_eq!(all.len(), 24);
         assert_eq!(p.tails(&mut all.clone()), None);

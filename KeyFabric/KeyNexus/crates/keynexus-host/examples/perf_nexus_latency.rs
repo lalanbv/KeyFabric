@@ -339,7 +339,7 @@ fn bench_slot_8_thread_contention(
         "同槽采样（ns） 场次={round_index} 每线程预热={warmup} 每线程采样={per_thread} {progress}"
     );
     report_reader_tails("原始", round_index, tails);
-    progress.report_overlap("原始", round_index);
+    progress.report_windows("原始", round_index);
     (summary, tails.is_some())
 }
 
@@ -447,7 +447,7 @@ fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
                 s.samples, s.p50_ns, s.p95_ns, s.p99_ns, s.max_ns,
             );
             report_reader_tails(mode, index, tails);
-            progress.report_overlap(mode, index);
+            progress.report_windows(mode, index);
         }
     }
     // 旧场次已全部输出。另用独立行名，避免与原表、分段会合或连续长场配错。
@@ -464,7 +464,7 @@ fn report_reader_controls(key: &[u8], rounds: usize, warmup: usize) {
             Some(tail) => report(&tail),
             None => report(&"八方未证实，不报告分组"),
         }
-        progress.report_overlap("让行短场", index);
+        progress.report_windows("让行短场", index);
     }
 }
 
