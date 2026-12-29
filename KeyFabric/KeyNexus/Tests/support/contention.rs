@@ -14,6 +14,8 @@ struct Phase {
     generation: usize,
     arrived: usize,
     closed: bool,
+    #[cfg(test)]
+    first_release: Option<std::time::Instant>,
 }
 
 impl Round {
@@ -26,6 +28,11 @@ impl Round {
         let generation = state.generation;
         state.arrived += 1;
         if state.arrived == self.workers {
+            // 仅单元测试保留最后一人到达、首次发布前的时刻。后续阶段不得覆盖。
+            #[cfg(test)]
+            if generation == 0 {
+                state.first_release = Some(std::time::Instant::now());
+            }
             state.arrived = 0;
             state.generation += 1;
             self.changed.notify_all();
@@ -35,6 +42,12 @@ impl Round {
             }
         }
         (state.generation != generation).then_some(())
+    }
+
+    /// <summary>在采样结束后读取第一次成功会合的发布标记。取消的初始会合没有标记。</summary>
+    #[cfg(test)]
+    pub(super) fn first_release(&self) -> Option<std::time::Instant> {
+        self.state.lock().unwrap().first_release
     }
 }
 
@@ -144,6 +157,25 @@ mod tests {
             assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"worker"));
             assert_eq!(Arc::strong_count(&owners), 1);
         }
+    }
+
+    /// <summary>首个标记在所有预热结束之后，同一轮重复会合时不被后续阶段覆盖。</summary>
+    #[test]
+    fn first_release_is_shared_and_stable() {
+        let times = collect(4, |_| {
+            |round: &Round| {
+                assert!(round.first_release().is_none());
+                let before = std::time::Instant::now();
+                round.wait()?;
+                let after = std::time::Instant::now();
+                let first = round.first_release().unwrap();
+                assert!(before <= first && first <= after);
+                round.wait()?;
+                assert_eq!(round.first_release(), Some(first));
+                Some(first)
+            }
+        });
+        assert!(times.iter().all(|t| *t == times[0]));
     }
 
     /// <summary>已完成的会合不受随后离场影响，收集结果仍按创建顺序排列。</summary>

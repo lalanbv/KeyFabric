@@ -29,6 +29,8 @@ use crate::crypto::{WriteMethodKind, constant_time_eq_32};
 use crate::gate::{CommitPermit, Registration, RuntimeGate, acquire_dual_permits};
 use crate::pool::{BoundedPool, PoolLease};
 use crate::secret::{AuthBuffer, RevealBuffer, SecretBuffer, SecretInput};
+#[cfg(test)]
+use crate::tests::admission_stages::{Point, mark};
 
 /// Lightweight zero-allocation proof of the verified destination bound to an attempt.
 ///
@@ -506,7 +508,11 @@ impl SlotLock {
 
     /// <summary>仅共享已成功观测过的当前本地版本。看到独占请求就让行，状态判定始终以槽锁为准。</summary>
     fn try_repeated_admission(&self) -> Option<RwLockReadGuard<'_, SlotInner>> {
+        #[cfg(test)]
+        mark(Point::BeforeShared);
         let inner = self.try_shared()?;
+        #[cfg(test)]
+        mark(Point::Holding);
         // 首次观测与轮换会修改观测版本或变更序号，只能在独占路径提交。
         if inner.state == SlotStateKind::Baseline
             && inner.rev != CLOSED_REV
@@ -3321,6 +3327,8 @@ impl SlotCore {
             None,
             out,
         )?;
+        #[cfg(test)]
+        mark(Point::Returned);
         Ok(record)
     }
 
@@ -3429,6 +3437,8 @@ impl SlotCore {
                     return Err(NexusError::Forbidden);
                 }
                 let record = self.copy_auth(&inner, expected_credential_rev, attempt, out)?;
+                #[cfg(test)]
+                mark(Point::Copied);
                 return Ok((record, false));
             }
         }
