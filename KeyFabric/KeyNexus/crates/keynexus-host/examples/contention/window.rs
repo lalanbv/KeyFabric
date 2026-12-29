@@ -1,5 +1,7 @@
 //! 八读同槽的实际采样区间。线程会合只说明可以开始，不代表已执行操作。
 
+#[path = "bursts.rs"]
+mod bursts;
 #[path = "progress.rs"]
 mod progress;
 
@@ -44,6 +46,9 @@ pub(super) struct Progress {
     peak_peers: Option<(usize, usize)>,
     // 仅每人五百项的短场，包含共同窗口之外的操作，不参与原有进展和分位数判定。
     short_overlap: Option<progress::Overlap>,
+    // 在原地分组之前保存按读者计算的结果，起点始终使用本人原轮序号。
+    whole: Option<[bursts::Worst; READERS]>,
+    inside: Option<[bursts::Worst; READERS]>,
 }
 
 impl Progress {
@@ -65,6 +70,8 @@ impl Progress {
         } else {
             eprintln!("同槽缺证（ns） 模式={mode} 场次={index} 无正交集");
         }
+        bursts::report(mode, index, "全轮", &self.whole);
+        bursts::report(mode, index, "交集", &self.inside);
     }
 
     /// <summary>每个读者至少有一次完整操作，跨越交集的慢操作不能充当进展。</summary>
@@ -167,6 +174,8 @@ pub(super) fn analyze(
         peers_outside: [0; READERS],
         peak_peers: None,
         short_overlap: None,
+        whole: None,
+        inside: None,
     };
     let mut all = Vec::with_capacity(READERS * per_thread);
     for (reader, (count, batch)) in progress.complete.iter_mut().zip(&batches).enumerate() {
@@ -262,6 +271,10 @@ pub(super) fn analyze(
         progress.peers_outside.iter().sum::<usize>(),
         progress.millis_outside
     );
+    // 全部时序检查已经结束。只读原序数组，保留原有的分组、整轮排序和退出条件。
+    let starts = std::array::from_fn(|i| i * per_thread);
+    progress.whole = bursts::measure(&all, per_thread, &starts, &[per_thread; READERS]);
+    progress.inside = bursts::measure(&all, per_thread, &progress.first, &progress.complete);
     (all, progress)
 }
 
