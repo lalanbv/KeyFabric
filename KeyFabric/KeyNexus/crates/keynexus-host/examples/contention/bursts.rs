@@ -1,14 +1,15 @@
 //! 从同一名读者的原序时延找出连续五百次准入的最差 p99，不跨读者拼窗。
 
 use super::super::SHORT_SAMPLES as WIDTH;
-use super::{LIMIT_NS, READERS};
+use super::{LIMIT_NS, READERS, progress};
+use std::time::Instant;
 
 // 最近秩为 n − floor(n / 100)，五百项对应第六大。相同时每项都要计入。
 const TOP: usize = WIDTH / 100 + 1;
 
 /// <summary>首次位置按本人的原始采样序号从一开始，超限数按不同的窗口起点计。</summary>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Worst {
+struct Worst {
     p99: u64,
     first: usize,
     above: usize,
@@ -68,7 +69,7 @@ fn scan(ns: &[u64], offset: usize) -> Worst {
 }
 
 /// <summary>只在八人均有足量样本时计算该范围。各段的起始下标相对整轮合池数组。</summary>
-pub(super) fn measure(
+fn measure(
     ns: &[u64],
     per_thread: usize,
     first: &[usize; READERS],
@@ -85,14 +86,102 @@ pub(super) fn measure(
     }))
 }
 
+/// <summary>本人首个最差窗内的同伴进展，以及该窗首个等于 p99 的操作内的见证人数。</summary>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Witness {
+    span_ns: u128,
+    one: usize,
+    five_hundred: usize,
+    least: usize,
+    item: usize,
+    peers: usize,
+}
+
+/// <summary>两次二分只数完整落入 [start, end) 的项。先去掉穿过左界的项，空窗亦得零。</summary>
+fn complete(batch: &[(Instant, Instant)], start: Instant, end: Instant) -> usize {
+    let first = batch.partition_point(|&(begin, _)| begin < start);
+    batch[first..].partition_point(|&(_, finish)| finish < end)
+}
+
+/// <summary>输入已按本人核对时序。窗口包含项间空档，单项则严格复用毫秒峰的见证定义。</summary>
+fn witness(
+    batches: &[Vec<(Instant, Instant)>],
+    reader: usize,
+    ns: &[u64],
+    worst: Worst,
+) -> Witness {
+    let first = worst.first - 1;
+    // 在同一人的未分组原序列中取首个相等项。并列时不根据见证人数挑选。
+    let item = first
+        + ns[first..first + WIDTH]
+            .iter()
+            .position(|&n| n == worst.p99)
+            .expect("最近秩必须取自本人的最差窗");
+    let batch = &batches[reader];
+    let left = batch[first].0;
+    let right = batch[first + WIDTH - 1].1;
+    let (start, end) = batch[item];
+    let mut result = Witness {
+        span_ns: right.duration_since(left).as_nanos(),
+        one: 0,
+        five_hundred: 0,
+        least: usize::MAX,
+        item: item + 1,
+        peers: progress::peers(batches, reader, start, end),
+    };
+    for (id, other) in batches.iter().enumerate() {
+        if id != reader {
+            let count = complete(other, left, right);
+            result.one += usize::from(count > 0);
+            result.five_hundred += usize::from(count >= WIDTH);
+            result.least = result.least.min(count);
+        }
+    }
+    debug_assert!(result.peers <= result.one);
+    result
+}
+
+/// <summary>同一范围的原有统计和新增见证一起生成。任何人不足五百项时两者都缺证。</summary>
+#[derive(Debug)]
+pub(super) struct Group {
+    worst: [Worst; READERS],
+    witnesses: [Witness; READERS],
+}
+
+/// <summary>时刻与时延均按读者排列，交集的首窗位置也已换回本人原轮序号。</summary>
+pub(super) fn analyze(
+    ns: &[u64],
+    batches: &[Vec<(Instant, Instant)>],
+    first: &[usize; READERS],
+    counts: &[usize; READERS],
+) -> Option<Group> {
+    let n = batches[0].len();
+    let worst = measure(ns, n, first, counts)?;
+    let witnesses = std::array::from_fn(|i| witness(batches, i, &ns[i * n..(i + 1) * n], worst[i]));
+    Some(Group { worst, witnesses })
+}
+
 /// <summary>全轮和交集按同一读者顺序独立列出。缺证不能发布部分读者的结果。</summary>
-pub(super) fn report(mode: &str, index: usize, scope: &str, data: &Option<[Worst; READERS]>) {
-    if let Some(rows) = data {
+pub(super) fn report(mode: &str, index: usize, scope: &str, data: &Option<Group>) {
+    if let Some(Group {
+        worst: rows,
+        witnesses,
+    }) = data
+    {
         eprintln!(
             "同槽连续{WIDTH}（ns） 模式={mode} 场次={index} 范围={scope} 最差p99={:?} 首窗起项={:?} 超限窗={:?}",
             rows.map(|r| r.p99),
             rows.map(|r| r.first),
             rows.map(|r| r.above)
+        );
+        eprintln!(
+            "同槽最差窗见证（ns） 模式={mode} 场次={index} 范围={scope} 跨度={:?} 同伴有项={:?} 同伴满{WIDTH}={:?} 同伴最少项={:?} 首个等值项={:?} 单项同伴={:?}",
+            witnesses.map(|w| w.span_ns),
+            witnesses.map(|w| w.one),
+            witnesses.map(|w| w.five_hundred),
+            witnesses.map(|w| w.least),
+            witnesses.map(|w| w.item),
+            witnesses.map(|w| w.peers)
         );
     } else {
         eprintln!(
@@ -104,6 +193,89 @@ pub(super) fn report(mode: &str, index: usize, scope: &str, data: &Option<[Worst
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// <summary>穷举五个刻度上的三项合法时序与所有半开窗，逐项过滤对照两次二分。</summary>
+    #[test]
+    fn complete_matches_every_small_window() {
+        let base = Instant::now();
+        let ticks: [_; 5] = std::array::from_fn(|i| base + Duration::from_nanos(i as u64));
+        let mut cases = 0;
+        for mut code in 0..5usize.pow(6) {
+            let t: [_; 6] = std::array::from_fn(|_| {
+                let tick = ticks[code % 5];
+                code /= 5;
+                tick
+            });
+            if !t.is_sorted() {
+                continue;
+            }
+            let batch = [(t[0], t[1]), (t[2], t[3]), (t[4], t[5])];
+            for (i, &left) in ticks.iter().enumerate() {
+                for &right in &ticks[i..] {
+                    let expected = batch
+                        .iter()
+                        .filter(|&&(s, e)| left <= s && e < right)
+                        .count();
+                    assert_eq!(complete(&batch, left, right), expected);
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 3150);
+    }
+
+    /// <summary>六个相等毫秒项取首个，单项只见两人，整窗可见四人。右界同刻和本人均不得计入。</summary>
+    #[test]
+    fn tied_peak_and_window_have_distinct_witnesses() {
+        let base = Instant::now();
+        let at = |n| base + Duration::from_nanos(n);
+        let right = at(998_000_000);
+        let mut batches = vec![vec![(right, right); 500]; READERS];
+        for (i, slot) in batches[0].iter_mut().enumerate() {
+            let start = at(i as u64 * 2_000_000);
+            *slot = (
+                start,
+                if i < 6 {
+                    start + Duration::from_millis(1)
+                } else {
+                    start
+                },
+            );
+        }
+        batches[1].fill((base, base));
+        batches[2].fill((at(1_000_000), at(1_000_000)));
+        batches[2][0] = (base, at(1_000_000));
+        batches[3][..499].fill((at(999_999), at(999_999)));
+        batches[7][0] = (at(997_999_999), at(997_999_999));
+        let (_, result) = super::super::analyze(batches, 500);
+        assert!(result.inside.is_none());
+        let group = result.whole.unwrap();
+        assert_eq!(group.worst[0].p99, 1_000_000);
+        assert_eq!(
+            group.witnesses[0],
+            Witness {
+                span_ns: 998_000_000,
+                one: 4,
+                five_hundred: 2,
+                least: 0,
+                item: 1,
+                peers: 2,
+            }
+        );
+        assert_eq!(
+            group.witnesses[1],
+            Witness {
+                span_ns: 0,
+                one: 0,
+                five_hundred: 0,
+                least: 0,
+                item: 1,
+                peers: 0,
+            }
+        );
+        assert_eq!(result.peak_peers, Some((0, 2)));
+    }
 
     /// <summary>独立基准逐窗排序，用最近秩正向定义计算，不复用候选筛选或超限计数。</summary>
     fn reference(ns: &[u64], offset: usize) -> Worst {
@@ -226,7 +398,6 @@ mod tests {
     /// <summary>最晚起步排除六个慢项，末项同刻也不作证。原地分组后仍保留全部原始值。</summary>
     #[test]
     fn reader_bursts_use_actual_intersection_before_partitioning() {
-        use std::time::{Duration, Instant};
         let origin = Instant::now();
         let mut batches = Vec::new();
         let mut expected = Vec::new();
@@ -248,8 +419,8 @@ mod tests {
         }
         let (mut merged, progress) = super::super::analyze(batches, 520);
         assert_eq!(merged, expected);
-        let full = progress.whole.unwrap();
-        let inside = progress.inside.unwrap();
+        let full = progress.whole.as_ref().unwrap().worst;
+        let inside = progress.inside.as_ref().unwrap().worst;
         assert_eq!(
             full[0],
             Worst {
@@ -270,6 +441,20 @@ mod tests {
         assert_eq!(inside[1].p99, 100);
         assert_eq!(inside[2].first, 7);
         assert_eq!(inside[READERS - 1].first, 1);
+        // 交集内读者零的最差窗从第八项开始，首个等值项仍按本人原轮编号。
+        let w = progress.inside.as_ref().unwrap().witnesses[0];
+        assert_eq!(
+            w,
+            Witness {
+                span_ns: 49_942_000,
+                one: 7,
+                five_hundred: 7,
+                least: 500,
+                item: 502,
+                peers: 7,
+            }
+        );
+        assert_eq!(progress.whole.as_ref().unwrap().witnesses[0].least, 493);
         assert!(progress.tails(&mut merged).is_some());
         merged.sort_unstable();
         expected.sort_unstable();
