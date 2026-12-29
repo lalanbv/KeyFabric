@@ -152,6 +152,9 @@ jobs:
           gcc --version | head -n 1
           ${{ matrix.python }} -B KeyFabric/Tests/go-scout/run.py
 
+      - name: KeyNexus C ABI from Go
+        run: ${{ matrix.python }} -B KeyFabric/Tests/go-nexus/run.py
+
       - name: Host runtime fixtures
         working-directory: KeyFabric/KeyNexus
         run: |
