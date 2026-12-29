@@ -47,8 +47,8 @@ pub(super) struct Progress {
     // 仅每人五百项的短场，包含共同窗口之外的操作，不参与原有进展和分位数判定。
     short_overlap: Option<progress::Overlap>,
     // 在原地分组之前保存按读者计算的结果，起点始终使用本人原轮序号。
-    whole: Option<[bursts::Worst; READERS]>,
-    inside: Option<[bursts::Worst; READERS]>,
+    whole: Option<bursts::Group>,
+    inside: Option<bursts::Group>,
 }
 
 impl Progress {
@@ -273,8 +273,8 @@ pub(super) fn analyze(
     );
     // 全部时序检查已经结束。只读原序数组，保留原有的分组、整轮排序和退出条件。
     let starts = std::array::from_fn(|i| i * per_thread);
-    progress.whole = bursts::measure(&all, per_thread, &starts, &[per_thread; READERS]);
-    progress.inside = bursts::measure(&all, per_thread, &progress.first, &progress.complete);
+    progress.whole = bursts::analyze(&all, &batches, &starts, &[per_thread; READERS]);
+    progress.inside = bursts::analyze(&all, &batches, &progress.first, &progress.complete);
     (all, progress)
 }
 
