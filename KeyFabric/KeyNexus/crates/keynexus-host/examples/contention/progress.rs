@@ -75,7 +75,7 @@ pub(super) fn shortest(
 }
 
 /// <summary>在正交集内，求该读者完整操作不足目标数的最长整数纳秒子窗。输入仅含窗内完整项。</summary>
-pub(super) fn longest_shortfall(
+pub(crate) fn longest_shortfall(
     items: &[(Instant, Instant)],
     lower: Instant,
     upper: Instant,

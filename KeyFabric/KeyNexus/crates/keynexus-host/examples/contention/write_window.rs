@@ -1,15 +1,25 @@
 //! <summary>单列八读一写时间交集。仅在显式选择的示例中使用，不在准入或写入处添加测点。</summary>
 
+use super::super::window::longest_shortfall;
 use super::{
     ExitCode, LatencySummary, READERS, ROUNDS, RoundResult, SAMPLES, Trace, WARMUP, finish,
     measure, publish, summarize,
 };
+
+/// <summary>每名读者只计完整落在九方交集内的样本。缺证时长也包含两端没有完整项的区间。</summary>
+struct Reader {
+    timing: LatencySummary,
+    millis: usize,
+    short_one_ns: u128,
+    short_five_hundred_ns: u128,
+}
 
 /// <summary>四组分别为交集读、写完后读、其余读和交集写。整轮读写仍由原表给出。</summary>
 struct Window {
     span_ns: u128,
     min_reads: usize,
     groups: [Option<LatencySummary>; 4],
+    readers: [Reader; READERS],
 }
 
 type Observation = Result<Window, &'static str>;
@@ -67,17 +77,31 @@ fn observe(traces: &[Trace], samples: usize) -> Observation {
     assert_eq!(sizes[..3].iter().sum::<usize>(), READERS * samples);
     // 先得到精确容量再归并。不得对分组的分位数做平均，也不把空组记为零时延。
     let mut bins = sizes.map(Vec::with_capacity);
-    for (id, trace) in traces.iter().enumerate() {
+    let readers = std::array::from_fn(|id| {
+        let trace = &traces[id];
         let (first, limit, after) = cuts[id];
-        if id == READERS {
-            bins[3].extend_from_slice(&trace.ns[first..limit]);
-        } else {
-            bins[0].extend_from_slice(&trace.ns[first..limit]);
-            bins[1].extend_from_slice(&trace.ns[after..]);
-            bins[2].extend_from_slice(&trace.ns[..first]);
-            bins[2].extend_from_slice(&trace.ns[limit..after]);
+        let offset = bins[0].len();
+        bins[0].extend_from_slice(&trace.ns[first..limit]);
+        bins[1].extend_from_slice(&trace.ns[after..]);
+        bins[2].extend_from_slice(&trace.ns[..first]);
+        bins[2].extend_from_slice(&trace.ns[limit..after]);
+
+        // 本人的非空片段直接在合池中排序，原时刻和耗时仍按采样顺序一一对应。
+        // 之后合池对全部原值重新排序，少数人的长尾即使落在合池 p99 之后也有单列。
+        let times = &trace.clock[first..limit];
+        let values = &mut bins[0][offset..];
+        let timing = summarize(values);
+        // 已按耗时升序排列，二分寻找首个达到一毫秒的样本，包含恰好等于阈值的所有项。
+        let millis = values.len() - values.partition_point(|&ns| ns < 1_000_000);
+        Reader {
+            timing,
+            millis,
+            short_one_ns: longest_shortfall(times, lo, hi, 1),
+            short_five_hundred_ns: longest_shortfall(times, lo, hi, 500),
         }
-    }
+    });
+    let (first, limit, _) = cuts[READERS];
+    bins[3].extend_from_slice(&traces[READERS].ns[first..limit]);
     for (bin, size) in bins.iter().zip(sizes) {
         assert_eq!(bin.len(), size);
     }
@@ -85,6 +109,7 @@ fn observe(traces: &[Trace], samples: usize) -> Observation {
         span_ns: hi.duration_since(lo).as_nanos(),
         min_reads,
         groups: bins.map(|mut bin| (!bin.is_empty()).then(|| summarize(&mut bin))),
+        readers,
     })
 }
 
@@ -133,6 +158,33 @@ fn publish_window(
                     "| {round} | {name} | {span} | {min} | 0 | — | — | — | — |"
                 ));
             }
+        }
+    }
+    // 追加独立表，以角色开头，保留原来两表的数值轮号与列顺序。
+    emit(format_args!("# 九方交集逐人读（ns，仅完整项）"));
+    emit(format_args!(
+        "| 角色 | 轮 | 样本 | p50 | p95 | p99 | 最大 | ≥1ms项 | 不足1项最长 | 不足500项最长 |"
+    ));
+    emit(format_args!(
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    ));
+    for (index, observation) in windows.iter().enumerate() {
+        let window = observation.as_ref().unwrap();
+        for (id, reader) in window.readers.iter().enumerate() {
+            let g = reader.timing;
+            emit(format_args!(
+                "| 窗内读{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                id + 1,
+                index + 1,
+                g.samples,
+                g.p50_ns,
+                g.p95_ns,
+                g.p99_ns,
+                g.max_ns,
+                reader.millis,
+                reader.short_one_ns,
+                reader.short_five_hundred_ns
+            ));
         }
     }
     ExitCode::SUCCESS
@@ -203,6 +255,61 @@ mod tests {
         assert_eq!(original[READERS + 1].timing.max_ns, 20);
     }
 
+    /// <summary>读者八仅三项完整，全部排在合池 p99 之后。毫秒边界、最短与最长缺证窗均按本人取值。</summary>
+    #[test]
+    fn write_window_preserves_tail_hidden_by_pool() {
+        let mut traces = fixture();
+        let base = traces[0].clock[0].0;
+        let at = |ns| base + Duration::from_nanos(ns);
+        let hi = 10_000_000;
+        for (id, trace) in traces.iter_mut().enumerate() {
+            trace.clock.clear();
+            trace.ns.clear();
+            for i in 0..501 {
+                let (start, end) = if id == READERS - 1 {
+                    match i {
+                        0 => (0, 1_000_000),
+                        1 => (1_000_000, 1_999_999),
+                        2 => (1_999_999, 3_999_999),
+                        // 恰好在右端结束的毫秒项不能计入，后续同刻项也在窗外。
+                        3 => (3_999_999, hi),
+                        _ => (hi, hi),
+                    }
+                } else if i == 500 {
+                    (500, hi)
+                } else {
+                    (i, i + 1)
+                };
+                trace.clock.push((at(start), at(end)));
+                trace.ns.push(end - start);
+            }
+        }
+        let w = observe(&traces, 501).unwrap();
+        let pool = w.groups[0].unwrap();
+        assert_eq!(
+            (pool.samples, pool.p99_ns, pool.max_ns),
+            (3503, 1, 2_000_000)
+        );
+        assert_eq!(w.min_reads, 3);
+        let rare = &w.readers[READERS - 1];
+        assert_eq!(rare.timing.samples, 3);
+        assert_eq!(
+            (rare.timing.p50_ns, rare.timing.p99_ns),
+            (1_000_000, 2_000_000)
+        );
+        assert_eq!(rare.millis, 2);
+        assert_eq!(rare.short_one_ns, 8_000_000);
+        assert_eq!(rare.short_five_hundred_ns, w.span_ns);
+        for regular in &w.readers[..READERS - 1] {
+            assert_eq!(regular.timing.samples, 500);
+            assert_eq!((regular.timing.max_ns, regular.millis), (1, 0));
+            assert_eq!(regular.short_one_ns, w.span_ns - 500);
+            assert_eq!(regular.short_five_hundred_ns, w.span_ns - 1);
+        }
+        // 若个人排序污染原轨迹，原顺序中倒置的前两项会在再次核对时触发不匹配。
+        assert!(observe(&traces, 501).is_ok());
+    }
+
     /// <summary>即使全组有共同提交，也要拒绝读者或写者跨过整窗以及没有正交集。</summary>
     #[test]
     fn write_window_requires_each_reader_and_writer_to_finish_inside() {
@@ -244,6 +351,9 @@ mod tests {
         t[3].ns = times.map(|(s, e)| e - s).to_vec();
         let w = observe(&t, 5).unwrap();
         assert_eq!((w.span_ns, w.min_reads), (10, 1));
+        assert_eq!(w.readers[3].timing.samples, 1);
+        assert_eq!(w.readers[3].timing.p99_ns, 2);
+        assert_eq!(w.readers[3].short_one_ns, 9);
         assert_eq!(w.groups.map(|g| g.unwrap().samples), [15, 6, 19, 3]);
         assert_eq!(w.groups[2].unwrap().max_ns, 16);
     }
@@ -267,7 +377,15 @@ mod tests {
             publish_window(&rounds, &windows, |r| lines.push(r.to_string())),
             ExitCode::SUCCESS
         );
-        assert_eq!(lines.len(), 6 + 14 * ROUNDS);
+        assert_eq!(lines.len(), 9 + (14 + READERS) * ROUNDS);
+        for (index, line) in lines[9 + 14 * ROUNDS..].iter().enumerate() {
+            let id = index % READERS + 1;
+            let round = index / READERS + 1;
+            assert_eq!(
+                line,
+                &format!("| 窗内读{id} | {round} | 4 | 1 | 1 | 1 | 1 | 0 | 9 | 20 |")
+            );
+        }
         assert_eq!(
             lines
                 .iter()
