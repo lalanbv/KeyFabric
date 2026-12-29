@@ -2,7 +2,7 @@
 
 `keynexus-ffi` 把本地宿主包装成 C 函数，生成动态库与静态库，由 B 维护。头文件 [keynexus.h](../crates/keynexus-ffi/include/keynexus.h) 手写，是调用方的依据，每个函数的状态与释放规则都写在其中。对应 [#345](https://github.com/lalanbv/KeyFabric/issues/345) 与 [12 号文档的 C ABI 合同](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/12-rust-sdk.md#4-c-abi-与动态库)。
 
-**ABI 未冻结**，任何构建都可能改变，先比较 `kf_nexus_abi_version()`。本页的检查只用合成数据，不建立网络连接，也不代表任何产品已接入。
+**ABI 未冻结**，任何构建都可能改变，先比较 `kf_nexus_abi_version()`。本页的检查只用合成数据，不访问外部网络，也不代表任何产品已接入。
 
 ## 用法
 
@@ -73,8 +73,10 @@ cargo test --locked -p keynexus-ffi
 
 两个 SDK 头文件的公共声明是否逐字相同、能否并用，在主库的[头文件并用测试](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Tests/contract/tests/ffi_headers.rs)中核对，需要 `gcc`。
 
+主库另有一个 Go 程序经动态库向本机 HTTPS 服务发送，并在同一进程装载两个 SDK 的动态库，CI 在 Windows x64 与 Linux x64 上运行。[Go 宿主对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/go-nexus)
+
 ## 未验证
 
-- 从 C、C++ 或 Go 实际装载动态库并经 HTTPS 发送，以及同一进程装载两个 SDK 的动态库。
+- C、C++ 与 Go 以外的语言，以及从 C 或 C++ 程序实际发送。
 - 静态库、卸载动态库，以及 Windows x64 与 Linux x64 以外的平台。
 - 调用方、HTTP 库与托管运行时中的 Key 副本。C ABI 一侧不声明零分配。
