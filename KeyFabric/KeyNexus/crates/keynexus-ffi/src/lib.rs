@@ -1,6 +1,18 @@
-//! KeyNexus C ABI (KF-18). Not implemented yet.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! The C ABI of a KeyNexus host. `include/keynexus.h` is the contract for callers; this crate
+//! implements it and adds no authority of its own to `keynexus-host`.
 //!
-//! 当前仅在编译期核对受管尝试将依赖的宿主签名。没有对外导出、运行期注册或认证操作。
+//! No Rust type, allocation or panic crosses the boundary, and there are no callbacks. Keys go
+//! into buffers of the caller, and only a single prepared attempt can obtain one for a request.
+//!
+//! The ABI is not frozen.
+
+mod abi;
+mod attempt;
+mod guard;
+mod host;
+mod slot;
 
 use keynexus_core::AuthBuffer;
 use keynexus_host::{
@@ -8,6 +20,14 @@ use keynexus_host::{
 };
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{AdmissionRecord, EgressNetworkPolicy, NexusError, ProfileId};
+
+pub use abi::*;
+pub use attempt::*;
+pub use guard::{kf_attempt_t, kf_local_admin_t, kf_nexus_t};
+pub use host::*;
+pub use slot::*;
+
+// 编译期核对受管尝试所依赖的宿主签名（#368）。
 
 /// <summary>准备阶段返回持有宿主登记的单次尝试。后续查验和准入只借用它。</summary>
 const _: fn(&LocalNexusRuntime, &ProfileId) -> Result<PreparedAttempt, NexusError> =
