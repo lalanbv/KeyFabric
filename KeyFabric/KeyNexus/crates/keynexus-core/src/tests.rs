@@ -11,6 +11,7 @@ use crate::{
     VerifiedDestinationRef,
 };
 
+pub(crate) mod admission_stages;
 mod local_properties;
 
 const KEY_A: &[u8] = b"synthetic-kf08-key-alpha";
