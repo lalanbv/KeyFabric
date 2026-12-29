@@ -50,8 +50,8 @@ def build(work, env, cgo):
     return program
 
 
-def main():
-    library = only(
+def build_library():
+    return only(
         [
             name
             for item in artifacts(["build", "--manifest-path", str(SCOUT), "-p", "keyscout-ffi"])
@@ -60,7 +60,10 @@ def main():
         ],
         "动态库",
     )
-    host = only(
+
+
+def build_host():
+    return only(
         [
             item["executable"]
             for item in artifacts(
@@ -71,6 +74,10 @@ def main():
         ],
         "宿主测试程序",
     )
+
+
+def main():
+    library, host = build_library(), build_host()
     for tool in ("go", "gcc"):
         if shutil.which(tool) is None:
             sys.exit(f"找不到 {tool}")

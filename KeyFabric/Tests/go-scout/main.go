@@ -4,7 +4,8 @@
 // 由 run.py 构建依赖并启动。唯一的参数是宿主测试程序的路径。
 //
 // 开启 cgo 时使用 cgo.go 与 settings.go，由编译器按 keyscout.h 核对。关闭 cgo 时使用
-// nocgo_windows.go，它自行声明布局并装载动态库。两者各有一个 run。
+// nocgo_windows.go，它自行声明布局并装载动态库。两者各有一个 run，在 steps_*.go 中。
+// magpie-pilot 复用除 steps_*.go 与 settings.go 以外的文件。
 package main
 
 import (
