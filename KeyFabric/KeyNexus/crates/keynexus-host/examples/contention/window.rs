@@ -16,11 +16,32 @@ const LIMIT_NS: u64 = 30_000;
 const SLICES: usize = 8;
 const MILLIS_NS: u128 = 1_000_000;
 
+/// <summary>全轮按创建次序保留八人的原始范围与两类累计时长。没有共同窗时仍能逐人核对。</summary>
+#[derive(Debug, Default)]
+struct ReaderTimes {
+    starts: [u128; READERS],
+    ends: [u128; READERS],
+    items: [u128; READERS],
+    gaps: [u128; READERS],
+}
+
+impl fmt::Display for ReaderTimes {
+    /// <summary>起止共用全轮原点，累计时长不含首项前与末项后的时间。</summary>
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "首项开始={:?} 末项结束={:?} 单项合计={:?} 空档合计={:?}",
+            self.starts, self.ends, self.items, self.gaps
+        )
+    }
+}
+
 /// <summary>边界均相对最早首项开始。没有交集时保留原始逆序边界。</summary>
 #[derive(Debug)]
 pub(super) struct Progress {
     lower_ns: u128,
     upper_ns: u128,
+    times: ReaderTimes,
     complete: [usize; READERS],
     // 各读者的时刻单调，窗内完整项在原数组中必连续。仅在每人至少一项时使用首下标。
     first: [usize; READERS],
@@ -72,6 +93,7 @@ impl Progress {
         }
         bursts::report(mode, index, "全轮", &self.whole);
         bursts::report(mode, index, "交集", &self.inside);
+        eprintln!("同槽逐人时间（ns） 模式={mode} 场次={index} {}", self.times);
     }
 
     /// <summary>每个读者至少有一次完整操作，跨越交集的慢操作不能充当进展。</summary>
@@ -156,6 +178,7 @@ pub(super) fn analyze(
     let mut progress = Progress {
         lower_ns: lower.checked_duration_since(origin).unwrap().as_nanos(),
         upper_ns: upper.checked_duration_since(origin).unwrap().as_nanos(),
+        times: ReaderTimes::default(),
         complete: [0; READERS],
         first: [0; READERS],
         max_ns: 0,
@@ -182,13 +205,20 @@ pub(super) fn analyze(
         let mut slices = [0; SLICES];
         // 首项不含起步偏移。项间空档含校验、记录、可能的会合与调度，不能归入准入时延。
         let mut prior = batch[0].0;
+        progress.times.starts[reader] = prior.duration_since(origin).as_nanos();
+        let mut items_ns = 0_u128;
+        let mut gaps_ns = 0_u128;
         for &(start, end) in batch {
             assert!(start >= prior && end >= start, "同槽采样时钟回退");
             let gap_ns = start.duration_since(prior).as_nanos();
+            gaps_ns += gap_ns;
             progress.max_gap_ns = progress.max_gap_ns.max(gap_ns);
             progress.long_gaps += usize::from(gap_ns >= MILLIS_NS);
             prior = end;
-            let ns = u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX);
+            // 两类区间互不重叠。用原始纳秒分别累加，避免从分位数或截断后的单项反推总时长。
+            let elapsed_ns = end.duration_since(start).as_nanos();
+            items_ns += elapsed_ns;
+            let ns = u64::try_from(elapsed_ns).unwrap_or(u64::MAX);
             all.push(ns);
             // 左闭右开。与上界同刻的完成不能证明早于最早离场。低分辨率下允许零耗时。
             let inside = lower <= start && end < upper;
@@ -228,6 +258,9 @@ pub(super) fn analyze(
                 progress.millis_outside += usize::from(u128::from(ns) >= MILLIS_NS);
             }
         }
+        progress.times.ends[reader] = prior.duration_since(origin).as_nanos();
+        progress.times.items[reader] = items_ns;
+        progress.times.gaps[reader] = gaps_ns;
         if span_ns > 0 {
             // 本人全部时刻已核对，复用交集分位数的同一段完整项。零项时没有首下标。
             let first = if *count == 0 {
@@ -435,10 +468,53 @@ mod tests {
             batches[7] = trace(base, &[(start, 12), (12, 13)]);
             let (all, p) = analyze(batches, 2);
             assert_eq!((p.lower_ns, p.upper_ns), (u128::from(start), 10));
+            assert_eq!(p.times.starts[7], u128::from(start));
+            assert_eq!(p.times.ends[7], 13);
+            assert_eq!(p.times.items[7], 13 - u128::from(start));
+            assert_eq!(p.times.gaps, [0; READERS]);
             assert!(!p.observed() && p.complete == [0; READERS]);
             assert_eq!(all.len(), 16);
             assert!(p.to_string().contains("共同进展=未证实"));
             assert_eq!(p.tails(&mut all.clone()), None);
+        }
+    }
+
+    /// <summary>最早起步者不在首位。相接、零时长、多个空档和跨界样本都按个人全轮核对。</summary>
+    #[test]
+    fn reader_times_separate_startup_items_and_gaps() {
+        let base = Instant::now();
+        let mut batches = vec![trace(base, &[(15, 17), (18, 18), (20, 24)]); READERS];
+        batches[3] = trace(base, &[(10, 15), (15, 19), (23, 30)]);
+        batches[6] = trace(base, &[(13, 13), (19, 19), (22, 22)]);
+        let (all, p) = analyze(batches, 3);
+        assert!(p.observed());
+        assert_eq!((p.lower_ns, p.upper_ns), (5, 12));
+        assert_eq!(
+            p.times.to_string(),
+            "首项开始=[5, 5, 5, 0, 5, 5, 3, 5] 末项结束=[14, 14, 14, 20, 14, 14, 12, 14] 单项合计=[6, 6, 6, 16, 6, 6, 0, 6] 空档合计=[3, 3, 3, 4, 3, 3, 9, 3]"
+        );
+        for (reader, values) in all.chunks_exact(3).enumerate() {
+            let items = values.iter().map(|&v| u128::from(v)).sum::<u128>();
+            assert_eq!(items, p.times.items[reader]);
+            assert_eq!(
+                p.times.ends[reader] - p.times.starts[reader],
+                items + p.times.gaps[reader]
+            );
+        }
+    }
+
+    /// <summary>全轮同刻时保留八个零，单笔和连续零时长都不产生空档或共同进展。</summary>
+    #[test]
+    fn coincident_reader_times_preserve_zero_totals() {
+        let base = Instant::now();
+        for n in [1, 500] {
+            let (all, p) = analyze(vec![vec![(base, base); n]; READERS], n);
+            assert!(!p.observed());
+            assert_eq!(all, vec![0; n * READERS]);
+            assert_eq!(p.times.starts, [0; READERS]);
+            assert_eq!(p.times.ends, [0; READERS]);
+            assert_eq!(p.times.items, [0; READERS]);
+            assert_eq!(p.times.gaps, [0; READERS]);
         }
     }
 
