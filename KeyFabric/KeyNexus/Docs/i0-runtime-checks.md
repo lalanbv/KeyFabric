@@ -108,6 +108,19 @@ cargo test --manifest-path Tests/runtime/Cargo.toml --locked --test runtime_iden
 
 这些 Rust 夹具使用缩小的合成池和确定性事件，以有限状态探索检查登记、许可和停止的交错。完整 I0 仍需实机挂起和唤醒、实际实现的容量及性能证据、剩余 wire 契约和独立评审。 [运行时向量](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/27-runtime-lifecycle-contract.md#5-首批可复现反例) · [M0 冻结产物](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Docs/24-implementation-contract-audit.md#m0-冻结产物)
 
+### 同一笔提交的两级许可
+
+```sh
+cargo test --locked -p keynexus-core --test joint_permit --test shutdown_gate
+cargo test --locked --release -p keynexus-core --test zero_alloc_admission joint_permit_
+```
+
+宿主与控制期为同一次提交提供许可时，用 `keynexus_core::gate::JointPermit::acquire` 依次传入这两个作用域的登记。任一门拒绝时返回原错误，自动归还已取得的宿主许可。持有守卫时只做本次有界内存决定。提交结束、拒绝或异常展开时销毁守卫，之后才能结束登记。原有 `acquire_dual_permits` 仍可分别交还两份许可，调用方自行管理各自的归还时机。
+
+联合守卫先退控制许可，再退宿主许可。每门用自己的计数决定是否封闭，最后才逐门通知等待者。两门没有合成一个原子状态。第一把通知锁即使发生竞争，也不会再延长本次另一份许可的持有期。通知本身仍可能等待，另一侧已休眠的等待者也可能较晚醒来。封闭后仍需等登记清理才能排空。
+
+第一条命令在测试编译单元里直接使用门控源码，取通知锁前记录两侧状态，并以原有独立许可和多等待者用例复核兼容性。第二条命令对实际库分别计量首次取得与归还、停机通知和再次尝试，含控制拒绝后的宿主回滚。只计当前线程窗口内的普通分配、清零分配和重分配，建门、登记和最终清理在窗外。
+
 ### 回调复入与线程隔离
 
 ```sh
