@@ -74,6 +74,32 @@ pub(super) fn shortest(
     Some(required)
 }
 
+/// <summary>在正交集内，求该读者完整操作不足目标数的最长整数纳秒子窗。输入仅含窗内完整项。</summary>
+pub(super) fn longest_shortfall(
+    items: &[(Instant, Instant)],
+    lower: Instant,
+    upper: Instant,
+    target: usize,
+) -> u128 {
+    assert!(lower < upper && target > 0);
+    let n = items.len();
+    if n < target {
+        return upper.duration_since(lower).as_nanos();
+    }
+    // 左闭右开。左端从共同窗起点开始时，右端最远可取第 target 项结束，恰好不含它。
+    let mut longest = items[target - 1].1.duration_since(lower).as_nanos();
+    // 左端只有越过某个起点才会减少完整项。越过第 i 项后，最早左端为其起点加 1 ns，
+    // 右端可取第 i + target 项的结束。起点相同的一组只需最后一项，之前的候选不会更长。
+    // 直接从跨度扣 1，避免构造超界时刻。同刻起止使跨度为零时没有正长候选。
+    for (&(start, _), &(_, end)) in items.iter().zip(&items[target..]) {
+        let width = end.duration_since(start).as_nanos().saturating_sub(1);
+        longest = longest.max(width);
+    }
+    // 越过倒数第 target 项的起点后，即使一直延至右边界也凑不够目标数。
+    let tail = upper.duration_since(items[n - target].0).as_nanos();
+    longest.max(tail - 1)
+}
+
 /// <summary>仅统计在本次操作内至少完整执行一项的其他读者，同一人多次完成也只计一次。</summary>
 pub(super) fn peers(
     batches: &[Vec<(Instant, Instant)>],
@@ -97,6 +123,61 @@ pub(super) fn peers(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// <summary>独立枚举每个整数子窗，按原边界逐项计数。包含空轨迹、相等时刻及无正长缺证窗。</summary>
+    #[test]
+    fn longest_shortfall_matches_every_subwindow() {
+        let base = Instant::now();
+        let at = |n| base + Duration::from_nanos(n);
+        for len in 0..=4 {
+            // 同一条轨迹任意相邻端点可相等。四个时刻的全部非递减序列覆盖重复起点和跨项间隔。
+            for mut code in 0..1_usize << (4 * len) {
+                let mut times = [0; 8];
+                for t in &mut times[..2 * len] {
+                    *t = (code & 3) as u64;
+                    code >>= 2;
+                }
+                if !times[..2 * len].is_sorted() {
+                    continue;
+                }
+                let items: Vec<_> = times[..2 * len]
+                    .chunks_exact(2)
+                    .map(|p| (at(p[0]), at(p[1])))
+                    .collect();
+                for k in 1..=len + 1 {
+                    let mut expected = 0;
+                    for left in 0..4 {
+                        for right in left + 1..=4 {
+                            let count = items
+                                .iter()
+                                .filter(|&&(s, e)| at(left) <= s && e < at(right))
+                                .count();
+                            if count < k {
+                                expected = expected.max(right - left);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        longest_shortfall(&items, base, at(4), k),
+                        u128::from(expected)
+                    );
+                }
+            }
+        }
+    }
+
+    /// <summary>刚满五百项、重复起点、跨越五百个起点和尾窗分别决定结果，右端同刻完成不作证。</summary>
+    #[test]
+    fn five_hundred_shortfall_keeps_exact_edges() {
+        let base = Instant::now();
+        let at = |n| base + Duration::from_nanos(n);
+        let mut items = vec![(at(10), at(10)); 500];
+        assert_eq!(longest_shortfall(&items[..499], base, at(30), 500), 30);
+        assert_eq!(longest_shortfall(&items, base, at(30), 500), 19);
+        assert_eq!(longest_shortfall(&items, base, at(20), 500), 10);
+        items.extend([(at(50), at(51)); 500]);
+        assert_eq!(longest_shortfall(&items, base, at(60), 500), 40);
+    }
 
     /// <summary>逐对检查严格交叠，另在每个起点枚举全部在途项。保留零耗时项作为独立计数。</summary>
     fn direct_overlap(batches: &[Vec<(Instant, Instant)>]) -> Overlap {
