@@ -10,6 +10,9 @@
 //! 文档未规定拒绝的错误种类，所以拒绝只断言「准备或准入失败，且没有交出 key」。
 //! 放行时核对交出的正是该叶子的合成 key，以确认解析到了正确的叶子。
 
+mod common;
+
+use common::direct_evidence;
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, LocalSlotAdmin, ModelSpec, NexusBuilder,
@@ -18,10 +21,10 @@ use keynexus_host::{
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
-    EndpointId, IntegrationLevel, OperationKind, ProfileId, ProviderBinding, ProviderId,
-    ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft, RouteGroupDef,
-    RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode, RoutePolicyKind,
-    SlotAccessPolicy, VersionLabel,
+    EgressNetworkPolicy, EndpointId, IntegrationLevel, OperationKind, ProfileId, ProviderBinding,
+    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
+    RouteGroupDef, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
+    RoutePolicyKind, SlotAccessPolicy, VersionLabel,
 };
 
 const ROUTE: RouteId = RouteId::from_bytes([0x52; 16]);
@@ -158,11 +161,10 @@ fn attempt(host: &Host, wire: &str, i: usize) -> Option<Vec<u8>> {
         .runtime
         .prepare_route_attempt(&host.profile, ROUTE, Some(&wire), leaf.target)
         .ok()?;
-    let conn = VerifiedConnection::verify_route_attempt(
+    let conn = VerifiedConnection::verify_route_with_egress_policy(
         &attempt,
-        leaf.destination.clone(),
-        leaf.host,
-        true,
+        &direct_evidence(&leaf.destination, leaf.host),
+        &EgressNetworkPolicy::public_direct(),
     )
     .expect("目标地址与绑定一致，连接核验须通过");
     let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();

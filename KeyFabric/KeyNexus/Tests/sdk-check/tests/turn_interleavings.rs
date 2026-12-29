@@ -11,6 +11,9 @@
 //!
 //! 随机数由固定种子产生，失败信息给出种子和步数，可直接复现。只使用合成 key。
 
+mod common;
+
+use common::direct_evidence;
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, LocalSlotAdmin, ModelSpec, NexusBuilder, PreparedAttempt,
@@ -19,10 +22,10 @@ use keynexus_host::{
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, ConversationId,
-    ConversationLeaf, ConversationTargetMode, DisplayLabel, EndpointId, MigrationContextPolicy,
-    MigrationProposalId, OperationKind, ProfileId, ProviderBinding, ProviderId, ProviderModelId,
-    RouteGroupId, RouteGroupSnapshot, RouteMemberUseId, SlotAccessPolicy, ToolActionId,
-    ToolActionOutcome, TurnBlockedReason, TurnId, TurnState,
+    ConversationLeaf, ConversationTargetMode, DisplayLabel, EgressNetworkPolicy, EndpointId,
+    MigrationContextPolicy, MigrationProposalId, OperationKind, ProfileId, ProviderBinding,
+    ProviderId, ProviderModelId, RouteGroupId, RouteGroupSnapshot, RouteMemberUseId,
+    SlotAccessPolicy, ToolActionId, ToolActionOutcome, TurnBlockedReason, TurnId, TurnState,
 };
 
 const SEEDS: u64 = 2_000;
@@ -500,11 +503,10 @@ impl World {
         let allowed = !sealed && lost.is_empty() && !route_changed && !already_admitted;
         assert_eq!(attempt.prepared.is_cancelled(), sealed, "封闭信号");
 
-        let connection = VerifiedConnection::verify(
+        let connection = VerifiedConnection::verify_with_egress_policy(
             &attempt.prepared,
-            leaf.destination.clone(),
-            leaf.destination.tls_server_name(),
-            true,
+            &direct_evidence(&leaf.destination, leaf.destination.tls_server_name()),
+            &EgressNetworkPolicy::public_direct(),
         );
         let mut key = AuthBuffer::<MAX_API_KEY_LEN>::new();
         let admitted = connection.and_then(|connection| {

@@ -7,8 +7,11 @@
 //!
 //! 所有地址、名称和 key 都是合成数据，不建立连接。
 
+mod common;
+
 use std::net::IpAddr;
 
+use common::direct_evidence;
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     CatalogPageAttempt, CatalogRefreshTicket, DialedConnectionEvidence, LocalNexusRuntime,
@@ -219,6 +222,7 @@ impl Entries {
     }
 
     /// 同上顺序的旧入口。它们收不到地址、代理、重定向和池纪元。
+    #[allow(deprecated, reason = "旧入口保留期间须继续对照其判定；弃用提示见 #367")]
     fn without_policy(&self, evidence: &DialedConnectionEvidence) -> [Verdict; 4] {
         let to = || evidence.dialed_destination.clone();
         let name = evidence.verified_tls_server_name.as_str();
@@ -385,18 +389,7 @@ fn every_policy_entry_makes_the_documented_decision() {
 fn page_and_probe_tokens_admit_only_their_own_attempt() {
     let entries = start();
     let runtime = &entries.runtime;
-    let evidence = DialedConnectionEvidence {
-        dialed_destination: entries.destination.clone(),
-        resolved_ip: "93.184.216.34".parse().unwrap(),
-        verified_tls_server_name: HOST.to_owned(),
-        tls_chain_verified: true,
-        tls_boundary: TlsBoundary::Direct,
-        proxy_authority: None,
-        followed_redirect: false,
-        reused_from_pool: false,
-        pool_policy_epoch: 0,
-        current_policy_epoch: 0,
-    };
+    let evidence = direct_evidence(&entries.destination, HOST);
     let [dispatch, route, page, probe] = entries
         .with_policy(&evidence, &EgressNetworkPolicy::public_direct())
         .map(Result::unwrap);
