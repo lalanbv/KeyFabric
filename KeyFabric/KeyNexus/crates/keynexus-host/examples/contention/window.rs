@@ -4,6 +4,8 @@
 mod progress;
 
 use super::tails::Split;
+// 让混写交集沿用同一套左闭右开边界，其他纯读统计保持私有。
+pub(super) use progress::longest_shortfall;
 use std::fmt;
 use std::time::Instant;
 
