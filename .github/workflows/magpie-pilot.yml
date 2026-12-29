@@ -1,0 +1,59 @@
+name: magpie pilot
+
+# 把 KeyScout 控制器与固定提交的 magpie 源码一起编译并运行（KF-18，#346）。
+# 与主检查分开：这里下载并运行第三方源码及其 Go 依赖。只读权限，不使用 secret，不上传制品。
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/magpie-pilot.yml
+      - KeyFabric/Tests/magpie-pilot/**
+      - KeyFabric/Tests/go-scout/**
+      - KeyFabric/KeyScout/crates/keyscout-ffi/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: magpie-pilot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pilot:
+    name: magpie pilot (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: python3
+          - os: windows-latest
+            python: python
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          go version
+          gcc --version | head -n 1
+
+      - name: Go format
+        if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l KeyFabric/Tests/magpie-pilot KeyFabric/Tests/go-scout | tee /dev/stderr)"
+
+      - name: Pilot
+        run: ${{ matrix.python }} -B KeyFabric/Tests/magpie-pilot/run.py
