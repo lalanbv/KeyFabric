@@ -26,7 +26,7 @@ use crate::control::{
     has_any_current_write_permission, method_permitted_ignoring_pause, validate_lease_ttl_ms,
 };
 use crate::crypto::{WriteMethodKind, constant_time_eq_32};
-use crate::gate::{CommitPermit, Registration, RuntimeGate, acquire_dual_permits};
+use crate::gate::{JointPermit, Registration, RuntimeGate};
 use crate::pool::{BoundedPool, PoolLease};
 use crate::secret::{AuthBuffer, RevealBuffer, SecretBuffer, SecretInput};
 #[cfg(test)]
@@ -59,8 +59,7 @@ pub struct ControlAdmissionContext<'a> {
 /// 字段按声明顺序释放，先归还许可、再解锁，最后销毁本次结算的过期授权。</remarks>
 #[must_use = "完成发布后才能释放槽锁和短许可"]
 pub struct CatalogCommitGuard<'a> {
-    _control: Option<CommitPermit<'a>>,
-    _host: CommitPermit<'a>,
+    _permits: JointPermit<'a>,
     inner: RwLockWriteGuard<'a, SlotInner>,
     _retired: RetiredGrants,
 }
@@ -1008,14 +1007,11 @@ impl SlotCore {
         }
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_host_permit, _control_permit) =
-            if let Some(control_registration) = control_registration {
-                let (host_permit, control_permit) =
-                    acquire_dual_permits(host_registration, control_registration)?;
-                (host_permit, Some(control_permit))
-            } else {
-                (host_registration.try_permit()?, None)
-            };
+        let _permits = if let Some(control_registration) = control_registration {
+            JointPermit::acquire(host_registration, control_registration)?
+        } else {
+            JointPermit::from_host(host_registration.try_permit()?)
+        };
         inner.require_open()?;
         if inner.rev != if_rev {
             return Err(NexusError::Conflict);
@@ -1375,7 +1371,7 @@ impl SlotCore {
         }
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+        let _permits = JointPermit::acquire(host_reg, control_reg)?;
         inner.require_open()?;
         let sample = clock.sample_verified()?;
         inner.settle_expired(sample, &mut retired)?;
@@ -1507,7 +1503,7 @@ impl SlotCore {
         let mut retired = RetiredGrants::new();
         let mut prepared_slot = Some(prepared);
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+        let _permits = JointPermit::acquire(host_reg, control_reg)?;
         inner.require_open()?;
         let sample = clock.sample_verified()?;
         inner.settle_expired(sample, &mut retired)?;
@@ -1622,7 +1618,7 @@ impl SlotCore {
         let mut retired = RetiredGrants::new();
         let mut prepared_slot = Some(prepared);
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+        let _permits = JointPermit::acquire(host_reg, control_reg)?;
         inner.require_open()?;
         let sample = window.sample_for_commit()?;
         let clock = window.clock;
@@ -1679,7 +1675,7 @@ impl SlotCore {
         }
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (h_permit, c_permit) = acquire_dual_permits(host_reg, control_reg)?;
+        let permits = JointPermit::acquire(host_reg, control_reg)?;
         inner.require_open()?;
         let sample = clock.sample_verified()?;
         inner.settle_expired(sample, &mut retired)?;
@@ -1697,7 +1693,7 @@ impl SlotCore {
         }
         let material_arc = Arc::clone(&grant.original_material);
         // 在释放双短许可与槽锁后再深拷贝材料，避免锁内堆分配。
-        drop((c_permit, h_permit));
+        drop(permits);
         drop(inner);
         drop(retired);
         Ok((*material_arc).clone())
@@ -1719,7 +1715,7 @@ impl SlotCore {
         }
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().ok()?;
-        let (_host, _control) = acquire_dual_permits(host_reg, control_reg).ok()?;
+        let _permits = JointPermit::acquire(host_reg, control_reg).ok()?;
         inner.require_open().ok()?;
         if !inner.organization_allows {
             return None;
@@ -1779,7 +1775,7 @@ impl SlotCore {
                 std::panic::resume_unwind(payload);
             }
         };
-        let (host, control) = acquire_dual_permits(host_reg, control_reg)?;
+        let permits = JointPermit::acquire(host_reg, control_reg)?;
         if clock.is_faulted() {
             return Err(NexusError::ClockFault);
         }
@@ -1795,8 +1791,7 @@ impl SlotCore {
         }
         Ok(BindTargetCommitGuard {
             _guard: CatalogCommitGuard {
-                _control: Some(control),
-                _host: host,
+                _permits: permits,
                 inner,
                 _retired: retired,
             },
@@ -1829,7 +1824,7 @@ impl SlotCore {
             lease,
         ) = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+            let _permits = JointPermit::acquire(host_reg, control_reg)?;
             if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
                 return Err(NexusError::Forbidden);
             }
@@ -1922,7 +1917,7 @@ impl SlotCore {
         }
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+        let _permits = JointPermit::acquire(host_reg, control_reg)?;
         if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
             return Err(NexusError::Forbidden);
         }
@@ -2085,7 +2080,7 @@ impl SlotCore {
         let mut retired = RetiredGrants::new();
         let result = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+            let _permits = JointPermit::acquire(host_reg, control_reg)?;
             if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
                 return Err(NexusError::Forbidden);
             }
@@ -2411,7 +2406,7 @@ impl SlotCore {
 
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+        let _permits = JointPermit::acquire(host_reg, control_reg)?;
         if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
             return Err(NexusError::Forbidden);
         }
@@ -2573,7 +2568,7 @@ impl SlotCore {
         }
         let mut retired = RetiredGrants::new();
         let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-        let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+        let _permits = JointPermit::acquire(host_reg, control_reg)?;
         if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
             return Err(NexusError::Forbidden);
         }
@@ -2677,7 +2672,7 @@ impl SlotCore {
         let mut retired = RetiredGrants::new();
         let read_id = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            let (_h, _c) = acquire_dual_permits(host_reg, control_reg)?;
+            let _permits = JointPermit::acquire(host_reg, control_reg)?;
             inner.require_open()?;
             let sample = clock.sample_verified()?;
             inner.settle_expired(sample, &mut retired)?;
@@ -2878,7 +2873,7 @@ impl SlotCore {
             audit_lease,
         ) = {
             let mut inner = self.inner.lock().map_err(|_| NexusError::Unavailable)?;
-            let (_h, _c) = acquire_dual_permits(&host_reg, &control_reg)?;
+            let _permits = JointPermit::acquire(&host_reg, &control_reg)?;
             if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
                 return Err(NexusError::Forbidden);
             }
@@ -3029,7 +3024,7 @@ impl SlotCore {
                 prepared.buffer.clear();
                 return Err(NexusError::ConnectionClosed);
             };
-            let Ok((_h, _c)) = acquire_dual_permits(host_reg, control_reg) else {
+            let Ok(_permits) = JointPermit::acquire(host_reg, control_reg) else {
                 prepared.buffer.clear();
                 return Err(NexusError::ConnectionClosed);
             };
@@ -3113,7 +3108,7 @@ impl SlotCore {
             }
             SlotStateKind::Leased => {
                 let ctx = control_ctx.ok_or(NexusError::Unavailable)?;
-                let (_h, _c) = acquire_dual_permits(registration, ctx.control_registration)?;
+                let _permits = JointPermit::acquire(registration, ctx.control_registration)?;
                 let sample = ctx.clock.sample_verified()?;
                 inner.settle_expired(sample, &mut retired)?;
                 if inner.state != SlotStateKind::Leased {
@@ -3219,9 +3214,9 @@ impl SlotCore {
         inner.require_open()?;
         let required_grant = control_ctx.and_then(|ctx| ctx.required_use_grant);
         let leased = requires_credential && inner.state == SlotStateKind::Leased;
-        let (host, control) = if required_grant.is_some() || leased {
+        let permits = if required_grant.is_some() || leased {
             let ctx = control_ctx.ok_or(NexusError::Unavailable)?;
-            let (host, control) = acquire_dual_permits(registration, ctx.control_registration)?;
+            let permits = JointPermit::acquire(registration, ctx.control_registration)?;
             // 授权与租约在同一时钟样本上结算。过期授权的析构留到许可和槽锁释放后。
             let sample = ctx.clock.sample_verified()?;
             inner.settle_expired(sample, &mut retired)?;
@@ -3235,9 +3230,9 @@ impl SlotCore {
                     return Err(NexusError::Forbidden);
                 }
             }
-            (host, Some(control))
+            permits
         } else {
-            (registration.try_permit()?, None)
+            JointPermit::from_host(registration.try_permit()?)
         };
 
         if requires_credential && inner.state == SlotStateKind::Blocked {
@@ -3259,8 +3254,7 @@ impl SlotCore {
             return Err(NexusError::NoCurrentValue);
         }
         Ok(CatalogCommitGuard {
-            _control: control,
-            _host: host,
+            _permits: permits,
             inner,
             _retired: retired,
         })
@@ -3453,7 +3447,7 @@ impl SlotCore {
         // before admitting either `Baseline` or `Leased` credentials (`15` §使用权在发送时单独检查).
         if let Some(ctx) = control_ctx {
             if let Some(req_grant_id) = ctx.required_use_grant {
-                let (_h, _c) = acquire_dual_permits(registration, ctx.control_registration)?;
+                let _permits = JointPermit::acquire(registration, ctx.control_registration)?;
                 let sample = ctx.clock.sample_verified()?;
                 inner.settle_expired(sample, &mut retired)?;
                 if inner.state == SlotStateKind::Closed || inner.rev == CLOSED_REV {
@@ -3491,7 +3485,7 @@ impl SlotCore {
             }
             SlotStateKind::Leased => {
                 let ctx = control_ctx.ok_or(NexusError::Unavailable)?;
-                let (_h, _c) = acquire_dual_permits(registration, ctx.control_registration)?;
+                let _permits = JointPermit::acquire(registration, ctx.control_registration)?;
                 let sample = ctx.clock.sample_verified()?;
                 inner.settle_expired(sample, &mut retired)?;
                 if inner.state != SlotStateKind::Leased {

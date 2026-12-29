@@ -759,3 +759,44 @@ fn partitioned_registration_and_permits_do_not_allocate() {
         assert_eq!(gate.active_registrations(), 0);
     }
 }
+
+/// <summary>单独核对联合许可从取得到归还、两门最后通知、第一门拒绝与第二门拒绝回滚。</summary>
+#[test]
+fn joint_permit_release_and_rollback_do_not_allocate() {
+    use keynexus_core::gate::JointPermit;
+
+    calibrate();
+    for (stop_host, stop_control) in [(false, false), (true, false), (false, true), (true, true)] {
+        let host = RuntimeGate::new_partitioned(1, 1);
+        let control = RuntimeGate::new(1);
+        let h = host.register_control_linked().unwrap();
+        let c = control.register().unwrap();
+        let (_, first) = count_window(|| {
+            let joint = JointPermit::acquire(&h, &c).unwrap();
+            if stop_host {
+                host.request_stop();
+            }
+            if stop_control {
+                control.request_stop();
+            }
+            drop(black_box(joint));
+        });
+        assert_eq!(first, AllocCounts::default());
+        let (result, retry) = count_window(|| JointPermit::acquire(&h, &c).map(drop));
+        assert_eq!(retry, AllocCounts::default());
+        if stop_host || stop_control {
+            assert_eq!(result, Err(NexusError::RuntimeStopping));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(host.is_sealed(), stop_host);
+        assert_eq!(control.is_sealed(), stop_control);
+        assert_eq!((host.active_permits(), control.active_permits()), (0, 0));
+        assert_eq!(host.active_control_linked_registrations(), 1);
+        assert_eq!(control.active_registrations(), 1);
+        host.request_stop();
+        control.request_stop();
+        drop((h, c));
+        assert!(host.is_drained() && control.is_drained());
+    }
+}

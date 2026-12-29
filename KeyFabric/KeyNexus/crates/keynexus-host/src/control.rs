@@ -9,12 +9,12 @@ use keynexus_core::control::{
     ExternalSettingGrantContext, KeyReadConnection, OnboardingWindow, PairingDisclosure,
     pairing_material_digest,
 };
+use keynexus_core::gate::JointPermit;
 use keynexus_core::{
     BoundedPool, ConfirmationMatch, ControlClockGuard, EpochMacKey, ExternalWriteCommand,
     HostSlotMetadata, MonotonicClock, OperationReceipt, PendingConfirmationInfo, PoolLease,
     PreparedExternalKeyRead, PreparedGrantApproval, Registration, RevealBuffer, RuntimeGate,
-    SecretBuffer, SecretInput, SlotCore, WriteMethodKind, acquire_dual_permits,
-    validate_lease_ttl_ms,
+    SecretBuffer, SecretInput, SlotCore, WriteMethodKind, validate_lease_ttl_ms,
 };
 use keynexus_types::limits::{
     CONTROL_BOUND_IDLE_TIMEOUT_MS, CONTROL_BOUND_MAX_LIFETIME_MS, CONTROL_PREBIND_TIMEOUT_MS,
@@ -728,7 +728,7 @@ impl ControlRuntime {
         let result = (|| {
             let host_reg = self.inner.host_gate.register_control_linked()?;
             let control_reg = self.inner.control_gate.register()?;
-            let (_host, _control) = acquire_dual_permits(&host_reg, &control_reg)?;
+            let _permits = JointPermit::acquire(&host_reg, &control_reg)?;
             if self.inner.clock_guard.is_faulted() {
                 return Err(NexusError::Unavailable);
             }
@@ -822,7 +822,7 @@ impl ControlRuntime {
             .map_err(|_| NexusError::Unavailable)?;
         // 取时或等锁期间可能失信或退场。先保留失信错误，再用双许可排除已封闭的提交。
         self.inner.require_ready()?;
-        let (_host, _control) = acquire_dual_permits(&host, &control)?;
+        let _permits = JointPermit::acquire(&host, &control)?;
         if self.inner.clock_guard.is_faulted() {
             return Err(NexusError::ClockFault);
         }
@@ -1586,7 +1586,7 @@ impl ControlRuntime {
                 return Err(NexusError::ConnectionClosed);
             }
             // 复用物理连接已有的两级登记，不能靠握手前的就绪状态开启下一阶段。
-            let (_host, _control) = acquire_dual_permits(host, control)?;
+            let _permits = JointPermit::acquire(host, control)?;
             self.inner.require_ready()?;
             entry.prebind_deadline_ms = deadline;
             Ok(deadline)
@@ -1921,7 +1921,7 @@ impl ControlRuntime {
         };
         // 最终发布前按宿主到控制期取得短许可。停止先于许可时不改动连接、不消费新的请求编号，
         // 也不发布守卫；许可先取得时，停止必须等本次有限提交及其原有登记完成排空。
-        let (_host_permit, _control_permit) = acquire_dual_permits(&host_reg, &control_reg)?;
+        let permits = JointPermit::acquire(&host_reg, &control_reg)?;
         #[cfg(test)]
         self.inner.observe_final_bound_request_permits();
         self.inner.require_ready()?;
@@ -1958,8 +1958,7 @@ impl ControlRuntime {
             RequestState::Reserved
         };
         drop(coord);
-        drop(_host_permit);
-        drop(_control_permit);
+        drop(permits);
         Ok(BoundRequestGuard {
             inner: Arc::clone(&self.inner),
             conn_id,

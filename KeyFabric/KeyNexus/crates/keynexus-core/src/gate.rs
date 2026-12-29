@@ -538,29 +538,77 @@ pub struct CommitPermit<'a> {
     released: bool,
 }
 
-impl CommitPermit<'_> {
+impl<'a> CommitPermit<'a> {
     /// Releases this short permit before releasing the enclosing registration.
-    pub fn release(mut self) {
-        self.release_inner();
+    pub fn release(self) {
+        drop(self);
     }
 
-    fn release_inner(&mut self) {
+    /// <summary>先归还本门许可并尝试封闭。仅最后一份旧许可需在所有相关许可归还后通知。</summary>
+    fn retire(&mut self) -> Option<&'a RuntimeGate> {
         if self.released {
-            return;
+            return None;
         }
         self.released = true;
         let prev = self.gate.state.fetch_sub(PERMIT_ONE, Ordering::AcqRel);
         debug_assert!(permit_count(prev) >= 1, "permit count underflowed");
         if prev & STOP_REQUESTED != 0 && permit_count(prev) == 1 {
             let _ = self.gate.try_seal();
-            self.gate.wake_waiters();
+            return Some(self.gate);
         }
+        None
     }
 }
 
 impl Drop for CommitPermit<'_> {
+    /// <summary>单门许可仍在归还后立即通知，联合守卫已经归还的字段不再扣减。</summary>
     fn drop(&mut self) {
-        self.release_inner();
+        if let Some(gate) = self.retire() {
+            gate.wake_waiters();
+        }
+    }
+}
+
+/// <summary>同一笔有界内存提交所需的短许可。持有期间禁止等待、分配、I/O 或回调。</summary>
+/// <remarks>两门的状态仍各自排序。归还时先完成两侧计数和封闭判定，再逐门通知等待者。</remarks>
+#[must_use = "请持有守卫直到本次内存提交完成"]
+pub struct JointPermit<'a> {
+    host: CommitPermit<'a>,
+    control: Option<CommitPermit<'a>>,
+}
+
+impl<'a> JointPermit<'a> {
+    /// <summary>依次取得宿主和控制登记对应的短许可。任一门拒绝时原样返回错误，不保留部分许可。</summary>
+    /// <remarks>提交完成或提早返回时销毁守卫，之后才能结束两份登记。需分开归还时使用
+    /// [`acquire_dual_permits`]。</remarks>
+    pub fn acquire(host: &'a Registration, control: &'a Registration) -> Result<Self, NexusError> {
+        let (host, control) = acquire_dual_permits(host, control)?;
+        let mut permits = Self::from_host(host);
+        permits.control = Some(control);
+        Ok(permits)
+    }
+
+    /// <summary>从宿主许可开始构造守卫。仅在槽操作不依赖控制期时允许单独使用。</summary>
+    pub(crate) fn from_host(host: CommitPermit<'a>) -> Self {
+        Self {
+            host,
+            control: None,
+        }
+    }
+}
+
+impl Drop for JointPermit<'_> {
+    /// <summary>通知可能等待本门互斥量，不能把另一门的许可带入等待。</summary>
+    fn drop(&mut self) {
+        let control = self.control.as_mut().and_then(CommitPermit::retire);
+        let host = self.host.retire();
+        // 每次通知只取一把等待锁。封闭不等于排空，调用方仍持有原登记。
+        if let Some(gate) = control {
+            gate.wake_waiters();
+        }
+        if let Some(gate) = host {
+            gate.wake_waiters();
+        }
     }
 }
 
