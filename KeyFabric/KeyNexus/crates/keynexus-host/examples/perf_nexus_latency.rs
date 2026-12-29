@@ -7,7 +7,7 @@
 //! Usage:
 //!   cargo run --manifest-path KeyFabric/KeyNexus/Cargo.toml --locked --release \
 //!     --features control --example perf_nexus_latency -- \
-//!     [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes | --contention-writes-window]
+//!     [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes | --contention-writes-window | --control-spikes]
 
 #[path = "contention/admission.rs"]
 mod admission;
@@ -15,6 +15,8 @@ mod admission;
 mod contention;
 #[path = "contention/load.rs"]
 mod load;
+#[path = "contention/spikes.rs"]
+mod spikes;
 #[path = "contention/tails.rs"]
 mod tails;
 #[path = "contention/window.rs"]
@@ -921,6 +923,7 @@ enum BenchmarkError {
     LoadWorker(LoadWorkerError),
     ControlOperation,
     IncompleteRound,
+    Observation(&'static str),
 }
 
 impl From<LoadWorkerError> for BenchmarkError {
@@ -950,6 +953,7 @@ impl std::fmt::Display for BenchmarkError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LoadWorker(error) => write!(formatter, "load worker failed: {error}"),
+            Self::Observation(reason) => formatter.write_str(reason),
             Self::IncompleteRound => {
                 formatter.write_str("control sample count or load evidence does not match the plan")
             }
@@ -970,11 +974,21 @@ enum ControlScenario {
 impl ControlScenario {
     /// <summary>开窗前确定整轮样本数。短窗口可能在控制线程再次调度前就结束。</summary>
     fn measure(self, quick: bool, warmup: usize) -> Result<LatencySummary, BenchmarkError> {
+        self.measure_with(quick, warmup, &mut ())
+    }
+
+    /// <summary>静态选择观测方式。原场使用空实现，只有显式诊断记录逐笔边界。</summary>
+    fn measure_with(
+        self,
+        quick: bool,
+        warmup: usize,
+        probe: &mut impl spikes::Observe,
+    ) -> Result<LatencySummary, BenchmarkError> {
         // 用连续的真实操作覆盖更长区间，不根据见证是否出现来等待、追加或挑选样本。
         let samples = if quick { 16_384 } else { 50_000 };
         let summary = match self {
-            Self::Selection(mode) => bench_host_selection_admission(mode, warmup, samples)?,
-            Self::Disarm => bench_disarm_under_g18_overload(samples)?,
+            Self::Selection(mode) => bench_host_selection_admission(mode, warmup, samples, probe)?,
+            Self::Disarm => bench_disarm_under_g18_overload(samples, probe)?,
         };
         self.check_round(summary, samples)
     }
@@ -1001,10 +1015,12 @@ impl ControlScenario {
     }
 }
 
+/// <summary>以相同的预热、预绑定及输出校验运行宿主选择场。回收后才核对额外观测。</summary>
 fn bench_host_selection_admission(
     mode: ControlLoadMode,
     warmup: usize,
     samples: usize,
+    probe: &mut impl spikes::Observe,
 ) -> Result<LatencySummary, BenchmarkError> {
     let key = synthetic_key(256);
     let mut builder = NexusBuilder::new(ApplicationId::new("host-lat").unwrap());
@@ -1137,7 +1153,7 @@ fn bench_host_selection_admission(
             }
             let control = ctrl.clone();
             let gid = mat.approval.grant_id;
-            startup = load.start(move || {
+            startup = probe.start(&mut load, move || {
                 let pool_full = match control.accept_connection() {
                     Err(NexusError::ConnectionClosed) => true,
                     Ok(connection) => {
@@ -1207,7 +1223,7 @@ fn bench_host_selection_admission(
                 let written = black_box(out.as_bytes()).len();
                 black_box(adm);
                 out.clear();
-                let elapsed = elapsed_ns(start);
+                let elapsed = probe.elapsed(start, buf.len())?;
                 admission::check(Ok(adm), written, Ok(expected));
                 buf.push(elapsed);
             }
@@ -1216,6 +1232,7 @@ fn bench_host_selection_admission(
             .map(|started| load.finish_sampling(started))
             .transpose()?;
         if let Some(progress) = &mut load_progress {
+            probe.check(&buf)?;
             progress.coverage.locate(&mut buf);
         }
         let mut summary = summarize(&mut buf);
@@ -1234,7 +1251,11 @@ fn bench_host_selection_admission(
     sample_result
 }
 
-fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, BenchmarkError> {
+/// <summary>保留急停的整项计时与状态复核。附加记录错误同样经过停止和回收。</summary>
+fn bench_disarm_under_g18_overload(
+    samples: usize,
+    probe: &mut impl spikes::Observe,
+) -> Result<LatencySummary, BenchmarkError> {
     let key = synthetic_key(256);
     let mut builder = NexusBuilder::new(ApplicationId::new("disarm-lat").unwrap());
     let p = builder
@@ -1282,7 +1303,7 @@ fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, Ben
     let mut load = LoadWorkers::default();
     let sample_result = (|| {
         let control = ctrl.clone();
-        load.start(move || match control.accept_connection() {
+        probe.start(&mut load, move || match control.accept_connection() {
             Err(NexusError::ConnectionClosed) => true,
             Ok(connection) => {
                 control.disconnect(connection);
@@ -1307,7 +1328,7 @@ fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, Ben
                     .block_and_disarm()
                     .map_err(|_| BenchmarkError::ControlOperation)?;
                 black_box(disarmed_rev);
-                let sample_ns = elapsed_ns(start);
+                let sample_ns = probe.elapsed(start, buf.len())?;
                 let snapshot = admin.snapshot().unwrap();
                 if disarmed_rev <= armed_rev
                     || snapshot.rev != disarmed_rev
@@ -1319,6 +1340,7 @@ fn bench_disarm_under_g18_overload(samples: usize) -> Result<LatencySummary, Ben
             }
         }
         let mut load_progress = load.finish_sampling(sample_window_start)?;
+        probe.check(&buf)?;
         load_progress.coverage.locate(&mut buf);
         let mut summary = summarize(&mut buf);
         summary.load_progress = Some(load_progress);
@@ -1569,6 +1591,7 @@ enum BenchmarkMode {
     ContentionLocks(usize),
     ContentionWrites,
     ContentionWritesWindow,
+    ControlSpikes,
 }
 
 /// <summary>一次进程只运行一种模式；拒绝模糊输入，避免误把全量或快速结果记为交叉实验。</summary>
@@ -1576,6 +1599,7 @@ fn parse_mode(args: &[OsString]) -> Option<BenchmarkMode> {
     match args {
         [] => Some(BenchmarkMode::Full),
         [flag] if flag == "--quick" => Some(BenchmarkMode::Quick),
+        [flag] if flag == "--control-spikes" => Some(BenchmarkMode::ControlSpikes),
         [flag] if flag == "--contention-writes" => Some(BenchmarkMode::ContentionWrites),
         [flag] if flag == "--contention-writes-window" => {
             Some(BenchmarkMode::ContentionWritesWindow)
@@ -1798,6 +1822,7 @@ fn main() -> ExitCode {
     let quick = match parse_mode(&env::args_os().skip(1).collect::<Vec<_>>()) {
         Some(BenchmarkMode::Full) => false,
         Some(BenchmarkMode::Quick) => true,
+        Some(BenchmarkMode::ControlSpikes) => return spikes::report(),
         Some(BenchmarkMode::Contention(order)) => {
             report_contention_order(order);
             return ExitCode::SUCCESS;
@@ -1810,7 +1835,7 @@ fn main() -> ExitCode {
         Some(BenchmarkMode::ContentionWritesWindow) => return writes::report_window(),
         None => {
             eprintln!(
-                "用法：perf_nexus_latency [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes | --contention-writes-window]"
+                "用法：perf_nexus_latency [--quick | --contention-order 0..3 | --contention-locks 0..3 | --contention-writes | --contention-writes-window | --control-spikes]"
             );
             return ExitCode::FAILURE;
         }
@@ -2424,9 +2449,13 @@ mod tests {
     /// <summary>实宿主过载场景不把平台调度影响误判为操作结果错误；有效轮必须包含完整样本。</summary>
     #[test]
     fn overloaded_benchmarks_validate_control_results_and_overlap() {
-        let admission =
-            super::bench_host_selection_admission(super::ControlLoadMode::Overloaded, 0, 500);
-        let disarm = super::bench_disarm_under_g18_overload(500);
+        let admission = super::bench_host_selection_admission(
+            super::ControlLoadMode::Overloaded,
+            0,
+            500,
+            &mut (),
+        );
+        let disarm = super::bench_disarm_under_g18_overload(500, &mut ());
         for result in [admission, disarm] {
             match result {
                 Ok(summary) => {
@@ -2523,7 +2552,12 @@ mod tests {
             parse(&["--contention-writes-window"]),
             Some(BenchmarkMode::ContentionWritesWindow)
         );
+        assert_eq!(
+            parse(&["--control-spikes"]),
+            Some(BenchmarkMode::ControlSpikes)
+        );
         for extra in [
+            "--control-spikes",
             "0",
             "--quick",
             "--contention-writes-window",
@@ -2531,6 +2565,8 @@ mod tests {
             "--contention-locks",
             "--contention-order",
         ] {
+            assert_eq!(parse(&["--control-spikes", extra]), None);
+            assert_eq!(parse(&[extra, "--control-spikes"]), None);
             assert_eq!(parse(&["--contention-writes", extra]), None);
             assert_eq!(parse(&[extra, "--contention-writes"]), None);
             assert_eq!(parse(&["--contention-writes-window", extra]), None);
