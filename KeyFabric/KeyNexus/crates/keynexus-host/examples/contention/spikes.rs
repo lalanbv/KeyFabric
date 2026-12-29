@@ -67,12 +67,57 @@ impl History {
         true
     }
     /// <summary>结束时刻同样单调，首个起点达标的操作若已越界，后续也无完整操作。</summary>
-    fn contains(&self, window: LoadWitness) -> bool {
+    /// <remarks>缺证时只需看左界两侧最近的调用。结束与右界同刻仍缺证。</remarks>
+    /// <remarks>压缩时 X、Z 跨度不超过一毫秒。若移除的 Y 与窗口正交叠，且
+    /// X 起点不早于左界，X 必在右界前完成。否则 Z 不早于左界开始，且在右界
+    /// 前完成。故缺证窗口与任何被删除的 Y 都不可能有正时长交叠。</remarks>
+    fn activity(&self, window: LoadWitness) -> Activity {
         assert!(window.finished.duration_since(window.started) >= WIDTH);
-        let i = self.entries.partition_point(|t| t.started < window.started);
-        self.entries
-            .get(i)
-            .is_some_and(|t| t.is_within(window.started, window.finished))
+        let i = self.entries.partition_point(|v| v.started < window.started);
+        let next = self.entries.get(i);
+        if next.is_some_and(|v| v.is_within(window.started, window.finished)) {
+            return Activity::Complete;
+        }
+        // 起点恰在左界的调用若不完整，则必然覆盖整个窗口。
+        let prev = self.entries[..i].last();
+        if prev.is_some_and(|v| v.finished >= window.finished)
+            || next.is_some_and(|v| v.started == window.started)
+        {
+            return Activity::Cover;
+        }
+        match (
+            prev.is_some_and(|v| v.finished > window.started),
+            next.is_some_and(|v| v.started < window.finished),
+        ) {
+            (true, true) => Activity::Both,
+            (true, false) => Activity::Left,
+            (false, true) => Activity::Right,
+            (false, false) => Activity::Gap,
+        }
+    }
+}
+
+/// <summary>完整操作是唯一的逐项见证。缺证时只描述正时长交叠的形状。</summary>
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Activity {
+    Complete,
+    Cover,
+    Left,
+    Right,
+    Both,
+    Gap,
+}
+impl Activity {
+    /// <summary>两端表示两次不同调用。没有正交叠也不能据此断言线程停工。</summary>
+    fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "完整",
+            Self::Cover => "单笔覆盖",
+            Self::Left => "仅左端",
+            Self::Right => "仅右端",
+            Self::Both => "分占两端",
+            Self::Gap => "无交叠",
+        }
     }
 }
 
@@ -104,7 +149,7 @@ impl Worker {
 struct Spike {
     index: usize,
     window: LoadWitness,
-    mask: u8,
+    activity: [Activity; LOAD_WORKER_LIMIT],
 }
 struct Capture {
     results: [Arc<OnceLock<History>>; LOAD_WORKER_LIMIT],
@@ -135,7 +180,7 @@ impl Capture {
             self.spikes.push(Spike {
                 index,
                 window: w,
-                mask: 0,
+                activity: [Activity::Gap; LOAD_WORKER_LIMIT],
             });
         }
         u64::try_from(duration.as_nanos()).map_err(|_| BenchmarkError::IncompleteRound)
@@ -189,9 +234,7 @@ impl Observe for Capture {
             }
             for (worker, slot) in self.results.iter().enumerate() {
                 let history = slot.get().ok_or(BenchmarkError::IncompleteRound)?;
-                if history.contains(row.window) {
-                    row.mask |= 1 << worker;
-                }
+                row.activity[worker] = history.activity(row.window);
             }
         }
         if rows.next().is_some()
@@ -221,7 +264,8 @@ impl Round {
                 .find(|&j| load::range(j, self.summary.samples).contains(&x.index))
                 .expect("已核对序号");
             let covered = p.coverage.masks.iter().all(|m| m & (1 << segment) != 0);
-            counts[x.mask.count_ones() as usize] += 1;
+            let [a, b] = x.activity.map(|v| u8::from(v == Activity::Complete));
+            counts[usize::from(a + b)] += 1;
             emit(format_args!(
                 "控制毫秒明细 场景={name} 轮={round} 序号={} 耗时ns={} 段={} 同段双见证={} 逐项见证={}{}",
                 x.index,
@@ -231,9 +275,19 @@ impl Round {
                     .as_nanos(),
                 segment + 1,
                 u8::from(covered),
-                x.mask & 1,
-                (x.mask >> 1) & 1
+                a,
+                b
             ));
+            for (worker, activity) in x.activity.iter().enumerate() {
+                if *activity != Activity::Complete {
+                    emit(format_args!(
+                        "控制毫秒边界 场景={name} 轮={round} 序号={} 线程={} 交叠={}",
+                        x.index,
+                        worker + 1,
+                        activity.label()
+                    ));
+                }
+            }
         }
         emit(format_args!(
             "控制毫秒汇总 场景={name} 轮={round} 毫秒项={} 无见证={} 单方={} 双方={}",
@@ -322,7 +376,7 @@ mod tests {
                 for width in [1000, 1001, 1500] {
                     let w = point(t, left, left + width);
                     assert_eq!(
-                        history.contains(w),
+                        history.activity(w) == Activity::Complete,
                         all.iter()
                             .any(|x| w.started <= x.started && x.finished < w.finished)
                     );
@@ -334,8 +388,53 @@ mod tests {
             assert!(history.record(point(t, n, n)));
         }
         assert_eq!(history.entries.len(), 2);
-        assert!(history.contains(point(t, 1, 1001)));
-        assert!(!history.contains(point(t, 1001, 2001)));
+        assert_eq!(history.activity(point(t, 1, 1001)), Activity::Complete);
+        assert_eq!(history.activity(point(t, 1001, 2001)), Activity::Gap);
+    }
+
+    /// <summary>直接看原表中所有与窗口相交的调用。覆盖同刻、相接、长操作和不同量级的窗口。</summary>
+    #[test]
+    fn missing_witness_keeps_exact_boundaries() {
+        let t = Instant::now();
+        let mut h = History::reserved();
+        let mut seen = [false; 6];
+        for mut code in 0..9_usize.pow(4) {
+            let mut cursor = 0;
+            let mut all = [point(t, 0, 0); 4];
+            h.entries.clear();
+            for v in &mut all {
+                let start = cursor + [0, 250, 1250][code % 3];
+                cursor = start + [0, 500, 1500][code / 3 % 3];
+                code /= 9;
+                *v = point(t, start, cursor);
+                assert!(h.record(*v));
+            }
+            for left in (0..=cursor + 250).step_by(250) {
+                for width in [1000, 1001, 1500] {
+                    let w = point(t, left, left + width);
+                    let expected = if all
+                        .iter()
+                        .any(|v| w.started <= v.started && v.finished < w.finished)
+                    {
+                        Activity::Complete
+                    } else {
+                        let mut overlap = all
+                            .iter()
+                            .filter(|v| v.started.max(w.started) < v.finished.min(w.finished));
+                        match overlap.next() {
+                            None => Activity::Gap,
+                            Some(_) if overlap.next().is_some() => Activity::Both,
+                            Some(x) if x.started > w.started => Activity::Right,
+                            Some(x) if x.finished < w.finished => Activity::Left,
+                            Some(_) => Activity::Cover,
+                        }
+                    };
+                    assert_eq!(h.activity(w), expected);
+                    seen[expected as usize] = true;
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 
     /// <summary>到达预留上限后可覆盖尾项，不能扩容或用失败项代替已有项。</summary>
@@ -410,12 +509,16 @@ mod tests {
         };
         let mut rows = Vec::new();
         result.emit("选择", 1, |row| rows.push(row.to_string()));
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 9);
         for (row, expected) in rows.iter().zip([
             "段=1 同段双见证=1 逐项见证=00",
+            "控制毫秒边界 场景=选择 轮=1 序号=0 线程=1 交叠=单笔覆盖",
+            "控制毫秒边界 场景=选择 轮=1 序号=0 线程=2 交叠=仅右端",
             "段=2 同段双见证=0 逐项见证=11",
             "逐项见证=10",
+            "控制毫秒边界 场景=选择 轮=1 序号=2 线程=2 交叠=单笔覆盖",
             "逐项见证=01",
+            "控制毫秒边界 场景=选择 轮=1 序号=3 线程=1 交叠=仅右端",
             "毫秒项=4 无见证=1 单方=2 双方=1",
         ]) {
             assert!(row.ends_with(expected), "{row}");
