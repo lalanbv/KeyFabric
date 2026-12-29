@@ -13,9 +13,11 @@
 
 #[path = "route_fake_data_plane/cc_switch.rs"]
 mod cc_switch;
+mod common;
 
 use std::collections::BTreeMap;
 
+use common::direct_evidence;
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, LocalSlotAdmin, ModelSpec, NexusBuilder, SelectionSpec,
@@ -24,10 +26,10 @@ use keynexus_host::{
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
-    EndpointId, IntegrationLevel, OperationKind, ProfileId, ProviderBinding, ProviderId,
-    ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft, RouteGroupDef,
-    RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode, RoutePolicyKind,
-    SettingId, SlotAccessPolicy, VersionLabel,
+    EgressNetworkPolicy, EndpointId, IntegrationLevel, OperationKind, ProfileId, ProviderBinding,
+    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
+    RouteGroupDef, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
+    RoutePolicyKind, SettingId, SlotAccessPolicy, VersionLabel,
 };
 
 const AGGREGATION: RouteId = RouteId::from_bytes([0x51; 16]);
@@ -287,11 +289,10 @@ impl Plane {
             .runtime
             .prepare_route_attempt(&self.profile, route, Some(&wire), leaf.target)
             .ok()?;
-        let conn = VerifiedConnection::verify_route_attempt(
+        let conn = VerifiedConnection::verify_route_with_egress_policy(
             &attempt,
-            leaf.destination.clone(),
-            leaf.host,
-            true,
+            &direct_evidence(&leaf.destination, leaf.host),
+            &EgressNetworkPolicy::public_direct(),
         )
         .expect("目标与绑定一致，连接核验须通过");
         let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -337,8 +338,12 @@ impl Plane {
             .runtime
             .prepare_selected_dispatch(&self.profile)
             .unwrap();
-        let conn = VerifiedConnection::verify(&attempt, leaf.destination.clone(), leaf.host, true)
-            .unwrap();
+        let conn = VerifiedConnection::verify_with_egress_policy(
+            &attempt,
+            &direct_evidence(&leaf.destination, leaf.host),
+            &EgressNetworkPolicy::public_direct(),
+        )
+        .unwrap();
         let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
         let d = self
             .runtime
