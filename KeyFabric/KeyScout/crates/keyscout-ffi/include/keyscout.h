@@ -42,38 +42,104 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* ---- Shared by keynexus.h and keyscout.h, word for word. Either header works alone. ---- */
+#ifndef KF_COMMON_0
+#define KF_COMMON_0
+
 #ifdef __cplusplus
-extern "C" {
 #define KF_STATIC_ASSERT(condition, text) static_assert(condition, text)
 #else
 #define KF_STATIC_ASSERT(condition, text) _Static_assert(condition, text)
 #endif
 
-#define KF_SCOUT_ABI_VERSION 0u
 #define KF_STRUCT_VERSION 1u
 
 typedef uint32_t kf_status_t;
 
-/* Status. 0 to 6 are shared with the KeyNexus ABI. */
+/* Status. 17 to 31 are kept for both SDKs, 32 and up for the host. Treat unknown ones as errors.
+ * What a status means for one function is said there. */
 enum {
     KF_OK = 0,
     KF_INVALID_ARGUMENT = 1,
     KF_FORBIDDEN = 2,         /* not granted, or the material belongs to something else */
-    KF_CONFLICT = 3,          /* the host accepted the write, but its precondition failed */
+    KF_CONFLICT = 3,          /* a precondition failed */
     KF_BUSY = 4,              /* try again later */
-    KF_UNKNOWN_RESULT = 5,    /* a write may have been carried out: kf_scout_recover */
+    KF_UNKNOWN_RESULT = 5,    /* a write may have been carried out */
     KF_UNAVAILABLE = 6,
     KF_BUFFER_TOO_SMALL = 7,
     KF_LIMIT_EXCEEDED = 8,
-    KF_STOPPED = 9,           /* the runtime is stopping, or the session is closed */
+    KF_STOPPED = 9,           /* the runtime is stopping or stopped, or the session is closed */
     KF_CANCELLED = 10,
     KF_EXPIRED = 11,
-    KF_NOT_VERIFIED = 12,     /* the peer or its reply could not be verified */
-    KF_NOT_FOUND = 13,        /* no such host, no such text, or nothing to recover */
+    KF_NOT_VERIFIED = 12,     /* the peer, the connection or a reply could not be verified */
+    KF_NOT_FOUND = 13,
     KF_TIMED_OUT = 14,
-    KF_WRITE_BLOCKED = 15,    /* see kf_target_session_state */
+    KF_WRITE_BLOCKED = 15,    /* the state of the session does not allow a write */
     KF_CLOCK_UNAVAILABLE = 16
 };
+
+/* State of a slot. */
+enum { KF_SLOT_BLOCKED = 1, KF_SLOT_BASELINE = 2, KF_SLOT_LEASED = 3 };
+
+/* Operations of a model, as bits. */
+enum {
+    KF_OP_OPENAI_RESPONSES = 1,
+    KF_OP_OPENAI_CHAT_COMPLETIONS = 2,
+    KF_OP_ANTHROPIC_MESSAGES = 4,
+    KF_OP_GEMINI_GENERATE_CONTENT = 8,
+    KF_OP_GEMINI_EMBED_CONTENT = 16
+};
+
+enum { KF_MAX_KEY_BYTES = 4096 };
+
+/* Borrowed input. `ptr` may be NULL if `len` is 0. */
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+} kf_bytes_view_t;
+
+/* Where a key is delivered to be looked at. The caller owns the memory and clears it after use. */
+typedef struct {
+    uint8_t *ptr;
+    size_t capacity;
+    size_t len;
+} kf_reveal_buffer_t;
+
+typedef struct {
+    uint8_t bytes[16];
+} kf_id16_t;
+
+typedef struct {
+    uint8_t len;
+    uint8_t bytes[64];
+} kf_text64_t;
+
+/* `len` is 0 if there is no text. */
+typedef struct {
+    uint16_t len;
+    uint8_t bytes[256];
+} kf_text256_t;
+
+KF_STATIC_ASSERT(sizeof(kf_bytes_view_t) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_bytes_view_t, len) == 8, "layout");
+KF_STATIC_ASSERT(sizeof(kf_reveal_buffer_t) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_reveal_buffer_t, capacity) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_reveal_buffer_t, len) == 16, "layout");
+KF_STATIC_ASSERT(sizeof(kf_id16_t) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_id16_t, bytes) == 0, "layout");
+KF_STATIC_ASSERT(sizeof(kf_text64_t) == 65, "layout");
+KF_STATIC_ASSERT(offsetof(kf_text64_t, bytes) == 1, "layout");
+KF_STATIC_ASSERT(sizeof(kf_text256_t) == 258, "layout");
+KF_STATIC_ASSERT(offsetof(kf_text256_t, bytes) == 2, "layout");
+
+#endif /* KF_COMMON_0 */
+/* ---- End of the shared part. ---- */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KF_SCOUT_ABI_VERSION 0u
 
 /* Capabilities, as bits. */
 enum {
@@ -84,9 +150,6 @@ enum {
     KF_CAP_PREVIEW_CONFIG = 16,
     KF_CAP_EDIT_OWN_SETTINGS = 32
 };
-
-/* kf_slot_snapshot_t.state */
-enum { KF_SLOT_BLOCKED = 1, KF_SLOT_BASELINE = 2, KF_SLOT_LEASED = 3 };
 
 /* kf_slot_snapshot_t.lease */
 enum { KF_LEASE_NONE = 0, KF_LEASE_OWN = 1, KF_LEASE_OTHER = 2 };
@@ -164,57 +227,19 @@ enum { KF_OWNER_SELF = 1, KF_OWNER_SHARED = 2 };
 /* kf_setting_view_t.credential_relation. TARGET: the setting uses the credential of this slot. */
 enum { KF_CREDENTIAL_NONE = 0, KF_CREDENTIAL_TARGET = 1 };
 
-/* Operations of a model, as bits. */
-enum {
-    KF_OP_OPENAI_RESPONSES = 1,
-    KF_OP_OPENAI_CHAT_COMPLETIONS = 2,
-    KF_OP_ANTHROPIC_MESSAGES = 4,
-    KF_OP_GEMINI_GENERATE_CONTENT = 8,
-    KF_OP_GEMINI_EMBED_CONTENT = 16
-};
-
 /* kf_model_view_t.catalog_evidence. It grants nothing. */
 enum { KF_CATALOG_UNVERIFIED = 0, KF_CATALOG_PUBLIC = 1, KF_CATALOG_AUTHENTICATED = 2 };
 
 enum {
     KF_MAX_PAGE_ITEMS = 16,
     KF_MAX_CANDIDATES = 256,
-    KF_MAX_MATERIAL_BYTES = 8192, /* room for any offer or binding text */
-    KF_MAX_KEY_BYTES = 4096
+    KF_MAX_MATERIAL_BYTES = 8192 /* room for any offer or binding text */
 };
 
 typedef struct kf_scout kf_scout_t;
 typedef struct kf_pairing kf_pairing_t;
 typedef struct kf_target_session kf_target_session_t;
 typedef struct kf_key_read_approval kf_key_read_approval_t;
-
-/* Borrowed input. `ptr` may be NULL if `len` is 0. */
-typedef struct {
-    const uint8_t *ptr;
-    size_t len;
-} kf_bytes_view_t;
-
-/* Where a key is delivered. The caller owns the memory and clears it after use. */
-typedef struct {
-    uint8_t *ptr;
-    size_t capacity;
-    size_t len;
-} kf_reveal_buffer_t;
-
-typedef struct {
-    uint8_t bytes[16];
-} kf_id16_t;
-
-typedef struct {
-    uint8_t len;
-    uint8_t bytes[64];
-} kf_text64_t;
-
-/* `len` is 0 if there is no text. */
-typedef struct {
-    uint16_t len;
-    uint8_t bytes[256];
-} kf_text256_t;
 
 /* The slot the user picked through the trusted host channel. */
 typedef struct {
@@ -265,7 +290,7 @@ typedef struct {
     uint64_t policy_rev;
     uint64_t credential_rev;               /* 0: none */
     uint64_t last_admitted_credential_rev; /* 0: none */
-    uint32_t state;
+    uint32_t state; /* KF_SLOT_* */
     uint32_t capabilities;
     uint32_t lease;
     uint32_t lease_remaining_ms;
@@ -338,15 +363,6 @@ typedef struct {
     uint8_t reserved_tail[3];
 } kf_model_view_t;
 
-KF_STATIC_ASSERT(sizeof(kf_bytes_view_t) == 16, "layout");
-KF_STATIC_ASSERT(offsetof(kf_bytes_view_t, len) == 8, "layout");
-KF_STATIC_ASSERT(sizeof(kf_reveal_buffer_t) == 24, "layout");
-KF_STATIC_ASSERT(offsetof(kf_reveal_buffer_t, capacity) == 8, "layout");
-KF_STATIC_ASSERT(offsetof(kf_reveal_buffer_t, len) == 16, "layout");
-KF_STATIC_ASSERT(sizeof(kf_id16_t) == 16, "layout");
-KF_STATIC_ASSERT(offsetof(kf_id16_t, bytes) == 0, "layout");
-KF_STATIC_ASSERT(sizeof(kf_text64_t) == 65, "layout");
-KF_STATIC_ASSERT(offsetof(kf_text64_t, bytes) == 1, "layout");
 KF_STATIC_ASSERT(sizeof(kf_trusted_target_t) == 113, "layout");
 KF_STATIC_ASSERT(offsetof(kf_trusted_target_t, slot_id) == 32, "layout");
 KF_STATIC_ASSERT(offsetof(kf_trusted_target_t, profile_id) == 48, "layout");
@@ -378,8 +394,6 @@ KF_STATIC_ASSERT(offsetof(kf_session_state_t, seq) == 8, "layout");
 KF_STATIC_ASSERT(offsetof(kf_session_state_t, state) == 16, "layout");
 KF_STATIC_ASSERT(offsetof(kf_session_state_t, has_recovery) == 24, "layout");
 KF_STATIC_ASSERT(offsetof(kf_session_state_t, input_retained) == 27, "layout");
-KF_STATIC_ASSERT(sizeof(kf_text256_t) == 258, "layout");
-KF_STATIC_ASSERT(offsetof(kf_text256_t, bytes) == 2, "layout");
 KF_STATIC_ASSERT(sizeof(kf_setting_view_t) == 248, "layout");
 KF_STATIC_ASSERT(offsetof(kf_setting_view_t, setting_id) == 8, "layout");
 KF_STATIC_ASSERT(offsetof(kf_setting_view_t, owner) == 40, "layout");
@@ -449,7 +463,7 @@ kf_status_t kf_target_session_info(kf_target_session_t *session, kf_session_info
 kf_status_t kf_target_session_binding_text(kf_target_session_t *session, uint32_t field,
                                            uint8_t *buffer, size_t capacity, size_t *out_len);
 
-/* Connects if needed. */
+/* Connects if needed. KF_NOT_FOUND: no such host. */
 kf_status_t kf_scout_get_slot(kf_target_session_t *session, kf_slot_snapshot_t *out_snapshot);
 
 /* Writes. Each is sent at most once by itself.
