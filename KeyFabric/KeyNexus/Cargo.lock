@@ -62,6 +62,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keynexus-ffi"
+version = "0.0.0"
+dependencies = [
+ "keynexus-core",
+ "keynexus-host",
+ "keynexus-types",
+ "zeroize",
+]
+
+[[package]]
 name = "keynexus-host"
 version = "0.0.0"
 dependencies = [

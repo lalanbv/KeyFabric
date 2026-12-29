@@ -55,20 +55,26 @@ KeyFabric/KeyScout/
 
 ## 4. C ABI 与动态库
 
-跨语言的第一稳定边界是 C ABI，而不是 Rust ABI：
+跨语言接口以 C ABI 为兼容边界。下列声明用于核对候选签名。当前[宿主成员](../KeyNexus/crates/keynexus-ffi/src/lib.rs)尚未导出函数，连接证据与出网策略仅前置声明。控制器已实现的入口以[控制器头文件](../KeyScout/crates/keyscout-ffi/include/keyscout.h)为准。实际调用前须核对所载库的 ABI 版本。
 
 ```c
 #include <stddef.h>
 #include <stdint.h>
 
 typedef struct kf_nexus kf_nexus_t;
-typedef struct kf_slot kf_slot_t;
+typedef struct kf_attempt kf_attempt_t;
 typedef struct kf_local_admin kf_local_admin_t;
 typedef struct kf_scout kf_scout_t;
 typedef struct kf_target_session kf_target_session_t;
 typedef struct kf_key_read_approval kf_key_read_approval_t;
-typedef struct kf_destination kf_destination_t;
+typedef struct kf_connection_evidence kf_connection_evidence_t;
+typedef struct kf_egress_policy kf_egress_policy_t;
 typedef uint32_t kf_status_t;
+
+typedef struct {
+    uint8_t len;
+    uint8_t bytes[64];
+} kf_text64_t;
 
 typedef struct {
     const uint8_t *ptr;
@@ -99,13 +105,30 @@ enum {
     KF_BUSY = 4,
     KF_UNKNOWN_RESULT = 5,
     KF_UNAVAILABLE = 6,
+    KF_BUFFER_TOO_SMALL = 7,
+    KF_LIMIT_EXCEEDED = 8,
+    KF_STOPPED = 9,
+    KF_CANCELLED = 10,
+    KF_EXPIRED = 11,
+    KF_NOT_VERIFIED = 12,
+    KF_NOT_FOUND = 13,
+    KF_TIMED_OUT = 14,
+    KF_WRITE_BLOCKED = 15,
+    KF_CLOCK_UNAVAILABLE = 16
 };
 
-kf_status_t kf_slot_admit_auth(
-    kf_slot_t *slot,
-    const kf_destination_t *destination,
+kf_status_t kf_attempt_prepare(
+    kf_nexus_t *nexus,
+    const kf_text64_t *profile_id,
+    kf_attempt_t **out_attempt);
+kf_status_t kf_attempt_admit_auth(
+    kf_attempt_t *attempt,
+    const kf_connection_evidence_t *evidence,
+    const kf_egress_policy_t *policy,
     kf_auth_buffer_t *buffer,
     kf_admission_t *out_admission);
+kf_status_t kf_attempt_cancel(kf_attempt_t *attempt);
+kf_status_t kf_attempt_finish(kf_attempt_t **owner);
 
 kf_status_t kf_local_get_key_into(
     kf_local_admin_t *admin,
@@ -121,16 +144,31 @@ kf_status_t kf_nexus_stop(kf_nexus_t *nexus, uint32_t timeout_ms);
 kf_status_t kf_nexus_destroy(kf_nexus_t **owner);
 void kf_auth_buffer_clear(kf_auth_buffer_t *buffer);
 void kf_reveal_buffer_clear(kf_reveal_buffer_t *buffer);
-void kf_slot_release(kf_slot_t **owner);
 ```
 
-64 位环境的[公共契约测试](../Tests/contract/tests/scout_header.rs)需要可通过 `gcc` 调用的 C11 编译器。[编译单元](../Tools/check_scout_contract.c)直接包含[控制器头文件](../KeyScout/crates/keyscout-ffi/include/keyscout.h)，核对共享状态码 0 到 6、字节视图和查看缓冲的类型与布局、批准借用、清空以及释放和停止的函数签名。控制器新增状态值仍待单独确认。此检查不链接库，动态调用和宿主互通另见 [Go 控制器对照](../Tests/go-scout/README.md)。可在主库根目录单独复验。
+### 共用声明与状态码
+
+两个 SDK 独立发布。宿主头落地时，两个头文件各自保留文件保护宏，并将相同的状态类型、0–16 枚举、字节视图、查看缓冲及共用文本类型放在逐字相同的公共声明块中，用同一个带版本的宏保护。两个方向的包含顺序、单头重复包含及声明一致性均须在主库核对。不得依赖另一 SDK 的头文件。当前控制器头只实现单头保护。
+
+同义状态复用同一编号。17–31 留给后续共用状态，宿主专有状态从 32 起登记。新增值要先核对两侧，调用方对未知值不得按成功处理。状态只描述调用结果，写入是否受理仍须核对写入报告及恢复状态。
+
+| 值 | 含义 |
+|---|---|
+| 7 / 8 | 输出容量不足 / 超过限制 |
+| 9 / 10 | 运行期正在停止、已停止或会话已关闭 / 操作已取消 |
+| 11 / 12 | 已过期 / 对端或应答未通过核验 |
+| 13 / 14 | 未找到 / 操作超时 |
+| 15 / 16 | 会话状态阻止写入 / 时钟不可用 |
+
+控制器列举设置和设置下的模型时，输出数组容量必须大于零。每页最多取容量与 `KF_MAX_PAGE_ITEMS`（16）中的较小值，无独立的条数参数。首请求传空指针或空游标，末页返回空游标。仅这两个接口允许输入游标和下一页游标指向同一对象。出错时有效的下一页游标会被清空，同页重试应事先保留副本。若返回 `KF_EXPIRED`，从首页重新列举。
+
+64 位环境的[公共契约测试](../Tests/contract/tests/scout_header.rs)需要可通过 `gcc` 调用的 C11 编译器。[编译单元](../Tools/check_scout_contract.c)直接包含控制器头文件，核对 0–16、分页上限与签名、共用布局、批准借用、清空、释放和停止签名。它只编译声明。动态调用和宿主互通另见 [Go 控制器对照](../Tests/go-scout/README.md)。从主库根目录复验。
 
 ```sh
 gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only KeyFabric/Tools/check_scout_contract.c
 ```
 
-ABI 规则：
+### 调用方与库的责任
 
 1. 使用 opaque handle 和 `repr(C)` POD。示例中的字节视图、缓冲和准入结果是固定布局，变更布局需换 ABI。可附加字段的参数表从 `size` / `version` 开始。不得跨边界传 Rust 容器、slice 或 allocator 所有权；状态值用固定宽度整数。
 2. 输入是借用视图，调用返回前有效；输出由调用方分配并提供容量。任何返回字符串都使用调用方 buffer 和长度，不返回需要 Rust 释放的裸字符串。
@@ -139,7 +177,16 @@ ABI 规则：
 5. 库检查可验证的空指针、容量和版本；调用方保证内存、对齐、别名和句柄存活。短但有效的输出缓冲在处理前清空并返回容量不足，密钥读取不发请求；无效指针不尝试写。FFI 不能把裸指针检查当成沙箱。只捕获 Rust 可展开 panic，受影响运行期拒绝继续服务并进入清理；`panic=abort` 直接终止进程。C++ 等不得将异常展开到 Rust。
 6. `stop` 封闭新操作并排空任务，超时 `BUSY`，不释放所有权；`destroy` 只在 `Stopped`、无在途调用、回调或存活子句柄时成功，并将所有者指针置空。子句柄在独占且无在途调用时释放，空所有者不操作。禁止复制原始句柄、并发释放或释放后使用。先注销回调并等既有回调退出；不得从回调等待自己或卸载库。Scout 使用同型的关闭/销毁合同。线程约束由头文件发布。
 
-`kf_admission_t` 只记录准入结果，不是用于排空的句柄。上述签名未展示完整派发入口。受管发送所用的目的地句柄须关联一个由宿主登记的单次尝试；不得把可重用的裸目的地和 slot 句柄拼成受管派发接口。Rust 通过拥有登记的 guard 管理生命周期；C ABI 设计为宿主持有不透明尝试句柄，或提供可验证的等效登记边界，明确认证交接与业务清理完成两个时点。FFI 调用返回不会自行归还业务登记。接线无法在取消、异常和流退出时可靠完成登记的，不声明支持可排空的受管发送。需要的构造、完成和释放接口先用 Rust 参考宿主验证，再随 ABI 冻结。
+### 受管发送的登记与清理
+
+`kf_admission_t` 只记录结果。首版受管派发使用单次尝试句柄，不导出 `kf_slot_admit_auth`，不得把可重用的裸目的地和槽句柄拼成一次受管发送。
+
+1. `kf_attempt_prepare` 根据配置准备一次 `PreparedAttempt`。拨号前先取得宿主登记、尝试名额和适用的控制期登记。失败时输出空句柄。传输层须从同一次尝试取得绑定的非秘密目的地，读取方式随宿主头一并核对。
+2. 受信传输层提交实际连接证据与获准的出网策略，按 `verify_with_egress_policy` 核对后再做宿主最终准入。不得降级到无策略入口。证据不符、换钥、失权、急停或取消先行时，不得凭旧尝试取得新凭据。失败时清空有效的认证缓冲。重试和重连都须准备新尝试。
+3. 准入返回与业务结束分开。取消只能阻止尚未发生的交付，无法追回已交接的内容，也不释放句柄。成功、拒绝、取消、异常和流退出均须结束在途调用、清理缓冲与传输资源，再由所有者调用 `kf_attempt_finish`。未完成时仍占用登记，停止不能提前报告排空。
+4. `finish` 在独占且无在途调用时归还登记并将所有者置空。空所有者不重复释放。在途时返回 `KF_BUSY` 并保持所有权，仍可完成清理。无法保证上述顺序的接线不声明支持可排空的受管发送。
+
+两个动态库若均导出 `kf_reveal_buffer_clear`，调用方须从相应库的句柄解析，禁止依赖全局符号查找顺序。首版不支持在同一程序同时静态链接两个 SDK。动态库并用仍须以双库装载、调用和独立排空测试验收。
 
 动态库命名、导出符号、调用约定、平台架构、最低 OS 和 CRT 依赖写入 manifest。C ABI 只在同一主版本兼容；Rust crate 的 SemVer 不能自动代表 ABI 兼容。
 
