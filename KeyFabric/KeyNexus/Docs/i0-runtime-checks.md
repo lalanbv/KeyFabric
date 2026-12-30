@@ -127,13 +127,17 @@ cargo test --locked --release -p keynexus-core --test zero_alloc_admission joint
 
 上述第一条命令还让宿主和控制期各有一个等待封闭的线程和一个等待排空的线程。四个线程在持有各自的等待锁、首次进入标准库条件变量时报告就绪。分别在宿主或控制期保留另一笔许可，正常归还联合守卫或在异常展开中归还。先等没有额外许可的一侧封闭，清理它的登记并确认排空，再释放另一侧的许可。后者此时只能封闭，最后一份登记结束后才可排空。超时只用于检出未完成的测试，不能据此推算时延。
 
-仅在主仓库根目录执行下列模型检查，复核控制期已停时的回滚。
+仅在主仓库根目录执行下列模型检查，复核控制期已停时的回滚以及联合许可成功后的通知。
 
 ```sh
 cargo test --manifest-path KeyFabric/Tests/model/loom/Cargo.toml --locked --test runtime_gate joint_rollback_wakes_the_stopping_host_before_cleanup -- --exact
+cargo test --manifest-path KeyFabric/Tests/model/loom/Cargo.toml --locked --test runtime_gate joint_retirement_wakes_both_waiters_before_cleanup -- --exact
+cargo test --manifest-path KeyFabric/Tests/model/loom/Cargo.toml --locked --test runtime_gate concurrent_joint_retirements_wake_each_last_gate -- --exact
 ```
 
-宿主可能先拒绝，也可能已取得许可而在控制期被拒绝。宿主等待封闭的线程必须在任何一方清理登记之前返回，以免最后一次登记广播掩盖回滚漏报。模型直接编译门控源码，在两次抢占界限内探索交错。它不涉及准入时的槽锁和复核队列。
+宿主可能先拒绝，也可能已取得许可而在控制期被拒绝。宿主等待封闭的线程必须在任何一方清理登记之前返回，以免最后一次登记广播掩盖回滚漏报。第二条命令在同一笔联合提交中分别等待两门封闭，双方都已返回才清理登记。第三条命令让两笔联合许可并发归还，分别运行等待宿主和等待控制期的场景。每门必须按自己的计数决定通知，即使另一门的最后一份许可由另一笔提交归还。
+
+模型直接编译门控源码，在两次抢占界限内探索交错。它不涉及准入时的槽锁和复核队列。
 
 ### 租约准入期间停止与重试
 
