@@ -25,6 +25,28 @@ cargo run --manifest-path KeyFabric/Tests/platform/Cargo.toml --locked -- time c
 
 Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptTimePrecise` 估算挂起时长；Linux 上用 `CLOCK_BOOTTIME − CLOCK_MONOTONIC`，以 `systemctl suspend` 挂起，并核对 `boot_id` 以排除中途重启。两端都把各时钟的差值与墙钟对照。挂起不足 5 秒时只记作无睡眠对照。墙钟可能被 NTP 调整，容差取 2 秒或 0.5% 中的较大者。Windows 的睡眠（S3）与休眠（S4）分别记录一次。
 
+### 重复取样（Windows，带网络时间参照）
+
+[`suspend_round.py`](suspend_round.py) 完成一轮 S3 或 S4 取样，并按 [复验交接](https://github.com/lalanbv/KeyFabric/issues/5) 的口径给出区间。需要 Python 3.11+ 和网络，不需要先编译探针。脚本会向三个公共 NTP 服务器各发少量请求，请求中不含本机时间。
+
+```text
+python -B KeyFabric/Tests/platform/suspend_round.py check
+python -B KeyFabric/Tests/platform/suspend_round.py run --mode control
+python -B KeyFabric/Tests/platform/suspend_round.py run --mode s4
+python -B KeyFabric/Tests/platform/suspend_round.py run --mode s3
+python -B KeyFabric/Tests/platform/suspend_round.py report <原始记录>...
+```
+
+`s3`、`s4` 会让整台电脑挂起，运行前先保存工作。脚本确认后才挂起；屏幕熄灭后至少等 90 秒再唤醒，回到原窗口等待结果。`check` 和 `control` 不挂起。
+
+- **离开模式。** `AwayModeEnabled` 为 `1` 时 `s3` 拒绝运行。在管理员终端加 `--disable-away-mode`，脚本会在本轮临时改为 `0`，结束或出错时恢复并回读。原值先写入记录目录；如果中途断电或窗口被关闭，以管理员运行 `restore-away-mode` 恢复，恢复前不能开始新的一轮。
+- **区间的来源。** 在两次网络时间应答之间读取候选时钟，前一次应答的服务器发送时间和后一次请求的服务器接收时间就是当时参照时间的下界和上界。这只依赖先后次序，不假设往返时延对称。上下界再计入服务器自报的误差（根时延的一半、根离散度与精度）。前后两个窗口使用同一服务器地址。
+- **计算。** 前后参照区间为 `[L0,U0]`、`[L1,U1]`，候选经过量为 `C`，则参照经过量为 `[L1-U0,U1-L0]`，候选误差为 `[C-(U1-L0),C-(L1-U0)]`，负值表示少计。每个参照取最窄的一对，各参照分开报告。
+- **有效性。** 系统日志必须恰有一次目标状态的 Kernel-Power 42，没有离开模式、关机或启动记录，`interrupt − unbiased` 至少增加 5 秒，并且各参照的误差区间相交。不满足的轮次标为无效，原始记录保留并占用轮次序号。
+- **原始记录。** 每轮一份 JSON，存放在 `suspend-rounds/`（不入库），包括逐次查询的时间戳与往返时延、本机各时钟读数、恢复前后的连续样本和系统日志事件。
+
+限制：服务器自报的误差没有独立核实，结果只是单轮观测区间，**不是平台误差界**。脚本记录恢复后第一份连续样本是否已显示偏置增加，但它不是宿主：恢复后首个依赖时钟的决定、旧控制期排空与急停仍须在宿主上另行取证。[单元测试](../test_suspend_round.py)只用合成数据，不触发挂起。
+
 ## 判定与合同
 
 | 项目 | 判定 | 对应合同 |
@@ -143,6 +165,6 @@ Windows 上 `compare` 用 `QueryInterruptTimePrecise − QueryUnbiasedInterruptT
 |---|---|
 | Linux x64：实机 suspend（`s2idle`、`deep`）、同 UID 的另一登录会话、容器与 user/time namespace、较长 `$XDG_RUNTIME_DIR` 下的路径超限 | 探针已实现，托管 runner 记录见上；挂起和多会话需要 Linux 实机 |
 | 其他 Windows 账户、其他交互会话、远程客户端 | `MANUAL`，需人工环境 |
-| 可信误差界 | 需要更多设备与重复样本。由 A 在 M0 冻结时决定取值和采样要求 |
+| 可信误差界 | 取样脚本见[重复取样](#重复取样windows带网络时间参照)，仍需更多设备与重复样本。由 A 在 M0 冻结时决定取值和采样要求 |
 | 锁屏、混合睡眠、Modern Standby 设备、虚拟机暂停与快照恢复 | 未测 |
 | Rust 1.85 实际编译 | Windows 目标由 CI 的 msrv 任务构建；Linux 目标在本地 `cargo +1.85.0 check` 通过 |
