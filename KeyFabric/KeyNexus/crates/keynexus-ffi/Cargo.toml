@@ -9,8 +9,14 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = []
+# 对外管理使用本地端点，与 keynexus-transport 一样需要 Rust 1.88。
+control = ["dep:keynexus-transport", "keynexus-host/control", "keynexus-transport/control"]
+
 [dependencies]
 keynexus-core.workspace = true
 keynexus-host.workspace = true
+keynexus-transport = { path = "../keynexus-transport", optional = true, default-features = false }
 keynexus-types.workspace = true
 zeroize.workspace = true
