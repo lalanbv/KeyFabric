@@ -1,24 +1,35 @@
 #![forbid(unsafe_code)]
 
-//! 直接编译门控实现，只在测试的通知互斥量入口观察两门。无需用线程运行时长推断顺序。
+//! 直接编译门控实现，在测试的通知互斥量入口观察两门，并核对实际广播目标。无需用线程运行时长推断顺序。
 
 use gate::{JointPermit, RuntimeGate};
 use keynexus_types::{NexusError, ShutdownDeadline};
 
-#[path = "../src/gate.rs"]
-pub mod gate;
+pub mod gate {
+    include!("../src/gate.rs");
+
+    impl RuntimeGate {
+        /// <summary>仅在测试编译单元比较条件变量身份，不把门控内部字段暴露给产品调用方。</summary>
+        pub(super) fn owns_notification(&self, target: &Condvar) -> bool {
+            std::ptr::eq(&self.changed, target)
+        }
+    }
+}
 
 mod gate_sync {
     use super::RuntimeGate;
     use std::cell::RefCell;
-    pub(super) use std::sync::Condvar;
     pub(super) use std::sync::atomic::{AtomicU64, AtomicUsize};
-    use std::sync::{Arc, LockResult, MutexGuard};
+    use std::sync::{Arc, LockResult, MutexGuard, WaitTimeoutResult};
+    use std::time::Duration;
 
-    /// <summary>仅在当前测试线程释放联合守卫时记录每次取锁前的两份许可数和封闭状态。</summary>
-    struct Observation {
+    /// <summary>仅在当前测试线程释放联合守卫时记录每次取锁前的两份许可数和封闭状态，以及实际广播次数。</summary>
+    pub(super) struct Observation {
         gates: [Arc<RuntimeGate>; 2],
-        snapshots: Vec<[(usize, bool); 2]>,
+        pub(super) snapshots: Vec<[(usize, bool); 2]>,
+        // 按宿主、控制期分别计数，不要求两个独立门控按特定顺序广播。
+        pub(super) broadcasts: [usize; 2],
+        unrelated: bool,
     }
 
     thread_local! {
@@ -30,13 +41,55 @@ mod gate_sync {
         host: &Arc<RuntimeGate>,
         control: &Arc<RuntimeGate>,
         release: impl FnOnce(),
-    ) -> Vec<[(usize, bool); 2]> {
+    ) -> Observation {
         OBSERVER.set(Some(Observation {
             gates: [Arc::clone(host), Arc::clone(control)],
             snapshots: Vec::with_capacity(2),
+            broadcasts: [0; 2],
+            unrelated: false,
         }));
         release();
-        OBSERVER.take().unwrap().snapshots
+        // 异常展开期间只采集事实，退出析构并清理线程上记录后再断言，避免二次恐慌。
+        let observed = OBSERVER.take().unwrap();
+        assert!(!observed.unrelated, "联合许可通知了无关门控");
+        observed
+    }
+
+    /// <summary>保留标准库等待与广播。在广播完成后按条件变量身份记账，取锁次数不能代替通知。</summary>
+    pub(super) struct Condvar(std::sync::Condvar);
+
+    impl Condvar {
+        /// <summary>为每个门控创建独立的条件变量。</summary>
+        pub(super) fn new() -> Self {
+            Self(std::sync::Condvar::new())
+        }
+
+        /// <summary>将等待锁和原始超时交给标准库，原样返回结果。</summary>
+        pub(super) fn wait_timeout<'a>(
+            &self,
+            guard: MutexGuard<'a, ()>,
+            timeout: Duration,
+        ) -> LockResult<(MutexGuard<'a, ()>, WaitTimeoutResult)> {
+            self.0.wait_timeout(guard, timeout)
+        }
+
+        /// <summary>两侧状态相同也要分辨实际目标，不能让一侧重复广播抵消另一侧漏报。</summary>
+        pub(super) fn notify_all(&self) {
+            self.0.notify_all();
+            OBSERVER.with_borrow_mut(|slot| {
+                if let Some(observation) = slot {
+                    if let Some(target) = observation
+                        .gates
+                        .iter()
+                        .position(|gate| gate.owns_notification(self))
+                    {
+                        observation.broadcasts[target] += 1;
+                    } else {
+                        observation.unrelated = true;
+                    }
+                }
+            });
+        }
     }
 
     /// <summary>互斥量和条件变量仍使用标准库，观测只读门控原子状态。</summary>
@@ -81,12 +134,13 @@ fn both_counts_retire_before_either_notification_lock() {
         }
         assert_eq!((host.active_permits(), control.active_permits()), (1, 1));
         assert!(!host.is_sealed() && !control.is_sealed());
-        let snapshots = gate_sync::observe(&host, &control, || drop(permits));
-        let notifications = usize::from(stop_host) + usize::from(stop_control);
+        let observed = gate_sync::observe(&host, &control, || drop(permits));
+        let expected = [usize::from(stop_host), usize::from(stop_control)];
         assert_eq!(
-            snapshots,
-            vec![[(0, stop_host), (0, stop_control)]; notifications]
+            observed.snapshots,
+            vec![[(0, stop_host), (0, stop_control)]; expected.iter().sum()]
         );
+        assert_eq!(observed.broadcasts, expected, "宿主、控制期的实际广播次数");
         for gate in [&host, &control] {
             assert_eq!(gate.active_permits(), 0);
             assert!(!gate.is_drained());
@@ -110,14 +164,15 @@ fn unwinding_keeps_unrelated_permits_and_registrations() {
     let joint = JointPermit::acquire(&h, &c).unwrap();
     host.request_stop();
     control.request_stop();
-    let snapshots = gate_sync::observe(&host, &control, || {
+    let observed = gate_sync::observe(&host, &control, || {
         let result = std::panic::catch_unwind(move || {
             let _joint = joint;
             panic!("模拟提交中止");
         });
         assert!(result.is_err());
     });
-    assert_eq!(snapshots, [[(1, false), (0, true)]]);
+    assert_eq!(observed.snapshots, [[(1, false), (0, true)]]);
+    assert_eq!(observed.broadcasts, [0, 1]);
     drop((h, c));
     assert!(control.is_drained());
     let now = ShutdownDeadline::from_millis(0);
