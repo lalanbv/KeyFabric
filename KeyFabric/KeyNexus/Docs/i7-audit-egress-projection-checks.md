@@ -25,6 +25,21 @@
   - 为 `MigrationProposal` 新增可选单调截止时间 `deadline_ms`，新增 `propose_conversation_switch_with_deadline` 与 `apply_conversation_switch_at`：到期后自动拒绝并清理挂起提案。
   - 新增 `ConditionalTurnTicketId`、`ConditionalTurnTicket`（无秘密、无上下文、有界 `MAX_CONDITIONAL_TURN_TICKETS = 64`）、`LocalNexusRuntime::issue_conditional_turn_ticket`、`admit_conditional_turn_ticket_into` 与 `admit_conditional_turn_ticket_with_egress_into`：单次消费、核对截止时间/回合活跃态/`dispatch_rev`/`credential_rev`/出站证据，重放、超时或回合内换钥均 fail-closed 且清空 `AuthBuffer`。
 
+## 连接核验迁移
+
+以下四个 `VerifiedConnection` 方法保留签名和原判定，新增编译期弃用提示。将警告视为错误的调用方须先迁移。提示不会使已签发的旧令牌失效，也不会替调用方补做出网核验。
+
+| 原入口 | 受管请求使用的入口 |
+|---|---|
+| `verify` | `verify_with_egress_policy` |
+| `verify_route_attempt` | `verify_route_with_egress_policy` |
+| `verify_catalog_page` | `verify_catalog_page_with_egress_policy` |
+| `verify_probe` | `verify_probe_with_egress_policy` |
+
+保留本次尝试。可信传输适配器完成握手后，从同一条连接取得实际目的地、对端地址、证书名与链验证结果、代理边界、重定向和连接池纪元，组成 `DialedConnectionEvidence`。另从宿主取得已批准的 `EgressNetworkPolicy`，不可从连接结果反推授权。核验失败停止交付，清空缓冲并清理资源，不退回旧入口。重拨须重新核验。
+
+按[独立对照](../Tests/sdk-check/tests/egress_entries.rs)复验兼容行为，按[目录与探测用例](i3-catalog-and-probes-checks.md)复验拒绝与恢复。两个[旧回合票据入口](i4-controlled-turns-checks.md#条件票据的兼容边界)另行评审。若调用方编译受阻，可单独撤回四项提示，保留已迁移的核验和排空责任。
+
 ## 复跑命令
 
 ```bash
