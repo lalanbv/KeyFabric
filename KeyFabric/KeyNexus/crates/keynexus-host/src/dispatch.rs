@@ -321,6 +321,8 @@ impl VerifiedConnection {
 
     /// Constructs a verified connection token only after actual TLS chain and server-name
     /// verification has succeeded for `destination`.
+    /// 仅供兼容。受管请求改用 [`Self::verify_with_egress_policy`]，核对真实连接与批准的出网策略。
+    #[deprecated(note = "请改用 verify_with_egress_policy 并核对出网策略")]
     pub fn verify(
         attempt: &PreparedAttempt,
         dialed_destination: CanonicalDestination,
@@ -369,6 +371,8 @@ impl VerifiedConnection {
     }
 
     /// Constructs a verified connection token for one [`CatalogPageAttempt`].
+    /// 仅供兼容。受管请求改用 [`Self::verify_catalog_page_with_egress_policy`]，核对真实连接与批准的出网策略。
+    #[deprecated(note = "请改用 verify_catalog_page_with_egress_policy 并核对出网策略")]
     pub fn verify_catalog_page(
         attempt: &CatalogPageAttempt,
         dialed_destination: CanonicalDestination,
@@ -402,6 +406,8 @@ impl VerifiedConnection {
     }
 
     /// Constructs a verified connection token for one [`ProbeAttempt`].
+    /// 仅供兼容。受管请求改用 [`Self::verify_probe_with_egress_policy`]，核对真实连接与批准的出网策略。
+    #[deprecated(note = "请改用 verify_probe_with_egress_policy 并核对出网策略")]
     pub fn verify_probe(
         attempt: &ProbeAttempt,
         dialed_destination: CanonicalDestination,
@@ -419,6 +425,8 @@ impl VerifiedConnection {
     }
 
     /// Constructs a verified connection token for one [`PreparedRouteAttempt`].
+    /// 仅供兼容。受管请求改用 [`Self::verify_route_with_egress_policy`]，核对真实连接与批准的出网策略。
+    #[deprecated(note = "请改用 verify_route_with_egress_policy 并核对出网策略")]
     pub fn verify_route_attempt(
         attempt: &PreparedRouteAttempt,
         dialed_destination: CanonicalDestination,
