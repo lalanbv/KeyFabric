@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,6 +12,7 @@ use keynexus_host::{
     PluginAdmissionOutcome, PluginAdmissionRequest, PluginCancellationToken, SelectionSpec,
     VerifiedConnection, compile_route_projection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
@@ -270,11 +274,10 @@ fn host_plugin_enforces_boundary_downgrade_transient_buffer_and_reentrancy() {
         expected_key: b"kf_synth_plugin_key".to_vec(),
     };
     let attempt = runtime.prepare_selected_dispatch(&p1).unwrap();
-    let conn = VerifiedConnection::verify(
+    let conn = VerifiedConnection::verify_with_egress_policy(
         &attempt,
-        binding.destination.clone(),
-        "plugin.example.com",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "plugin.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     assert_eq!(
@@ -347,11 +350,10 @@ fn host_plugin_enforces_boundary_downgrade_transient_buffer_and_reentrancy() {
             leaf,
         )
         .unwrap();
-    let route_conn = VerifiedConnection::verify_route_attempt(
+    let route_conn = VerifiedConnection::verify_route_with_egress_policy(
         &route_attempt,
-        binding.destination.clone(),
-        "plugin.example.com",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "plugin.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let route_plugin = MockPlugin {
@@ -372,11 +374,10 @@ fn host_plugin_enforces_boundary_downgrade_transient_buffer_and_reentrancy() {
 
     // 4. Neither the plugin descriptor nor the send callback can drain its own host.
     let reentrant_attempt = runtime.prepare_selected_dispatch(&p1).unwrap();
-    let reentrant_conn = VerifiedConnection::verify(
+    let reentrant_conn = VerifiedConnection::verify_with_egress_policy(
         &reentrant_attempt,
-        binding.destination,
-        "plugin.example.com",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "plugin.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let reentrant_plugin = ReentrantStopPlugin {
@@ -449,9 +450,12 @@ fn plugin_unwind_consumes_admission_and_restores_the_callback_scope() {
         )
         .unwrap();
     let attempt = runtime.prepare_selected_dispatch(&profile).unwrap();
-    let connection =
-        VerifiedConnection::verify(&attempt, binding.destination, "plugin.example.com", true)
-            .unwrap();
+    let connection = VerifiedConnection::verify_with_egress_policy(
+        &attempt,
+        &crate::egress::synthetic_direct(&binding.destination, "plugin.example.com"),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.execute_plugin_dispatch::<MAX_API_KEY_LEN>(
             &UnwindingSendPlugin,

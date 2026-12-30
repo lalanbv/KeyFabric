@@ -1,3 +1,6 @@
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6,6 +9,7 @@ use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::{
     LocalSettingSpec, ModelSpec, NexusBuilder, VerifiedConnection, compile_route_projection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_ROUTE_RECEIPTS_PER_ROUTE};
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
@@ -832,11 +836,10 @@ fn check_turn_cancellation(
     let first = runtime.prepare_turn_step(id, turn_id).unwrap();
     let pending = runtime.prepare_turn_step(id, turn_id).unwrap();
     let verify = |attempt: &keynexus_host::PreparedAttempt| {
-        VerifiedConnection::verify(
+        VerifiedConnection::verify_with_egress_policy(
             attempt,
-            attempt.destination().clone(),
-            "route-perf.example.com",
-            true,
+            &crate::egress::synthetic_direct(attempt.destination(), "route-perf.example.com"),
+            &EgressNetworkPolicy::public_direct(),
         )
         .unwrap()
     };
@@ -1021,21 +1024,19 @@ fn check_route_admission() {
     let attempt_ok = runtime
         .prepare_route_attempt(&p1, route_id, Some(&alias), chosen)
         .unwrap();
-    let conn_ok = VerifiedConnection::verify_route_attempt(
+    let conn_ok = VerifiedConnection::verify_route_with_egress_policy(
         &attempt_ok,
-        binding.destination.clone(),
-        "route-perf.example.com",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "route-perf.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let attempt_fail = runtime
         .prepare_route_attempt(&p1, route_id, Some(&alias), chosen)
         .unwrap();
-    let conn_fail = VerifiedConnection::verify_route_attempt(
+    let conn_fail = VerifiedConnection::verify_route_with_egress_policy(
         &attempt_fail,
-        binding.destination,
-        "route-perf.example.com",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "route-perf.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     attempt_fail.cancel();

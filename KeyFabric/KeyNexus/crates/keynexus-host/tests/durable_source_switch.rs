@@ -2,6 +2,9 @@
 
 //! KF-13 / G13 混合来源切换。同步模拟存储交错，使用合成配置，不访问真实上游。
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +14,7 @@ use keynexus_host::{
     LocalPersistenceManager, LocalSettingSpec, MetadataStoreBackend, ModelSpec, NexusBuilder,
     RegisteredLocalSetting, VerifiedConnection, compile_route_projection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, BlockedConfirmationReason,
@@ -914,11 +918,13 @@ fn initial_write_pauses_route_preparation_and_admission() {
             .unwrap(),
     );
     let connection = Arc::new(
-        VerifiedConnection::verify_route_attempt(
+        VerifiedConnection::verify_route_with_egress_policy(
             &attempt,
-            CanonicalDestination::parse_https("https://source.example.test/v1").unwrap(),
-            "source.example.test",
-            true,
+            &crate::egress::synthetic_direct(
+                &CanonicalDestination::parse_https("https://source.example.test/v1").unwrap(),
+                "source.example.test",
+            ),
+            &EgressNetworkPolicy::public_direct(),
         )
         .unwrap(),
     );

@@ -10,10 +10,13 @@
 //! - early-final catalog page with `next_page_token` reports `PartialTruncated`
 //! - migration deadline fail-closed without `now_ms` & `ApprovedLocalSummary` category validation
 //! - stale pre-reorder turn step rejected without sealing turn; `reprepare_retry` route_rev fence;
-//!   `admit_conditional_turn_ticket_guarded_into` holds turn & host registration until drop
+//!   `admit_conditional_turn_ticket_with_egress_guarded_into` holds turn & host registration until drop
 //! - route admission `selection_rev` & `source_state` checks, `reprepare_route_retry`,
 //!   `mark_route_failed`, profile-wide group cap, and `Gateway` mode validation
 //! - `RequestAdmitter` guarded admission, observation wakeups, and `Leased` slot support
+
+#[path = "support/egress.rs"]
+mod egress;
 
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +26,7 @@ use keynexus_host::{
     MetadataStoreBackend, ModelSpec, NexusBuilder, SelectionSpec, VerifiedConnection,
     compile_route_projection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, BlockedConfirmationReason,
@@ -351,11 +355,10 @@ fn stale_setting_projection_binding_immutability_percent_encoding_and_sibling_mo
         )
         .unwrap();
     let probe_attempt = runtime.prepare_probe_attempt(&probe_ticket).unwrap();
-    let vconn = VerifiedConnection::verify_probe(
+    let vconn = VerifiedConnection::verify_probe_with_egress_policy(
         &probe_attempt,
-        b1.destination.clone(),
-        "api.example.com",
-        true,
+        &crate::egress::synthetic_direct(&b1.destination, "api.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
 
@@ -530,9 +533,12 @@ fn conversation_migration_deadlines_stale_route_step_and_guarded_conditional_tic
     // and a fresh step at route_rev=1 succeeds on pinned leaf A (`21` §3.4 & G19)!
     let turn = runtime.open_conversation_turn(conv_id).unwrap();
     let stale_step = runtime.prepare_turn_step(conv_id, turn.turn_id).unwrap();
-    let stale_conn =
-        VerifiedConnection::verify(&stale_step, b1.destination.clone(), "a.example.com", true)
-            .unwrap();
+    let stale_conn = VerifiedConnection::verify_with_egress_policy(
+        &stale_step,
+        &crate::egress::synthetic_direct(&b1.destination, "a.example.com"),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
 
     // Pure preference reorder: B moves ahead of A, advancing route_rev 0 -> 1.
     runtime
@@ -570,9 +576,12 @@ fn conversation_migration_deadlines_stale_route_step_and_guarded_conditional_tic
 
     // Fresh step prepared at route_rev=1 succeeds on pinned leaf A!
     let fresh_step = runtime.prepare_turn_step(conv_id, turn.turn_id).unwrap();
-    let fresh_conn =
-        VerifiedConnection::verify(&fresh_step, b1.destination.clone(), "a.example.com", true)
-            .unwrap();
+    let fresh_conn = VerifiedConnection::verify_with_egress_policy(
+        &fresh_step,
+        &crate::egress::synthetic_direct(&b1.destination, "a.example.com"),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
     runtime
         .admit_prepared_auth_into(&fresh_step, &fresh_conn, &mut auth)
         .unwrap();
@@ -586,11 +595,10 @@ fn conversation_migration_deadlines_stale_route_step_and_guarded_conditional_tic
         .unwrap();
     assert_eq!(ticket.expected_route_rev, Some(1));
     let (guard_attempt, admitted) = runtime
-        .admit_conditional_turn_ticket_guarded_into(
+        .admit_conditional_turn_ticket_with_egress_guarded_into(
             &ticket,
-            b1.destination.clone(),
-            "a.example.com",
-            true,
+            &crate::egress::synthetic_direct(&b1.destination, "a.example.com"),
+            &EgressNetworkPolicy::public_direct(),
             2_000,
             &mut auth,
         )
@@ -712,11 +720,10 @@ fn route_selection_rev_source_state_retry_pinning_mark_failed_and_gateway_consis
         .unwrap();
     // Version-pinned retry succeeds while selection/route/credential are unchanged.
     let retry_attempt = runtime.reprepare_route_retry(&attempt1, 1).unwrap();
-    let vconn_retry = VerifiedConnection::verify_route_attempt(
+    let vconn_retry = VerifiedConnection::verify_route_with_egress_policy(
         &retry_attempt,
-        b1.destination.clone(),
-        "r1.example.com",
-        true,
+        &crate::egress::synthetic_direct(&b1.destination, "r1.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -738,11 +745,10 @@ fn route_selection_rev_source_state_retry_pinning_mark_failed_and_gateway_consis
             },
         )
         .unwrap();
-    let vconn1 = VerifiedConnection::verify_route_attempt(
+    let vconn1 = VerifiedConnection::verify_route_with_egress_policy(
         &attempt1,
-        b1.destination.clone(),
-        "r1.example.com",
-        true,
+        &crate::egress::synthetic_direct(&b1.destination, "r1.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     assert_eq!(

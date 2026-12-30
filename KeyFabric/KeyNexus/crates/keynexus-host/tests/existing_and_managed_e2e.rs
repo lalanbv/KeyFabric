@@ -8,6 +8,9 @@
 //! non-secret restart intent restoration (`14-existing-app-integration.md`,
 //! `29-two-person-development-plan.md` KF-13).
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,6 +23,7 @@ use keynexus_host::{
     BindingDisclosureSpec, ConfigTargetRowSpec, ControlStartConfig, DispatchedRoute,
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
@@ -613,11 +617,16 @@ fn send_nexus_attempt_at_handoff(
             break;
         }
     }
-    let verified = VerifiedConnection::verify(
+    let verified = VerifiedConnection::verify_with_egress_policy(
         attempt,
-        dialed_dest.clone(),
-        dialed_dest.tls_server_name(),
-        verified_chain,
+        &loopback::evidence(
+            &stream.sock,
+            upstream.addr,
+            &dialed_dest,
+            dialed_dest.tls_server_name(),
+            verified_chain,
+        )?,
+        &EgressNetworkPolicy::loopback_direct(),
     )?;
 
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();

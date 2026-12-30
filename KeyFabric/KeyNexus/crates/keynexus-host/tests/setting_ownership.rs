@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -8,6 +11,7 @@ use keynexus_host::{
     BindingDisclosureSpec, ControlRuntime, ControlStartConfig, LocalNexusRuntime, LocalSettingSpec,
     ModelSpec, NexusBuilder, SelectionSpec, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_COPY_MODELS, MAX_DRAFTS_PER_GRANT};
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
@@ -1366,11 +1370,10 @@ fn explicit_use_authority_grant_dependency_revocation_and_deletion_isolation() {
 
     let attempt1 = runtime.prepare_selected_dispatch(&profile_id).unwrap();
     assert_eq!(attempt1.use_auth_id(), use_auth_1.use_auth_id());
-    let conn1 = VerifiedConnection::verify(
+    let conn1 = VerifiedConnection::verify_with_egress_policy(
         &attempt1,
-        binding.destination.clone(),
-        "api.example.test",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "api.example.test"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -1384,11 +1387,10 @@ fn explicit_use_authority_grant_dependency_revocation_and_deletion_isolation() {
 
     // Prepare an attempt, then revoke & re-approve `use`: old prepared attempt MUST fail Conflict!
     let stale_attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let stale_conn = VerifiedConnection::verify(
+    let stale_conn = VerifiedConnection::verify_with_egress_policy(
         &stale_attempt,
-        binding.destination.clone(),
-        "api.example.test",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "api.example.test"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     runtime.revoke_setting_use(&profile_id, draft_id).unwrap();
@@ -1501,11 +1503,10 @@ fn explicit_use_authority_grant_dependency_revocation_and_deletion_isolation() {
 
     // Prepare attempt BEFORE grant_a expires, then advance clock past grant_a deadline (t=21_000).
     let expiring_attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let expiring_conn = VerifiedConnection::verify(
+    let expiring_conn = VerifiedConnection::verify_with_egress_policy(
         &expiring_attempt,
-        binding.destination.clone(),
-        "api.example.test",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "api.example.test"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     clock.set_exact(25_000);
@@ -1533,11 +1534,10 @@ fn explicit_use_authority_grant_dependency_revocation_and_deletion_isolation() {
         )
         .unwrap();
     let ok_attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let ok_conn = VerifiedConnection::verify(
+    let ok_conn = VerifiedConnection::verify_with_egress_policy(
         &ok_attempt,
-        binding.destination.clone(),
-        "api.example.test",
-        true,
+        &crate::egress::synthetic_direct(&binding.destination, "api.example.test"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     assert!(

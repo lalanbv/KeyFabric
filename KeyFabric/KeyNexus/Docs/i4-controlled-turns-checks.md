@@ -17,6 +17,17 @@
     - 回合内换钥立即禁止后续模型步骤与工具登记（含已准备但未准入的步骤）。后续核权发现换钥时封闭原轮，排空后进入 `Blocked(KeyRotated)`，下一回合须经宿主明确确认。
     - 取消与投递未知先封闭入口进入 `Draining`，仅结算已登记工具且拒绝重复结算，完成后落入 `Blocked(Cancelled | DeliveryUnknown)` 而非已完成或可迁移检查点。
 
+## 条件票据的兼容边界
+
+两种旧签名都缺少对端地址、代理、重定向与连接池证据，保留原有的一次消费、版本复核和目的地与证书检查。以下两项分别评估，均未标记弃用。
+
+| 原入口 | 迁移选择与复验 |
+|---|---|
+| `admit_conditional_turn_ticket_into` | 仅核对准入结果、不依赖后续登记时，可改用 `admit_conditional_turn_ticket_with_egress_into`。两者在返回时均已归还尝试登记。不能据此判断后续交接已排空。 |
+| `admit_conditional_turn_ticket_guarded_into` | 有交接或排空责任时改用 `admit_conditional_turn_ticket_with_egress_guarded_into`。从同一次握手取得证据，保留返回的尝试直到交接或取消、清空缓冲及清理传输资源。核对取消、错误端口、重复消费、拒绝后空缓冲及登记归还。 |
+
+见[票据用例](../crates/keynexus-host/tests/controlled_turns/tickets.rs)和[回环交接](../crates/keynexus-host/tests/controlled_turns/https.rs)。已消费的票据不能因核验失败而重用。撤回调用方迁移时也须保留原有登记期限，不可将无策略入口作为出网拒绝后的重试路径。改变旧签名或准入语义仍需另行评审。
+
 ## 工作区默认与固定对话
 
 [固定对话用例](../crates/keynexus-host/tests/controlled_turns/fixed.rs)覆盖新增的宿主 Rust 入口 `LocalNexusRuntime::create_conversation_from_selection`（从工作区选择快照创建固定对话）。沿用原显式创建入口、线协议、插件与 C 接口。两种创建路径都先取得运行期内不复用的对话标识，按对话锁、配置锁、宿主短许可的顺序登记。关闭后用相同默认值重建，旧标识和迟到取消都不能作用于新轮。
