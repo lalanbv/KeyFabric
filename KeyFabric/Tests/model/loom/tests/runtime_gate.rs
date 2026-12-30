@@ -245,3 +245,100 @@ fn joint_rollback_wakes_the_stopping_host_before_cleanup() {
         assert_stopped(&control);
     });
 }
+
+/// <summary>联合许可成功后，两个门应分别唤醒封闭等待者，原登记清理不能替代任一通知。</summary>
+#[test]
+fn joint_retirement_wakes_both_waiters_before_cleanup() {
+    explore(|| {
+        let host = RuntimeGate::new_partitioned(1, 1);
+        let control = RuntimeGate::new(1);
+        let h = host.register_control_linked().unwrap();
+        let c = control.register().unwrap();
+        let permit = gate::JointPermit::acquire(&h, &c).unwrap();
+        host.request_stop();
+        control.request_stop();
+        let waiters = [Arc::clone(&host), Arc::clone(&control)].map(|gate| {
+            thread::spawn(move || {
+                gate.wait_sealed(ShutdownDeadline::from_millis(60_000))
+                    .unwrap();
+                // 两门各有自己的封闭点，不能要求另一门已在同一时刻完成。
+                assert_eq!(gate.active_permits(), 0);
+                assert_eq!(gate.active_registrations(), 1);
+                assert!(gate.is_sealed() && !gate.is_drained());
+            })
+        });
+        drop(permit);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+
+        // 两个等待者都已返回，才允许任意一份登记离开。
+        h.finish();
+        assert_stopped(&host);
+        assert!(!control.is_drained());
+        c.finish();
+        assert_stopped(&control);
+    });
+}
+
+/// <summary>两笔联合许可并发归还，各门的最后一份许可可能属于不同的提交。</summary>
+#[test]
+fn concurrent_joint_retirements_wake_each_last_gate() {
+    for wait_host in [true, false] {
+        explore(move || {
+            let host = RuntimeGate::new_partitioned(1, 2);
+            let control = RuntimeGate::new(2);
+            let h = host.register_control_linked().unwrap();
+            let c = control.register().unwrap();
+            let permit = gate::JointPermit::acquire(&h, &c).unwrap();
+            let other_h = host.register_control_linked().unwrap();
+            let other_c = control.register().unwrap();
+
+            // 先让第二笔取得两份许可。放行后不再约束两笔守卫的析构顺序。
+            let (ready, prepared) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let other = gate::JointPermit::acquire(&other_h, &other_c).unwrap();
+                ready.send(()).unwrap();
+                released.recv().unwrap();
+                drop(other);
+                (other_h, other_c)
+            });
+            prepared.recv().unwrap();
+            host.request_stop();
+            control.request_stop();
+            for gate in [&host, &control] {
+                assert_eq!(gate.active_permits(), 2);
+                assert!(!gate.is_sealed());
+            }
+
+            // 每轮只等待一门，保持三个线程。分别检验两侧，不能靠另一侧的广播或登记清理唤醒。
+            let watching = Arc::clone(if wait_host { &host } else { &control });
+            let waiter = thread::spawn(move || {
+                watching
+                    .wait_sealed(ShutdownDeadline::from_millis(60_000))
+                    .unwrap();
+                assert!(watching.is_sealed() && !watching.is_drained());
+                assert_eq!(watching.active_permits(), 0);
+                assert_eq!(watching.active_registrations(), 2);
+            });
+            release.send(()).unwrap();
+            drop(permit);
+            let (other_h, other_c) = worker.join().unwrap();
+            waiter.join().unwrap();
+
+            // 归还第一对登记后，第二对仍独立阻止各自门控排空。
+            h.finish();
+            c.finish();
+            for gate in [&host, &control] {
+                assert!(gate.is_sealed() && !gate.is_drained());
+                assert_eq!(gate.active_registrations(), 1);
+            }
+            other_c.finish();
+            assert_stopped(&control);
+            assert!(!host.is_drained());
+            other_h.finish();
+            assert_stopped(&host);
+        });
+    }
+}
