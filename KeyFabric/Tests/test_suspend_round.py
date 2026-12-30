@@ -146,6 +146,19 @@ class IntervalTests(unittest.TestCase):
 class CollectTests(unittest.TestCase):
     """<summary>失败的查询保留在记录里，也不参与夹取。</summary>"""
 
+    def test_reference_worker_failure_does_not_return_partial_results(self):
+        """<summary>网络超时由查询层记录。工作线程异常不能悄悄少报一份参照。</summary>"""
+        def collect(address, _clock):
+            """<summary>一个参照采集失败，另一个可以正常返回。</summary>"""
+            if address == "failed":
+                raise RuntimeError("模拟取样中断")
+            return {"brackets": []}
+
+        with mock.patch.object(rounds, "collect", collect):
+            with self.assertRaises(rounds.RoundError):
+                rounds.references({"a": "ok", "b": "failed"}, None)
+            self.assertEqual(rounds.references({}, None), {})
+
     def test_a_lost_reply_breaks_the_bracket(self):
         clock = iter(range(0, 10_000, 10)).__next__
 
@@ -311,6 +324,47 @@ class AwayModeTests(unittest.TestCase):
                 pass
             self.assertEqual(windows.writes, [])
 
+    def test_failed_backup_sync_does_not_block_an_unmodified_machine(self):
+        """<summary>设置尚未改动时，首份备份同步失败不应留下无法恢复的半份文件。</summary>"""
+        windows = FakeWindows()
+        with mock.patch.object(rounds.os, "fsync", side_effect=OSError("同步失败")):
+            with self.assertRaises(OSError), rounds.away_mode_off(windows, self.backup):
+                self.fail("备份未落盘不能改设置")
+        self.assertFalse(self.backup.exists())
+        self.assertEqual((windows.away, windows.writes), (1, []))
+
+    def test_failed_reservation_does_not_delete_another_rounds_backup(self):
+        """<summary>其他轮次已经占用备份时，新一轮不能改动原文件和设置。</summary>"""
+        windows = FakeWindows()
+        self.backup.write_bytes(b"previous")
+        with self.assertRaises(FileExistsError), rounds.away_mode_off(windows, self.backup):
+            self.fail("已有备份不能进入临时修改")
+        self.assertEqual(self.backup.read_bytes(), b"previous")
+        self.assertEqual((windows.away, windows.writes), (1, []))
+
+    def test_broken_backup_is_preserved_and_does_not_change_settings(self):
+        """<summary>空文件、截断和错误数据都应保留供核对，不能据此写设置。</summary>"""
+        windows = FakeWindows(0)
+        for raw in ("", "{", "[]", "{}", '{"AwayModeEnabled":true}', '{"AwayModeEnabled":-1}'):
+            with self.subTest(raw=raw):
+                self.backup.write_text(raw, encoding="utf-8")
+                with self.assertRaises(rounds.RoundError):
+                    rounds.restore_away_mode(windows, self.backup)
+                self.assertEqual(self.backup.read_text(encoding="utf-8"), raw)
+                self.assertEqual((windows.away, windows.writes), (0, []))
+
+    def test_incomplete_restore_keeps_the_original_backup(self):
+        """<summary>恢复未完成时必须保留已落盘的原值，允许之后再恢复。</summary>"""
+        windows = FakeWindows()
+        with self.assertRaises(OSError), rounds.away_mode_off(windows, self.backup):
+            windows.set_away_mode = mock.Mock(side_effect=OSError("恢复失败"))
+        self.assertTrue(self.backup.exists())
+        self.assertEqual(windows.away, 0)
+        del windows.set_away_mode
+        rounds.restore_away_mode(windows, self.backup)
+        self.assertEqual(windows.away, 1)
+        self.assertFalse(self.backup.exists())
+
     def test_refused_before_suspending(self):
         cases = [
             (FakeWindows(), "s3", False),
@@ -420,11 +474,53 @@ class SleepingWindows(FakeWindows):
         return {n: {"address": a, "queries": [query], "brackets": [bracket]} for n, a in addresses.items()}
 
 
+class WatcherTests(unittest.TestCase):
+    """<summary>用确定的时钟跳变核对首次取样、结束交接和异常传播。</summary>"""
+
+    def test_first_read_cannot_be_delayed_until_after_resume(self):
+        """<summary>工作线程直到恢复后才获调度时，首次跳变仍有前后两份样本。</summary>"""
+        windows = SleepingWindows(0, "4")
+        watcher = rounds.Watcher(windows.sample)
+        windows.skipped = ticks(90)
+        watcher.start()
+        samples = watcher.finish()
+        self.assertFalse(watcher.is_alive())
+        first = rounds.first_after_resume(samples)
+        self.assertIsNotNone(first)
+        self.assertTrue(first["signalled"])
+
+    def test_sampling_error_prevents_positive_report(self):
+        """<summary>工作线程读钟失败时保留失败类型，补齐其他证据也不能判作有效。</summary>"""
+        read = mock.Mock(side_effect=[sample(0, 100, 50), OSError("读钟失败")])
+        watcher = rounds.Watcher(read)
+        watcher.start()
+        watcher.finish()
+        self.assertFalse(watcher.is_alive())
+        self.assertEqual(watcher.error, "OSError")
+        value = record()
+        value["watch_error"] = watcher.error
+        self.assertIn("连续取样失败", rounds.report(value, "synthetic"))
+
+    def test_sampling_stops_at_the_record_limit(self):
+        """<summary>取满首个跳变的前后样本后应主动退出，不再继续读钟。</summary>"""
+        windows = SleepingWindows(0, "4")
+        read = mock.Mock(side_effect=windows.sample)
+        watcher = rounds.Watcher(read)
+        windows.skipped = ticks(90)
+        with mock.patch.object(watcher.stopping, "wait", side_effect=[False] * watcher.KEEP + [True]):
+            watcher.run()
+        self.assertIsNone(watcher.error)
+        self.assertEqual(len(watcher.kept), 1 + watcher.KEEP)
+        self.assertEqual(read.call_count, len(watcher.kept))
+
+
 class WholeRoundTests(unittest.TestCase):
     """<summary>以模拟挂起走完一轮，核对记录、判定与设置恢复。</summary>"""
 
-    def run_mode(self, mode, state, answer="y"):
-        windows = SleepingWindows(1, state)
+    def run_mode(self, mode, state, answer="y", windows=None):
+        """<summary>仅在临时目录中模拟电源状态、网络和设置，不会调用真实挂起。</summary>"""
+        if windows is None:
+            windows = SleepingWindows(1, state)
         pause = time.sleep
         with tempfile.TemporaryDirectory() as name, contextlib.ExitStack() as stack:
             for target, attribute, value in (
@@ -459,6 +555,43 @@ class WholeRoundTests(unittest.TestCase):
         self.assertEqual(self.run_mode("s4", "4")[1], 1)
         windows, code, records = self.run_mode("s4", "5", "")
         self.assertEqual((windows.skipped, code, records), (0, 2, []))
+
+    def test_interrupted_start_stops_watcher_and_restores_settings(self):
+        """<summary>线程已启动但主线程刚好收到中断时，完成取样交接后再恢复设置。</summary>"""
+        real_start, started = rounds.Watcher.start, []
+
+        def interrupted(watcher):
+            """<summary>模拟启动返回的瞬间收到操作员中断。</summary>"""
+            real_start(watcher)
+            started.append(watcher)
+            raise KeyboardInterrupt
+
+        windows = SleepingWindows(1, "4")
+        try:
+            with mock.patch.object(rounds.Watcher, "start", interrupted), self.assertRaises(KeyboardInterrupt):
+                self.run_mode("s3", "4", windows=windows)
+            self.assertFalse(started[0].is_alive())
+            self.assertEqual((windows.skipped, windows.away, windows.writes), (0, 1, [0, 1]))
+        finally:
+            for watcher in started:
+                watcher.finish()
+
+    def test_watch_failure_is_saved_and_restores_settings(self):
+        """<summary>只让连续采样线程失效。其他采样均完成，必须保留无效轮次且恢复设置。</summary>"""
+        class BrokenWatch(SleepingWindows):
+            """<summary>主线程继续读到原有合成时钟。</summary>"""
+
+            def sample(self):
+                """<summary>在实际工作线程抛出模拟读钟异常。</summary>"""
+                if isinstance(rounds.threading.current_thread(), rounds.Watcher):
+                    raise OSError("读钟失败")
+                return super().sample()
+
+        windows, code, records = self.run_mode("s3", "4", windows=BrokenWatch(1, "4"))
+        self.assertEqual((code, windows.away, windows.writes), (1, 1, [0, 1]))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["watch_error"], "OSError")
+        self.assertEqual(len(rounds.evaluate(records[0])["problems"]), 1)
 
 
 if __name__ == "__main__":

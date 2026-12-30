@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -164,6 +165,8 @@ def evaluate(record: dict) -> dict:
     mode, problems = record["mode"], []
     if "suspend_error" in record:
         problems.append(f"挂起请求失败：{record['suspend_error']}")
+    if "watch_error" in record:
+        problems.append(f"连续取样失败：{record['watch_error']}")
     results = {}
     for name in record["servers"]:
         sides = [
@@ -506,17 +509,18 @@ def collect(address: str, clock, count: int = BRACKETS) -> dict:
 
 def references(addresses: dict, clock) -> dict:
     """各参照同时取样，使窗口尽量短。"""
-    results = {}
-
-    def work(name: str, address: str) -> None:
-        results[name] = collect(address, clock)
-
-    threads = [threading.Thread(target=work, args=item) for item in addresses.items()]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    return results
+    if not addresses:
+        return {}
+    # 普通网络错误已由 collect 逐次记录。工作线程本身若异常，等所有任务结束并拒绝部分结果。
+    with ThreadPoolExecutor(max_workers=len(addresses)) as pool:
+        tasks = {name: pool.submit(collect, address, clock) for name, address in addresses.items()}
+        results = {}
+        for name, task in tasks.items():
+            try:
+                results[name] = task.result()
+            except Exception as error:
+                raise RoundError(f"参照 {name} 取样失败：{type(error).__name__}") from error
+        return results
 
 
 def references_after_resume(addresses: dict, clock) -> tuple[dict, list[dict]]:
@@ -555,23 +559,36 @@ class Watcher(threading.Thread):
     KEEP = 50
 
     def __init__(self, sample):
-        super().__init__(daemon=True)
+        """<summary>在调用线程读到挂起前的样本后才能请求挂起，不能假定新线程先获调度。</summary>"""
+        super().__init__()
         self.take, self.kept, self.stopping = sample, [], threading.Event()
+        self.initial = sample()
+        self.error: str | None = None
 
     def run(self) -> None:
-        previous = self.take()
-        while not self.stopping.is_set():
-            time.sleep(0.001)
-            current = self.take()
-            if not self.kept and current["wall"] - previous["wall"] > SECOND:
-                self.kept.append(previous)
-            if self.kept and len(self.kept) <= self.KEEP:
-                self.kept.append(current)
-            previous = current
+        """<summary>结束信号唤醒后仍读最后一次，覆盖线程首次运行时已恢复的情况。</summary>"""
+        previous = self.initial
+        try:
+            while True:
+                stopping = self.stopping.wait(0.001)
+                current = self.take()
+                if not self.kept and current["wall"] - previous["wall"] > SECOND:
+                    self.kept.append(previous)
+                if self.kept:
+                    self.kept.append(current)
+                if stopping or len(self.kept) >= self.KEEP + 1:
+                    return
+                previous = current
+        except Exception as error:
+            # 不把线程异常丢到标准错误后继续给出有效结论。保留已读样本，交由主线程落盘。
+            self.error = type(error).__name__
 
     def finish(self) -> list[dict]:
+        """<summary>等最后一次本机读钟结束，确保返回的样本不会在序列化过程中再被改写。</summary>"""
         self.stopping.set()
-        self.join(5)
+        # 启动本身也可能失败。不能在未启动的线程上调用 join 而掩盖最初的异常。
+        if self.ident is not None:
+            self.join()
         return self.kept
 
 
@@ -623,6 +640,13 @@ def start_record(directory: Path, record: dict) -> Path:
         record["round"] += 1
 
 
+def checked_away_value(value: object) -> int:
+    """<summary>只备份和恢复已启用的无符号双字值，拒绝布尔值、空值和越界数据。</summary>"""
+    if type(value) is not int or not 1 <= value <= 0xFFFF_FFFF:
+        raise RoundError("离开模式原值无效，未改动设置，请核对原始记录")
+    return value
+
+
 @contextlib.contextmanager
 def away_mode_off(windows, backup: Path):
     """临时关闭离开模式。先落盘原值，断电后仍可用 restore-away-mode 恢复。"""
@@ -630,10 +654,18 @@ def away_mode_off(windows, backup: Path):
     if not original:
         yield
         return
-    with open(backup, "x", encoding="utf-8") as file:
-        json.dump({AWAY_VALUE: original}, file)
-        file.flush()
-        os.fsync(file.fileno())
+    original = checked_away_value(original)
+    # 先独占创建。若已有备份，打开失败不能误删其他轮次的原值。
+    file = open(backup, "x", encoding="utf-8")
+    try:
+        with file:
+            json.dump({AWAY_VALUE: original}, file)
+            file.flush()
+            os.fsync(file.fileno())
+    except BaseException:
+        # 此时尚未改动设置。开始改动后恢复失败则必须保留完整备份。
+        backup.unlink(missing_ok=True)
+        raise
     try:
         windows.set_away_mode(0)
         print(f"已临时关闭离开模式（原值 {original}）。")
@@ -643,7 +675,12 @@ def away_mode_off(windows, backup: Path):
 
 
 def restore_away_mode(windows, backup: Path) -> None:
-    original = json.loads(backup.read_text(encoding="utf-8"))[AWAY_VALUE]
+    """<summary>校验备份后恢复原设置。仅在写入与回读成功后删除原始备份。</summary>"""
+    try:
+        original = json.loads(backup.read_text(encoding="utf-8"))[AWAY_VALUE]
+    except (ValueError, TypeError, KeyError) as error:
+        raise RoundError("离开模式备份损坏，已保留原文件，未改动设置") from error
+    original = checked_away_value(original)
     windows.set_away_mode(original)
     backup.unlink()
     print(f"离开模式已恢复为 {original}。")
@@ -708,8 +745,8 @@ def run_round(windows, args) -> Path:
         record["before"] = {"references": collected, "sample": windows.sample()}
         path = start_record(directory, record)
         watcher = Watcher(windows.sample)
-        watcher.start()
         try:
+            watcher.start()
             if args.mode == "control":
                 time.sleep(args.control_seconds)
             else:
@@ -720,6 +757,8 @@ def run_round(windows, args) -> Path:
             print(error)
         finally:
             record["watch"] = watcher.finish()
+            if watcher.error is not None:
+                record["watch_error"] = watcher.error
 
     record["after"] = {"sample": windows.sample()}
     save(path, record)
