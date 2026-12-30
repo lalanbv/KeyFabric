@@ -33,6 +33,8 @@ mod gate_sync {
     }
 
     thread_local! {
+        // 仅显式参加等待的测试线程报告首次入睡点，持有真实等待锁时交接。
+        static WAITING: RefCell<Option<std::sync::mpsc::Sender<()>>> = const { RefCell::new(None) };
         static OBSERVER: RefCell<Option<Observation>> = const { RefCell::new(None) };
     }
 
@@ -55,6 +57,11 @@ mod gate_sync {
         observed
     }
 
+    /// <summary>调用方为每个等待线程只安装一次。无论是否有虚假唤醒都只报告首次进入。</summary>
+    pub(super) fn record_wait(tx: std::sync::mpsc::Sender<()>) {
+        assert!(WAITING.replace(Some(tx)).is_none());
+    }
+
     /// <summary>保留标准库等待与广播。在广播完成后按条件变量身份记账，取锁次数不能代替通知。</summary>
     pub(super) struct Condvar(std::sync::Condvar);
 
@@ -70,6 +77,9 @@ mod gate_sync {
             guard: MutexGuard<'a, ()>,
             timeout: Duration,
         ) -> LockResult<(MutexGuard<'a, ()>, WaitTimeoutResult)> {
+            if let Some(tx) = WAITING.take() {
+                let _ = tx.send(());
+            }
             self.0.wait_timeout(guard, timeout)
         }
 
@@ -182,4 +192,111 @@ fn unwinding_keeps_unrelated_permits_and_registrations() {
     assert_eq!(host.wait_drained(now), Err(NexusError::ShutdownTimeout));
     local.finish();
     host.wait_drained(now).unwrap();
+}
+
+/// <summary>两门都有封闭与排空等待者。额外许可只阻止所属门封闭，额外登记也只阻止该门排空。</summary>
+#[test]
+fn joint_release_wakes_each_gate_at_its_own_boundary() {
+    for retain_host in [false, true] {
+        for unwind in [false, true] {
+            check_waiters(retain_host, unwind);
+        }
+    }
+}
+
+/// <summary>等待线程持锁交接后才归还联合许可。每一阶段都等到对应的线程返回，下一次广播不能代为唤醒。</summary>
+fn check_waiters(retain_host: bool, unwind: bool) {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// <summary>区分同一条件变量上的两种完成条件。</summary>
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Phase {
+        Sealed,
+        Drained,
+    }
+
+    let host = RuntimeGate::new_partitioned(1, 1);
+    let control = RuntimeGate::new(2);
+    let (waiting_tx, waiting) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    let limit = Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        let h = host.register_control_linked().unwrap();
+        let c = control.register().unwrap();
+        let (first, last) = if retain_host {
+            (&control, &host)
+        } else {
+            (&host, &control)
+        };
+        let extra = last.register().unwrap();
+        let other = extra.try_permit().unwrap();
+        let joint = JointPermit::acquire(&h, &c).unwrap();
+        host.request_stop();
+        control.request_stop();
+        for (retained, gate) in [(false, first), (true, last)] {
+            for phase in [Phase::Sealed, Phase::Drained] {
+                let ready = waiting_tx.clone();
+                let completed = done_tx.clone();
+                scope.spawn(move || {
+                    gate_sync::record_wait(ready);
+                    let deadline = ShutdownDeadline::from_millis(30_000);
+                    let result = match phase {
+                        Phase::Sealed => gate.wait_sealed(deadline),
+                        Phase::Drained => gate.wait_drained(deadline),
+                    };
+                    // 集中在主线程断言，失败清理时被唤醒的线程只报告当时的状态。
+                    let state = (gate.is_sealed(), gate.is_drained());
+                    let _ = completed.send((retained, phase, result, state));
+                });
+            }
+        }
+        drop((waiting_tx, done_tx));
+        for _ in 0..4 {
+            waiting.recv_timeout(limit).unwrap();
+        }
+        let observed = gate_sync::observe(&host, &control, || {
+            let result = std::panic::catch_unwind(move || {
+                let _joint = joint;
+                if unwind {
+                    panic!("模拟两门均有等待者时中止提交");
+                }
+            });
+            assert_eq!(result.is_err(), unwind);
+        });
+        // 按宿主、控制期的固定顺序，核对广播目标与进入通知锁前的实际计数。
+        let (mut expected, snapshot) = if retain_host {
+            ([0, 1], [(1, false), (0, true)])
+        } else {
+            ([1, 0], [(0, true), (1, false)])
+        };
+        assert_eq!(observed.broadcasts, expected);
+        assert_eq!(observed.snapshots, [snapshot]);
+        let expect_phase = |retained, phase| {
+            // 收到结果前不推进下一阶段，封闭返回时登记必定还在。
+            let state = (true, phase == Phase::Drained);
+            assert_eq!(
+                done.recv_timeout(limit).unwrap(),
+                (retained, phase, Ok(()), state)
+            );
+        };
+        expect_phase(false, Phase::Sealed);
+        let (first_reg, last_reg) = if retain_host { (c, h) } else { (h, c) };
+        first_reg.finish();
+        expect_phase(false, Phase::Drained);
+        assert!(first.is_drained() && !last.is_sealed());
+
+        // 另一门尚有独立登记。先释放许可，只允许封闭方完成。
+        let observed = gate_sync::observe(&host, &control, || other.release());
+        expected.reverse();
+        assert_eq!(observed.broadcasts, expected);
+        assert_eq!(observed.snapshots, [[(0, true), (0, true)]]);
+        expect_phase(true, Phase::Sealed);
+        last_reg.finish();
+        assert_eq!(last.active_registrations(), 1);
+        assert!(!last.is_drained());
+        extra.finish();
+        expect_phase(true, Phase::Drained);
+    });
+    assert!(host.is_drained() && control.is_drained());
 }
