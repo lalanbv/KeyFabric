@@ -208,3 +208,40 @@ fn control_stop_never_strands_a_host_permit() {
         assert_stopped(&host);
     });
 }
+
+/// <summary>控制门已拒绝新许可。宿主封闭等待可插在首门取得与次门拒绝之间，回滚必须唤醒它。</summary>
+#[test]
+fn joint_rollback_wakes_the_stopping_host_before_cleanup() {
+    explore(|| {
+        let host = RuntimeGate::new_partitioned(1, 1);
+        let control = RuntimeGate::new(1);
+        let h = host.register_control_linked().unwrap();
+        let c = control.register().unwrap();
+        control.request_stop();
+        let waiting = Arc::clone(&host);
+        let waiter = thread::spawn(move || {
+            waiting
+                .wait_sealed(ShutdownDeadline::from_millis(60_000))
+                .unwrap();
+            assert!(waiting.is_sealed() && !waiting.is_drained());
+            assert_eq!(waiting.active_permits(), 0);
+            assert_eq!(waiting.active_control_linked_registrations(), 1);
+        });
+
+        // 宿主已停止时直接拒绝，否则控制门拒绝，取得的宿主许可须在返回前归还。
+        assert_eq!(
+            gate::JointPermit::acquire(&h, &c).err(),
+            Some(NexusError::RuntimeStopping)
+        );
+        assert_eq!(host.active_permits(), 0);
+        assert_eq!(control.active_permits(), 0);
+        assert!(control.is_sealed() && !control.is_drained());
+        // 加入前不重发停止、不归还登记，避免另一次广播掩盖回滚漏报。
+        waiter.join().unwrap();
+        assert!(host.is_sealed() && !host.is_drained());
+        h.finish();
+        c.finish();
+        assert_stopped(&host);
+        assert_stopped(&control);
+    });
+}
