@@ -343,11 +343,13 @@ fn retired_page_cannot_admit_after_advance_cancel_or_drop() {
             )
             .unwrap();
         let attempt = runtime.prepare_catalog_page_attempt(&ticket, None).unwrap();
-        let connection = VerifiedConnection::verify_catalog_page(
+        let connection = VerifiedConnection::verify_catalog_page_with_egress_policy(
             &attempt,
-            ticket.destination().clone(),
-            "catalog.example.test",
-            true,
+            &direct_evidence(
+                ticket.destination(),
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            ),
+            &EgressNetworkPolicy::public_direct(),
         )
         .unwrap();
         match action {
@@ -444,11 +446,13 @@ fn probe_completion_and_cancellation_retire_outstanding_attempts() {
             runtime.prepare_probe_attempt(&ticket).err(),
             Some(NexusError::Conflict)
         );
-        let connection = VerifiedConnection::verify_probe(
+        let connection = VerifiedConnection::verify_probe_with_egress_policy(
             &attempt,
-            ticket.destination().clone(),
-            "catalog.example.test",
-            true,
+            &direct_evidence(
+                ticket.destination(),
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            ),
+            &EgressNetworkPolicy::public_direct(),
         )
         .unwrap();
         if complete {
@@ -928,7 +932,7 @@ fn unsafe_evidences(base: &DialedConnectionEvidence) -> Vec<DialedConnectionEvid
     ])
 }
 
-/// <summary>目录页连接须同时满足出网策略；旧无策略入口对同一证据放行，证明缺口存在。</summary>
+/// <summary>目录页连接须同时满足出网策略；逐项拒绝不符证据并核对修正后的恢复。</summary>
 #[test]
 fn catalog_page_egress_policy_rejects_unsafe_connection_evidence() {
     let (runtime, setting) = fixture();
@@ -988,26 +992,44 @@ fn catalog_page_egress_policy_rejects_unsafe_connection_evidence() {
         .is_ok()
     );
 
-    // 旧无策略入口对重定向与私网证据仍签发令牌；受管目录请求应改用带策略入口。
+    // 旧无策略入口对重定向与私网证据仍签发令牌（独立对照见 #332）；受管目录请求应改用带策略入口。
     let mut redirect = base_evidence.clone();
     redirect.followed_redirect = true;
-    assert!(
-        VerifiedConnection::verify_catalog_page(
+    assert_eq!(
+        VerifiedConnection::verify_catalog_page_with_egress_policy(
             &attempt,
-            redirect.dialed_destination.clone(),
-            "catalog.example.test",
-            true,
+            &redirect,
+            &strict_policy
+        ),
+        Err(NexusError::DestinationMismatch)
+    );
+    // 修正唯一不符的字段后，原目的地和证书仍可用于本次尝试。
+    redirect.followed_redirect = false;
+    assert!(
+        VerifiedConnection::verify_catalog_page_with_egress_policy(
+            &attempt,
+            &redirect,
+            &strict_policy
         )
         .is_ok()
     );
     let mut private = base_evidence.clone();
     private.resolved_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-    assert!(
-        VerifiedConnection::verify_catalog_page(
+    assert_eq!(
+        VerifiedConnection::verify_catalog_page_with_egress_policy(
             &attempt,
-            private.dialed_destination.clone(),
-            "catalog.example.test",
-            true,
+            &private,
+            &strict_policy
+        ),
+        Err(NexusError::DestinationMismatch)
+    );
+    // 修正唯一不符的字段后，原目的地和证书仍可用于本次尝试。
+    private.resolved_ip = base_evidence.resolved_ip;
+    assert!(
+        VerifiedConnection::verify_catalog_page_with_egress_policy(
+            &attempt,
+            &private,
+            &strict_policy
         )
         .is_ok()
     );
@@ -1017,7 +1039,7 @@ fn catalog_page_egress_policy_rejects_unsafe_connection_evidence() {
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 
-/// <summary>探测连接须同时满足出网策略；旧无策略入口对同一证据放行，证明缺口存在。</summary>
+/// <summary>探测连接须同时满足出网策略；逐项拒绝不符证据并核对修正后的恢复。</summary>
 #[test]
 fn probe_egress_policy_rejects_unsafe_connection_evidence() {
     let (runtime, setting) = fixture();
@@ -1076,28 +1098,30 @@ fn probe_egress_policy_rejects_unsafe_connection_evidence() {
             .is_ok()
     );
 
-    // 旧无策略入口对重定向与私网证据仍签发令牌；受管探测请求应改用带策略入口。
+    // 旧无策略入口对重定向与私网证据仍签发令牌（独立对照见 #332）；受管探测请求应改用带策略入口。
     let mut redirect = base_evidence.clone();
     redirect.followed_redirect = true;
+    assert_eq!(
+        VerifiedConnection::verify_probe_with_egress_policy(&attempt, &redirect, &strict_policy),
+        Err(NexusError::DestinationMismatch)
+    );
+    // 修正唯一不符的字段后，原目的地和证书仍可用于本次尝试。
+    redirect.followed_redirect = false;
     assert!(
-        VerifiedConnection::verify_probe(
-            &attempt,
-            redirect.dialed_destination.clone(),
-            "catalog.example.test",
-            true,
-        )
-        .is_ok()
+        VerifiedConnection::verify_probe_with_egress_policy(&attempt, &redirect, &strict_policy)
+            .is_ok()
     );
     let mut private = base_evidence.clone();
     private.resolved_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    assert_eq!(
+        VerifiedConnection::verify_probe_with_egress_policy(&attempt, &private, &strict_policy),
+        Err(NexusError::DestinationMismatch)
+    );
+    // 修正唯一不符的字段后，原目的地和证书仍可用于本次尝试。
+    private.resolved_ip = base_evidence.resolved_ip;
     assert!(
-        VerifiedConnection::verify_probe(
-            &attempt,
-            private.dialed_destination.clone(),
-            "catalog.example.test",
-            true,
-        )
-        .is_ok()
+        VerifiedConnection::verify_probe_with_egress_policy(&attempt, &private, &strict_policy)
+            .is_ok()
     );
 
     attempt.finish();

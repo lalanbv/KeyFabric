@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +11,7 @@ use keynexus_host::{
     BindingDisclosureSpec, ControlStartConfig, LocalSettingSpec, ModelSpec, NexusBuilder,
     SelectionSpec, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_CATALOG_PAGE_BYTES, MAX_CATALOG_PAGE_ITEMS};
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthGeneration, AuthMode, AuthScheme, BindingId,
@@ -140,11 +144,10 @@ fn catalog_two_phase_publish_per_page_admission_cyclic_token_and_8_page_truncati
 
     let page0_attempt = runtime.prepare_catalog_page_attempt(&ticket, None).unwrap();
     assert!(page0_attempt.requires_auth());
-    let conn = VerifiedConnection::verify_catalog_page(
+    let conn = VerifiedConnection::verify_catalog_page_with_egress_policy(
         &page0_attempt,
-        ticket.destination().clone(),
-        "api.example.com",
-        true,
+        &crate::egress::synthetic_direct(ticket.destination(), "api.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -219,11 +222,10 @@ fn catalog_two_phase_publish_per_page_admission_cyclic_token_and_8_page_truncati
         let attempt = runtime
             .prepare_catalog_page_attempt(&ticket2, prev_tok.as_ref())
             .unwrap();
-        let conn = VerifiedConnection::verify_catalog_page(
+        let conn = VerifiedConnection::verify_catalog_page_with_egress_policy(
             &attempt,
-            ticket2.destination().clone(),
-            "api.example.com",
-            true,
+            &crate::egress::synthetic_direct(ticket2.destination(), "api.example.com"),
+            &EgressNetworkPolicy::public_direct(),
         )
         .unwrap();
         let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -416,11 +418,10 @@ fn catalog_isolation_key_stale_late_page_and_grant_revocation_fences() {
     let stale_page_attempt = runtime
         .prepare_catalog_page_attempt(&stale_ticket, None)
         .unwrap();
-    let stale_conn = VerifiedConnection::verify_catalog_page(
+    let stale_conn = VerifiedConnection::verify_catalog_page_with_egress_policy(
         &stale_page_attempt,
-        stale_ticket.destination().clone(),
-        "shared.example.com",
-        true,
+        &crate::egress::synthetic_direct(stale_ticket.destination(), "shared.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
 
@@ -819,11 +820,10 @@ fn probe_keyless_base_url_billable_confirmation_401_non_revocation_budgets_and_c
         .prepare_catalog_page_attempt(&pub_cat, None)
         .unwrap();
     assert!(!pub_page.requires_auth());
-    let pub_conn = VerifiedConnection::verify_catalog_page(
+    let pub_conn = VerifiedConnection::verify_catalog_page_with_egress_policy(
         &pub_page,
-        pub_cat.destination().clone(),
-        "p1.example.com",
-        true,
+        &crate::egress::synthetic_direct(pub_cat.destination(), "p1.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -899,11 +899,10 @@ fn probe_keyless_base_url_billable_confirmation_401_non_revocation_budgets_and_c
         )
         .unwrap();
     let inf_attempt = runtime.prepare_probe_attempt(&inf_probe).unwrap();
-    let inf_conn = VerifiedConnection::verify_probe(
+    let inf_conn = VerifiedConnection::verify_probe_with_egress_policy(
         &inf_attempt,
-        inf_probe.destination().clone(),
-        "p1.example.com",
-        true,
+        &crate::egress::synthetic_direct(inf_probe.destination(), "p1.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     runtime

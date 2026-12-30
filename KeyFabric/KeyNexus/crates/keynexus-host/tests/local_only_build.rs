@@ -4,6 +4,9 @@
 //! - Confirms `LocalSlotAdmin::allow_external` returns `NexusError::Unavailable` when the
 //!   `control` feature is not enabled.
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::time::Duration;
 
 use keynexus_core::{AuthBuffer, RevealBuffer, SecretInput, VerifiedDestinationRef};
@@ -12,6 +15,7 @@ use keynexus_host::{
     PluginAdmissionOutcome, PluginAdmissionRequest, PluginCancellationToken, SelectionSpec,
     VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_LOCAL_ATTEMPTS, MAX_SLOTS_PER_HOST};
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
@@ -131,8 +135,12 @@ fn local_only_host_lifecycle_plugin_version_and_watermarks() {
     );
 
     let attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let conn =
-        VerifiedConnection::verify(&attempt, dest.clone(), dest.tls_server_name(), true).unwrap();
+    let conn = VerifiedConnection::verify_with_egress_policy(
+        &attempt,
+        &crate::egress::synthetic_direct(&dest, dest.tls_server_name()),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
 
     // Plugin API version mismatch is rejected before admission.
     let bad_plugin = VersionedLocalPlugin {

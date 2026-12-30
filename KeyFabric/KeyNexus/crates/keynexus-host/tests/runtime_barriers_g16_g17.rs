@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -9,6 +12,7 @@ use keynexus_host::{
     BindingDisclosureSpec, ControlRuntime, ControlStartConfig, LocalNexusRuntime, LocalSettingSpec,
     ModelSpec, NexusBuilder, RegisteredLocalSetting, SelectionSpec, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
@@ -421,11 +425,13 @@ fn g16_stop_control_completes_while_handed_off_stream_stays_alive_but_host_stop_
         )
         .unwrap();
     let mut prepared = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let vconn = VerifiedConnection::verify(
+    let vconn = VerifiedConnection::verify_with_egress_policy(
         &prepared,
-        CanonicalDestination::parse_https("https://shared.barrier.test/v1").unwrap(),
-        "shared.barrier.test",
-        true,
+        &crate::egress::synthetic_direct(
+            &CanonicalDestination::parse_https("https://shared.barrier.test/v1").unwrap(),
+            "shared.barrier.test",
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut auth_buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -840,11 +846,13 @@ fn g17_empty_slot_clear_fences_late_set_shared_use_revocation_isolates_sibling_a
         )
         .unwrap();
     let prepared_a = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let vconn_a = VerifiedConnection::verify(
+    let vconn_a = VerifiedConnection::verify_with_egress_policy(
         &prepared_a,
-        CanonicalDestination::parse_https("https://shared.barrier.test/v1").unwrap(),
-        "shared.barrier.test",
-        true,
+        &crate::egress::synthetic_direct(
+            &CanonicalDestination::parse_https("https://shared.barrier.test/v1").unwrap(),
+            "shared.barrier.test",
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
 
@@ -882,11 +890,13 @@ fn g17_empty_slot_clear_fences_late_set_shared_use_revocation_isolates_sibling_a
         )
         .unwrap();
     let prepared_b = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let vconn_b = VerifiedConnection::verify(
+    let vconn_b = VerifiedConnection::verify_with_egress_policy(
         &prepared_b,
-        CanonicalDestination::parse_https("https://shared.barrier.test/v1").unwrap(),
-        "shared.barrier.test",
-        true,
+        &crate::egress::synthetic_direct(
+            &CanonicalDestination::parse_https("https://shared.barrier.test/v1").unwrap(),
+            "shared.barrier.test",
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let admitted_b = runtime

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::Arc;
 
 #[path = "control_admission/connection_lifecycle.rs"]
@@ -17,6 +20,7 @@ use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
     SelectionSpec, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{
     CONFIRMATION_WINDOW_MS, KEY_READ_APPROVAL_WINDOW_MS, MAX_API_KEY_LEN, MAX_BOUND_CONNECTIONS,
     MAX_ONBOARDING_BATCH_ROWS, MAX_PREBIND_CONNECTIONS, OPERATION_RETENTION_MS,
@@ -1647,11 +1651,13 @@ fn clock_intervals_fault_latch_leased_dispatch_and_control_stop_reopen() {
         .unwrap();
     let mut attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
     assert!(attempt.holds_control_resources());
-    let conn = VerifiedConnection::verify(
+    let conn = VerifiedConnection::verify_with_egress_policy(
         &attempt,
-        attempt.destination().clone(),
-        attempt.destination().tls_server_name(),
-        true,
+        &crate::egress::synthetic_direct(
+            attempt.destination(),
+            attempt.destination().tls_server_name(),
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -1746,11 +1752,13 @@ fn clock_intervals_fault_latch_leased_dispatch_and_control_stop_reopen() {
     assert!(sel_local.selected.is_some());
     let local_attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
     assert!(!local_attempt.holds_control_resources());
-    let local_conn = VerifiedConnection::verify(
+    let local_conn = VerifiedConnection::verify_with_egress_policy(
         &local_attempt,
-        local_attempt.destination().clone(),
-        local_attempt.destination().tls_server_name(),
-        true,
+        &crate::egress::synthetic_direct(
+            local_attempt.destination(),
+            local_attempt.destination().tls_server_name(),
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let local_admitted = runtime

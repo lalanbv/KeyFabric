@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use keynexus_core::AuthBuffer;
 use keynexus_host::{AdmittedDispatch, LocalNexusRuntime, PreparedAttempt, VerifiedConnection};
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{CanonicalDestination, ConditionalTurnTicket, NexusError, OperationKind};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
@@ -432,8 +433,12 @@ pub(super) fn exchange_turn_step(
         upstream,
         body,
         pause,
-        |destination, server_name, auth| {
-            let verified = VerifiedConnection::verify(attempt, destination, server_name, true)?;
+        |evidence, auth| {
+            let verified = VerifiedConnection::verify_with_egress_policy(
+                attempt,
+                evidence,
+                &EgressNetworkPolicy::loopback_direct(),
+            )?;
             runtime
                 .admit_prepared_auth_into(attempt, &verified, auth)
                 .map(|admitted| (attempt, admitted))
@@ -455,12 +460,11 @@ pub(super) fn exchange_conditional_ticket(
         upstream,
         body,
         pause,
-        |destination, server_name, auth| {
-            runtime.admit_conditional_turn_ticket_guarded_into(
+        |evidence, auth| {
+            runtime.admit_conditional_turn_ticket_with_egress_guarded_into(
                 ticket,
-                destination,
-                server_name,
-                true,
+                evidence,
+                &EgressNetworkPolicy::loopback_direct(),
                 now_ms,
                 auth,
             )
@@ -475,8 +479,7 @@ fn exchange_over_https<Attempt: Borrow<PreparedAttempt>>(
     body: &str,
     pause: Option<ClientPause>,
     admit: impl FnOnce(
-        CanonicalDestination,
-        &str,
+        &keynexus_host::DialedConnectionEvidence,
         &mut AuthBuffer<MAX_API_KEY_LEN>,
     ) -> Result<(Attempt, AdmittedDispatch), NexusError>,
 ) -> Result<(u64, TurnReply), NexusError> {
@@ -519,7 +522,9 @@ fn exchange_over_https<Attempt: Borrow<PreparedAttempt>>(
     // 两台上游都使用 localhost 证书，须用实际拨号端口验证目标，不能把准备的地址当作连接证据。
     let destination = CanonicalDestination::parse_https(&upstream.base_url())?;
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
-    let (attempt, admitted) = match admit(destination, server_name, &mut auth) {
+    let evidence =
+        crate::loopback::evidence(&stream.sock, upstream.addr, &destination, server_name, true)?;
+    let (attempt, admitted) = match admit(&evidence, &mut auth) {
         Ok(admitted) => admitted,
         Err(error) => {
             // 用 TLS 正常关闭区分准入拒绝和连接中断，拒绝分支不构造 HTTP 报文。

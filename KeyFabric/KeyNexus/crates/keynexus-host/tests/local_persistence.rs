@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::Arc;
 
 use keynexus_core::{AuthBuffer, ManualClock, SecretInput};
@@ -8,6 +11,7 @@ use keynexus_host::{
     LocalPersistenceManager, LocalSettingSpec, MetadataStoreBackend, ModelSpec, NexusBuilder,
     SelectionSpec, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
@@ -164,11 +168,10 @@ fn save_vs_apply_cas_conflict_quota_and_unknown_write_outcome() {
         )
         .unwrap();
     let attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let conn = VerifiedConnection::verify(
+    let conn = VerifiedConnection::verify_with_egress_policy(
         &attempt,
-        test_binding().destination,
-        "api.persist.test",
-        true,
+        &crate::egress::synthetic_direct(&test_binding().destination, "api.persist.test"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -607,9 +610,12 @@ fn conditional_auto_recovery_clean_exit_crash_backup_marker_fault_and_unknown_sc
         )
         .unwrap();
     let att = rt2.prepare_selected_dispatch(&profile_id).unwrap();
-    let conn =
-        VerifiedConnection::verify(&att, test_binding().destination, "api.persist.test", true)
-            .unwrap();
+    let conn = VerifiedConnection::verify_with_egress_policy(
+        &att,
+        &crate::egress::synthetic_direct(&test_binding().destination, "api.persist.test"),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let _ = rt2
         .admit_prepared_auth_into(&att, &conn, &mut auth)

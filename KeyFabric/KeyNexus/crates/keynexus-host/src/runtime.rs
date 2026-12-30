@@ -2638,7 +2638,7 @@ impl LocalNexusRuntime {
     /// `credential_rev`, `expected_route_rev`, `route_member_use_id`, and `use` authority,
     /// and admits the credential into `out` (`21-conversation-continuity.md` §2).
     ///
-    /// Prefer [`Self::admit_conditional_turn_ticket_guarded_into`] for production senders so
+    /// Prefer [`Self::admit_conditional_turn_ticket_with_egress_guarded_into`] for production senders so
     /// the returned [`PreparedAttempt`] holds host/turn/control registrations until TLS handoff
     /// and buffer cleanup complete (`rust-sdk.md` #5–#6).
     pub fn admit_conditional_turn_ticket_into<const N: usize>(
@@ -2650,7 +2650,7 @@ impl LocalNexusRuntime {
         now_ms: u64,
         out: &mut AuthBuffer<N>,
     ) -> Result<AdmittedDispatch, NexusError> {
-        self.admit_conditional_turn_ticket_guarded_into(
+        self.admit_legacy_turn_ticket(
             ticket,
             dialed_destination,
             verified_tls_server_name,
@@ -2665,6 +2665,7 @@ impl LocalNexusRuntime {
     /// guard alongside [`AdmittedDispatch`] so turn in-flight step accounting, scoped drain,
     /// and host/control registrations remain active until the caller completes outbound handoff
     /// and clears `out` (`rust-sdk.md` #5–#6, `07-validation.md` G16 & G19).
+    /// 受管发送使用 [`Self::admit_conditional_turn_ticket_with_egress_guarded_into`] 复核实际出网证据。
     pub fn admit_conditional_turn_ticket_guarded_into<const N: usize>(
         &self,
         ticket: &ConditionalTurnTicket,
@@ -2674,8 +2675,28 @@ impl LocalNexusRuntime {
         now_ms: u64,
         out: &mut AuthBuffer<N>,
     ) -> Result<(PreparedAttempt, AdmittedDispatch), NexusError> {
+        self.admit_legacy_turn_ticket(
+            ticket,
+            dialed_destination,
+            verified_tls_server_name,
+            tls_chain_verified,
+            now_ms,
+            out,
+        )
+    }
+
+    /// <summary>两个兼容入口仍先消费票据、复核版本，再核验原有目的地和 TLS 字段。仅外层决定是否交回登记。</summary>
+    fn admit_legacy_turn_ticket<const N: usize>(
+        &self,
+        ticket: &ConditionalTurnTicket,
+        dialed_destination: CanonicalDestination,
+        verified_tls_server_name: &str,
+        tls_chain_verified: bool,
+        now_ms: u64,
+        out: &mut AuthBuffer<N>,
+    ) -> Result<(PreparedAttempt, AdmittedDispatch), NexusError> {
         self.admit_conditional_turn_ticket_inner(ticket, now_ms, out, |attempt| {
-            VerifiedConnection::verify(
+            VerifiedConnection::verify_legacy_attempt(
                 attempt,
                 dialed_destination,
                 verified_tls_server_name,
@@ -6912,11 +6933,10 @@ mod setting_commit_tests {
         assert_ne!(replacement.ticket_id, ticket.ticket_id);
         let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
         let (attempt, admitted) = runtime
-            .admit_conditional_turn_ticket_guarded_into(
+            .admit_conditional_turn_ticket_with_egress_guarded_into(
                 &ticket,
-                binding.destination.clone(),
-                binding.destination.tls_server_name(),
-                true,
+                &turn_evidence(&binding.destination),
+                &EgressNetworkPolicy::public_direct(),
                 103,
                 &mut auth,
             )
@@ -6938,6 +6958,22 @@ mod setting_commit_tests {
         runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
     }
 
+    /// <summary>仅为回合登记测试模拟新建公网直连。真实传输由适配器提供握手和对端证据。</summary>
+    fn turn_evidence(destination: &CanonicalDestination) -> DialedConnectionEvidence {
+        DialedConnectionEvidence {
+            dialed_destination: destination.clone(),
+            resolved_ip: [93, 184, 216, 34].into(),
+            verified_tls_server_name: destination.tls_server_name().to_owned(),
+            tls_chain_verified: true,
+            tls_boundary: keynexus_types::TlsBoundary::Direct,
+            proxy_authority: None,
+            followed_redirect: false,
+            reused_from_pool: false,
+            pool_policy_epoch: 0,
+            current_policy_epoch: 0,
+        }
+    }
+
     /// <summary>在连接证据已构造、认证尚未复制时关闭门控，直接核对原轮与原登记的归属。</summary>
     fn check_turn_admission_on_stop(
         make_runtime: impl FnOnce() -> (LocalNexusRuntime, ConversationId),
@@ -6953,11 +6989,10 @@ mod setting_commit_tests {
         let ticket = runtime
             .issue_conditional_turn_ticket(conversation, turn, 100, 50)
             .unwrap();
-        let verified = VerifiedConnection::verify(
+        let verified = VerifiedConnection::verify_with_egress_policy(
             &attempt,
-            binding.destination.clone(),
-            binding.destination.tls_server_name(),
-            true,
+            &turn_evidence(&binding.destination),
+            &EgressNetworkPolicy::public_direct(),
         )
         .unwrap();
         let admin = runtime.local_admin(binding.slot_id).unwrap();

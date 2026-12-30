@@ -4,6 +4,7 @@ use keynexus_host::{
     HostPluginAdapter, PluginAdmissionOutcome, PluginAdmissionRequest, PluginCancellationToken,
     VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     ConversationTargetMode, IntegrationLevel, NexusError, ShutdownDeadline, TurnBlockedReason,
@@ -53,11 +54,13 @@ fn plugin_observes_turn_cancellation_before_handoff() {
     let turn_id = runtime.open_conversation_turn(id).unwrap().turn_id;
     let first = runtime.prepare_turn_step(id, turn_id).unwrap();
     let sibling = runtime.prepare_turn_step(id, turn_id).unwrap();
-    let verified = VerifiedConnection::verify(
+    let verified = VerifiedConnection::verify_with_egress_policy(
         &first,
-        first.destination().clone(),
-        first.destination().tls_server_name(),
-        true,
+        &crate::egress::synthetic_direct(
+            first.destination(),
+            first.destination().tls_server_name(),
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let draining = TurnState::Draining { turn_id };

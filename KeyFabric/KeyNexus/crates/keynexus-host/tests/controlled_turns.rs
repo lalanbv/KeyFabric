@@ -13,6 +13,11 @@ mod tickets;
 #[path = "controlled_turns/tool_flow.rs"]
 mod tool_flow;
 
+#[path = "support/egress.rs"]
+mod egress;
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -22,6 +27,7 @@ use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
     SelectionSpec, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_TOOL_ACTIONS_PER_TURN};
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, ConversationLeaf,
@@ -52,11 +58,10 @@ impl FakeUpstream {
         runtime: &LocalNexusRuntime,
         attempt: &keynexus_host::PreparedAttempt,
     ) -> Result<u64, NexusError> {
-        let conn = VerifiedConnection::verify(
+        let conn = VerifiedConnection::verify_with_egress_policy(
             attempt,
-            self.destination.clone(),
-            self.destination.tls_server_name(),
-            true,
+            &crate::egress::synthetic_direct(&self.destination, self.destination.tls_server_name()),
+            &EgressNetworkPolicy::public_direct(),
         )?;
         let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
         let admitted = runtime.admit_prepared_auth_into(attempt, &conn, &mut auth)?;
@@ -238,11 +243,13 @@ fn close_conversation_preserves_tickets_and_waits_for_drain() {
     // 实际消费原票据，确认失败的关闭操作没有提前清退它。
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let (step, _) = runtime
-        .admit_conditional_turn_ticket_guarded_into(
+        .admit_conditional_turn_ticket_with_egress_guarded_into(
             &ticket,
-            ticket.destination.clone(),
-            ticket.destination.tls_server_name(),
-            true,
+            &crate::egress::synthetic_direct(
+                &ticket.destination,
+                ticket.destination.tls_server_name(),
+            ),
+            &EgressNetworkPolicy::public_direct(),
             101,
             &mut auth,
         )
@@ -657,11 +664,10 @@ fn check_stale_preparation(reason: TurnBlockedReason) {
     let id = runtime.create_conversation(&profile, mode).unwrap();
     let turn = runtime.open_conversation_turn(id).unwrap();
     let step = runtime.prepare_turn_step(id, turn.turn_id).unwrap();
-    let conn = VerifiedConnection::verify(
+    let conn = VerifiedConnection::verify_with_egress_policy(
         &step,
-        turn.destination.clone(),
-        turn.destination.tls_server_name(),
-        true,
+        &crate::egress::synthetic_direct(&turn.destination, turn.destination.tls_server_name()),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let [first, second] = group.members[..] else {
@@ -2344,16 +2350,16 @@ fn invalid_conditional_ticket_request_does_not_prune_other_conversations_tickets
 
     let mut out = AuthBuffer::<256>::new();
     let admitted = runtime
-        .admit_conditional_turn_ticket_into(
+        .admit_conditional_turn_ticket_with_egress_into(
             &ticket,
-            ticket.destination.clone(),
-            ticket.destination.host(),
-            true,
+            &crate::egress::synthetic_direct(&ticket.destination, ticket.destination.host()),
+            &EgressNetworkPolicy::public_direct(),
             120,
             &mut out,
         )
         .unwrap();
     assert_eq!(admitted.admission.credential_rev, 1);
+    out.clear();
     runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
 }
 

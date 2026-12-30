@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use keynexus_core::{AuthBuffer, RevealBuffer, SecretInput};
 use keynexus_host::{LocalSettingSpec, ModelSpec, NexusBuilder, SelectionSpec, VerifiedConnection};
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_LOCAL_ATTEMPTS};
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
@@ -145,9 +149,12 @@ fn renaming_keeps_dispatch_live_while_disable_and_host_block_preserve_selection(
     assert_eq!(snap.setting_rev, 2);
     assert_eq!(snap.dispatch_rev, 0);
 
-    let verified =
-        VerifiedConnection::verify(&attempt, attempt.destination().clone(), "localhost", true)
-            .unwrap();
+    let verified = VerifiedConnection::verify_with_egress_policy(
+        &attempt,
+        &crate::egress::synthetic_direct(attempt.destination(), "localhost"),
+        &EgressNetworkPolicy::loopback_direct(),
+    )
+    .unwrap();
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let admitted = runtime
         .admit_prepared_auth_into(&attempt, &verified, &mut auth)
@@ -282,11 +289,10 @@ fn shutdown_drains_in_flight_attempts_rejects_reentrancy_and_reopen_starts_clean
 
     // Hold an in-flight attempt across shutdown timeout.
     let in_flight = runtime.prepare_selected_dispatch(&profile).unwrap();
-    let verified_old = VerifiedConnection::verify(
+    let verified_old = VerifiedConnection::verify_with_egress_policy(
         &in_flight,
-        in_flight.destination().clone(),
-        "localhost",
-        true,
+        &crate::egress::synthetic_direct(in_flight.destination(), "localhost"),
+        &EgressNetworkPolicy::loopback_direct(),
     )
     .unwrap();
 
@@ -396,11 +402,10 @@ fn cancelled_attempt_selection_change_and_host_snapshots_protect_secret_sentinel
 
     // 1. Cancelled attempt is rejected at admission and leaves AuthBuffer zeroed.
     let cancelled = runtime.prepare_selected_dispatch(&profile).unwrap();
-    let verified = VerifiedConnection::verify(
+    let verified = VerifiedConnection::verify_with_egress_policy(
         &cancelled,
-        cancelled.destination().clone(),
-        "localhost",
-        true,
+        &crate::egress::synthetic_direct(cancelled.destination(), "localhost"),
+        &EgressNetworkPolicy::loopback_direct(),
     )
     .unwrap();
     cancelled.cancel();
@@ -414,11 +419,10 @@ fn cancelled_attempt_selection_change_and_host_snapshots_protect_secret_sentinel
 
     // 2. Selection change between prepare and admission rejects the stale attempt (no key+model mixup).
     let stale_attempt = runtime.prepare_selected_dispatch(&profile).unwrap();
-    let stale_verified = VerifiedConnection::verify(
+    let stale_verified = VerifiedConnection::verify_with_egress_policy(
         &stale_attempt,
-        stale_attempt.destination().clone(),
-        "localhost",
-        true,
+        &crate::egress::synthetic_direct(stale_attempt.destination(), "localhost"),
+        &EgressNetworkPolicy::loopback_direct(),
     )
     .unwrap();
     runtime
@@ -474,16 +478,23 @@ fn retry_keeps_its_original_revision_at_admission() {
         .unwrap();
 
     let initial = runtime.prepare_selected_dispatch(&profile).unwrap();
-    let conn =
-        VerifiedConnection::verify(&initial, initial.destination().clone(), "localhost", true)
-            .unwrap();
+    let conn = VerifiedConnection::verify_with_egress_policy(
+        &initial,
+        &crate::egress::synthetic_direct(initial.destination(), "localhost"),
+        &EgressNetworkPolicy::loopback_direct(),
+    )
+    .unwrap();
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     runtime
         .admit_prepared_auth_into(&initial, &conn, &mut auth)
         .unwrap();
     let retry = runtime.reprepare_retry(&initial, first_rev).unwrap();
-    let conn =
-        VerifiedConnection::verify(&retry, retry.destination().clone(), "localhost", true).unwrap();
+    let conn = VerifiedConnection::verify_with_egress_policy(
+        &retry,
+        &crate::egress::synthetic_direct(retry.destination(), "localhost"),
+        &EgressNetworkPolicy::loopback_direct(),
+    )
+    .unwrap();
     let new_rev = admin
         .set_local(
             first_rev,

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -13,6 +16,7 @@ use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, RegisteredLocalSetting,
     SelectionSpec, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{
     MAX_API_KEY_LEN, MAX_BOUND_CONNECTIONS, MAX_GRANTS_PER_INSTANCE, MAX_KEY_READ_AUDIT_EVENTS,
     MAX_PREBIND_CONNECTIONS, MAX_RECEIPTS_PER_GRANT, MAX_SLOTS_PER_HOST,
@@ -1330,11 +1334,13 @@ fn g18_local_emergency_block_and_disarm_and_independent_local_admission_succeed_
     assert!(managed_admin.list_grants().unwrap().is_empty());
 
     // Previously prepared attempt MUST fail admission after BlockAndDisarm and leave buffer empty.
-    let vconn = VerifiedConnection::verify(
+    let vconn = VerifiedConnection::verify_with_egress_policy(
         &prepared_before,
-        CanonicalDestination::parse_https("https://api-a.example.test/v1").unwrap(),
-        "api-a.example.test",
-        true,
+        &crate::egress::synthetic_direct(
+            &CanonicalDestination::parse_https("https://api-a.example.test/v1").unwrap(),
+            "api-a.example.test",
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let err = runtime
