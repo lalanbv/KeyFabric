@@ -231,6 +231,36 @@ impl Progress {
     }
 }
 
+/// <summary>单线程时序、写者连续版本和读者范围均已核对。只检查已保存的首末读，不推断中间读的版本。</summary>
+fn check_endpoint_order(traces: &[Trace], samples: usize) {
+    let writer = &traces[READERS];
+    let base = writer.first - 1;
+    let endpoints = traces[..READERS].iter().flat_map(|reader| {
+        [
+            (reader.first, reader.clock[0]),
+            (reader.last, reader.clock[samples - 1]),
+        ]
+    });
+    for (rev, (start, end)) in endpoints.clone() {
+        // 从预热版起恰好推进了 k 次写。第 k 次写尚未开始就读到它，或下一次写
+        // 已完成才开始读旧版，都与单写者顺序矛盾。时间戳相等时不推定先后。
+        let k = usize::try_from(rev - base).expect("版本超出采样范围");
+        assert!(
+            k == 0 || writer.clock[k - 1].0 <= end,
+            "读操作在对应版本写入前已结束"
+        );
+        assert!(
+            k == samples || start <= writer.clock[k].1,
+            "读操作在下一版写完后仍读到旧版"
+        );
+        // 两个读都与同一次写重叠时，上述两项可能都通过。再核对固定的 16 个端点，
+        // 已返回新版的读严格早于另一读开始时，后者不能回到旧版。
+        for (other, (next_start, _)) in endpoints.clone() {
+            assert!(end >= next_start || rev <= other, "读者间版本与时序矛盾");
+        }
+    }
+}
+
 /// <summary>固定轮数全部完成后才输出诊断。失去版本见证的轮次即使九方时间都有证也要保留。</summary>
 fn run_group(
     warmup: usize,
@@ -247,6 +277,7 @@ fn run_group(
         let observation = observe(&traces, samples);
         // finish 会消耗原始轨迹。先用原版本判据决定是否需要保留九方边界。
         let (lower, upper) = super::window(&traces, warmup, samples);
+        check_endpoint_order(&traces, samples);
         if observation.is_err() || lower >= upper {
             *failure = Some(progress(&traces, samples));
         }
@@ -564,10 +595,19 @@ mod tests {
                         base + Duration::from_nanos(30),
                     );
                     t[1].ns[4] = 0;
+                    // 写者此时只完成了第 3 版，不能让旁观读者提前看到第 7 版。
+                    t[1].last = 3;
                 }
-                if n == 3 || n == ROUNDS {
+                if n == 3 {
+                    // 同刻完成前三次写，第四次写跨至右界。第 5 版在首读和末读均可见。
+                    let (lo, hi) = (t[READERS].clock[0].0, t[READERS].clock[4].1);
+                    t[READERS].clock = vec![(lo, lo), (lo, lo), (lo, lo), (lo, hi), (hi, hi)];
+                    t[READERS].ns = vec![0, 0, 0, 20, 0];
                     t[2].first = 5;
                     t[3].last = 5;
+                } else if n == ROUNDS {
+                    t[2].first = 3;
+                    t[3].last = 3;
                 }
                 t
             },
@@ -586,7 +626,7 @@ mod tests {
                     line.starts_with(&format!("九方缺证（ns） 轮={n} 序={} 角色={role} ", id + 1))
                 );
                 let expected = match (n, id) {
-                    (3, READERS) => 4,
+                    (3, READERS) => 3,
                     (3, _) => 2,
                     (_, 0 | READERS) => 0,
                     _ if id == READERS - 1 => 0,
@@ -658,5 +698,100 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert_eq!(actual, expected);
+    }
+
+    /// <summary>让读者首项恰好处于第一次写结束的时刻，第二项也在同刻完成。</summary>
+    fn read_at_first_write_end(t: &mut [Trace]) {
+        let at = t[READERS].clock[0].1;
+        for i in 0..2 {
+            t[READERS - 1].clock[i] = (at, at);
+            t[READERS - 1].ns[i] = 0;
+        }
+    }
+
+    /// <summary>首尾版本边界均允许同刻交接，读写重叠也不能按开始时刻排序。</summary>
+    #[test]
+    fn overlapping_or_tied_endpoints_are_not_contradictions() {
+        let status = run_group(
+            1,
+            5,
+            || {
+                let mut t = fixture();
+                // 第一次写在 10 开始，读者一在 10 结束。最后一次写在 30 结束，读者二在 30 开始。
+                t[0].first = 3;
+                t[1].last = 6;
+                // 读者八从 10 开始，虽与已见新版的首读同刻交接，仍可能先读到预热版。
+                read_at_first_write_end(&mut t);
+                t[READERS - 1].clock[0].0 = t[READERS].clock[0].0;
+                t[READERS - 1].ns[0] = 1;
+                t
+            },
+            |_| {},
+            |_| panic!("同刻或重叠不应缺证"),
+        );
+        assert_eq!(status, ExitCode::SUCCESS);
+    }
+
+    /// <summary>仅末轮损坏。各方时间、计数、版本和交集分别都合法，仍须拒绝整组且不输出任何表格。</summary>
+    #[test]
+    fn conflicting_read_endpoints_never_publish_latency() {
+        for fault in 0..5 {
+            let round = std::cell::Cell::new(0);
+            let rows = std::cell::Cell::new(0);
+            let result = catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_group(
+                    1,
+                    5,
+                    || {
+                        round.set(round.get() + 1);
+                        let mut t = fixture();
+                        if round.get() == ROUNDS {
+                            let base = t[0].clock[0].0;
+                            let at = |ns| base + Duration::from_nanos(ns);
+                            match fault {
+                                // 首读在 10 结束，写入第 4 版最早在 11 开始。
+                                0 => t[0].first = 4,
+                                // 末读在 30 开始，第 6 版至迟在 21 已完成。
+                                1 => t[READERS - 1].last = 5,
+                                2 => {
+                                    // 同在第一次写的闭区间，先完成的读已见第 3 版，后开始的读仍见第 2 版。
+                                    t[0].first = 3;
+                                    read_at_first_write_end(&mut t);
+                                }
+                                3 => {
+                                    // 末读在第 7 版写入前就已返回第 7 版。
+                                    t[1].clock[3] = (at(20), at(24));
+                                    t[1].clock[4] = (at(25), at(26));
+                                    t[1].ns[3..].copy_from_slice(&[4, 1]);
+                                }
+                                _ => {
+                                    // 首读在第 3 版完成后才开始，却仍读到预热版。
+                                    t[2].clock[0] = (at(12), at(12));
+                                    t[2].clock[1] = (at(13), at(13));
+                                    t[2].ns[..2].fill(0);
+                                }
+                            }
+                        }
+                        t
+                    },
+                    |_| rows.set(rows.get() + 1),
+                    |_| rows.set(rows.get() + 1),
+                )
+            }));
+            assert_eq!(round.get(), ROUNDS);
+            assert_eq!(rows.get(), 0, "错误场景 {fault} 发布了部分结果");
+            let error = result.expect_err("时序矛盾不能当作普通缺证");
+            let expected = match fault {
+                0 | 3 => "读操作在对应版本写入前已结束",
+                1 | 4 => "读操作在下一版写完后仍读到旧版",
+                _ => "读者间版本与时序矛盾",
+            };
+            // 不能把数组越界等无关异常算成命中目标断言。
+            let message = error
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| error.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(message, Some(expected));
+        }
     }
 }
