@@ -27,6 +27,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,8 @@ FORMAT = "kf06-suspend-round-1"
 SERVERS = ("ntp.aliyun.com", "time.windows.com", "ntp.tencent.com")
 
 SECOND = 10_000_000  # 时钟统一以 100 ns 为单位
+# 精度是有符号单字节的二进制指数，最大为 127。两个 16.16 定点项之和不足 2**17 秒。
+DECLARED_ERROR_LIMIT = (1 << 128) * SECOND
 NTP_TO_FILETIME = 299 * 365 * 86400 + 72 * 86400  # 1601-01-01 至 1900-01-01 的秒数
 BRACKETS = 4  # 每个参照在每个窗口内夹取的次数
 NTP_TIMEOUT = 1.5
@@ -169,13 +172,24 @@ def evaluate(record: dict) -> dict:
         problems.append(f"连续取样失败：{record['watch_error']}")
     results = {}
     for name in record["servers"]:
-        sides = [
-            record.get(side, {}).get("references", {}).get(name, {}).get("brackets", [])
+        sources = [
+            record.get(side, {}).get("references", {}).get(name, {})
             for side in ("before", "after")
         ]
+        if any(
+            q["local_received"] < q["local_sent"]
+            for source in sources for q in source.get("queries", []) if "error" not in q
+        ):
+            problems.append(f"{name} 的本地收发时钟倒退")
+        sides = [source.get("brackets", []) for source in sources]
         if not all(sides):
             continue
         first, last = (tightest(side) for side in sides)
+        # 保留能从原始读数算出的真值，包括少计与负数。跨窗口倒退另作明确诊断。
+        if last["candidate"] < first["candidate"]:
+            problems.append(f"{name} 的候选时钟倒退")
+        if last["high"] < first["low"]:
+            problems.append(f"{name} 的参照时钟倒退")
         results[name] = {
             **error_interval(first, last),
             "without_declared_error": error_interval(first, last, "")["error"],
@@ -191,7 +205,16 @@ def evaluate(record: dict) -> dict:
         problems.append("没有挂起后的记录")
         return {"results": results, "problems": problems, "gained_bias": None}
 
-    gained = gained_bias(record["before"]["sample"], record["after"]["sample"])
+    first, last = record["before"]["sample"], record["after"]["sample"]
+    # 主线程的两份样本包围连续读数。只核对参与偏置计算的单调时钟，墙钟可能经过校时。
+    unbiased = interrupt = 0
+    for sample in chain((first,), record.get("watch", []), (last,)):
+        if (not unbiased <= sample["unbiased_precise"] <= sample["unbiased_end"]
+                or interrupt > sample["interrupt_precise"]):
+            problems.append("本机偏置取样时钟倒退")
+            break
+        unbiased, interrupt = sample["unbiased_end"], sample["interrupt_precise"]
+    gained = gained_bias(first, last)
     events = record["after"].get("events")
     if events is None:
         problems.append("没有读到系统日志")
@@ -677,8 +700,8 @@ def away_mode_off(windows, backup: Path):
 def restore_away_mode(windows, backup: Path) -> None:
     """<summary>校验备份后恢复原设置。仅在写入与回读成功后删除原始备份。</summary>"""
     try:
-        original = json.loads(backup.read_text(encoding="utf-8"))[AWAY_VALUE]
-    except (ValueError, TypeError, KeyError) as error:
+        original = read_json(backup)[AWAY_VALUE]
+    except (ValueError, TypeError, KeyError, RecursionError) as error:
         raise RoundError("离开模式备份损坏，已保留原文件，未改动设置") from error
     original = checked_away_value(original)
     windows.set_away_mode(original)
@@ -775,10 +798,136 @@ def run_round(windows, args) -> Path:
     return path
 
 
+def read_json(path: Path) -> dict:
+    """<summary>备份和测量记录共用同一读取规则，拒绝歧义和不能用 UTF-8 输出的字段。</summary>"""
+    def unique_fields(pairs: list[tuple]) -> dict:
+        """<summary>防止同名字段静默覆盖原始记录，转义后的孤立代理码也不能进入报告。</summary>"""
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError("记录中有重复字段")
+            key.encode("utf-8")
+            if isinstance(value, str):
+                value.encode("utf-8")
+            fields[key] = value
+        return fields
+
+    def bad_number(token: str) -> None:
+        """<summary>标准 JSON 不允许 NaN 和无穷值，Python 默认接受这些扩展。</summary>"""
+        raise ValueError(f"无效数字 {token}")
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields, parse_constant=bad_number)
+
+
+def require_ticks(row: dict, *keys: str) -> None:
+    """<summary>时钟读数来自整数计数器。拒绝布尔值、浮点近似和超出计数器范围的数。</summary>"""
+    for key in keys:
+        if type(row[key]) is not int or not 0 <= row[key] < 1 << 64:
+            raise ValueError(f"{key} 不是有效的时钟读数")
+
+
+def check_reference(value: dict) -> None:
+    """<summary>按采集时的相邻关系重算每个区间，拒绝丢失、额外或与应答不符的计算结果。</summary>"""
+    if (not isinstance(value["queries"], list) or not value["queries"]
+            or not isinstance(value["brackets"], list)):
+        raise ValueError("参照查询或区间格式错误")
+    saved = iter(value["brackets"])
+    missing = object()
+    previous = None
+    for current in value["queries"]:
+        if not isinstance(current, dict):
+            raise ValueError("参照应答格式错误")
+        if "error" in current:
+            # 失败请求打断相邻关系。不能用失败前的应答跨过丢包重新夹取。
+            if not isinstance(current["error"], str) or len(current) != 1:
+                raise ValueError("参照查询的失败记录无效")
+            previous = None
+            continue
+        require_ticks(current, "local_sent", "local_received", "server_received", "server_sent")
+        if current["server_sent"] < current["server_received"]:
+            raise ValueError("参照应答的发送早于接收")
+        if (type(current["declared_error"]) is not int
+                or not 0 <= current["declared_error"] < DECLARED_ERROR_LIMIT):
+            raise ValueError("参照自报误差无效")
+        if "bracket_error" in current and (previous is None or not isinstance(current["bracket_error"], str)):
+            raise ValueError("夹取失败记录无效")
+        if previous is not None and "bracket_error" not in current:
+            entry = next(saved, None)
+            if not isinstance(entry, dict):
+                raise ValueError("缺少相邻应答之间的区间")
+            require_ticks(entry, "candidate")
+            expected = bracket(previous, entry["candidate"], current)
+            if any(type(entry[k]) is not int or entry[k] != v for k, v in expected.items()):
+                raise ValueError("保存的区间与原始应答不一致")
+        # 本次夹取失败不会丢弃本次应答，它仍然是下一对的起点。
+        previous = current
+    if next(saved, missing) is not missing:
+        raise ValueError("存在没有对应应答的区间")
+
+
+def check_record(record: dict) -> None:
+    """<summary>只核对复算所依赖的原始字段。首份记录和恢复后尚未取齐证据的记录仍可报告。</summary>"""
+    if not isinstance(record, dict) or record.get("format") != FORMAT:
+        raise ValueError("不是本脚本的记录")
+    if record["mode"] not in MODE_NAME:
+        raise ValueError("未知的取样模式")
+    if any(type(record[k]) is not int or record[k] < 1 for k in ("round", "planned")):
+        raise ValueError("轮次与计划轮数必须为正整数")
+    env = record["environment"]
+    required = ("build", "hypervisor", "power", "time_service", "source", "python")
+    if not isinstance(env, dict) or not all(isinstance(env[k], str) for k in required):
+        raise ValueError("取样环境字段无效")
+    bios = env["bios"]
+    if bios is not None and not isinstance(bios, str) and not (
+        isinstance(bios, list) and all(isinstance(item, str) for item in bios)
+    ):
+        raise ValueError("固件版本格式错误")
+    names = record["servers"]
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+        raise ValueError("参照名单无效")
+    expected = set(names)
+    if len(expected) != len(names):
+        raise ValueError("参照名单重复")
+    watch = record.get("watch", [])
+    if not isinstance(watch, list):
+        raise ValueError("连续取样格式错误")
+    clocks = ("unbiased_precise", "unbiased_end", "interrupt_precise", "wall", "tick64", "qpc")
+    for sample in watch:
+        require_ticks(sample, *clocks)
+    addresses = {}
+    for phase in ("before", "after"):
+        if phase == "after" and phase not in record:
+            break
+        side = record[phase]
+        require_ticks(side["sample"], *clocks)
+        if phase == "after" and "references" not in side:
+            continue
+        refs = side["references"]
+        # 当某一阶段已经发布参照时，所有已解析的地址都有条目，包括始终超时的参照。
+        if not isinstance(refs, dict) or refs.keys() != expected:
+            raise ValueError("参照与名单不符")
+        for name, value in refs.items():
+            address = value["address"]
+            if not isinstance(address, str) or not address or addresses.setdefault(name, address) != address:
+                raise ValueError("同一参照缺少地址或前后地址不同")
+            check_reference(value)
+    events = record.get("after", {}).get("events")
+    if events is not None:
+        if not isinstance(events, list) or not all(
+            isinstance(event, dict) and type(event["id"]) is int
+            and all(isinstance(event[k], str) and event[k] for k in ("source", "time"))
+            for event in events
+        ):
+            raise ValueError("电源事件格式错误")
+
+
 def load(path: Path) -> dict:
-    record = json.loads(path.read_text(encoding="utf-8"))
-    if record.get("format") != FORMAT:
-        raise RoundError(f"{path.name} 不是本脚本的记录")
+    """<summary>在文件边界报告损坏原因。复算过程不改写记录，也不补造缺失的读数。</summary>"""
+    try:
+        record = read_json(path)
+        check_record(record)
+    except (ValueError, TypeError, KeyError, RecursionError) as error:
+        raise RoundError(f"{path.name} 无法复算：{error}") from error
     return record
 
 
@@ -797,6 +946,12 @@ def main(argv=None) -> int:
     commands.add_parser("report", help="重新计算").add_argument("records", type=Path, nargs="+")
     commands.add_parser("restore-away-mode", help="恢复离开模式设置")
     args = parser.parse_args(argv)
+    if args.command == "run":
+        # 先拒绝无效参数，避免占用轮次、启用特权或请求挂起后才在等待时失败。
+        if args.planned < 1:
+            run.error("--planned 必须为正整数")
+        if not 0 <= args.control_seconds <= threading.TIMEOUT_MAX:
+            run.error("--control-seconds 必须为系统可等待的非负秒数")
     try:
         if args.command == "report":
             print("\n\n".join(report(load(p), p.name) for p in args.records))
