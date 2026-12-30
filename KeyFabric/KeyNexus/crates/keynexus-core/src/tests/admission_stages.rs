@@ -3,6 +3,7 @@ use super::{make_slot, set_value, verified_for};
 use crate::{AuthBuffer, BoundedPool, RuntimeGate};
 use keynexus_types::{AdmissionRecord, limits::MAX_API_KEY_LEN};
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::fmt::Write;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -165,11 +166,16 @@ fn longest(row: &[u64; 6]) -> usize {
     let mut at = 0;
     let mut tied = false;
     for i in 1..5 {
-        if row[i + 1] > row[at + 1] {
-            at = i;
-            tied = false;
-        } else if row[i + 1] == row[at + 1] {
-            tied = true;
+        // 只记录当前最大值的并列。后续出现更长的阶段时，先前的并列随之失效。
+        match row[i + 1].cmp(&row[at + 1]) {
+            Ordering::Greater => {
+                at = i;
+                tied = false;
+            }
+            Ordering::Equal => {
+                tied = true;
+            }
+            Ordering::Less => {}
         }
     }
     if tied { 5 } else { at }
@@ -396,6 +402,10 @@ fn first_publication_is_not_a_shared_measurement() {
 /// <summary>长尾按整项取阈值。并列、等于候选值和恰满一毫秒分别核对。</summary>
 #[test]
 fn spike_stage_uses_same_row_and_preserves_ties() {
+    // 首格是整项耗时，不参与五段比较。早期并列可被刷新，末段也可重新追平。
+    assert_eq!(longest(&[17, 4, 4, 7, 1, 1]), 2);
+    assert_eq!(longest(&[23, 4, 4, 7, 1, 7]), 5);
+    assert_eq!(longest(&[15, 7, 1, 2, 2, 3]), 0);
     let mut out = String::new();
     describe(
         &mut out,
