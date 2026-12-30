@@ -4,6 +4,7 @@ import contextlib
 import copy
 import importlib.util
 import io
+import json
 import struct
 import tempfile
 import time
@@ -53,13 +54,25 @@ def sample(wall, interrupt, unbiased, spread=0.0):
     }
 
 
-def side(clocks, bracket):
-    query = {
-        "local_sent": 0, "local_received": 300_000, "server_received": 0, "server_sent": 100_000,
+def reference(bracket, address="-"):
+    """<summary>两次独立应答夹住读数，模拟落盘时保留的原始计算依据。</summary>"""
+    candidate, lo, hi = bracket["candidate"], bracket["low"], bracket["high"]
+    first = {
+        "local_sent": max(0, candidate - 200_000), "local_received": candidate,
+        "server_received": lo, "server_sent": lo, "declared_error": lo - bracket["low_with_error"],
     }
+    last = {
+        "local_sent": candidate, "local_received": candidate + 200_000,
+        "server_received": hi, "server_sent": hi, "declared_error": bracket["high_with_error"] - hi,
+    }
+    return {"address": address, "queries": [first, last], "brackets": [bracket]}
+
+
+def side(clocks, bracket):
+    """<summary>取样的任一侧都能够从原始应答复算。</summary>"""
     return {
         "sample": clocks,
-        "references": {"ref": {"address": "-", "queries": [query], "brackets": [bracket]}},
+        "references": {"ref": reference(bracket)},
     }
 
 
@@ -216,7 +229,7 @@ class EvaluationTests(unittest.TestCase):
         def disagree(r):
             r["servers"].append("other")
             for part, bracket in (("before", window(0, 0, 0.02)), ("after", window(90, 95, 95.02))):
-                r[part]["references"]["other"] = {"queries": [], "brackets": [bracket]}
+                r[part]["references"]["other"] = reference(bracket, "other")
 
         cases = {
             "离开模式": add_event(59),
@@ -345,7 +358,10 @@ class AwayModeTests(unittest.TestCase):
     def test_broken_backup_is_preserved_and_does_not_change_settings(self):
         """<summary>空文件、截断和错误数据都应保留供核对，不能据此写设置。</summary>"""
         windows = FakeWindows(0)
-        for raw in ("", "{", "[]", "{}", '{"AwayModeEnabled":true}', '{"AwayModeEnabled":-1}'):
+        for raw in (
+            "", "{", "[]", "{}", '{"AwayModeEnabled":true}', '{"AwayModeEnabled":-1}',
+            '{"AwayModeEnabled":1,"AwayModeEnabled":2}',
+        ):
             with self.subTest(raw=raw):
                 self.backup.write_text(raw, encoding="utf-8")
                 with self.assertRaises(rounds.RoundError):
@@ -378,6 +394,232 @@ class AwayModeTests(unittest.TestCase):
         self.backup.write_text("{}", encoding="utf-8")
         with self.assertRaises(rounds.RoundError):
             rounds.check_mode(FakeWindows(), "s4", False, self.backup)
+
+
+class ReplayTests(unittest.TestCase):
+    """<summary>复算只读原文件。结构损坏、缺证和真实负误差必须分别处理。</summary>"""
+
+    def replay(self, text):
+        """<summary>通过实际命令入口核对诊断和原件。任何情况下都不实例化 Windows。</summary>"""
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "round-000001-s3.json"
+            path.write_bytes(text.encode("utf-8"))
+            stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+            stderr = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+            with mock.patch.object(rounds.sys, "stdout", stdout), mock.patch.object(
+                rounds.sys, "stderr", stderr
+            ), mock.patch.object(rounds, "Windows", side_effect=AssertionError("只允许离线复算")):
+                code = rounds.main(["report", str(path)])
+            stdout.flush()
+            stderr.flush()
+            self.assertEqual(path.read_bytes(), text.encode("utf-8"))
+            return code, stdout.buffer.getvalue().decode(), stderr.buffer.getvalue().decode()
+
+    def assert_invalid(self, text):
+        """<summary>损坏的输入不可计算出正常区间，也不向操作者抛出异常栈。</summary>"""
+        code, output, error = self.replay(text)
+        self.assertEqual(code, 2)
+        self.assertFalse(output)
+        self.assertIn("round-000001-s3.json", error)
+        self.assertNotIn("Traceback", error)
+
+    def test_damage_is_reported_without_a_traceback(self):
+        """<summary>截断、错误顶层类型与重复字段不能悄悄覆盖首次保存的结果。</summary>"""
+        good = json.dumps(record())
+        for text in (
+            "{", "null", "[]", '{"mode": "control",' + good[1:],
+            '{"extra":NaN,' + good[1:], '{"extra":Infinity,' + good[1:],
+        ):
+            with self.subTest(text=text[:20]):
+                self.assert_invalid(text)
+
+    def test_shape_and_metadata_do_not_accept_ambiguous_values(self):
+        """<summary>布尔型不可冒充计数或时钟。缺少报告依赖的字段应明确报错。</summary>"""
+        for field, wrong in (
+            ("environment", {}), ("mode", "other"), ("round", False), ("planned", 0),
+            ("servers", ["ref", "ref"]), ("servers", []), ("watch", [{}]), ("before", []),
+        ):
+            with self.subTest(field=field, wrong=wrong):
+                self.assert_invalid(json.dumps({**record(), field: wrong}))
+        for edit in (
+            lambda r: r["after"]["sample"].update(wall=True),
+            lambda r: r["after"].update(events=[{"id": 42}]),
+            lambda r: r["after"].update(events={}),
+            lambda r: r["after"]["sample"].pop("tick64"),
+            lambda r: r["after"]["events"][0].update(time=""),
+            lambda r: r["environment"].update(build=[]),
+            lambda r: r["environment"].update(source="\ud800"),
+            lambda r: r["environment"].update(bios={}),
+        ):
+            with self.subTest(line=edit.__code__.co_firstlineno):
+                value = record()
+                edit(value)
+                self.assert_invalid(json.dumps(value))
+
+    def test_reference_address_must_survive_replay(self):
+        """<summary>前后同名但不同地址不能当成同一来源；正常的另一台服务器不能掩盖它。</summary>"""
+        value = record()
+        value["servers"].append("other")
+        for part in ("before", "after"):
+            refs = value[part]["references"]
+            refs["other"] = copy.deepcopy(refs["ref"])
+        value["after"]["references"]["other"]["address"] = "changed"
+        self.assert_invalid(json.dumps(value))
+
+    def test_optional_firmware_and_extra_rounds(self):
+        """<summary>旧格式支持多字符串固件信息。无效轮次占号，补测可超出计划。</summary>"""
+        for bios in (None, ["旧版", "实机"], "固件"):
+            value = record()
+            value["environment"]["bios"] = bios
+            value["round"] = 4
+            code, text, error = self.replay(json.dumps(value))
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("第 4/3 轮", text)
+            self.assertIn("可用于比较", text)
+
+    def test_every_bracket_needs_the_matching_adjacent_queries(self):
+        """<summary>核对所有夹取记录和原始应答，不能只核对最终选中的最窄一份。</summary>"""
+        for edit in (
+            lambda r: r["brackets"][0].update(candidate=-1),
+            lambda r: r["brackets"][0].update(candidate=True),
+            lambda r: r["brackets"][0].update(low_with_error=True),
+            lambda r: r["brackets"][0].update(high=-1),
+            lambda r: r["brackets"][0].update(high_with_error=999_999),
+            lambda r: r["queries"][0].update(declared_error=-1),
+            lambda r: r["queries"][0].update(server_sent=1),
+            lambda r: r["queries"][1].update(local_sent=-1),
+            lambda r: r["queries"].insert(1, {"error": "超时"}),
+            lambda r: r["queries"].pop(),
+            lambda r: r["brackets"].append(window(0, 0, 5)),
+            lambda r: r["brackets"].clear(),
+        ):
+            with self.subTest(line=edit.__code__.co_firstlineno):
+                value = record()
+                edit(value["before"]["references"]["ref"])
+                self.assert_invalid(json.dumps(value))
+
+    def test_real_collection_replays_after_lost_and_unusable_replies(self):
+        """<summary>失败打断相邻关系，夹取失败的应答仍可作下一对的起点。</summary>"""
+        clock = iter(range(0, 1000, 10)).__next__
+        servers = iter((10, 8, 30, None, 40, 50))
+
+        def answer(_address, read):
+            """<summary>先让参照倒退，稍后模拟丢包，最后恢复。</summary>"""
+            server = next(servers)
+            if server is None:
+                raise TimeoutError("模拟丢包")
+            return {
+                "local_sent": read(), "local_received": read(), "declared_error": 1,
+                "server_received": server, "server_sent": server,
+            }
+
+        with mock.patch.object(rounds, "query", answer):
+            data = rounds.collect("-", clock, 5)
+        self.assertIn("bracket_error", data["queries"][1])
+        self.assertIn("error", data["queries"][3])
+        self.assertEqual(len(data["brackets"]), 2)
+        value = record()
+        value["before"]["references"]["ref"] = data
+        code, text, error = self.replay(json.dumps(value))
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("可用于比较", text)
+
+    def test_interrupted_stages_stay_readable(self):
+        """<summary>仅发布前样本、后样本未取参照和日志尚未保存三种情况都能读回。</summary>"""
+        for after in (None, {"sample": record()["after"]["sample"]}, {**record()["after"], "events": None}):
+            value = record()
+            if after is None:
+                del value["after"]
+            else:
+                value["after"] = after
+            code, text, error = self.replay(json.dumps(value))
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("无效", text)
+            self.assertNotIn("可用于比较", text)
+
+    def test_missing_reference_is_distinct_from_a_failed_query(self):
+        """<summary>正常超时有原始记录。已发布的整组参照不能丢失其中一台。</summary>"""
+        value = record()
+        value["servers"].append("silent")
+        for part in ("before", "after"):
+            value[part]["references"]["silent"] = {
+                "address": "192.0.2.8", "queries": [{"error": "超时"}], "brackets": [],
+            }
+        code, text, error = self.replay(json.dumps(value))
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("可用于比较", text)
+        del value["after"]["references"]["silent"]
+        self.assert_invalid(json.dumps(value))
+
+    def test_declared_error_must_fit_the_wire_format(self):
+        """<summary>最高精度指数仍可读。伪造一致但无法由报文产生的巨数不能让格式化崩溃。</summary>"""
+        value = record()
+        ref = value["after"]["references"]["ref"]
+        entry = ref["brackets"][0]
+        maximum = rounds.parse_reply(reply(precision=127, delay=-(1 << 31), dispersion=0xffffffff), COOKIE)
+        for amount in (maximum["declared_error"], 10**400):
+            ref["queries"][1]["declared_error"] = amount
+            entry["high_with_error"] = entry["high"] + amount
+            if amount == maximum["declared_error"]:
+                code, text, error = self.replay(json.dumps(value))
+                self.assertEqual((code, error), (0, ""))
+                self.assertIn("可用于比较", text)
+            else:
+                self.assert_invalid(json.dumps(value))
+
+    def test_clock_faults_are_reported_with_their_original_measurements(self):
+        """<summary>各处记录的时钟倒退要能读回诊断，普通墙钟回拨不代表单调时钟倒退。</summary>"""
+        for edit in (
+            lambda r: r["after"]["sample"].update(unbiased_end=1),
+            lambda r: r["after"]["sample"].update(unbiased_precise=1),
+            lambda r: r["watch"].append(sample(1, 100, 50, -0.1)),
+            lambda r: r["after"]["references"]["ref"]["queries"][1].update(local_received=0),
+            lambda r: r["before"]["references"].update(ref=reference(window(0, 99, 100))),
+        ):
+            with self.subTest(line=edit.__code__.co_firstlineno):
+                value = record()
+                edit(value)
+                code, text, error = self.replay(json.dumps(value))
+                self.assertEqual((code, error), (0, ""))
+                self.assertIn("倒退", text)
+                self.assertIn("候选误差", text)
+                self.assertNotIn("可用于比较", text)
+        value = record()
+        value["before"]["sample"]["wall"] = ticks(100)
+        self.assertIn("可用于比较", self.replay(json.dumps(value))[1])
+
+    def test_clock_regression_keeps_negative_interval(self):
+        """<summary>真实候选读数倒退时保留数值并标记异常，普通少计仍须按算例输出。</summary>"""
+        value = record()
+        code, text, error = self.replay(json.dumps(value))
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("[-0.5400, -0.4800]", text)
+        self.assertIn("可用于比较", text)
+        value["before"]["references"]["ref"] = reference(window(91, 0, 0.02))
+        code, text, error = self.replay(json.dumps(value))
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("候选时钟倒退", text)
+        self.assertIn("[-91.5400, -91.4800]", text)
+        self.assertNotIn("可用于比较", text)
+
+    def test_bad_command_arguments_fail_before_platform_setup(self):
+        """<summary>计划数和等待时长必须在请求系统权限或创建轮次之前验证。</summary>"""
+        for flag, value in (("--planned", "0"), ("--planned", "-2"), ("--control-seconds", "-1"),
+                            ("--control-seconds", "nan"), ("--control-seconds", "inf"),
+                            ("--control-seconds", "1e100")):
+            with self.subTest(flag=flag, value=value), contextlib.ExitStack() as stack:
+                for stream in ("stdout", "stderr"):
+                    stack.enter_context(mock.patch.object(
+                        rounds.sys, stream, io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                    ))
+                stack.enter_context(mock.patch.object(rounds.sys, "platform", "win32"))
+                constructor = stack.enter_context(mock.patch.object(
+                    rounds, "Windows", side_effect=AssertionError("不应读取系统设置")
+                ))
+                with self.assertRaises(SystemExit) as caught:
+                    rounds.main(["run", "--mode", "control", flag, value])
+                self.assertEqual(caught.exception.code, 2)
+                constructor.assert_not_called()
 
 
 class RecordTests(unittest.TestCase):
@@ -470,8 +712,7 @@ class SleepingWindows(FakeWindows):
             "candidate": now, "low": true - 1000, "high": true + 1000,
             "low_with_error": true - 2000, "high_with_error": true + 2000,
         }
-        query = {"local_sent": 0, "local_received": 2000, "server_received": 0, "server_sent": 0}
-        return {n: {"address": a, "queries": [query], "brackets": [bracket]} for n, a in addresses.items()}
+        return {n: reference(bracket, a) for n, a in addresses.items()}
 
 
 class WatcherTests(unittest.TestCase):
