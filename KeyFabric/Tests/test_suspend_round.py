@@ -222,6 +222,23 @@ class EvaluationTests(unittest.TestCase):
         self.assertTrue(self.problems(lambda r: r["after"]["events"].append(r["after"]["events"][0])))
         self.assertTrue(self.problems(lambda r: None, "control"))
 
+    def test_suspend_failure_or_conflicting_event_rejects_round(self):
+        """<summary>请求失败或实际状态冲突时，其他证据不能把该轮判回有效。</summary>"""
+        for mode, target, other in (("s3", "4", "5"), ("s4", "5", "4")):
+            with self.subTest(mode):
+                value = record(mode, target)
+                event = value["after"]["events"][0]
+                event["EffectiveState"] = target
+                self.assertFalse(rounds.evaluate(value)["problems"])
+                event["EffectiveState"] = other
+                self.assertIn("实际状态", rounds.report(value, "synthetic"))
+                event["EffectiveState"] = target
+                value["suspend_error"] = "系统拒绝"
+                self.assertIn("系统拒绝", rounds.report(value, "synthetic"))
+                del value["suspend_error"]
+                event["source"] = "Kernel-General"
+                self.assertTrue(rounds.evaluate(value)["problems"])
+
     def test_control_round(self):
         def awake(r):
             r["after"] |= {"events": [], "sample": sample(5, 105, 55)}
@@ -311,6 +328,18 @@ class AwayModeTests(unittest.TestCase):
 
 class RecordTests(unittest.TestCase):
     """<summary>原始记录往返一致，无效轮次也占用序号。</summary>"""
+
+    def test_reserving_same_number_preserves_prior_round(self):
+        """<summary>同时取得相同序号的两次取样不得复用文件或覆盖原始记录。</summary>"""
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            first, second = record(), record()
+            path = rounds.start_record(directory, first)
+            another = rounds.start_record(directory, second)
+            self.assertNotEqual(path, another)
+            self.assertEqual(rounds.load(path), first)
+            self.assertEqual(rounds.load(another)["round"], 2)
+            self.assertEqual(rounds.round_number(directory, "s3"), 3)
 
     def test_round_trip_and_numbering(self):
         with tempfile.TemporaryDirectory() as name:

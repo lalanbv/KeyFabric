@@ -162,6 +162,8 @@ def gained_bias(first: dict, last: dict) -> list[int]:
 def evaluate(record: dict) -> dict:
     """由原始记录得出区间与有效性，不使用记录里没有的内容。"""
     mode, problems = record["mode"], []
+    if "suspend_error" in record:
+        problems.append(f"挂起请求失败：{record['suspend_error']}")
     results = {}
     for name in record["servers"]:
         sides = [
@@ -191,7 +193,9 @@ def evaluate(record: dict) -> dict:
     if events is None:
         problems.append("没有读到系统日志")
         events = []
-    sleeps = [e.get("TargetState") for e in events if e["id"] == 42]
+    # 事件编号只在各自的提供程序内有意义。不能把另一来源的同号事件当成挂起。
+    transitions = [e for e in events if e["id"] == 42 and e.get("source") == "Kernel-Power"]
+    sleeps = [e.get("TargetState") for e in transitions]
     if any(e["id"] == 59 for e in events):
         problems.append("系统进入了离开模式（Kernel-Power 59）")
     if any(e["id"] in (12, 13) for e in events):
@@ -202,6 +206,8 @@ def evaluate(record: dict) -> dict:
     else:
         if sleeps != [str(TARGET_STATE[mode])]:
             problems.append(f"系统日志的挂起记录为 {sleeps or '无'}，不是一次 {MODE_NAME[mode]}")
+        elif transitions[0].get("EffectiveState", sleeps[0]) != sleeps[0]:
+            problems.append("系统日志的实际状态与目标状态不一致")
         if gained[0] < MIN_SUSPEND:
             problems.append("interrupt − unbiased 的增加不足 5 秒")
     return {"results": results, "problems": problems, "gained_bias": gained}
@@ -595,6 +601,20 @@ def round_number(directory: Path, mode: str) -> int:
     return 1 + len(list(directory.glob(f"*-{mode}.json")))
 
 
+def start_record(directory: Path, record: dict) -> Path:
+    """<summary>独占预留序号后再写入首份样本，避免并发启动或时钟回拨覆盖旧轮次。</summary>"""
+    while True:
+        path = directory / f"round-{record['round']:06d}-{record['mode']}.json"
+        try:
+            path.touch(exist_ok=False)
+        except FileExistsError:
+            record["round"] += 1
+            continue
+        # 只有预留成功的本轮能用该路径和对应的临时文件，后续阶段仍原子替换。
+        save(path, record)
+        return path
+
+
 @contextlib.contextmanager
 def away_mode_off(windows, backup: Path):
     """临时关闭离开模式。先落盘原值，断电后仍可用 restore-away-mode 恢复。"""
@@ -672,14 +692,13 @@ def run_round(windows, args) -> Path:
         "servers": list(addresses),
         "environment": windows.environment(),
     }
-    path = directory / f"{datetime.now():%Y%m%d-%H%M%S}-{args.mode}.json"
     disable = args.mode == "s3" and args.disable_away_mode
     with away_mode_off(windows, backup) if disable else contextlib.nullcontext():
         collected = references(addresses, windows.candidate)
         if not describe(collected):
             raise RoundError("没有可用的参照，本轮未开始，也没有挂起")
         record["before"] = {"references": collected, "sample": windows.sample()}
-        save(path, record)
+        path = start_record(directory, record)
         watcher = Watcher(windows.sample)
         watcher.start()
         try:
