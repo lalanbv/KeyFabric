@@ -605,14 +605,22 @@ def start_record(directory: Path, record: dict) -> Path:
     """<summary>独占预留序号后再写入首份样本，避免并发启动或时钟回拨覆盖旧轮次。</summary>"""
     while True:
         path = directory / f"round-{record['round']:06d}-{record['mode']}.json"
+        # 占号与正式记录分离。进程若在首次写盘前退出，后续取样跳过仍被预留的编号。
+        pending = path.with_suffix(".pending")
         try:
-            path.touch(exist_ok=False)
+            pending.touch(exist_ok=False)
         except FileExistsError:
             record["round"] += 1
             continue
-        # 只有预留成功的本轮能用该路径和对应的临时文件，后续阶段仍原子替换。
-        save(path, record)
-        return path
+        try:
+            # 在预留成功后复查已发布的轮次，防止另一轮刚刚完成写入并释放预留。
+            if not path.exists():
+                # 只有预留成功的本轮能用该路径和对应的临时文件，后续阶段仍原子替换。
+                save(path, record)
+                return path
+        finally:
+            pending.unlink()
+        record["round"] += 1
 
 
 @contextlib.contextmanager

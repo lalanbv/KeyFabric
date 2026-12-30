@@ -329,6 +329,30 @@ class AwayModeTests(unittest.TestCase):
 class RecordTests(unittest.TestCase):
     """<summary>原始记录往返一致，无效轮次也占用序号。</summary>"""
 
+    def test_failed_first_write_does_not_publish_empty_record(self):
+        """<summary>首次同步失败时，不能把空文件留给报告或误计为已挂起一轮。</summary>"""
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            with mock.patch.object(rounds.os, "fsync", side_effect=OSError("模拟同步失败")):
+                with self.assertRaisesRegex(OSError, "模拟同步失败"):
+                    rounds.start_record(directory, record())
+            self.assertEqual(list(directory.glob("*.json")), [])
+            self.assertEqual(rounds.round_number(directory, "s3"), 1)
+            path = rounds.start_record(directory, record())
+            self.assertEqual(rounds.load(path)["round"], 1)
+            self.assertEqual(list(directory.iterdir()), [path])
+
+    def test_incomplete_reservation_never_publishes_or_overwrites_a_round(self):
+        """<summary>模拟进程在占号后中断，下一轮须跳过未完成的预留并且保留现场。</summary>"""
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            pending = directory / "round-000001-s3.pending"
+            pending.touch()
+            path = rounds.start_record(directory, record())
+            self.assertEqual(rounds.load(path)["round"], 2)
+            self.assertTrue(pending.exists())
+            self.assertEqual(list(directory.glob("*.json")), [path])
+
     def test_reserving_same_number_preserves_prior_round(self):
         """<summary>同时取得相同序号的两次取样不得复用文件或覆盖原始记录。</summary>"""
         with tempfile.TemporaryDirectory() as name:
