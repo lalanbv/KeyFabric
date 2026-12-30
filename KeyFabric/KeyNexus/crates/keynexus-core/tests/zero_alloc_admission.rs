@@ -472,21 +472,19 @@ fn registration_failure_releases_waiting_readers() {
     assert_eq!(gate.active_registrations(), 0);
 }
 
-#[test]
-fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
-    let host_gate = RuntimeGate::new(16);
-    let control_gate = RuntimeGate::new(16);
-    let host_reg = host_gate.register().unwrap();
-    let control_reg = control_gate.register().unwrap();
+/// <summary>计数窗口外建立真实租约。普通交付与停机交错使用相同的授权、写入和最大长度凭证。</summary>
+fn install_test_lease(
+    host_gate: &Arc<RuntimeGate>,
+    host_reg: &keynexus_core::Registration,
+    control_reg: &keynexus_core::Registration,
+    clock_guard: &ControlClockGuard,
+) -> (SlotCore, VerifiedDestinationRef, ControlRuntimeId, GrantId) {
     let grant_pool = BoundedPool::new(128);
-    let clock = ManualClock::new(1_000);
-    let clock_guard = ControlClockGuard::verify_and_new(clock.clone()).unwrap();
-
     let control_runtime = ControlRuntimeId {
         instance_id: InstanceId::from_bytes([0x44; 16]),
         epoch: EpochId::from_bytes([0x55; 16]),
     };
-    let slot = make_slot(&host_gate);
+    let slot = make_slot(host_gate);
     let verified = VerifiedDestinationRef {
         host_run_id: slot.host_run_id(),
         slot_id: slot.slot_id(),
@@ -503,8 +501,8 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
         write_credential: true,
         write_config: false,
     };
-    assert_eq!(slot.set_access_policy(&host_reg, 0, policy), Ok(1));
-    assert_eq!(slot.allow_external(&host_reg, 1, true), Ok(2));
+    assert_eq!(slot.set_access_policy(host_reg, 0, policy), Ok(1));
+    assert_eq!(slot.allow_external(host_reg, 1, true), Ok(2));
 
     let caps = GrantCapabilities {
         inspect: true,
@@ -518,9 +516,9 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
 
     let info = slot
         .open_pairing_confirmation(
-            &host_reg,
-            &control_reg,
-            &clock_guard,
+            host_reg,
+            control_reg,
+            clock_guard,
             control_runtime,
             ticket,
             offer_id,
@@ -561,9 +559,9 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
     };
     assert_eq!(
         slot.commit_approved_grant(
-            &host_reg,
-            &control_reg,
-            &clock_guard,
+            host_reg,
+            control_reg,
+            clock_guard,
             expected,
             true,
             true,
@@ -581,9 +579,9 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
     let key_4096 = synthetic_key(MAX_API_KEY_LEN);
     let _ = slot
         .external_credential_write(
-            &host_reg,
-            &control_reg,
-            &clock_guard,
+            host_reg,
+            control_reg,
+            clock_guard,
             peer,
             grant_id,
             1,
@@ -599,6 +597,21 @@ fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
         )
         .unwrap();
 
+    (slot, verified, control_runtime, grant_id)
+}
+
+/// <summary>核对租约准入、共享授权、拒绝与到期结算各自的分配窗口。</summary>
+#[test]
+fn admit_auth_into_with_control_is_zero_allocation_for_leased_slot() {
+    let host_gate = RuntimeGate::new(16);
+    let control_gate = RuntimeGate::new(16);
+    let host_reg = host_gate.register().unwrap();
+    let control_reg = control_gate.register().unwrap();
+    let clock = ManualClock::new(1_000);
+    let clock_guard = ControlClockGuard::verify_and_new(clock.clone()).unwrap();
+
+    let (slot, verified, control_runtime, grant_id) =
+        install_test_lease(&host_gate, &host_reg, &control_reg, &clock_guard);
     let ctx = ControlAdmissionContext {
         control_registration: &control_reg,
         control_runtime,
@@ -798,5 +811,115 @@ fn joint_permit_release_and_rollback_do_not_allocate() {
         control.request_stop();
         drop((h, c));
         assert!(host.is_drained() && control.is_drained());
+    }
+}
+
+/// <summary>在取得两门许可后的采样点请求停止，逐次核对交付、时钟失信、旧许可归还与重试。</summary>
+#[test]
+fn leased_admission_shutdown_and_clock_failure_do_not_allocate() {
+    use keynexus_core::{ClockSample, MonotonicClock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// <summary>租约准备期间只返回固定时刻。开启后在本线程的下一次采样请求指定门停止。</summary>
+    struct StopClock {
+        gates: [(Arc<RuntimeGate>, bool); 2],
+        armed: AtomicBool,
+        fail: bool,
+    }
+
+    impl MonotonicClock for StopClock {
+        /// <summary>许可仍在途，停止只能阻止新提交，尚不能封闭。采样不等待其他线程。</summary>
+        fn sample(&self) -> Result<ClockSample, NexusError> {
+            if self.armed.swap(false, Ordering::Relaxed) {
+                for (gate, stop) in &self.gates {
+                    assert_eq!(gate.active_permits(), 1);
+                    if *stop {
+                        gate.request_stop();
+                    }
+                    assert!(!gate.is_sealed());
+                }
+                if self.fail {
+                    return Err(NexusError::ClockFault);
+                }
+            }
+            Ok(ClockSample::exact(1_000))
+        }
+    }
+
+    calibrate();
+    let expected = synthetic_key(MAX_API_KEY_LEN);
+    for (stop_host, stop_control) in [(true, false), (false, true), (true, true)] {
+        for (require_grant, fail) in [(false, false), (false, true), (true, false), (true, true)] {
+            let host = RuntimeGate::new_partitioned(1, 1);
+            let control = RuntimeGate::new(1);
+            let h = host.register_control_linked().unwrap();
+            let c = control.register().unwrap();
+            let source = Arc::new(StopClock {
+                gates: [
+                    (Arc::clone(&host), stop_host),
+                    (Arc::clone(&control), stop_control),
+                ],
+                armed: AtomicBool::new(false),
+                fail,
+            });
+            let clock = ControlClockGuard::verify_and_new_with_host_gate(
+                source.clone(),
+                Some(Arc::clone(&host)),
+            )
+            .unwrap();
+            let (slot, target, control_runtime, grant) = install_test_lease(&host, &h, &c, &clock);
+            let ctx = ControlAdmissionContext {
+                control_registration: &c,
+                control_runtime,
+                clock: &clock,
+                required_use_grant: require_grant.then_some(grant),
+            };
+            let admit = |out: &mut AuthBuffer<MAX_API_KEY_LEN>| {
+                slot.admit_auth_into_with_control(&h, Some(ctx), target, Some(4), out)
+            };
+            // 预先填满旧输出，避免初始空缓冲掩盖时钟失信时遗漏清理。
+            // 有效采样另用空缓冲，防止旧值掩盖交付时未写入的问题。
+            let mut out = AuthBuffer::new();
+            if fail {
+                assert_eq!(admit(&mut out).unwrap().len, MAX_API_KEY_LEN);
+                assert!(out.as_bytes() == expected);
+            }
+            source.armed.store(true, Ordering::Relaxed);
+            let (result, first) = count_window(|| admit(&mut out));
+            assert_eq!(first, AllocCounts::default());
+            assert!(!source.armed.load(Ordering::Relaxed));
+            if fail {
+                assert_eq!(result, Err(NexusError::ClockFault));
+                assert!(out.is_empty());
+            } else {
+                let record = result.unwrap();
+                assert_eq!((record.credential_rev, record.len), (4, MAX_API_KEY_LEN));
+                assert!(out.as_bytes() == expected);
+            }
+            // 两次返回后分别验证，重试不能补偿首次归还遗漏，也不能提前结束原登记。
+            let check_gates = || {
+                for (gate, stop) in &source.gates {
+                    assert_eq!(gate.is_stop_requested(), *stop);
+                    assert_eq!(gate.is_sealed(), *stop);
+                    assert_eq!((gate.active_permits(), gate.active_registrations()), (0, 1));
+                    assert!(!gate.is_drained());
+                }
+            };
+            check_gates();
+            // 单停控制期时，重试取得宿主许可后必须立即回滚，不能继续采样。
+            source.armed.store(true, Ordering::Relaxed);
+            let (result, retry) = count_window(|| admit(&mut out));
+            assert_eq!(retry, AllocCounts::default());
+            assert_eq!(result, Err(NexusError::RuntimeStopping));
+            assert!(source.armed.load(Ordering::Relaxed));
+            assert!(out.is_empty());
+            check_gates();
+            for gate in [&host, &control] {
+                gate.request_stop();
+                assert!(gate.is_sealed() && !gate.is_drained());
+            }
+            drop((h, c));
+            assert!(host.is_drained() && control.is_drained());
+        }
     }
 }
