@@ -5,6 +5,7 @@ use std::thread;
 
 use keynexus_core::{AuthBuffer, SecretInput};
 use keynexus_host::LocalNexusRuntime;
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{MAX_API_KEY_LEN, MAX_CONDITIONAL_TURN_TICKETS};
 use keynexus_types::{
     ConditionalTurnTicket, ConversationTargetMode, NexusError, ShutdownDeadline, ToolActionOutcome,
@@ -16,6 +17,86 @@ use super::https::{
     exchange_conditional_ticket,
 };
 use super::{setup_two_model_runtime, setup_two_model_runtime_with_destinations};
+
+/// <summary>只在兼容对照中调用两个旧签名，验证原来的消费顺序与登记归属。这里不做网络交接。</summary>
+#[test]
+fn legacy_ticket_entry_points_preserve_consumption_and_drain_boundaries() {
+    for guarded in [false, true] {
+        let (runtime, profile, _, _, leaf, _) = setup_two_model_runtime();
+        let conversation = runtime
+            .create_conversation(&profile, ConversationTargetMode::FixedLeaf(leaf))
+            .unwrap();
+        let turn = runtime.open_conversation_turn(conversation).unwrap();
+        let issue = || {
+            runtime
+                .issue_conditional_turn_ticket(conversation, turn.turn_id, 100, 500)
+                .unwrap()
+        };
+        let before = runtime.active_registrations();
+        let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
+        let consume =
+            |ticket: &ConditionalTurnTicket, chain, out: &mut AuthBuffer<MAX_API_KEY_LEN>| {
+                let destination = &ticket.destination;
+                if guarded {
+                    runtime
+                        .admit_conditional_turn_ticket_guarded_into(
+                            ticket,
+                            destination.clone(),
+                            destination.tls_server_name(),
+                            chain,
+                            101,
+                            out,
+                        )
+                        .map(|(attempt, admitted)| (Some(attempt), admitted))
+                } else {
+                    runtime
+                        .admit_conditional_turn_ticket_into(
+                            ticket,
+                            destination.clone(),
+                            destination.tls_server_name(),
+                            chain,
+                            101,
+                            out,
+                        )
+                        .map(|admitted| (None, admitted))
+                }
+            };
+
+        let valid = issue();
+        let (attempt, admitted) = consume(&valid, true, &mut auth).unwrap();
+        assert_eq!(admitted.admission.credential_rev, turn.credential_rev);
+        assert!(!auth.is_empty());
+        assert_eq!(
+            runtime.active_registrations(),
+            before + usize::from(guarded)
+        );
+        if guarded {
+            assert_eq!(
+                runtime.complete_conversation_turn(conversation, turn.turn_id),
+                Err(NexusError::Busy)
+            );
+        }
+        auth.clear();
+        drop(attempt);
+        assert_eq!(runtime.active_registrations(), before);
+
+        // 证书拒绝发生在消费后。修复连接证据也不能重用原票据，更不能留下尝试登记。
+        let rejected = issue();
+        for (chain, expected) in [
+            (false, NexusError::DestinationMismatch),
+            (true, NexusError::Forbidden),
+        ] {
+            assert_eq!(consume(&rejected, chain, &mut auth).err(), Some(expected));
+            assert!(auth.is_empty());
+            assert_eq!(runtime.active_registrations(), before);
+        }
+        assert_eq!(
+            runtime.complete_conversation_turn(conversation, turn.turn_id),
+            Ok(1)
+        );
+        runtime.stop(ShutdownDeadline::from_millis(500)).unwrap();
+    }
+}
 
 /// <summary>两个调用者争用一张票据时，只复制一次认证，并且胜出的原登记在释放前阻止提交历史。</summary>
 #[test]
@@ -33,11 +114,13 @@ fn guarded_ticket_has_one_winner_under_concurrent_consumption() {
     let consume = |hold: HttpsGate| {
         let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
         start.wait();
-        let result = runtime.admit_conditional_turn_ticket_guarded_into(
+        let result = runtime.admit_conditional_turn_ticket_with_egress_guarded_into(
             &ticket,
-            ticket.destination.clone(),
-            ticket.destination.tls_server_name(),
-            true,
+            &crate::egress::synthetic_direct(
+                &ticket.destination,
+                ticket.destination.tls_server_name(),
+            ),
+            &EgressNetworkPolicy::public_direct(),
             101,
             &mut auth,
         );
@@ -438,17 +521,25 @@ fn guarded_ticket_cancelled_after_admission_drains_through_tls_close() {
 
 /// <summary>在原目的地消费已失效票据。不得复制认证，也不得留下额外的在途登记。</summary>
 fn assert_retired(runtime: &LocalNexusRuntime, ticket: &ConditionalTurnTicket) {
+    // 两组已回收票据分别来自回环端点和模拟公网。使用各自匹配的前提，确保拒绝源于票据失效。
+    let policy = if ticket.destination.host() == "localhost" {
+        EgressNetworkPolicy::loopback_direct()
+    } else {
+        EgressNetworkPolicy::public_direct()
+    };
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let before = runtime.active_registrations();
     assert_eq!(
         runtime
-            .admit_conditional_turn_ticket_guarded_into(
+            .admit_conditional_turn_ticket_with_egress_guarded_into(
                 ticket,
-                ticket.destination.clone(),
-                ticket.destination.tls_server_name(),
-                true,
+                &crate::egress::synthetic_direct(
+                    &ticket.destination,
+                    ticket.destination.tls_server_name()
+                ),
+                &policy,
                 101,
-                &mut auth,
+                &mut auth
             )
             .err(),
         Some(NexusError::Forbidden)
@@ -559,11 +650,13 @@ fn rotation_at_capacity_seals_the_turn_and_releases_only_its_tickets() {
     assert_retired(&runtime, &old);
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let (attempt, _) = runtime
-        .admit_conditional_turn_ticket_guarded_into(
+        .admit_conditional_turn_ticket_with_egress_guarded_into(
             &survivor,
-            survivor.destination.clone(),
-            survivor.destination.tls_server_name(),
-            true,
+            &crate::egress::synthetic_direct(
+                &survivor.destination,
+                survivor.destination.tls_server_name(),
+            ),
+            &EgressNetworkPolicy::public_direct(),
             101,
             &mut auth,
         )
@@ -592,11 +685,13 @@ fn ticket_accepts_only_samples_inside_its_original_time_window() {
             .unwrap();
         let before = runtime.active_registrations();
         let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
-        let result = runtime.admit_conditional_turn_ticket_guarded_into(
+        let result = runtime.admit_conditional_turn_ticket_with_egress_guarded_into(
             &ticket,
-            ticket.destination.clone(),
-            ticket.destination.tls_server_name(),
-            true,
+            &crate::egress::synthetic_direct(
+                &ticket.destination,
+                ticket.destination.tls_server_name(),
+            ),
+            &EgressNetworkPolicy::public_direct(),
             now,
             &mut auth,
         );
@@ -637,11 +732,13 @@ fn expired_tickets_are_pruned_before_capacity_check() {
     assert_retired(&runtime, &expired);
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let (attempt, _) = runtime
-        .admit_conditional_turn_ticket_guarded_into(
+        .admit_conditional_turn_ticket_with_egress_guarded_into(
             &current,
-            current.destination.clone(),
-            current.destination.tls_server_name(),
-            true,
+            &crate::egress::synthetic_direct(
+                &current.destination,
+                current.destination.tls_server_name(),
+            ),
+            &EgressNetworkPolicy::public_direct(),
             111,
             &mut auth,
         )

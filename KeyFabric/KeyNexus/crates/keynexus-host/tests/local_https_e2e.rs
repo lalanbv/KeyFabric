@@ -6,6 +6,9 @@
 //! ephemeral local CAs. Each upstream records the received path, Authorization
 //! header, and model field (`07-validation.md` G5/G8, `29-two-person-development-plan.md` KF-09).
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +20,7 @@ use keynexus_core::{AuthBuffer, RevealBuffer, SecretInput};
 use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, SelectionSpec, VerifiedConnection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AllowedOperations, ApplicationId, AuthMode, BindingId, CanonicalDestination, DisplayLabel,
@@ -246,8 +250,27 @@ fn send_once_over_verified_https(
         hook();
     }
 
-    let verified =
-        VerifiedConnection::verify(&attempt, attempt.destination().clone(), sni_host, true)?;
+    let evidence = loopback::evidence(
+        &tls_stream.sock,
+        dial_addr,
+        attempt.destination(),
+        sni_host,
+        true,
+    )?;
+    // 已完成握手也不能让回环地址通过公网策略。仅本夹具显式批准回环。
+    assert_eq!(
+        VerifiedConnection::verify_with_egress_policy(
+            &attempt,
+            &evidence,
+            &EgressNetworkPolicy::public_direct()
+        ),
+        Err(NexusError::DestinationMismatch)
+    );
+    let verified = VerifiedConnection::verify_with_egress_policy(
+        &attempt,
+        &evidence,
+        &EgressNetworkPolicy::loopback_direct(),
+    )?;
 
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
     let admitted = match runtime.admit_prepared_auth_into(&attempt, &verified, &mut auth) {

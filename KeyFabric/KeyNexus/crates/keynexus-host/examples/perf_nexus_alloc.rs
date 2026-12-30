@@ -17,6 +17,7 @@ mod contention;
 use allocation::{AllocCounts, calibrate, count_window};
 use std::env;
 use std::hint::black_box;
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -25,9 +26,10 @@ use keynexus_core::{
     VerifiedDestinationRef,
 };
 use keynexus_host::{
-    BindingDisclosureSpec, ControlStartConfig, FrameReadAccumulator, LocalSettingSpec, ModelSpec,
-    NexusBuilder, SecretWireFrameBuffer, SelectionSpec, VerifiedConnection, WireDispatchAction,
-    WireMethodRequest, WireRequest, compile_route_projection, encode_frame_bytes,
+    BindingDisclosureSpec, ControlStartConfig, DialedConnectionEvidence, FrameReadAccumulator,
+    LocalSettingSpec, ModelSpec, NexusBuilder, SecretWireFrameBuffer, SelectionSpec,
+    VerifiedConnection, WireDispatchAction, WireMethodRequest, WireRequest,
+    compile_route_projection, encode_frame_bytes,
 };
 use keynexus_types::limits::{
     MAX_API_KEY_LEN, MAX_HOST_AUDIT_EVENTS, MAX_KEY_READ_AUDIT_EVENTS, MAX_MEMBERS_PER_ROUTE_GROUP,
@@ -35,13 +37,13 @@ use keynexus_types::limits::{
 };
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
-    CanonicalDestination, CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities,
-    HostAuditAction, HostAuditActor, HostAuditEvent, HostAuditOutcome, IntegrationLevel,
-    NexusError, OfferId, OperationKind, PairingOffer, ProfileId, ProviderBinding, ProviderId,
-    ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft, RouteGroupDef,
-    RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode, RoutePolicyKind,
-    ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec, SlotVisibility, TargetAddress,
-    TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+    CanonicalDestination, CertFingerprint, DisplayLabel, EgressNetworkPolicy, EndpointId,
+    GrantCapabilities, HostAuditAction, HostAuditActor, HostAuditEvent, HostAuditOutcome,
+    IntegrationLevel, NexusError, OfferId, OperationKind, PairingOffer, ProfileId, ProviderBinding,
+    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
+    RouteGroupDef, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
+    RoutePolicyKind, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotLabel, SlotSpec,
+    SlotVisibility, TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
 };
 
 /// <summary>计数期间逐项核对完整合成值，断言只给固定消息，避免打印缓冲内容。</summary>
@@ -73,6 +75,25 @@ fn make_binding(seed: u8, url: &str) -> ProviderBinding {
         destination: CanonicalDestination::parse_https(url).unwrap(),
         auth_mode: AuthMode::ApiKey,
         allowed_operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+    }
+}
+
+/// <summary>构造直连公网地址、证书链已核验的连接证据，配合 `EgressNetworkPolicy::public_direct` 使用。</summary>
+fn direct_evidence(
+    destination: &CanonicalDestination,
+    server_name: &str,
+) -> DialedConnectionEvidence {
+    DialedConnectionEvidence {
+        dialed_destination: destination.clone(),
+        resolved_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        verified_tls_server_name: server_name.to_owned(),
+        tls_chain_verified: true,
+        tls_boundary: TlsBoundary::Direct,
+        proxy_authority: None,
+        followed_redirect: false,
+        reused_from_pool: false,
+        pool_policy_epoch: 0,
+        current_policy_epoch: 0,
     }
 }
 
@@ -761,15 +782,16 @@ fn main() -> ExitCode {
         is_gateway_entry: false,
         opaque_downstream_accepted: false,
     };
+    let egress_policy = EgressNetworkPolicy::public_direct();
+    let route_evidence = direct_evidence(&bindings[63].destination, "m63.alloc.test");
     for _ in 0..20 {
         let attempt = runtime
             .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
             .unwrap();
-        let vconn = VerifiedConnection::verify_route_attempt(
+        let vconn = VerifiedConnection::verify_route_with_egress_policy(
             &attempt,
-            bindings[63].destination.clone(),
-            "m63.alloc.test",
-            true,
+            &route_evidence,
+            &egress_policy,
         )
         .unwrap();
         let rec = runtime
@@ -783,11 +805,10 @@ fn main() -> ExitCode {
         let attempt = runtime
             .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
             .unwrap();
-        let vconn = VerifiedConnection::verify_route_attempt(
+        let vconn = VerifiedConnection::verify_route_with_egress_policy(
             &attempt,
-            bindings[63].destination.clone(),
-            "m63.alloc.test",
-            true,
+            &route_evidence,
+            &egress_policy,
         )
         .unwrap();
         let (_, c) = count_window(|| {
@@ -884,11 +905,10 @@ fn main() -> ExitCode {
         let probe = runtime
             .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
             .unwrap();
-        let connection = VerifiedConnection::verify_route_attempt(
+        let connection = VerifiedConnection::verify_route_with_egress_policy(
             &probe,
-            bindings[63].destination.clone(),
-            "m63.alloc.test",
-            true,
+            &route_evidence,
+            &egress_policy,
         )
         .unwrap();
         let record = runtime
@@ -905,11 +925,10 @@ fn main() -> ExitCode {
     let disarmed_attempt = runtime
         .prepare_route_attempt(&profile_id, installed_route_id, Some(&alias_63), leaf_last)
         .unwrap();
-    let disarmed_vconn = VerifiedConnection::verify_route_attempt(
+    let disarmed_vconn = VerifiedConnection::verify_route_with_egress_policy(
         &disarmed_attempt,
-        bindings[63].destination.clone(),
-        "m63.alloc.test",
-        true,
+        &route_evidence,
+        &egress_policy,
     )
     .unwrap();
     let blocked_rev = emergency_admin.block_and_disarm().unwrap();
@@ -955,14 +974,14 @@ fn main() -> ExitCode {
             },
         )
         .unwrap();
+    let selected_evidence = direct_evidence(&bindings[1].destination, "m1.alloc.test");
     let mut host_sel_counts = AllocCounts::default();
     for _ in 0..route_ops {
         let attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-        let vconn = VerifiedConnection::verify(
+        let vconn = VerifiedConnection::verify_with_egress_policy(
             &attempt,
-            bindings[1].destination.clone(),
-            "m1.alloc.test",
-            true,
+            &selected_evidence,
+            &egress_policy,
         )
         .unwrap();
         let (_, c) = count_window(|| {
@@ -999,11 +1018,11 @@ fn main() -> ExitCode {
         )
         .unwrap();
     let leased_attempt = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let leased_vconn = VerifiedConnection::verify(
+    let leased_evidence = direct_evidence(&bindings[0].destination, "m0.alloc.test");
+    let leased_vconn = VerifiedConnection::verify_with_egress_policy(
         &leased_attempt,
-        bindings[0].destination.clone(),
-        "m0.alloc.test",
-        true,
+        &leased_evidence,
+        &egress_policy,
     )
     .unwrap();
     let before = admin0.snapshot().unwrap();

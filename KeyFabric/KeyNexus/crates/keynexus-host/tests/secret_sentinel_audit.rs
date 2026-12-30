@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +14,7 @@ use keynexus_host::{
     PluginAdmissionRequest, PluginCancellationToken, SelectionSpec, VerifiedConnection,
     compile_route_projection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::MAX_API_KEY_LEN;
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
@@ -218,11 +222,13 @@ fn g4_secret_sentinel_never_leaks_across_snapshots_errors_control_catalog_routin
 
     // Authorized plugin dispatch receives exact bytes transiently; outcome is non-secret.
     let prepared = runtime.prepare_selected_dispatch(&profile_id).unwrap();
-    let vconn = VerifiedConnection::verify(
+    let vconn = VerifiedConnection::verify_with_egress_policy(
         &prepared,
-        CanonicalDestination::parse_https("https://local.sentinel.test/v1").unwrap(),
-        "local.sentinel.test",
-        true,
+        &crate::egress::synthetic_direct(
+            &CanonicalDestination::parse_https("https://local.sentinel.test/v1").unwrap(),
+            "local.sentinel.test",
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let plugin = AuditingPlugin {
@@ -276,11 +282,13 @@ fn g4_secret_sentinel_never_leaks_across_snapshots_errors_control_catalog_routin
     let catalog_attempt = runtime
         .prepare_catalog_page_attempt(&catalog_ticket, None)
         .unwrap();
-    let cat_vconn = VerifiedConnection::verify_catalog_page(
+    let cat_vconn = VerifiedConnection::verify_catalog_page_with_egress_policy(
         &catalog_attempt,
-        CanonicalDestination::parse_https("https://local.sentinel.test/v1").unwrap(),
-        "local.sentinel.test",
-        true,
+        &crate::egress::synthetic_direct(
+            &CanonicalDestination::parse_https("https://local.sentinel.test/v1").unwrap(),
+            "local.sentinel.test",
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut auth = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -322,11 +330,13 @@ fn g4_secret_sentinel_never_leaks_across_snapshots_errors_control_catalog_routin
         )
         .unwrap();
     let probe_attempt = runtime.prepare_probe_attempt(&probe_ticket).unwrap();
-    let probe_vconn = VerifiedConnection::verify_probe(
+    let probe_vconn = VerifiedConnection::verify_probe_with_egress_policy(
         &probe_attempt,
-        CanonicalDestination::parse_https("https://local.sentinel.test/v1").unwrap(),
-        "local.sentinel.test",
-        true,
+        &crate::egress::synthetic_direct(
+            &CanonicalDestination::parse_https("https://local.sentinel.test/v1").unwrap(),
+            "local.sentinel.test",
+        ),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     runtime

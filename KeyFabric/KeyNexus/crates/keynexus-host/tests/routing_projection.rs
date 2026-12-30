@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -9,6 +12,7 @@ use keynexus_host::{
     LocalNexusRuntime, LocalSettingSpec, ModelSpec, NexusBuilder, VerifiedConnection,
     compile_route_projection,
 };
+use keynexus_types::EgressNetworkPolicy;
 use keynexus_types::limits::{
     MAX_API_KEY_LEN, MAX_ROUTE_GROUP_DIRECT_MEMBERS, MAX_ROUTE_PROJECTION_BYTES,
 };
@@ -787,11 +791,10 @@ fn structural_close_first_alias_no_default_fallback_gateway_opt_in_and_slot_disa
     let att_a = runtime
         .prepare_route_attempt(&p1, route_id, Some(&alias_a), leaf_a)
         .unwrap();
-    let conn_a = VerifiedConnection::verify_route_attempt(
+    let conn_a = VerifiedConnection::verify_route_with_egress_policy(
         &att_a,
-        b_a.destination.clone(),
-        "agg-a.example.com",
-        true,
+        &crate::egress::synthetic_direct(&b_a.destination, "agg-a.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let mut buf = AuthBuffer::<MAX_API_KEY_LEN>::new();
@@ -819,11 +822,10 @@ fn structural_close_first_alias_no_default_fallback_gateway_opt_in_and_slot_disa
     let att_b = runtime
         .prepare_route_attempt(&p1, route_id, Some(&alias_other), leaf_b)
         .unwrap();
-    let conn_b = VerifiedConnection::verify_route_attempt(
+    let conn_b = VerifiedConnection::verify_route_with_egress_policy(
         &att_b,
-        b_b.destination.clone(),
-        "agg-b.example.com",
-        true,
+        &crate::egress::synthetic_direct(&b_b.destination, "agg-b.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     let adm_b = runtime
@@ -839,11 +841,10 @@ fn structural_close_first_alias_no_default_fallback_gateway_opt_in_and_slot_disa
     let att_a_before_disarm = runtime
         .prepare_route_attempt(&p1, route_id, Some(&alias_a), leaf_a)
         .unwrap();
-    let conn_a2 = VerifiedConnection::verify_route_attempt(
+    let conn_a2 = VerifiedConnection::verify_route_with_egress_policy(
         &att_a_before_disarm,
-        b_a.destination.clone(),
-        "agg-a.example.com",
-        true,
+        &crate::egress::synthetic_direct(&b_a.destination, "agg-a.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     admin_a.block_and_disarm().unwrap();
@@ -857,11 +858,10 @@ fn structural_close_first_alias_no_default_fallback_gateway_opt_in_and_slot_disa
     let att_b2 = runtime
         .prepare_route_attempt(&p1, route_id, Some(&alias_other), leaf_b)
         .unwrap();
-    let conn_b2 = VerifiedConnection::verify_route_attempt(
+    let conn_b2 = VerifiedConnection::verify_route_with_egress_policy(
         &att_b2,
-        b_b.destination.clone(),
-        "agg-b.example.com",
-        true,
+        &crate::egress::synthetic_direct(&b_b.destination, "agg-b.example.com"),
+        &EgressNetworkPolicy::public_direct(),
     )
     .unwrap();
     runtime

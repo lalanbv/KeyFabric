@@ -16,6 +16,9 @@ mod audit_sentinel;
 #[path = "support/blocking_audit_sink.rs"]
 mod blocking_audit_sink;
 
+#[path = "support/egress.rs"]
+mod egress;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -1181,7 +1184,12 @@ fn admission_observation_notifies_only_on_credential_rev_transition_and_local_po
     // 1. First admission of credential_rev=1 transitions last_admitted_credential_rev (None -> Some(1))
     //    and MUST wake subscribers (`15-visibility-getkey-sharing-hotreload.md` §通知与热更新)!
     let att1 = rt.prepare_selected_dispatch(&profile).unwrap();
-    let conn1 = VerifiedConnection::verify(&att1, dest.clone(), "a.example.test", true).unwrap();
+    let conn1 = VerifiedConnection::verify_with_egress_policy(
+        &att1,
+        &crate::egress::synthetic_direct(&dest, "a.example.test"),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
     let rec1 = rt
         .admit_prepared_auth_record_into(&att1, &conn1, &mut auth)
         .unwrap();
@@ -1195,7 +1203,12 @@ fn admission_observation_notifies_only_on_credential_rev_transition_and_local_po
 
     // 2. Second steady-state admission of the SAME credential_rev=1 MUST NOT queue a change wake!
     let att2 = rt.prepare_selected_dispatch(&profile).unwrap();
-    let conn2 = VerifiedConnection::verify(&att2, dest.clone(), "a.example.test", true).unwrap();
+    let conn2 = VerifiedConnection::verify_with_egress_policy(
+        &att2,
+        &crate::egress::synthetic_direct(&dest, "a.example.test"),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
     let rec2 = rt
         .admit_prepared_auth_record_into(&att2, &conn2, &mut auth)
         .unwrap();
@@ -1217,7 +1230,12 @@ fn admission_observation_notifies_only_on_credential_rev_transition_and_local_po
     ));
 
     let att3 = rt.prepare_selected_dispatch(&profile).unwrap();
-    let conn3 = VerifiedConnection::verify(&att3, dest.clone(), "a.example.test", true).unwrap();
+    let conn3 = VerifiedConnection::verify_with_egress_policy(
+        &att3,
+        &crate::egress::synthetic_direct(&dest, "a.example.test"),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
     rt.admit_prepared_auth_record_into(&att3, &conn3, &mut auth)
         .unwrap();
     auth.clear();
@@ -1228,7 +1246,12 @@ fn admission_observation_notifies_only_on_credential_rev_transition_and_local_po
     ));
 
     let att4 = rt.prepare_selected_dispatch(&profile).unwrap();
-    let conn4 = VerifiedConnection::verify(&att4, dest, "a.example.test", true).unwrap();
+    let conn4 = VerifiedConnection::verify_with_egress_policy(
+        &att4,
+        &crate::egress::synthetic_direct(&dest, "a.example.test"),
+        &EgressNetworkPolicy::public_direct(),
+    )
+    .unwrap();
     rt.admit_prepared_auth_record_into(&att4, &conn4, &mut auth)
         .unwrap();
     auth.clear();

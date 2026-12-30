@@ -327,6 +327,21 @@ impl VerifiedConnection {
         verified_tls_server_name: &str,
         tls_chain_verified: bool,
     ) -> Result<Self, NexusError> {
+        Self::verify_legacy_attempt(
+            attempt,
+            dialed_destination,
+            verified_tls_server_name,
+            tls_chain_verified,
+        )
+    }
+
+    /// <summary>仅供旧连接和旧票据入口共用原有核验顺序。旧签名没有对端地址等证据，不能推定出网策略已通过。</summary>
+    pub(super) fn verify_legacy_attempt(
+        attempt: &PreparedAttempt,
+        dialed_destination: CanonicalDestination,
+        verified_tls_server_name: &str,
+        tls_chain_verified: bool,
+    ) -> Result<Self, NexusError> {
         Self::verify_parts(
             attempt.host_run_id,
             attempt.attempt_id,

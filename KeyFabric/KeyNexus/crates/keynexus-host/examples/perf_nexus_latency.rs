@@ -28,6 +28,7 @@ mod writes;
 use std::env;
 use std::ffi::OsString;
 use std::hint::black_box;
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -40,8 +41,8 @@ use keynexus_core::{
     VerifiedDestinationRef,
 };
 use keynexus_host::{
-    BindingDisclosureSpec, ControlStartConfig, LocalSettingSpec, ModelSpec, NexusBuilder,
-    SelectionSpec, VerifiedConnection, compile_route_projection,
+    BindingDisclosureSpec, ControlStartConfig, DialedConnectionEvidence, LocalSettingSpec,
+    ModelSpec, NexusBuilder, SelectionSpec, VerifiedConnection, compile_route_projection,
 };
 use keynexus_types::limits::{
     MAX_API_KEY_LEN, MAX_GRANTS_PER_SLOT, MAX_MEMBERS_PER_ROUTE_GROUP, MAX_PREBIND_CONNECTIONS,
@@ -49,12 +50,13 @@ use keynexus_types::limits::{
 };
 use keynexus_types::{
     AcquireMode, AllowedOperations, ApplicationId, AuthMode, AuthScheme, BindingId,
-    CanonicalDestination, CertFingerprint, DisplayLabel, EndpointId, GrantCapabilities, HostRunId,
-    IntegrationLevel, NexusError, OfferId, OperationKind, PairingOffer, ProfileId, ProviderBinding,
-    ProviderId, ProviderModelId, RouteAdapterId, RouteAliasDef, RouteAliasTarget, RouteDraft,
-    RouteGroupDef, RouteGroupId, RouteGroupMemberRef, RouteId, RouteLeafTarget, RouteMode,
-    RoutePolicyKind, ShutdownDeadline, SlotAccessPolicy, SlotId, SlotSpec, SlotStateKind,
-    SlotVisibility, TargetAddress, TlsBoundary, VerifiedPeerIdentity, VersionLabel,
+    CanonicalDestination, CertFingerprint, DisplayLabel, EgressNetworkPolicy, EndpointId,
+    GrantCapabilities, HostRunId, IntegrationLevel, NexusError, OfferId, OperationKind,
+    PairingOffer, ProfileId, ProviderBinding, ProviderId, ProviderModelId, RouteAdapterId,
+    RouteAliasDef, RouteAliasTarget, RouteDraft, RouteGroupDef, RouteGroupId, RouteGroupMemberRef,
+    RouteId, RouteLeafTarget, RouteMode, RoutePolicyKind, ShutdownDeadline, SlotAccessPolicy,
+    SlotId, SlotSpec, SlotStateKind, SlotVisibility, TargetAddress, TlsBoundary,
+    VerifiedPeerIdentity, VersionLabel,
 };
 
 const LOAD_WORKER_LIMIT: usize = 2;
@@ -241,6 +243,25 @@ fn make_binding(seed: u8, url: &str) -> ProviderBinding {
         destination: CanonicalDestination::parse_https(url).unwrap(),
         auth_mode: AuthMode::ApiKey,
         allowed_operations: AllowedOperations::single(OperationKind::OpenAiChatCompletions),
+    }
+}
+
+/// <summary>构造直连公网地址、证书链已核验的连接证据，配合 `EgressNetworkPolicy::public_direct` 使用。</summary>
+fn direct_evidence(
+    destination: &CanonicalDestination,
+    server_name: &str,
+) -> DialedConnectionEvidence {
+    DialedConnectionEvidence {
+        dialed_destination: destination.clone(),
+        resolved_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        verified_tls_server_name: server_name.to_owned(),
+        tls_chain_verified: true,
+        tls_boundary: TlsBoundary::Direct,
+        proxy_authority: None,
+        followed_redirect: false,
+        reused_from_pool: false,
+        pool_policy_epoch: 0,
+        current_policy_epoch: 0,
     }
 }
 
@@ -605,13 +626,11 @@ fn bench_8_grants_simultaneous_expiry(samples: usize) -> LatencySummary {
             )
             .unwrap();
         let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
-        let vconn = VerifiedConnection::verify(
-            &attempt,
-            binding.destination.clone(),
-            "exp.bench.test",
-            true,
-        )
-        .unwrap();
+        let egress_policy = EgressNetworkPolicy::public_direct();
+        let evidence = direct_evidence(&binding.destination, "exp.bench.test");
+        let vconn =
+            VerifiedConnection::verify_with_egress_policy(&attempt, &evidence, &egress_policy)
+                .unwrap();
         let before = admin.snapshot().unwrap();
         assert_eq!(before.state, SlotStateKind::Leased);
         assert!(before.credential_rev.is_some());
@@ -1181,16 +1200,14 @@ fn bench_host_selection_admission(
     let sample_result = (|| {
         startup?;
         let expected = admission::expected(runtime.host_run_id(), reg_local.slot_id, 1, key.len());
+        let egress_policy = EgressNetworkPolicy::public_direct();
+        let evidence = direct_evidence(&b_local.destination, "local.lat.test");
         let mut out = AuthBuffer::<MAX_API_KEY_LEN>::new();
         for _ in 0..warmup {
             let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
-            let vconn = VerifiedConnection::verify(
-                &attempt,
-                b_local.destination.clone(),
-                "local.lat.test",
-                true,
-            )
-            .unwrap();
+            let vconn =
+                VerifiedConnection::verify_with_egress_policy(&attempt, &evidence, &egress_policy)
+                    .unwrap();
             let adm = runtime
                 .admit_prepared_auth_record_into(&attempt, &vconn, &mut out)
                 .unwrap();
@@ -1209,11 +1226,10 @@ fn bench_host_selection_admission(
             }
             for _ in load::range(segment, samples) {
                 let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
-                let vconn = VerifiedConnection::verify(
+                let vconn = VerifiedConnection::verify_with_egress_policy(
                     &attempt,
-                    b_local.destination.clone(),
-                    "local.lat.test",
-                    true,
+                    &evidence,
+                    &egress_policy,
                 )
                 .unwrap();
                 let start = Instant::now();
@@ -1484,15 +1500,13 @@ fn bench_route_admission(
         1,
         key.len(),
     );
+    let egress_policy = EgressNetworkPolicy::public_direct();
+    let evidence = direct_evidence(&bindings[last].destination, &host_name);
     let direct = |out: &mut AuthBuffer<MAX_API_KEY_LEN>| {
         let attempt = runtime.prepare_selected_dispatch(&p).unwrap();
-        let connection = VerifiedConnection::verify(
-            &attempt,
-            bindings[last].destination.clone(),
-            &host_name,
-            true,
-        )
-        .unwrap();
+        let connection =
+            VerifiedConnection::verify_with_egress_policy(&attempt, &evidence, &egress_policy)
+                .unwrap();
         let start = Instant::now();
         let record = runtime
             .admit_prepared_auth_record_into(&attempt, &connection, out)
@@ -1508,11 +1522,10 @@ fn bench_route_admission(
         let attempt = runtime
             .prepare_route_attempt(&p, target_route, Some(&alias), leaf)
             .unwrap();
-        let connection = VerifiedConnection::verify_route_attempt(
+        let connection = VerifiedConnection::verify_route_with_egress_policy(
             &attempt,
-            bindings[last].destination.clone(),
-            &host_name,
-            true,
+            &evidence,
+            &egress_policy,
         )
         .unwrap();
         let start = Instant::now();
