@@ -13,6 +13,11 @@ pub mod gate {
         pub(super) fn owns_notification(&self, target: &Condvar) -> bool {
             std::ptr::eq(&self.changed, target)
         }
+
+        /// <summary>用等待者实际使用的互斥量识别门控，独立于条件变量的身份。</summary>
+        pub(super) fn owns_wait_lock(&self, target: &Mutex<()>) -> bool {
+            std::ptr::eq(&self.wait_lock, target)
+        }
     }
 }
 
@@ -30,12 +35,30 @@ mod gate_sync {
         // 按宿主、控制期分别计数，不要求两个独立门控按特定顺序广播。
         pub(super) broadcasts: [usize; 2],
         unrelated: bool,
+        // 每次成功取锁对应紧接着的一次同门广播。分别统计总数会漏掉两把锁互换的情况。
+        pending_lock: Option<usize>,
+        mismatched: bool,
+    }
+
+    /// <summary>报告通道消费后仍保留该次观察，直到等待调用退出才允许再次安装。</summary>
+    struct WaitReport {
+        sender: Option<std::sync::mpsc::Sender<()>>,
     }
 
     thread_local! {
         // 仅显式参加等待的测试线程报告首次入睡点，持有真实等待锁时交接。
-        static WAITING: RefCell<Option<std::sync::mpsc::Sender<()>>> = const { RefCell::new(None) };
+        static WAITING: RefCell<Option<WaitReport>> = const { RefCell::new(None) };
         static OBSERVER: RefCell<Option<Observation>> = const { RefCell::new(None) };
+    }
+
+    /// <summary>释放操作意外展开时也要撤销本线程的观察，避免留下门控引用。</summary>
+    struct Scope;
+
+    impl Drop for Scope {
+        /// <summary>正常退出时记录已取走，异常退出时由作用域清理。</summary>
+        fn drop(&mut self) {
+            drop(OBSERVER.take());
+        }
     }
 
     /// <summary>观察窗口排除建门预热、发起停止和最终登记清理。</summary>
@@ -44,22 +67,46 @@ mod gate_sync {
         control: &Arc<RuntimeGate>,
         release: impl FnOnce(),
     ) -> Observation {
-        OBSERVER.set(Some(Observation {
-            gates: [Arc::clone(host), Arc::clone(control)],
-            snapshots: Vec::with_capacity(2),
-            broadcasts: [0; 2],
-            unrelated: false,
-        }));
+        OBSERVER.with_borrow_mut(|slot| {
+            // 嵌套观察会覆盖外层的取锁记录，必须在写入前拒绝。
+            assert!(slot.is_none(), "联合许可观察不能嵌套");
+            *slot = Some(Observation {
+                gates: [Arc::clone(host), Arc::clone(control)],
+                snapshots: Vec::with_capacity(2),
+                broadcasts: [0; 2],
+                unrelated: false,
+                pending_lock: None,
+                mismatched: false,
+            });
+        });
+        let _scope = Scope;
         release();
         // 异常展开期间只采集事实，退出析构并清理线程上记录后再断言，避免二次恐慌。
         let observed = OBSERVER.take().unwrap();
         assert!(!observed.unrelated, "联合许可通知了无关门控");
+        assert!(
+            !observed.mismatched && observed.pending_lock.is_none(),
+            "每次广播前应取得对应门控的等待锁"
+        );
         observed
     }
 
     /// <summary>调用方为每个等待线程只安装一次。无论是否有虚假唤醒都只报告首次进入。</summary>
-    pub(super) fn record_wait(tx: std::sync::mpsc::Sender<()>) {
-        assert!(WAITING.replace(Some(tx)).is_none());
+    pub(super) fn record_wait<T>(tx: std::sync::mpsc::Sender<()>, wait: impl FnOnce() -> T) -> T {
+        // 等待可能在进入条件变量前就返回或展开，不能把通道遗留给下次等待。
+        struct WaitScope;
+        impl Drop for WaitScope {
+            /// <summary>若尚未报告首次进入，撤销未消费的通道。</summary>
+            fn drop(&mut self) {
+                drop(WAITING.take());
+            }
+        }
+        WAITING.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "等待观察不能嵌套");
+            *slot = Some(WaitReport { sender: Some(tx) });
+        });
+        let _scope = WaitScope;
+        wait()
     }
 
     /// <summary>保留标准库等待与广播。在广播完成后按条件变量身份记账，取锁次数不能代替通知。</summary>
@@ -77,7 +124,9 @@ mod gate_sync {
             guard: MutexGuard<'a, ()>,
             timeout: Duration,
         ) -> LockResult<(MutexGuard<'a, ()>, WaitTimeoutResult)> {
-            if let Some(tx) = WAITING.take() {
+            let ready = WAITING
+                .with_borrow_mut(|slot| slot.as_mut().and_then(|report| report.sender.take()));
+            if let Some(tx) = ready {
                 let _ = tx.send(());
             }
             self.0.wait_timeout(guard, timeout)
@@ -93,6 +142,7 @@ mod gate_sync {
                         .iter()
                         .position(|gate| gate.owns_notification(self))
                     {
+                        observation.mismatched |= observation.pending_lock.take() != Some(target);
                         observation.broadcasts[target] += 1;
                     } else {
                         observation.unrelated = true;
@@ -110,9 +160,11 @@ mod gate_sync {
         pub(super) fn new(value: T) -> Self {
             Self(std::sync::Mutex::new(value))
         }
+    }
 
+    impl Mutex<()> {
         /// <summary>在可能阻塞前取样，归还后才取样会漏掉第一侧等待时的另一份许可。</summary>
-        pub(super) fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        pub(super) fn lock(&self) -> LockResult<MutexGuard<'_, ()>> {
             OBSERVER.with_borrow_mut(|slot| {
                 if let Some(observation) = slot {
                     let snapshot = observation
@@ -122,9 +174,95 @@ mod gate_sync {
                     observation.snapshots.push(snapshot);
                 }
             });
-            self.0.lock()
+            // 先完成标准库取锁，不能用一次失败的尝试作为配对依据。等待期间不借用线程局部记录。
+            let guard = self.0.lock()?;
+            OBSERVER.with_borrow_mut(|slot| {
+                if let Some(observation) = slot {
+                    let source = observation
+                        .gates
+                        .iter()
+                        .position(|gate| gate.owns_wait_lock(self));
+                    observation.mismatched |=
+                        source.is_none() || observation.pending_lock.is_some();
+                    observation.pending_lock = source;
+                }
+            });
+            Ok(guard)
         }
     }
+}
+
+/// <summary>未入睡就返回或展开都须释放报告通道。拒绝重复安装时不丢弃原有通道。</summary>
+#[test]
+fn wait_record_is_scoped_and_reports_only_the_first_wait() {
+    use std::panic::catch_unwind;
+    use std::sync::mpsc::{TryRecvError, channel};
+    use std::time::Duration;
+
+    for unwind in [false, true] {
+        let (tx, rx) = channel();
+        let result = catch_unwind(|| {
+            gate_sync::record_wait(tx, || {
+                if unwind {
+                    panic!("模拟进入等待前退出");
+                }
+            });
+        });
+        assert_eq!(result.is_err(), unwind);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    let (original, ready) = channel();
+    let (nested, rejected) = channel();
+    gate_sync::record_wait(original, || {
+        assert!(catch_unwind(|| gate_sync::record_wait(nested, || {})).is_err());
+        assert_eq!(rejected.try_recv(), Err(TryRecvError::Disconnected));
+        let lock = gate_sync::Mutex::new(());
+        let changed = gate_sync::Condvar::new();
+        // 不依赖超时结果。两次都真实进入等待接口，通道只能接收一次。
+        for _ in 0..2 {
+            drop(
+                changed
+                    .wait_timeout(lock.lock().unwrap(), Duration::ZERO)
+                    .unwrap(),
+            );
+        }
+        // 就绪报告已经消费，外层作用域尚未退出。
+        let (again, _) = channel();
+        assert!(catch_unwind(|| gate_sync::record_wait(again, || {})).is_err());
+    });
+    assert_eq!(ready.try_recv(), Ok(()));
+    assert_eq!(ready.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// <summary>意外退出不能延长门控寿命，嵌套失败也不能清掉外层的通知记录。</summary>
+#[test]
+fn observation_survives_rejected_nesting_and_cleans_up_on_unwind() {
+    use std::panic::catch_unwind;
+    use std::sync::Arc;
+
+    let host = RuntimeGate::new(1);
+    let control = RuntimeGate::new(1);
+    let aborted = catch_unwind(|| {
+        gate_sync::observe(&host, &control, || panic!("模拟观察意外中止"));
+    });
+    assert!(aborted.is_err());
+    assert_eq!(
+        (Arc::strong_count(&host), Arc::strong_count(&control)),
+        (1, 1)
+    );
+
+    let h = host.register().unwrap();
+    let c = control.register().unwrap();
+    let joint = JointPermit::acquire(&h, &c).unwrap();
+    host.request_stop();
+    let observed = gate_sync::observe(&host, &control, || {
+        let nested = catch_unwind(|| gate_sync::observe(&host, &control, || {}));
+        assert!(nested.is_err());
+        drop(joint);
+    });
+    assert_eq!(observed.snapshots, [[(0, true), (0, false)]]);
+    assert_eq!(observed.broadcasts, [1, 0]);
 }
 
 /// <summary>任一侧先停止、两侧都停止或都在服务，首次通知前必须已归还本次全部许可。</summary>
@@ -194,6 +332,51 @@ fn unwinding_keeps_unrelated_permits_and_registrations() {
     host.wait_drained(now).unwrap();
 }
 
+/// <summary>控制期另有旧许可时延后本门广播。双方都还有许可时，本次退出不应通知任何门。</summary>
+#[test]
+fn last_old_permit_controls_its_own_notification() {
+    for keep_host in [false, true] {
+        let host = RuntimeGate::new_partitioned(1, 1);
+        let control = RuntimeGate::new(2);
+        let local = host.register().unwrap();
+        let other = control.register().unwrap();
+        let old_host = keep_host.then(|| local.try_permit().unwrap());
+        let old_control = other.try_permit().unwrap();
+        let h = host.register_control_linked().unwrap();
+        let c = control.register().unwrap();
+        let joint = JointPermit::acquire(&h, &c).unwrap();
+        host.request_stop();
+        control.request_stop();
+
+        let joint_exit = gate_sync::observe(&host, &control, || drop(joint));
+        assert_eq!(joint_exit.broadcasts, [usize::from(!keep_host), 0]);
+        assert_eq!(
+            joint_exit.snapshots,
+            vec![[(0, true), (1, false)]; usize::from(!keep_host)]
+        );
+        drop((h, c));
+        assert_eq!(host.is_sealed(), !keep_host);
+        assert!(!control.is_sealed());
+        // 两门各自归还最后的旧许可。控制可以先封闭，不能等待宿主登记清理。
+        let control_exit = gate_sync::observe(&host, &control, || old_control.release());
+        assert_eq!(control_exit.broadcasts, [0, 1]);
+        assert_eq!(
+            control_exit.snapshots,
+            [[(usize::from(keep_host), !keep_host), (0, true)]]
+        );
+        let host_exit = gate_sync::observe(&host, &control, || drop(old_host));
+        assert_eq!(host_exit.broadcasts, [usize::from(keep_host), 0]);
+        assert_eq!(
+            host_exit.snapshots,
+            vec![[(0, true), (0, true)]; usize::from(keep_host)]
+        );
+        assert!(host.is_sealed() && control.is_sealed());
+        assert!(!host.is_drained() && !control.is_drained());
+        drop((local, other));
+        assert!(host.is_drained() && control.is_drained());
+    }
+}
+
 /// <summary>两门都有封闭与排空等待者。额外许可只阻止所属门封闭，额外登记也只阻止该门排空。</summary>
 #[test]
 fn joint_release_wakes_each_gate_at_its_own_boundary() {
@@ -239,12 +422,11 @@ fn check_waiters(retain_host: bool, unwind: bool) {
                 let ready = waiting_tx.clone();
                 let completed = done_tx.clone();
                 scope.spawn(move || {
-                    gate_sync::record_wait(ready);
                     let deadline = ShutdownDeadline::from_millis(30_000);
-                    let result = match phase {
+                    let result = gate_sync::record_wait(ready, || match phase {
                         Phase::Sealed => gate.wait_sealed(deadline),
                         Phase::Drained => gate.wait_drained(deadline),
-                    };
+                    });
                     // 集中在主线程断言，失败清理时被唤醒的线程只报告当时的状态。
                     let state = (gate.is_sealed(), gate.is_drained());
                     let _ = completed.send((retained, phase, result, state));
