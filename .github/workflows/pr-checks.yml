@@ -93,6 +93,9 @@ jobs:
             ${{ matrix.python }} -B KeyFabric/Tools/check_doc_links.py --mirror "$mirror" .
           done
 
+      - name: Suspend sampling arithmetic (synthetic, no suspend)
+        run: ${{ matrix.python }} -B KeyFabric/Tests/test_suspend_round.py
+
       - name: Rust format and Clippy
         run: |
           for m in "$CONTRACT" "$NEXUS_SDK" "$RUNTIME" "$SDK_CHECK" "$INTEROP" "$SCOUT_SDK" "$PLATFORM" "$LOCAL_MODEL" "$LOOM_MODEL"; do
