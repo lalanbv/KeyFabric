@@ -207,6 +207,27 @@ pub struct OfferMaterial {
     pub client: CertificatePin,
 }
 
+impl OfferMaterial {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160 + self.client.ca_der.len() * 4 / 3);
+        out.extend_from_slice(b"{\"version\":0,\"offerId\":\"");
+        out.extend_from_slice(&self.offer_id.to_wire());
+        out.extend_from_slice(b"\",\"instanceId\":\"");
+        out.extend_from_slice(&self.runtime.instance_id.to_wire());
+        out.extend_from_slice(b"\",\"epoch\":\"");
+        out.extend_from_slice(&self.runtime.epoch.to_wire());
+        out.extend_from_slice(b"\",\"clientCaDer\":\"");
+        base64url_encode(&self.client.ca_der, &mut out);
+        out.extend_from_slice(b"\",\"clientLeafSha256\":\"");
+        for b in self.client.leaf_sha256 {
+            out.push(HEX[usize::from(b >> 4)]);
+            out.push(HEX[usize::from(b & 0x0f)]);
+        }
+        out.extend_from_slice(b"\"}");
+        out
+    }
+}
+
 /// A decoded `PairingApproval`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PairingApproval {
@@ -291,6 +312,53 @@ pub struct PairedGrant {
     pub binding: Option<BindingConfirmation>,
 }
 
+/// The controller's own unanswered offer for a slot that the host makes only when it approves.
+/// Until then nobody can name the target, so nothing can be imported: [`at`](Self::at) comes
+/// first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewSlotOffer {
+    offer: OfferMaterial,
+}
+
+impl NewSlotOffer {
+    /// Starts an offer to the instance the user picked. The rest is as in [`PendingOffer::new`].
+    #[must_use]
+    pub const fn new(runtime: RuntimeId, offer_id: Id16, client: CertificatePin) -> Self {
+        Self {
+            offer: OfferMaterial {
+                offer_id,
+                runtime,
+                client,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn offer(&self) -> &OfferMaterial {
+        &self.offer
+    }
+
+    /// The `PairingOffer` JSON material. It does not say that the slot is a new one.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        self.offer.encode()
+    }
+
+    /// The same offer, for the slot the host has made. `target` must have come through the
+    /// trusted host channel; do not read it out of the approval that it is to be checked
+    /// against.
+    ///
+    /// # Errors
+    /// [`PairingError::Forbidden`] when `target` names another instance or epoch.
+    pub fn at(&self, target: TrustedTarget) -> R<PendingOffer> {
+        target.check_locator(self.offer.runtime)?;
+        Ok(PendingOffer {
+            target,
+            offer: self.offer.clone(),
+        })
+    }
+}
+
 /// The controller's own unanswered offer. Keep it until an approval imports; discard it
 /// after that, or when the user gives up.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -340,23 +408,7 @@ impl PendingOffer {
     /// The `PairingOffer` JSON material.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let o = &self.offer;
-        let mut out = Vec::with_capacity(160 + o.client.ca_der.len() * 4 / 3);
-        out.extend_from_slice(b"{\"version\":0,\"offerId\":\"");
-        out.extend_from_slice(&o.offer_id.to_wire());
-        out.extend_from_slice(b"\",\"instanceId\":\"");
-        out.extend_from_slice(&o.runtime.instance_id.to_wire());
-        out.extend_from_slice(b"\",\"epoch\":\"");
-        out.extend_from_slice(&o.runtime.epoch.to_wire());
-        out.extend_from_slice(b"\",\"clientCaDer\":\"");
-        base64url_encode(&o.client.ca_der, &mut out);
-        out.extend_from_slice(b"\",\"clientLeafSha256\":\"");
-        for b in o.client.leaf_sha256 {
-            out.push(HEX[usize::from(b >> 4)]);
-            out.push(HEX[usize::from(b & 0x0f)]);
-        }
-        out.extend_from_slice(b"\"}");
-        out
+        self.offer.encode()
     }
 
     /// Imports the host's approval, and its binding confirmation when there is one.

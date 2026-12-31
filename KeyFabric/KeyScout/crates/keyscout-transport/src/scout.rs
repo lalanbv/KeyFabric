@@ -1,6 +1,7 @@
 //! One controller's runtime: the offers it is waiting on, its sessions, and a common stop.
 //!
-//! [`ScoutBuilder`] makes a [`Scout`]. [`Scout::begin_pairing`] keeps an offer and its private
+//! [`ScoutBuilder`] makes a [`Scout`]. [`Scout::begin_pairing`], or
+//! [`Scout::begin_pairing_new_slot`] for a slot that is still to be made, keeps an offer and its private
 //! identity in memory until the host's approval is imported, the offer expires or the user
 //! gives up. The import yields a [`ScoutSession`], which connects, binds and exchanges frames
 //! for one `TargetSession`. Sessions share nothing but the limits and the stop.
@@ -20,7 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use keyscout_core::{
-    PairedGrant, PairingError, PendingOffer, RecoveryClock, SessionError, TrustedTarget,
+    CertificatePin, NewSlotOffer, PairedGrant, PairingError, PendingOffer, RecoveryClock,
+    RuntimeId, SessionError, TrustedTarget,
 };
 use keyscout_types::{ErrorCode, Id16};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -232,10 +234,42 @@ impl Drop for Running {
     }
 }
 
+enum Waiting {
+    Slot(PendingOffer),
+    NewSlot(NewSlotOffer),
+}
+
+impl Waiting {
+    fn is_for(&self, target: &TrustedTarget) -> bool {
+        matches!(self, Self::Slot(offer) if offer.target() == target)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Slot(offer) => offer.encode(),
+            Self::NewSlot(offer) => offer.encode(),
+        }
+    }
+
+    /// `target` is given exactly when the offer was made without one.
+    fn import(
+        &self,
+        target: Option<TrustedTarget>,
+        approval: &[u8],
+        binding: Option<&[u8]>,
+    ) -> Result<PairedGrant, PairingError> {
+        match (self, target) {
+            (Self::Slot(offer), None) => offer.import(approval, binding),
+            (Self::NewSlot(offer), Some(target)) => offer.at(target)?.import(approval, binding),
+            _ => Err(PairingError::Forbidden),
+        }
+    }
+}
+
 struct Offer {
     id: u64,
     deadline: u64,
-    offer: PendingOffer,
+    offer: Waiting,
     identity: ClientIdentity,
 }
 
@@ -371,6 +405,28 @@ impl Scout {
     /// [`ScoutError::OfferPending`], [`ScoutError::TooManyOffers`],
     /// [`ScoutError::ClockUnavailable`], [`ScoutError::Identity`] or [`ScoutError::Stopping`].
     pub fn begin_pairing(&self, target: TrustedTarget) -> Result<Pairing, ScoutError> {
+        self.begin(Some(target), |offer_id, pin| {
+            Waiting::Slot(PendingOffer::new(target, offer_id, pin))
+        })
+    }
+
+    /// Like [`begin_pairing`](Self::begin_pairing), for a slot that the host makes only when it
+    /// approves. Several such offers may wait for one instance. Import the approval with
+    /// [`Pairing::complete_new_slot`].
+    ///
+    /// # Errors
+    /// As [`begin_pairing`](Self::begin_pairing), without [`ScoutError::OfferPending`].
+    pub fn begin_pairing_new_slot(&self, runtime: RuntimeId) -> Result<Pairing, ScoutError> {
+        self.begin(None, |offer_id, pin| {
+            Waiting::NewSlot(NewSlotOffer::new(runtime, offer_id, pin))
+        })
+    }
+
+    fn begin(
+        &self,
+        target: Option<TrustedTarget>,
+        make: impl FnOnce(Id16, CertificatePin) -> Waiting,
+    ) -> Result<Pairing, ScoutError> {
         let inner = &self.inner;
         let _running = inner.gate.enter()?;
         let mut offer_id = [0; 16];
@@ -378,7 +434,7 @@ impl Scout {
             .fill(&mut offer_id)
             .map_err(|_| ScoutError::Identity)?;
         let identity = ClientIdentity::generate().map_err(|_| ScoutError::Identity)?;
-        let offer = PendingOffer::new(target, Id16::from_bytes(offer_id), identity.pin().clone());
+        let offer = make(Id16::from_bytes(offer_id), identity.pin().clone());
         let ttl = u64::try_from(inner.limits.offer_ttl.as_millis()).unwrap_or(u64::MAX);
         let mut offers = inner.offers.lock();
         // 提议锁内按顺序取样和清退，避免较早的失败读数清除后来发布的提议。
@@ -391,7 +447,7 @@ impl Scout {
         let deadline = now
             .and_then(|now| now.checked_add(ttl))
             .ok_or(ScoutError::ClockUnavailable)?;
-        if offers.waiting.iter().any(|o| *o.offer.target() == target) {
+        if target.is_some_and(|target| offers.waiting.iter().any(|o| o.offer.is_for(&target))) {
             return Err(ScoutError::OfferPending);
         }
         if offers.waiting.len() >= inner.limits.pending_offers {
@@ -513,9 +569,35 @@ impl Pairing {
     ///
     /// # Errors
     /// [`ScoutError::Pairing`], [`ScoutError::OfferGone`], [`ScoutError::TooManySessions`] or
-    /// [`ScoutError::Stopping`].
+    /// [`ScoutError::Stopping`]. An offer for a new slot is refused as
+    /// [`PairingError::Forbidden`].
     pub fn complete(
         &self,
+        approval: &[u8],
+        binding: Option<&[u8]>,
+    ) -> Result<ScoutSession, ScoutError> {
+        self.import(None, approval, binding)
+    }
+
+    /// Like [`complete`](Self::complete), for an offer from [`Scout::begin_pairing_new_slot`].
+    /// `target` names the slot the host has made. It must have come through the trusted host
+    /// channel next to the material, not out of the approval: the two are compared.
+    ///
+    /// # Errors
+    /// As [`complete`](Self::complete). An offer that was made for a known slot is refused as
+    /// [`PairingError::Forbidden`].
+    pub fn complete_new_slot(
+        &self,
+        target: TrustedTarget,
+        approval: &[u8],
+        binding: Option<&[u8]>,
+    ) -> Result<ScoutSession, ScoutError> {
+        self.import(Some(target), approval, binding)
+    }
+
+    fn import(
+        &self,
+        target: Option<TrustedTarget>,
         approval: &[u8],
         binding: Option<&[u8]>,
     ) -> Result<ScoutSession, ScoutError> {
@@ -529,7 +611,7 @@ impl Pairing {
         if sessions.len() >= inner.limits.sessions {
             return Err(ScoutError::TooManySessions);
         }
-        let grant = offers.waiting[at].offer.import(approval, binding)?;
+        let grant = offers.waiting[at].offer.import(target, approval, binding)?;
         // 等待会话表和校验材料都可能跨过截止点。清退会移动元素，必须凭编号重新定位。
         offers.sweep(inner.now());
         if inner.gate.is_stopping() {

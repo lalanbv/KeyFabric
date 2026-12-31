@@ -244,6 +244,17 @@ class SettingModel(c.Structure):
     _fields_ += [("provider_model_id", Text256), ("label", Text64), ("reserved_tail", u8)]
 
 
+class OnboardingRow(c.Structure):
+    _fields_ = [("new_setting", c.POINTER(LocalSetting)), ("models", c.POINTER(ModelSpec))]
+    _fields_ += [("model_count", c.c_size_t), ("request", c.POINTER(GrantRequest)), ("offer", View)]
+    _fields_ += [("access", u32), ("profile_id", Text64), ("reserved_tail", u8 * 3)]
+
+
+class OnboardingResult(Sized):
+    _fields_ = [("status", u32), ("reserved", u32), ("rev", u64), ("setting_id", id16)]
+    _fields_ += [("slot_id", id16), ("grant_id", id16)]
+
+
 class TrustedTarget(c.Structure):
     _fields_ = [("instance_id", id16), ("epoch", id16), ("slot_id", id16), ("profile_id", Text64)]
 
@@ -295,6 +306,8 @@ LAYOUTS = {
     "kf_key_read_t": KeyRead,
     "kf_setting_t": Setting,
     "kf_setting_model_t": SettingModel,
+    "kf_onboarding_row_t": OnboardingRow,
+    "kf_onboarding_result_t": OnboardingResult,
     "kf_trusted_target_t": TrustedTarget,
     "kf_candidate_t": Candidate,
     "kf_session_info_t": SessionInfo,
@@ -607,14 +620,49 @@ class Control:
             assert time.monotonic() < end, (what, self.ends)
             time.sleep(0.005)
 
-    def approve(self, offer, *capabilities, owner=True):
-        """可信页面：导入、核对所示内容、批准，返回授权标识与两份材料。"""
-        lib, confirmation = self.lib, c.c_void_p()
+    def request(self, *capabilities, owner=True):
         wanted = sum(K[f"KF_GRANT_{name}"] for name in capabilities)
         request = GrantRequest(capabilities=wanted, has_owner=owner, has_binding=1)
         request.ttl_ms, request.owner_id = 600_000, id16(*[3 * owner] * 16)
         request.auth_scheme, request.tls_boundary = K["KF_AUTH_BEARER"], K["KF_TLS_DIRECT"]
         request.audience, request.dialect = view(b"api.example.invalid"), text("openai")
+        return request
+
+    def onboard(self, offers):
+        """可信页面：为每份提议新建一条设置，逐行返回结果与两份材料。"""
+        lib, batch = self.lib, c.c_void_p()
+        request = self.request("INSPECT", "WRITE", "PREVIEW_CONFIG", "EDIT_OWN_SETTINGS")
+        model = ModelSpec(operations=K["KF_OP_OPENAI_RESPONSES"], enabled=1, label=text("Model"))
+        model.provider_model_id = Text256(4, (u8 * 256)(*b"fast"))
+        access = "PAIR", "INSPECT", "WRITE_KEY", "PREVIEW_CONFIG", "WRITE_CONFIG"
+        settings = [LocalSetting.from_buffer_copy(self.host.endpoint) for _ in offers]
+        rows = (OnboardingRow * len(offers))()
+        for nth, (row, setting, offer) in enumerate(zip(rows, settings, offers)):
+            setting.binding_id, setting.label = id16(*[0x20 + nth] * 16), text(f"New {nth}")
+            row.new_setting, row.request = c.pointer(setting), c.pointer(request)
+            row.models, row.model_count = c.pointer(model), 1
+            row.offer, row.profile_id = view(offer), text(Host.PROFILE)
+            row.access = sum(K[f"KF_ACCESS_{name}"] for name in access)
+        count = c.c_size_t(len(offers))
+        expect(lib.kf_onboarding_run(self.handle, rows, count, byref(batch)))
+        results = []
+        for nth in map(c.c_size_t, range(len(offers))):
+            result, papers = OnboardingResult(), None
+            expect(lib.kf_onboarding_result(batch, nth, byref(result)))
+            if result.status == OK:
+                papers = [
+                    material(lib.kf_onboarding_material, batch, nth, u32(K[kind]))
+                    for kind in ("KF_MATERIAL_APPROVAL", "KF_MATERIAL_BINDING")
+                ]
+            results.append((STATUS[result.status], result, papers))
+        expect(lib.kf_onboarding_release(byref(batch)))
+        return results
+
+    def approve(self, offer, *capabilities, owner=True):
+        """可信页面：导入、核对所示内容、批准，返回授权标识与两份材料。"""
+        lib, confirmation = self.lib, c.c_void_p()
+        request = self.request(*capabilities, owner=owner)
+        wanted = request.capabilities
         arguments = byref(text(Host.PROFILE)), byref(self.host.slot_id), view(offer)
         status = lib.kf_confirmation_open(
             self.handle, *arguments, byref(request), byref(confirmation)
@@ -700,6 +748,21 @@ class Controller:
         expect(self.lib.kf_directed_target_decode(view(locator), *ids))
         expect(self.lib.kf_pairing_begin(self.scout, byref(target), byref(pairing)))
         return pairing, material(self.lib.kf_pairing_offer, pairing)
+
+    def offer_new(self, info):
+        """slot 尚不存在时的提议。"""
+        pairing, ids = c.c_void_p(), (byref(info.instance_id), byref(info.epoch))
+        expect(self.lib.kf_pairing_begin_new_slot(self.scout, *ids, byref(pairing)))
+        return pairing, material(self.lib.kf_pairing_offer, pairing)
+
+    def complete_new(self, pairing, info, slot_id, papers):
+        """slot_id 由可信页面另外告知，不从批准中读取。"""
+        target = TrustedTarget(info.instance_id, info.epoch, slot_id, text(Host.PROFILE))
+        (approval, binding), session = map(view, papers), c.c_void_p()
+        status = self.lib.kf_pairing_complete_new_slot(
+            pairing, byref(target), approval, byref(binding), byref(session)
+        )
+        return STATUS[status], Session(self.lib, session) if session else None
 
     def complete(self, pairing, papers):
         """用两份材料换得会话。没有材料时只放弃提议。"""
@@ -862,6 +925,45 @@ def drafted(host, session, grant, setting_id):
     assert set(host.settings()) == {bytes(host.setting_id)}
 
 
+def onboarded(host, control, controller):
+    """一次新增两条设置，第三行重复使用第一份提议，只有它失败。"""
+    info, before = control.info(), set(host.settings())
+    first, second = controller.offer_new(info), controller.offer_new(info)
+    rows = control.onboard([first[1], second[1], first[1]])
+    assert [row[0] for row in rows] == ["KF_OK", "KF_OK", "KF_FORBIDDEN"]
+    made = [row[1] for row in rows[:2]]
+    assert set(host.settings()) == before | {bytes(result.setting_id) for result in made}
+    # 告知的 slot 与批准不符时不导入，提议仍可使用。
+    status, nothing = controller.complete_new(first[0], info, made[1].slot_id, rows[0][2])
+    assert (status, nothing) == ("KF_FORBIDDEN", None)
+
+    for (pairing, _), (_, result, papers), key in zip((first, second), rows, (LENT, KEY[::-1])):
+        status, session = controller.complete_new(pairing, info, result.slot_id, papers)
+        expect(K[status])
+        expect(controller.lib.kf_pairing_release(byref(pairing)))
+        seen = SessionInfo()
+        expect(controller.lib.kf_target_session_info(session.handle, byref(seen)))
+        assert seen.has_setting and bytes(seen.setting_id) == bytes(result.setting_id)
+        assert bytes(seen.slot_id) == bytes(result.slot_id)
+        status, slot = session.slot()
+        assert (status, slot.rev) == ("KF_OK", result.rev)
+        # 新 slot 没有 Key，写入须由宿主另行开启。
+        assert session.lend(slot.rev, key)[0] == "KF_UNAVAILABLE"
+        admin, rev = c.c_void_p(), u64()
+        expect(host.lib.kf_local_admin_open(host.nexus, byref(result.slot_id), byref(admin)))
+        expect(host.lib.kf_local_allow_external(admin, u64(slot.rev), byref(rev)))
+        status, report = session.lend(rev.value, key)
+        assert (status, report.outcome) == ("KF_OK", K["KF_OUTCOME_ACQUIRED"])
+        expect(host.lib.kf_local_admin_release(byref(admin)))
+        # 用户改选之后才使用这条设置和它自己的 Key。
+        (model,) = host.models(result.setting_id)
+        assert host.request()[1] != key
+        assert host.select(result.setting_id, model.id) == "KF_OK" and host.key() == key
+        session.add_model(report.rev, host.settings()[bytes(result.setting_id)], b"slow")
+        assert len(host.models(result.setting_id)) == 2 and host.key() == key
+        session.close()
+
+
 def managed(nexus, scout):
     host, controller = Host(nexus), Controller(scout)
     control = Control(host)
@@ -975,6 +1077,8 @@ def managed(nexus, scout):
         if owner:
             drafted(host, session, grant, report.setting_id)
             session.close()
+
+    onboarded(host, third, controller)
 
     # 停止宿主时控制期一并结束，控制句柄释放之后才能销毁。
     expect(nexus.kf_nexus_stop(host.nexus, u32(10_000)))
