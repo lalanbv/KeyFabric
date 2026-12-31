@@ -796,6 +796,9 @@ def run_directory(work):
 
 
 def main():
+    # 托管 Windows 的默认编码写不出中文。
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     if not (WINDOWS or sys.platform == "linux"):
         sys.exit("只支持 Windows x64 与 Linux x64")
     check_layouts()
