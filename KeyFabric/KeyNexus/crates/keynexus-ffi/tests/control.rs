@@ -4,6 +4,8 @@
 #![cfg(all(feature = "control", any(windows, target_os = "linux")))]
 
 #[macro_use]
+#[path = "control/events.rs"]
+mod events;
 mod support;
 
 use core::ffi::c_void;

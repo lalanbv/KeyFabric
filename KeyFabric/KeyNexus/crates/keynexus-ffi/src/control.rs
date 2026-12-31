@@ -6,6 +6,10 @@
 
 #![allow(non_camel_case_types)]
 
+mod events;
+
+pub use events::*;
+
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use std::cell::Cell;
@@ -26,7 +30,10 @@ use keynexus_transport::{
     AcceptError, ConnectionError, EndpointError, Incoming, Listener, Publication, RunDirectory,
     ServeError, ServerIdentity, TlsAcceptor,
 };
-use keynexus_types::limits::{MAX_GRANTS_PER_SLOT, MAX_PAIRING_MATERIAL_BYTES};
+use keynexus_types::limits::{
+    MAX_GRANTS_PER_SLOT, MAX_HOST_AUDIT_EVENTS, MAX_KEY_READ_AUDIT_EVENTS,
+    MAX_PAIRING_MATERIAL_BYTES,
+};
 use keynexus_types::{
     ApprovedGrantMaterial, AuthScheme, CertFingerprint, DisplayLabel, GrantCapabilities, GrantId,
     NexusError, OwnerId, ProfileId, ProviderId, ReadId, RuntimeLifecycleState, ShutdownDeadline,
@@ -40,7 +47,7 @@ use crate::abi::{
 };
 use crate::guard::{
     Checked, Child, Count, Handle, Root, Versioned, bytes, clear, copy_out, flag, free, give,
-    kf_local_admin_t, kf_nexus_t, out, out_handle, shared, text, versioned,
+    kf_local_admin_t, kf_nexus_t, out, out_handle, out_items, shared, text, versioned,
 };
 
 /// Between two looks at whether a waiting call should end.
@@ -78,10 +85,30 @@ constants! {
 
     KF_CONTROL_MAX_MATERIAL_BYTES = 8192;
     KF_MAX_SLOT_GRANTS = 8;
+
+    KF_AUDIT_SET_KEY = 1;
+    KF_AUDIT_CLEAR_KEY = 2;
+    KF_AUDIT_BLOCK_AND_DISARM = 3;
+    KF_AUDIT_CLOSE_SLOT = 4;
+    KF_AUDIT_SET_ACCESS = 5;
+    KF_AUDIT_ALLOW_EXTERNAL = 6;
+    KF_AUDIT_PAUSE_EXTERNAL = 7;
+    KF_AUDIT_APPROVE_GRANT = 8;
+    KF_AUDIT_REMOVE_GRANT = 9;
+    KF_AUDIT_KEY_READ = 10;
+    KF_AUDIT_SOURCE_SWITCH = 11;
+    KF_AUDIT_SETTING_PUBLISHED = 12;
+    KF_AUDIT_ROUTE_PUBLISHED = 13;
+    KF_AUDIT_TURN_ADMITTED = 14;
+
+    KF_MAX_AUDIT_EVENTS = 256;
+    KF_MAX_KEY_READS = 128;
 }
 
 const _: () = assert!(KF_CONTROL_MAX_MATERIAL_BYTES as usize == MAX_PAIRING_MATERIAL_BYTES);
 const _: () = assert!(KF_MAX_SLOT_GRANTS as usize == MAX_GRANTS_PER_SLOT);
+const _: () = assert!(KF_MAX_AUDIT_EVENTS as usize == MAX_HOST_AUDIT_EVENTS);
+const _: () = assert!(KF_MAX_KEY_READS as usize == MAX_KEY_READ_AUDIT_EVENTS);
 
 pub type kf_clock_sample_t =
     unsafe extern "C" fn(context: *mut c_void, earliest: *mut u64, latest: *mut u64) -> kf_status_t;
@@ -163,12 +190,44 @@ pub struct kf_grant_t {
     pub client_leaf_sha256: [u8; 32],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_audit_event_t {
+    pub rev: u64,
+    pub credential_rev: u64,
+    pub elapsed_us: u64,
+    pub action: u32,
+    pub outcome: kf_status_t,
+    pub has_instance: u8,
+    pub has_slot: u8,
+    pub has_grant: u8,
+    pub reserved: [u8; 5],
+    pub instance_id: kf_id16_t,
+    pub slot_id: kf_id16_t,
+    pub grant_id: kf_id16_t,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_key_read_t {
+    pub recorded_at_ms: u64,
+    pub policy_rev: u64,
+    pub credential_rev: u64,
+    pub slot_id: kf_id16_t,
+    pub grant_id: kf_id16_t,
+    pub client_leaf_sha256: [u8; 32],
+    pub profile_id: kf_text64_t,
+    pub reserved_tail: [u8; 7],
+}
+
 layout! {
     kf_control_options_t = 96 { clock_sample = 8, clock_context = 16, label = 24 }
     kf_control_info_t = 56 { state = 8, connections = 12, clock_failed = 16, published = 17, instance_id = 24, epoch = 40 }
     kf_grant_request_t = 216 { capabilities = 8, has_owner = 12, has_binding = 13, ttl_ms = 16, owner_id = 24, auth_scheme = 40, tls_boundary = 44, audience = 48, scope = 64, dialect = 80, api_version = 145 }
     kf_confirmation_info_t = 208 { ttl_ms = 8, observed_rev = 16, deadline_ms = 24, capabilities = 32, approved = 36, instance_id = 40, epoch = 56, slot_id = 72, offer_id = 88, client_leaf_sha256 = 104, profile_id = 136 }
     kf_grant_t = 64 { capabilities = 8, holds_lease = 12, pending_key_read = 13, grant_id = 16, client_leaf_sha256 = 32 }
+    kf_audit_event_t = 88 { credential_rev = 8, elapsed_us = 16, action = 24, outcome = 28, has_instance = 32, has_slot = 33, has_grant = 34, instance_id = 40, slot_id = 56, grant_id = 72 }
+    kf_key_read_t = 160 { policy_rev = 8, credential_rev = 16, slot_id = 24, grant_id = 40, client_leaf_sha256 = 56, profile_id = 88 }
 }
 
 sized32!(
@@ -1248,15 +1307,8 @@ pub unsafe extern "C" fn kf_local_list_grants(
         Ok(admin) => admin.call(|admin| {
             // SAFETY: see above.
             let out_count = unsafe { zeroed(out_count) }?;
-            if capacity != 0 {
-                // SAFETY: see above.
-                unsafe { out(items) }?;
-                if capacity > isize::MAX as usize / size_of::<kf_grant_t>() {
-                    return Err(KF_INVALID_ARGUMENT);
-                }
-                // SAFETY: by the caller, and the length is in range.
-                unsafe { clear(items, capacity) };
-            }
+            // SAFETY: see above.
+            unsafe { out_items(items, capacity) }?;
             let grants = admin.list_grants().map_err(status)?;
             // SAFETY: checked above.
             unsafe { *out_count = grants.len() };

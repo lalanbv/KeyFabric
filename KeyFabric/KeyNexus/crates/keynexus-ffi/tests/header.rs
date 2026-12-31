@@ -30,8 +30,11 @@ const LOCAL: Side = Side {
 #[cfg(all(feature = "control", any(windows, target_os = "linux")))]
 const CONTROL: Side = Side {
     header: include_str!("../include/keynexus_control.h"),
-    sources: &[include_str!("../src/control.rs")],
-    functions: 18,
+    sources: &[
+        include_str!("../src/control.rs"),
+        include_str!("../src/control/events.rs"),
+    ],
+    functions: 23,
     constants: keynexus_ffi::control::CONSTANTS,
     sizes: keynexus_ffi::control::SIZES,
     offsets: keynexus_ffi::control::OFFSETS,

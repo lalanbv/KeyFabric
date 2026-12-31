@@ -369,6 +369,25 @@ pub(crate) unsafe fn clear<T>(items: *mut T, capacity: usize) {
     }
 }
 
+/// Checks and clears the caller's array. It may be null if it has no room.
+///
+/// # Safety
+/// `items` is valid for writing `capacity` items, or `capacity` is zero.
+#[cfg(all(feature = "control", any(windows, target_os = "linux")))]
+pub(crate) unsafe fn out_items<T>(items: *mut T, capacity: usize) -> Checked<()> {
+    if capacity == 0 {
+        return Ok(());
+    }
+    // SAFETY: by the caller.
+    unsafe { out(items) }?;
+    if capacity > isize::MAX as usize / size_of::<T>() {
+        return Err(KF_INVALID_ARGUMENT);
+    }
+    // SAFETY: by the caller, and the length is in range.
+    unsafe { clear(items, capacity) };
+    Ok(())
+}
+
 /// Copies `text` out after clearing the buffer. One that is too small stays empty and learns the
 /// needed length.
 ///
