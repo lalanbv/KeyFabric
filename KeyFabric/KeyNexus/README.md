@@ -13,7 +13,7 @@ KeyNexus 是 KeyFabric 的原生 Rust「插座」SDK。应用无需 KeyScout 即
 - `crates/keynexus-plugin-api`：独立版本化的受信宿主插件契约（`PLUGIN_API_VERSION = 0`），仅依赖 `keynexus-types`。
 - `crates/keynexus-host`：权威宿主目录、显式选择、既有路径共存、可控回合、路由投影兼容、本地持久化与可选 `control`（`--features control`）外部控制及 `keyfabric/0` 线协议派发。
 - `crates/keynexus-ai`：可选供应商适配器，对宿主准入的单次请求做 HTTPS 连接、探测和模型目录读取。候选实现，仅用合成上游验证。
-- `crates/keynexus-ffi`：宿主的 C ABI，覆盖本地设置、选择与逐次受管请求。候选实现，ABI 未冻结。[说明](Docs/i6-host-c-abi-checks.md)
+- `crates/keynexus-ffi`：宿主的 C ABI，覆盖本地设置、选择与逐次受管请求，开启 `control` 后另有对外管理。候选实现，ABI 未冻结。[说明](Docs/i6-host-c-abi-checks.md)
 
 ## 快速复跑
 

@@ -10,6 +10,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const NEXUS: &str = include_str!("../../../KeyNexus/crates/keynexus-ffi/include/keynexus.h");
+const CONTROL: &str =
+    include_str!("../../../KeyNexus/crates/keynexus-ffi/include/keynexus_control.h");
 const SCOUT: &str = include_str!("../../../KeyScout/crates/keyscout-ffi/include/keyscout.h");
 
 /// 从保护宏到其结束处的公共声明，换行统一为 LF。
@@ -41,6 +43,8 @@ fn the_shared_part_is_the_same_word_for_word() {
         for header in [NEXUS, SCOUT] {
             assert_eq!(header.matches(name).count(), 1, "{name}");
         }
+        // 对外管理的头文件包含宿主头文件，不另抄一份。
+        assert_eq!(CONTROL.matches(name).count(), 0, "{name}");
     }
 }
 
@@ -74,14 +78,19 @@ fn compile(language: &str, standard: &str, source: &str) {
 fn the_headers_compile_alone_twice_and_in_either_order() {
     let nexus = "#include \"keynexus.h\"\n";
     let scout = "#include \"keyscout.h\"\n";
+    let control = "#include \"keynexus_control.h\"\n";
     // 引用各自的函数，确认声明没有被对方的保护宏挡掉。
     let use_nexus = "kf_status_t (*use_nexus)(kf_attempt_t **) = &kf_attempt_finish;\n";
     let use_scout = "kf_status_t (*use_scout)(kf_scout_t **) = &kf_scout_destroy;\n";
+    let use_control = "kf_status_t (*use_control)(kf_control_t **) = &kf_control_release;\n";
     let sources = [
         format!("{nexus}{nexus}{use_nexus}"),
         format!("{scout}{scout}{use_scout}"),
         format!("{nexus}{scout}{use_nexus}{use_scout}"),
         format!("{scout}{nexus}{use_nexus}{use_scout}"),
+        format!("{control}{control}{use_nexus}{use_control}"),
+        format!("{nexus}{control}{scout}{use_nexus}{use_scout}{use_control}"),
+        format!("{scout}{control}{nexus}{use_nexus}{use_scout}{use_control}"),
     ];
     for source in &sources {
         compile("c", "-std=c11", source);

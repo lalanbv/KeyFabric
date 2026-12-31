@@ -251,6 +251,10 @@ pub unsafe extern "C" fn kf_nexus_stop(nexus: *mut kf_nexus_t, timeout_ms: u32) 
     // SAFETY: by the caller.
     match unsafe { shared(nexus) } {
         Ok(nexus) => nexus.call(|root| {
+            #[cfg(all(feature = "control", any(windows, target_os = "linux")))]
+            let timeout_ms = root
+                .control
+                .close_for_host_stop(&root.runtime, timeout_ms)?;
             let deadline = ShutdownDeadline::from_millis(timeout_ms.into());
             root.runtime.stop(deadline).map_err(status)?;
             root.stopped.store(true, Ordering::SeqCst);

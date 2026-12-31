@@ -6,10 +6,17 @@
 //! No Rust type, allocation or panic crosses the boundary, and there are no callbacks. Keys go
 //! into buffers of the caller, and only a single prepared attempt can obtain one for a request.
 //!
+//! The `control` feature adds external management, see `include/keynexus_control.h`. Its one
+//! callback is the clock, which the host has to supply.
+//!
 //! The ABI is not frozen.
 
+#[macro_use]
 mod abi;
 mod attempt;
+// Only this crate's own feature adds exports, and only where there is an endpoint.
+#[cfg(all(feature = "control", any(windows, target_os = "linux")))]
+pub mod control;
 mod guard;
 mod host;
 mod slot;

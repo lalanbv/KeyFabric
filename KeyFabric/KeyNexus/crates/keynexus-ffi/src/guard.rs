@@ -26,6 +26,8 @@ pub(crate) struct Root {
     children: AtomicUsize,
     /// A stop has succeeded.
     pub(crate) stopped: AtomicBool,
+    #[cfg(all(feature = "control", any(windows, target_os = "linux")))]
+    pub(crate) control: crate::control::Place,
 }
 
 pub struct kf_nexus_t {
@@ -46,10 +48,10 @@ pub struct kf_attempt_t {
 }
 
 /// Counts one living handle.
-struct Child(Arc<Root>);
+pub(crate) struct Child(pub(crate) Arc<Root>);
 
 impl Child {
-    fn new(root: &Arc<Root>) -> Self {
+    pub(crate) fn new(root: &Arc<Root>) -> Self {
         root.children.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(root))
     }
@@ -61,10 +63,10 @@ impl Drop for Child {
     }
 }
 
-struct Count<'a>(&'a AtomicUsize);
+pub(crate) struct Count<'a>(&'a AtomicUsize);
 
 impl<'a> Count<'a> {
-    fn new(calls: &'a AtomicUsize) -> Self {
+    pub(crate) fn new(calls: &'a AtomicUsize) -> Self {
         calls.fetch_add(1, Ordering::SeqCst);
         Self(calls)
     }
@@ -84,6 +86,8 @@ impl kf_nexus_t {
                 calls: AtomicUsize::new(0),
                 children: AtomicUsize::new(0),
                 stopped: AtomicBool::new(false),
+                #[cfg(all(feature = "control", any(windows, target_os = "linux")))]
+                control: crate::control::Place::default(),
             }),
         }
     }
@@ -103,8 +107,16 @@ impl kf_local_admin_t {
     }
 
     pub(crate) fn call(&self, f: impl FnOnce(&LocalSlotAdmin) -> Checked<()>) -> kf_status_t {
+        self.call_with_root(|_, admin| f(admin))
+    }
+
+    pub(crate) fn call_with_root(
+        &self,
+        f: impl FnOnce(&Root, &LocalSlotAdmin) -> Checked<()>,
+    ) -> kf_status_t {
         let _call = Count::new(&self.calls);
-        self.child.0.call(|| f(&self.admin))
+        let root = &self.child.0;
+        root.call(|| f(root, &self.admin))
     }
 }
 
@@ -130,7 +142,7 @@ impl kf_attempt_t {
 impl Root {
     /// Runs one call. After a panic the runtime takes no new ones; the emergency block, stop and
     /// destroy still work.
-    fn call(&self, f: impl FnOnce() -> Checked<()>) -> kf_status_t {
+    pub(crate) fn call(&self, f: impl FnOnce() -> Checked<()>) -> kf_status_t {
         let _call = Count::new(&self.calls);
         contain(f).unwrap_or_else(|| {
             let _ = contain(|| {

@@ -5,8 +5,9 @@
  * Checked on Windows x64 and Linux x64. Only 64-bit targets are supported.
  *
  * Covered: a local host with settings and models, the user's selection, local administration of
- * a slot, and managed requests. Not covered: external control and pairing, routes, conversations,
- * catalogs, probes, persistence and plugins.
+ * a slot, and managed requests. External management is in keynexus_control.h and only in
+ * libraries built for it. Not covered: routes, conversations, catalogs, probes, persistence and
+ * plugins.
  *
  * Pointers. The library checks for null and alignment, nothing more. The caller guarantees that
  * memory is valid, that outputs do not overlap other arguments, and that handles are alive.
