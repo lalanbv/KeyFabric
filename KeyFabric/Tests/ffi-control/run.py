@@ -118,7 +118,7 @@ def declared(header):
 
 def check_exports(libraries):
     local, control = declared(NEXUS_H), declared(CONTROL_H)
-    assert (len(local), len(control)) == (25, 23) and not local & control
+    assert (len(local), len(control)) == (25, 33) and not local & control
     assert exports(libraries["default"]) == local
     assert exports(libraries["lower"]) == local, "下层特性改变了默认库的导出"
     assert exports(libraries["control"]) == local | control
@@ -231,6 +231,19 @@ class KeyRead(c.Structure):
     _fields_ += [("profile_id", Text64), ("reserved_tail", u8 * 7)]
 
 
+class Setting(c.Structure):
+    _fields_ = [("setting_rev", u64), ("dispatch_rev", u64), ("operations", u32)]
+    _fields_ += [("use_kind", u32), ("model_count", u32), ("has_owner", u8), ("has_slot", u8)]
+    _fields_ += [("disabled", u8), ("reserved", u8), ("setting_id", id16), ("scope_slot_id", id16)]
+    _fields_ += [("slot_id", id16), ("binding_id", id16), ("owner_id", id16), ("grant_id", id16)]
+    _fields_ += [("label", Text64), ("reserved_tail", u8 * 7)]
+
+
+class SettingModel(c.Structure):
+    _fields_ = [("operations", u32), ("enabled", u8), ("reserved", u8 * 3), ("id", id16)]
+    _fields_ += [("provider_model_id", Text256), ("label", Text64), ("reserved_tail", u8)]
+
+
 class TrustedTarget(c.Structure):
     _fields_ = [("instance_id", id16), ("epoch", id16), ("slot_id", id16), ("profile_id", Text64)]
 
@@ -280,12 +293,18 @@ LAYOUTS = {
     "kf_grant_t": Grant,
     "kf_audit_event_t": AuditEvent,
     "kf_key_read_t": KeyRead,
+    "kf_setting_t": Setting,
+    "kf_setting_model_t": SettingModel,
     "kf_trusted_target_t": TrustedTarget,
     "kf_candidate_t": Candidate,
     "kf_session_info_t": SessionInfo,
     "kf_slot_snapshot_t": SlotSnapshot,
     "kf_write_report_t": WriteReport,
 }
+
+
+# 与 Scout 一侧的同名成员区分，读取时更短。
+MODEL_ID = "kf_setting_model_t", "model_entry_id"
 
 
 def check_layouts():
@@ -298,6 +317,7 @@ def check_layouts():
                 assert c.sizeof(LAYOUTS[name]) == int(size), name
         for name, member, offset in re.findall(r"offsetof\((\w+), (\w+)\) == (\d+)", text):
             if name in LAYOUTS:
+                member = "id" if (name, member) == MODEL_ID else member
                 assert getattr(LAYOUTS[name], member).offset == int(offset), (name, member)
     assert seen == set(LAYOUTS)
 
@@ -376,7 +396,8 @@ class Host:
         profile, rev, builder = text(self.PROFILE), u64(), c.c_void_p()
         expect(library.kf_nexus_builder_create(byref(text("ffi-control")), byref(builder)))
         expect(library.kf_nexus_builder_add_profile(builder, byref(profile), byref(text("Main"))))
-        setting = LocalSetting(
+        self.setting_id, self.selections = setting_id, 1
+        self.endpoint = setting = LocalSetting(
             operations=K["KF_OP_OPENAI_RESPONSES"],
             binding_id=id16(*[1] * 16),
             base_url=view(self.URL),
@@ -419,10 +440,62 @@ class Host:
         expect(self.lib.kf_local_slot_snapshot(self.admin, byref(slot)))
         return slot
 
+    def settings(self):
+        items, count = (Setting * 16)(), c.c_size_t()
+        profile = byref(text(self.PROFILE))
+        room = c.c_size_t(len(items))
+        expect(self.lib.kf_nexus_list_settings(self.nexus, profile, items, room, byref(count)))
+        return {bytes(item.setting_id): item for item in items[: count.value]}
+
+    def models(self, setting_id):
+        items, count = (SettingModel * 4)(), c.c_size_t()
+        target = byref(text(self.PROFILE)), byref(setting_id)
+        function = self.lib.kf_nexus_list_setting_models
+        expect(function(self.nexus, *target, items, c.c_size_t(4), byref(count)))
+        return items[: count.value]
+
+    def select(self, setting_id, model_id):
+        """用户改选，返回状态。"""
+        status = self.lib.kf_nexus_select(
+            self.nexus,
+            byref(text(self.PROFILE)),
+            u64(self.selections),
+            byref(setting_id),
+            byref(model_id),
+            u32(K["KF_OP_OPENAI_RESPONSES"]),
+            byref(u64()),
+        )
+        self.selections += status == OK
+        return STATUS[status]
+
+    def allow_use(self, setting_id, grant=None):
+        """可信页面：批准该设置使用本 slot 的 Key。"""
+        status = self.lib.kf_nexus_approve_use(
+            self.nexus,
+            byref(text(self.PROFILE)),
+            byref(setting_id),
+            byref(self.slot_id),
+            byref(self.endpoint),
+            grant and byref(grant),
+            byref(u64()),
+        )
+        return STATUS[status]
+
     def key(self):
         """一次本地请求取得的 Key，没有时为 None。"""
+        status, key = self.request()
+        if status == "KF_NOT_FOUND":
+            return None
+        expect(K[status])
+        return key
+
+    def request(self):
+        """按当前选择准备并准入一次请求，返回状态与 Key。"""
         lib, attempt = self.lib, c.c_void_p()
-        expect(lib.kf_attempt_prepare(self.nexus, byref(text(self.PROFILE)), byref(attempt)))
+        profile = byref(text(self.PROFILE))
+        status = lib.kf_attempt_prepare(self.nexus, profile, byref(attempt))
+        if status != OK:
+            return STATUS[status], b""
         seen = Evidence(tls_boundary=K["KF_TLS_DIRECT"], tls_chain_verified=1, peer_ip_len=4)
         seen.peer_ip = id16(93, 184, 216, 34)
         seen.dialed_base_url, seen.tls_server_name = view(self.URL), view(self.NAME)
@@ -435,10 +508,7 @@ class Host:
         key = memory.raw[: buffer.len]
         lib.kf_auth_buffer_clear(byref(buffer))
         expect(lib.kf_attempt_finish(byref(attempt)))
-        if status == K["KF_NOT_FOUND"]:
-            return None
-        expect(status)
-        return key
+        return STATUS[status], key
 
     def local(self, name, *arguments):
         """以当前 rev 调用一个本地管理函数。"""
@@ -675,7 +745,23 @@ class Session:
         status = self.lib.kf_scout_create_setting(
             self.handle, u64(rev), view(b"Draft"), byref(report)
         )
-        return STATUS[status], report.outcome
+        return STATUS[status], report
+
+    def add_model(self, rev, setting, name, operation="KF_OP_OPENAI_RESPONSES"):
+        report = WriteReport()
+        expect(
+            self.lib.kf_scout_add_model(
+                self.handle,
+                u64(rev),
+                byref(setting.setting_id),
+                u64(setting.setting_rev),
+                view(name),
+                view(b"Model"),
+                u32(K[operation]),
+                byref(report),
+            )
+        )
+        return report.model_entry_id
 
     def read(self, read_id, credential_rev):
         approval = c.c_void_p()
@@ -735,6 +821,45 @@ def recorded(host, control, session, grant):
     assert len(control.key_reads(1)) == 1
     assert session.read(*approved) == ("KF_OK", LENT)
     assert len(control.key_reads()) == room
+
+
+def drafted(host, session, grant, setting_id):
+    """控制器起草的设置，经宿主批准后才能用于请求。"""
+    owned = host.settings()[bytes(host.setting_id)]
+    assert not owned.has_owner and owned.use_kind == K["KF_USE_LOCAL"]
+    draft = host.settings()[bytes(setting_id)]
+    assert (read(draft.label), draft.has_owner) == ("Draft", 1)
+    assert bytes(draft.owner_id) == bytes([3] * 16)
+    assert (draft.use_kind, draft.has_slot, draft.operations) == (K["KF_USE_NONE"], 0, 0)
+    assert bytes(draft.scope_slot_id) == bytes(host.slot_id) and not host.models(setting_id)
+    fast = session.add_model(host.slot().rev, draft, b"fast")
+    (model,) = host.models(setting_id)
+    assert bytes(model.id) == bytes(fast) and model.enabled
+    assert bytes(model.provider_model_id.bytes[: model.provider_model_id.len]) == b"fast"
+    assert host.select(setting_id, fast) == "KF_FORBIDDEN" and host.key() == KEY
+
+    # 批准之后由用户改选。控制器仍可增加模型，但不能超出该地址的操作。
+    assert host.allow_use(setting_id) == "KF_OK"
+    assert host.key() == KEY and host.select(setting_id, fast) == "KF_OK"
+    now = host.settings()[bytes(setting_id)]
+    assert (now.use_kind, now.operations) == (K["KF_USE_LOCAL"], K["KF_OP_OPENAI_RESPONSES"])
+    session.add_model(host.slot().rev, now, b"slow")
+    assert len(host.models(setting_id)) == 2 and host.key() == KEY
+
+    # 依赖授权的批准随该授权结束，设置和选择都还在。
+    assert host.allow_use(setting_id, grant) == "KF_OK"
+    now = host.settings()[bytes(setting_id)]
+    assert now.use_kind == K["KF_USE_GRANT"] and bytes(now.grant_id) == bytes(grant)
+    assert host.key() == KEY
+    host.revoke(grant)
+    assert host.request() == ("KF_FORBIDDEN", b"")
+    assert host.allow_use(setting_id, grant) == "KF_FORBIDDEN"
+    assert host.allow_use(setting_id) == "KF_OK" and host.key() == KEY
+    address = byref(text(Host.PROFILE)), byref(setting_id)
+    expect(host.lib.kf_nexus_revoke_use(host.nexus, *address))
+    assert host.request() == ("KF_FORBIDDEN", b"")
+    expect(host.lib.kf_nexus_delete_setting(host.nexus, *address))
+    assert set(host.settings()) == {bytes(host.setting_id)}
 
 
 def managed(nexus, scout):
@@ -839,14 +964,16 @@ def managed(nexus, scout):
     # 只有带归属标识的授权能起草设置。
     host.share("PAIR", "INSPECT", "PREVIEW_CONFIG", "WRITE_CONFIG")
     for owner, wanted in [
-        (True, ("KF_OK", K["KF_OUTCOME_SETTING_CREATED"])),
-        (False, ("KF_FORBIDDEN", K["KF_OUTCOME_NONE"])),
+        (True, ("KF_OK", "KF_OUTCOME_SETTING_CREATED")),
+        (False, ("KF_FORBIDDEN", "KF_OUTCOME_NONE")),
     ]:
         edit = "INSPECT", "PREVIEW_CONFIG", "EDIT_OWN_SETTINGS"
-        status, _, session = controller.pair(third, *edit, owner=owner)
+        status, grant, session = controller.pair(third, *edit, owner=owner)
         expect(K[status])
-        assert session.draft(host.slot().rev) == wanted
+        status, report = session.draft(host.slot().rev)
+        assert (status, report.outcome) == (wanted[0], K[wanted[1]])
         if owner:
+            drafted(host, session, grant, report.setting_id)
             session.close()
 
     # 停止宿主时控制期一并结束，控制句柄释放之后才能销毁。
@@ -900,7 +1027,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kfctl-") as name:
         work = Path(name)
         check_exports(build(work))
-        print("导出：默认 25，仅下层开启 25，control 48")
+        print("导出：默认 25，仅下层开启 25，control 58")
         command = [sys.executable, "-B", __file__, name]
         done = subprocess.run(command, timeout=60)
         if done.returncode:

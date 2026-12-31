@@ -31,8 +31,8 @@
  * If you let controllers read keys, call kf_control_drain_key_reads regularly: while
  * KF_MAX_KEY_READS records wait to be taken, every further read gets KF_BUSY.
  *
- * Not covered: approving settings that a controller drafts, onboarding several settings at once,
- * an audit store of your own that the host waits for.
+ * Not covered: showing a setting to other controllers than its own, closing a slot, an audit store
+ * of your own that the host waits for.
  */
 #ifndef KEYNEXUS_CONTROL_H
 #define KEYNEXUS_CONTROL_H
@@ -111,6 +111,16 @@ enum {
 typedef struct kf_control kf_control_t;
 typedef struct kf_confirmation kf_confirmation_t;
 typedef struct kf_subscription kf_subscription_t;
+typedef struct kf_onboarding kf_onboarding_t;
+
+/* kf_setting_t.use_kind */
+enum {
+    KF_USE_NONE = 0,  /* no request may use it: a draft, or revoked */
+    KF_USE_LOCAL = 1, /* until it is revoked */
+    KF_USE_GRANT = 2  /* until it is revoked or grant_id has ended, which is not shown here */
+};
+
+enum { KF_MAX_ONBOARDING_ROWS = 8 };
 
 /* Writes the milliseconds since any fixed point as an interval that contains the true value, with
  * *earliest <= *latest, and returns KF_OK. Any other status, or an interval that is none, ends the
@@ -214,6 +224,69 @@ typedef struct {
     uint8_t reserved_tail[7];
 } kf_key_read_t;
 
+typedef struct {
+    uint64_t setting_rev;
+    uint64_t dispatch_rev; /* grows with every change that matters to a request */
+    uint32_t operations;   /* KF_OP_* of its endpoint; 0: never approved */
+    uint32_t use_kind;     /* KF_USE_* */
+    uint32_t model_count;
+    uint8_t has_owner; /* a controller has drafted it: owner_id of its kf_grant_request_t */
+    uint8_t has_slot;  /* slot_id and binding_id are set, also after the use was revoked */
+    uint8_t disabled;
+    uint8_t reserved;
+    kf_id16_t setting_id;
+    kf_id16_t scope_slot_id; /* where it was made. A draft can only use the key of this slot */
+    kf_id16_t slot_id;
+    kf_id16_t binding_id;
+    kf_id16_t owner_id;
+    kf_id16_t grant_id; /* only with KF_USE_GRANT */
+    kf_text64_t label;  /* chosen by the controller if has_owner; do not take it for a proof */
+    uint8_t reserved_tail[7];
+} kf_setting_t;
+
+typedef struct {
+    uint32_t operations; /* KF_OP_* */
+    uint8_t enabled;
+    uint8_t reserved[3];
+    kf_id16_t model_entry_id;
+    kf_text256_t provider_model_id;
+    kf_text64_t label;
+    uint8_t reserved_tail;
+} kf_setting_model_t;
+
+/* What a PairingOffer says about the controller. */
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    kf_id16_t instance_id;
+    kf_id16_t epoch;
+    kf_id16_t offer_id;
+    uint8_t client_leaf_sha256[32]; /* the certificate of the controller */
+} kf_offer_info_t;
+
+/* One new setting with a slot of its own, for one offer. */
+typedef struct {
+    const kf_local_setting_t *new_setting;
+    const kf_model_spec_t *models;
+    size_t model_count; /* may be 0: the controller can add models later */
+    const kf_grant_request_t *request;
+    kf_bytes_view_t offer;
+    uint32_t access; /* KF_ACCESS_*, with KF_ACCESS_PAIR and what `request` needs */
+    kf_text64_t profile_id;
+    uint8_t reserved_tail[3];
+} kf_onboarding_row_t;
+
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    kf_status_t status; /* the rest is only set with KF_OK */
+    uint32_t reserved;
+    uint64_t rev; /* of the new slot */
+    kf_id16_t setting_id;
+    kf_id16_t slot_id;
+    kf_id16_t grant_id;
+} kf_onboarding_result_t;
+
 KF_STATIC_ASSERT(sizeof(kf_control_options_t) == 96, "layout");
 KF_STATIC_ASSERT(offsetof(kf_control_options_t, clock_sample) == 8, "layout");
 KF_STATIC_ASSERT(offsetof(kf_control_options_t, clock_context) == 16, "layout");
@@ -273,6 +346,44 @@ KF_STATIC_ASSERT(offsetof(kf_key_read_t, slot_id) == 24, "layout");
 KF_STATIC_ASSERT(offsetof(kf_key_read_t, grant_id) == 40, "layout");
 KF_STATIC_ASSERT(offsetof(kf_key_read_t, client_leaf_sha256) == 56, "layout");
 KF_STATIC_ASSERT(offsetof(kf_key_read_t, profile_id) == 88, "layout");
+KF_STATIC_ASSERT(sizeof(kf_setting_t) == 200, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, dispatch_rev) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, operations) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, use_kind) == 20, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, model_count) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, has_owner) == 28, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, has_slot) == 29, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, disabled) == 30, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, setting_id) == 32, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, scope_slot_id) == 48, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, slot_id) == 64, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, binding_id) == 80, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, owner_id) == 96, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, grant_id) == 112, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_t, label) == 128, "layout");
+KF_STATIC_ASSERT(sizeof(kf_setting_model_t) == 348, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_model_t, enabled) == 4, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_model_t, model_entry_id) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_model_t, provider_model_id) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_setting_model_t, label) == 282, "layout");
+KF_STATIC_ASSERT(sizeof(kf_offer_info_t) == 88, "layout");
+KF_STATIC_ASSERT(offsetof(kf_offer_info_t, instance_id) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_offer_info_t, epoch) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_offer_info_t, offer_id) == 40, "layout");
+KF_STATIC_ASSERT(offsetof(kf_offer_info_t, client_leaf_sha256) == 56, "layout");
+KF_STATIC_ASSERT(sizeof(kf_onboarding_row_t) == 120, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_row_t, models) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_row_t, model_count) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_row_t, request) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_row_t, offer) == 32, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_row_t, access) == 48, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_row_t, profile_id) == 52, "layout");
+KF_STATIC_ASSERT(sizeof(kf_onboarding_result_t) == 72, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_result_t, status) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_result_t, rev) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_result_t, setting_id) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_result_t, slot_id) == 40, "layout");
+KF_STATIC_ASSERT(offsetof(kf_onboarding_result_t, grant_id) == 56, "layout");
 
 /* ---- Endpoint ---- */
 
@@ -347,6 +458,84 @@ kf_status_t kf_confirmation_material(kf_confirmation_t *confirmation, uint32_t k
 
 /* Cancels a confirmation that was not approved. A grant stays: see kf_local_remove_grant. */
 kf_status_t kf_confirmation_release(kf_confirmation_t **owner);
+
+/* ---- Several settings at once ----
+ *
+ * For a controller that brings an offer for each setting it would like to have here. Every row
+ * makes a setting, a blocked slot without a key and a grant, or nothing at all. The selection of
+ * the user stays as it is. Show each row to the user, with kf_offer_read, before the call: there
+ * is no confirmation in between. */
+
+/* Reads an offer without judging it, for the page. KF_INVALID_ARGUMENT: it is none. */
+kf_status_t kf_offer_read(kf_bytes_view_t offer, kf_offer_info_t *out_info);
+
+/* Decides 1 to KF_MAX_ONBOARDING_ROWS rows, one after the other, within 60 seconds for all of
+ * them. After any other status than KF_OK nothing was made.
+ *   KF_OK                 each row has its own outcome, see kf_onboarding_result
+ *   KF_INVALID_ARGUMENT   a mistake of this host in any row, or the owners in the requests differ
+ *   KF_LIMIT_EXCEEDED     too many rows
+ *   KF_BUSY               other calls have too many rows in work */
+kf_status_t kf_onboarding_run(kf_control_t *control, const kf_onboarding_row_t *rows,
+                              size_t row_count, kf_onboarding_t **out_onboarding);
+
+/* `row` counts from 0. The function returns KF_OK also for a row that failed, and
+ * out_result->status says why.
+ *   KF_INVALID_ARGUMENT  the offer cannot be read, or the values do not fit together
+ *   KF_FORBIDDEN         the offer is for another instance or was used before, the access does not
+ *                        allow the request, a needed binding is missing, a model needs an
+ *                        operation that the endpoint does not have, or the 60 seconds are over
+ *   KF_NOT_FOUND         there is no such profile
+ *   KF_LIMIT_EXCEEDED    no room for another slot or grant. A runtime makes at most 64 slots, and
+ *                        none of them is ever given back */
+kf_status_t kf_onboarding_result(kf_onboarding_t *onboarding, size_t row,
+                                 kf_onboarding_result_t *out_result);
+
+/* For the controller, like kf_confirmation_material. KF_NOT_FOUND: also if the row failed. */
+kf_status_t kf_onboarding_material(kf_onboarding_t *onboarding, size_t row, uint32_t kind,
+                                   uint8_t *buffer, size_t capacity, size_t *out_len);
+
+/* What was made stays. */
+kf_status_t kf_onboarding_release(kf_onboarding_t **owner);
+
+/* ---- Settings ----
+ *
+ * A controller whose grant has KF_GRANT_EDIT_OWN_SETTINGS and an owner can draft settings with
+ * models. No request uses a draft before the user has approved that here. The approval is for the
+ * setting, not for what is in it now: its controller may go on changing the label and the models,
+ * within the operations of the endpoint. Works without a kf_control_t too. */
+
+/* Every setting of the profile, also those of the host. With KF_BUFFER_TOO_SMALL nothing is listed
+ * and *out_count is the needed capacity, which may have grown by the next call. */
+kf_status_t kf_nexus_list_settings(kf_nexus_t *nexus, const kf_text64_t *profile_id,
+                                   kf_setting_t *items, size_t capacity, size_t *out_count);
+kf_status_t kf_nexus_list_setting_models(kf_nexus_t *nexus, const kf_text64_t *profile_id,
+                                         const kf_id16_t *setting_id, kf_setting_model_t *items,
+                                         size_t capacity, size_t *out_count);
+
+/* Lets requests use the setting with the key of a slot, once the user has agreed. It is not
+ * selected by that: see kf_nexus_select. `endpoint` is what the user was shown and must be the
+ * endpoint of the slot in every member; only its label is ignored. With `grant_id` the use ends
+ * together with that grant of the slot; NULL makes it independent of any grant. Approving again
+ * replaces the approval.
+ *   KF_NOT_FOUND     there is no such setting or slot
+ *   KF_FORBIDDEN     the slot is not the scope_slot_id of a draft, a model needs an operation that
+ *                    the endpoint does not have, or the slot has no such grant
+ *   KF_NOT_VERIFIED  this is not the endpoint of the slot
+ *   KF_STOPPED       also with `grant_id` and no epoch */
+kf_status_t kf_nexus_approve_use(kf_nexus_t *nexus, const kf_text64_t *profile_id,
+                                 const kf_id16_t *setting_id, const kf_id16_t *slot_id,
+                                 const kf_local_setting_t *endpoint, const kf_id16_t *grant_id,
+                                 uint64_t *out_dispatch_rev);
+
+/* From now on no request gets a key for this setting, also none that was prepared before. Other
+ * settings with the same slot go on. */
+kf_status_t kf_nexus_revoke_use(kf_nexus_t *nexus, const kf_text64_t *profile_id,
+                                const kf_id16_t *setting_id);
+
+/* The same, and the setting is gone. The slot stays, with its key and grants. A selection of this
+ * setting stays too, but leads nowhere until the user selects another one. */
+kf_status_t kf_nexus_delete_setting(kf_nexus_t *nexus, const kf_text64_t *profile_id,
+                                    const kf_id16_t *setting_id);
 
 /* ---- One look at the key ---- */
 

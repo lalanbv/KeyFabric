@@ -35,11 +35,11 @@ kf_nexus_destroy(&nexus);
 
 | 已提供 | 未提供 |
 |---|---|
-| 登记配置、设置与模型，启动、停止与销毁 | 批准控制器起草的设置、批量接入 |
+| 登记配置、设置与模型，启动、停止与销毁 | 关闭 slot，把设置共享给其他控制器 |
 | 用户选择的写入与读取 | 路由、对话回合 |
 | 自设、清除、查看 Key，紧急阻断，无密钥快照 | 目录、探测、持久化 |
 | 一次受管请求的准备、准入、取消与完成 | 插件回调、由宿主等待的自有审计存储 |
-| 对外管理：端点、配对、授权与撤销，变更通知与审计读取，须开启 `control` | 可直接使用的控制时钟 |
+| 对外管理：端点、配对、授权与撤销，批量接入、批准控制器起草的设置、变更通知与审计读取，须开启 `control` | 可直接使用的控制时钟 |
 
 - **只有尝试句柄能为请求取得 Key。** 不提供按 slot 取认证的函数，也不提供不带出网策略的入口。
 - **证据由调用方如实填写。** 宿主比对地址、证书名、代理、重定向和连接池版本，但无法得知所填是否属实。
@@ -80,6 +80,38 @@ kf_control_release(&control);
 - **导入不产生授权。** 批准时宿主重新核对代际、slot 的 `rev`、权限与 60 秒时限，任一不符都要重新取得提议。
 - **停止只影响对外管理。** 授权、租约、待确认与已批准的取钥全部结束，自设的 Key 与本地请求保留。`kf_nexus_stop` 会先做同样的事。
 - **登记随策略变化。** 有 slot 可发现时才发布。发布失败不撤销策略变更，`published` 会反映出来，下一次 `kf_control_serve` 重试。
+
+### 起草的设置
+
+```c
+kf_nexus_list_settings(nexus, &profile, settings, 64, &count);     /* use_kind 为 KF_USE_NONE 的是草稿 */
+kf_nexus_list_setting_models(nexus, &profile, &setting_id, models, 64, &count);
+if (user_agrees())                                                 /* endpoint 与登记该 slot 时相同 */
+    kf_nexus_approve_use(nexus, &profile, &setting_id, &slot_id, &endpoint, NULL, &dispatch_rev);
+kf_nexus_select(nexus, &profile, selection_rev, &setting_id, &model_id, operation, &selection_rev);
+```
+
+- **批准的是设置，不是当时的内容。** 起草的控制器之后仍可改名和增删模型，但不能超出该地址允许的操作。
+- **草稿只能使用它所在 slot 的 Key。** 传入授权标识时，使用权随该授权结束。传入 `NULL` 时独立于任何授权。
+- **批准不改变用户的选择。** 撤销或删除之后，已准备的请求也取不到 Key，所选设置不会被换成其他设置。
+
+### 批量接入
+
+```c
+kf_offer_read(offer, &shown);                                      /* 逐份展示对端指纹 */
+if (user_agrees())                                                 /* 调用之后没有再次确认 */
+    status = kf_onboarding_run(control, rows, row_count, &onboarding);
+for (row = 0; row < row_count; row++) {
+    kf_onboarding_result(onboarding, row, &result);                /* result.status 是本行的结果 */
+    kf_onboarding_material(onboarding, row, KF_MATERIAL_BINDING, buffer, sizeof buffer, &len);
+}
+kf_onboarding_release(&onboarding);
+```
+
+- **每行各自成立或失败。** 成功的行得到新设置、没有 Key 的新 slot 与授权。失败的行不留下任何东西，也不影响其他行。
+- **宿主自己填错时整批不执行**，返回 `KF_INVALID_ARGUMENT`。控制器的提议有误只影响该行。
+- **每批至多 8 行，归属标识须相同。** 一个运行期总共只能建立 64 个 slot，用过的不归还。
+- `keyscout-ffi` 与 Rust 的 KeyScout 目前只能对已知的 slot 发起配对，还不能导入批量接入的结果。
 
 ### 变更与记录
 
@@ -126,14 +158,14 @@ cargo test --locked -p keynexus-ffi --features control
 | `header` | 头文件的常量、布局、函数名与参数个数同 Rust 一致。参数类型不在比对范围内 |
 | `boundary` | 空指针与未对齐指针、结构大小与版本、配置校验、自设与查看、缓冲清零 |
 | `requests` | 连接证据与策略的逐项拒绝，换 Key、改选、阻断、取消后旧尝试取不到 Key，停止时的排空，两组多线程竞争 |
-| `control` | 启停与重开、阻塞中的监听被唤醒、确认的时限与代际、撤销、时钟失效与回调内停止、参数校验，变更通知与审计事件的顺序、合并、上限和停止之后的行为。没有控制器接入 |
+| `control` | 启停与重开、阻塞中的监听被唤醒、确认的时限与代际、撤销、时钟失效与回调内停止、参数校验，变更通知与审计事件的顺序、合并、上限和停止之后的行为，使用权的批准、撤销与删除，批量接入的逐行结果。没有控制器接入 |
 | 单元测试 | panic 之后的状态，有在途调用或存活子句柄时不可销毁 |
 
 两个 SDK 头文件的公共声明是否逐字相同、能否并用，在主库的[头文件并用测试](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Tests/contract/tests/ffi_headers.rs)中核对，需要 `gcc`。
 
 主库另有一个 Go 程序经动态库向本机 HTTPS 服务发送，并在同一进程装载两个 SDK 的动态库，CI 在 Windows x64 与 Linux x64 上运行。[Go 宿主对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/go-nexus)
 
-三种构建的导出，以及经两个动态库完成的配对、写入、取钥、撤销、取走记录、停止与重开，由主库的 Python 程序核对，同样在两个平台的 CI 上运行。[对外管理对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/ffi-control)
+三种构建的导出，以及经两个动态库完成的配对、写入、取钥、撤销、取走记录、批准起草的设置、停止与重开，由主库的 Python 程序核对，同样在两个平台的 CI 上运行。[对外管理对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/ffi-control)
 
 ## 未验证
 

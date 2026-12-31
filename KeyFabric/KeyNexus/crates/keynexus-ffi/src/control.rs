@@ -7,8 +7,12 @@
 #![allow(non_camel_case_types)]
 
 mod events;
+mod onboarding;
+mod settings;
 
 pub use events::*;
+pub use onboarding::*;
+pub use settings::*;
 
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
@@ -32,7 +36,7 @@ use keynexus_transport::{
 };
 use keynexus_types::limits::{
     MAX_GRANTS_PER_SLOT, MAX_HOST_AUDIT_EVENTS, MAX_KEY_READ_AUDIT_EVENTS,
-    MAX_PAIRING_MATERIAL_BYTES,
+    MAX_ONBOARDING_BATCH_ROWS, MAX_PAIRING_MATERIAL_BYTES,
 };
 use keynexus_types::{
     ApprovedGrantMaterial, AuthScheme, CertFingerprint, DisplayLabel, GrantCapabilities, GrantId,
@@ -43,7 +47,8 @@ use keynexus_types::{
 use crate::abi::{
     KF_BUFFER_TOO_SMALL, KF_BUSY, KF_CONFLICT, KF_INVALID_ARGUMENT, KF_NOT_FOUND, KF_NOT_VERIFIED,
     KF_OK, KF_STOPPED, KF_STRUCT_VERSION, KF_TIMED_OUT, KF_UNAVAILABLE, Sized32, kf_bytes_view_t,
-    kf_id16_t, kf_status_t, kf_text64_t, status, tls_boundary,
+    kf_id16_t, kf_local_setting_t, kf_model_spec_t, kf_status_t, kf_text64_t, kf_text256_t, status,
+    tls_boundary,
 };
 use crate::guard::{
     Checked, Child, Count, Handle, Root, Versioned, bytes, clear, copy_out, flag, free, give,
@@ -103,12 +108,19 @@ constants! {
 
     KF_MAX_AUDIT_EVENTS = 256;
     KF_MAX_KEY_READS = 128;
+
+    KF_USE_NONE = 0;
+    KF_USE_LOCAL = 1;
+    KF_USE_GRANT = 2;
+
+    KF_MAX_ONBOARDING_ROWS = 8;
 }
 
 const _: () = assert!(KF_CONTROL_MAX_MATERIAL_BYTES as usize == MAX_PAIRING_MATERIAL_BYTES);
 const _: () = assert!(KF_MAX_SLOT_GRANTS as usize == MAX_GRANTS_PER_SLOT);
 const _: () = assert!(KF_MAX_AUDIT_EVENTS as usize == MAX_HOST_AUDIT_EVENTS);
 const _: () = assert!(KF_MAX_KEY_READS as usize == MAX_KEY_READ_AUDIT_EVENTS);
+const _: () = assert!(KF_MAX_ONBOARDING_ROWS as usize == MAX_ONBOARDING_BATCH_ROWS);
 
 pub type kf_clock_sample_t =
     unsafe extern "C" fn(context: *mut c_void, earliest: *mut u64, latest: *mut u64) -> kf_status_t;
@@ -220,6 +232,77 @@ pub struct kf_key_read_t {
     pub reserved_tail: [u8; 7],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_setting_t {
+    pub setting_rev: u64,
+    pub dispatch_rev: u64,
+    pub operations: u32,
+    pub use_kind: u32,
+    pub model_count: u32,
+    pub has_owner: u8,
+    pub has_slot: u8,
+    pub disabled: u8,
+    pub reserved: u8,
+    pub setting_id: kf_id16_t,
+    pub scope_slot_id: kf_id16_t,
+    pub slot_id: kf_id16_t,
+    pub binding_id: kf_id16_t,
+    pub owner_id: kf_id16_t,
+    pub grant_id: kf_id16_t,
+    pub label: kf_text64_t,
+    pub reserved_tail: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_setting_model_t {
+    pub operations: u32,
+    pub enabled: u8,
+    pub reserved: [u8; 3],
+    pub model_entry_id: kf_id16_t,
+    pub provider_model_id: kf_text256_t,
+    pub label: kf_text64_t,
+    pub reserved_tail: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_offer_info_t {
+    pub size: u32,
+    pub version: u32,
+    pub instance_id: kf_id16_t,
+    pub epoch: kf_id16_t,
+    pub offer_id: kf_id16_t,
+    pub client_leaf_sha256: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_onboarding_row_t {
+    pub new_setting: *const kf_local_setting_t,
+    pub models: *const kf_model_spec_t,
+    pub model_count: usize,
+    pub request: *const kf_grant_request_t,
+    pub offer: kf_bytes_view_t,
+    pub access: u32,
+    pub profile_id: kf_text64_t,
+    pub reserved_tail: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_onboarding_result_t {
+    pub size: u32,
+    pub version: u32,
+    pub status: kf_status_t,
+    pub reserved: u32,
+    pub rev: u64,
+    pub setting_id: kf_id16_t,
+    pub slot_id: kf_id16_t,
+    pub grant_id: kf_id16_t,
+}
+
 layout! {
     kf_control_options_t = 96 { clock_sample = 8, clock_context = 16, label = 24 }
     kf_control_info_t = 56 { state = 8, connections = 12, clock_failed = 16, published = 17, instance_id = 24, epoch = 40 }
@@ -228,12 +311,19 @@ layout! {
     kf_grant_t = 64 { capabilities = 8, holds_lease = 12, pending_key_read = 13, grant_id = 16, client_leaf_sha256 = 32 }
     kf_audit_event_t = 88 { credential_rev = 8, elapsed_us = 16, action = 24, outcome = 28, has_instance = 32, has_slot = 33, has_grant = 34, instance_id = 40, slot_id = 56, grant_id = 72 }
     kf_key_read_t = 160 { policy_rev = 8, credential_rev = 16, slot_id = 24, grant_id = 40, client_leaf_sha256 = 56, profile_id = 88 }
+    kf_setting_t = 200 { dispatch_rev = 8, operations = 16, use_kind = 20, model_count = 24, has_owner = 28, has_slot = 29, disabled = 30, setting_id = 32, scope_slot_id = 48, slot_id = 64, binding_id = 80, owner_id = 96, grant_id = 112, label = 128 }
+    kf_setting_model_t = 348 { enabled = 4, model_entry_id = 8, provider_model_id = 24, label = 282 }
+    kf_offer_info_t = 88 { instance_id = 8, epoch = 24, offer_id = 40, client_leaf_sha256 = 56 }
+    kf_onboarding_row_t = 120 { models = 8, model_count = 16, request = 24, offer = 32, access = 48, profile_id = 52 }
+    kf_onboarding_result_t = 72 { status = 8, rev = 16, setting_id = 24, slot_id = 40, grant_id = 56 }
 }
 
 sized32!(
     kf_control_info_t,
     kf_grant_request_t,
-    kf_confirmation_info_t
+    kf_confirmation_info_t,
+    kf_offer_info_t,
+    kf_onboarding_result_t
 );
 
 // SAFETY: as in `abi.rs`. An all-zero function pointer is `None`, and any other value is a
@@ -968,6 +1058,48 @@ unsafe fn disclosure(request: &kf_grant_request_t) -> Checked<Option<BindingDisc
     }))
 }
 
+/// What the user is asked to grant, after checking it as far as that needs no host.
+struct Asked {
+    capabilities: GrantCapabilities,
+    owner: Option<OwnerId>,
+    ttl_ms: u64,
+    binding: Option<BindingDisclosureSpec>,
+}
+
+/// # Safety
+/// `request` is null or valid, with readable views.
+unsafe fn asked(request: *const kf_grant_request_t) -> Checked<Asked> {
+    // SAFETY: by the caller.
+    let request = unsafe { versioned(request) }?;
+    if request.reserved != [0; 2] || request.reserved_tail != [0; 6] {
+        return Err(KF_INVALID_ARGUMENT);
+    }
+    let has_owner = flag(request.has_owner)?;
+    if !has_owner && request.owner_id != kf_id16_t::default() {
+        return Err(KF_INVALID_ARGUMENT);
+    }
+    Ok(Asked {
+        capabilities: capabilities(request.capabilities)?,
+        owner: has_owner.then(|| OwnerId::from_bytes(request.owner_id.bytes)),
+        ttl_ms: request.ttl_ms,
+        // SAFETY: by the caller.
+        binding: unsafe { disclosure(&request) }?,
+    })
+}
+
+fn encode_material(kind: u32, material: Option<&ApprovedGrantMaterial>) -> Checked<Vec<u8>> {
+    let encoded = match (kind, material) {
+        (KF_MATERIAL_APPROVAL, Some(material)) => encode_pairing_approval_json(&material.approval),
+        (KF_MATERIAL_BINDING, Some(material)) => {
+            let binding = material.binding_confirmation.as_ref();
+            encode_binding_confirmation_json(binding.ok_or(KF_NOT_FOUND)?)
+        }
+        (KF_MATERIAL_APPROVAL | KF_MATERIAL_BINDING, None) => return Err(KF_NOT_FOUND),
+        _ => return Err(KF_INVALID_ARGUMENT),
+    };
+    encoded.map_err(|_| KF_UNAVAILABLE)
+}
+
 /// # Safety
 /// See the header.
 #[unsafe(no_mangle)]
@@ -990,17 +1122,7 @@ pub unsafe extern "C" fn kf_confirmation_open(
         // SAFETY: see above.
         let offer = unsafe { bytes(offer) }?;
         // SAFETY: see above.
-        let request = unsafe { versioned(request) }?;
-        if request.reserved != [0; 2] || request.reserved_tail != [0; 6] {
-            return Err(KF_INVALID_ARGUMENT);
-        }
-        let owner_id = flag(request.has_owner)?;
-        if !owner_id && request.owner_id != kf_id16_t::default() {
-            return Err(KF_INVALID_ARGUMENT);
-        }
-        // SAFETY: see above.
-        let binding = unsafe { disclosure(&request) }?;
-        let capabilities = capabilities(request.capabilities)?;
+        let asked = unsafe { asked(request) }?;
         epoch.ready()?;
         let offer = decode_pairing_offer_json(offer).map_err(|_| KF_INVALID_ARGUMENT)?;
         let pending = epoch
@@ -1009,15 +1131,15 @@ pub unsafe extern "C" fn kf_confirmation_open(
                 &profile_id,
                 slot_id,
                 offer,
-                capabilities,
-                request.ttl_ms,
-                binding,
+                asked.capabilities,
+                asked.ttl_ms,
+                asked.binding,
             )
             .map_err(status)?;
         let confirmation = kf_confirmation_t {
             epoch: Arc::clone(&control.epoch),
             pending,
-            owner: owner_id.then(|| OwnerId::from_bytes(request.owner_id.bytes)),
+            owner: asked.owner,
             material: Mutex::new(None),
             calls: AtomicUsize::new(0),
             child: Child::new(&control.child.0),
@@ -1112,19 +1234,7 @@ pub unsafe extern "C" fn kf_confirmation_material(
         Ok(confirmation) => confirmation.call(|this| {
             // SAFETY: see above.
             unsafe { copy_out(&[], buffer, capacity, out_len) }?;
-            let material = lock(&this.material);
-            let encoded = match (kind, material.as_ref()) {
-                (KF_MATERIAL_APPROVAL, Some(material)) => {
-                    encode_pairing_approval_json(&material.approval)
-                }
-                (KF_MATERIAL_BINDING, Some(material)) => {
-                    let binding = material.binding_confirmation.as_ref();
-                    encode_binding_confirmation_json(binding.ok_or(KF_NOT_FOUND)?)
-                }
-                (KF_MATERIAL_APPROVAL | KF_MATERIAL_BINDING, None) => return Err(KF_NOT_FOUND),
-                _ => return Err(KF_INVALID_ARGUMENT),
-            };
-            let encoded = encoded.map_err(|_| KF_UNAVAILABLE)?;
+            let encoded = encode_material(kind, lock(&this.material).as_ref())?;
             // SAFETY: see above.
             unsafe { copy_out(&encoded, buffer, capacity, out_len) }
         }),
