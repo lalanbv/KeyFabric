@@ -11,6 +11,7 @@
 //! The ABI is not frozen.
 
 mod abi;
+mod batch;
 mod clock;
 mod guard;
 mod scout;
@@ -19,6 +20,7 @@ mod settings;
 mod view;
 
 pub use abi::*;
+pub use batch::*;
 pub use guard::{kf_pairing_t, kf_scout_t, kf_target_session_t};
 pub use scout::*;
 pub use session::*;

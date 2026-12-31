@@ -4,6 +4,7 @@
 
 use core::mem::{offset_of, size_of};
 
+use crate::guard::kf_target_session_t;
 use keyscout_core::{PairingError, SessionError};
 use keyscout_transport::{ExchangeError, LocalError, OpenError, ScoutError};
 use keyscout_types::{DisplayText, ErrorCode, Id16, ProfileId, SettingLabel, VersionLabel};
@@ -107,6 +108,18 @@ constants! {
     KF_BINDING_SCOPE = 6;
     KF_BINDING_TLS_BOUNDARY = 7;
 
+    KF_BATCH_ACQUIRE = 1;
+    KF_BATCH_ROTATE = 2;
+    KF_BATCH_RENEW = 3;
+    KF_BATCH_RELEASE_LEASE = 4;
+    KF_BATCH_CREATE_SETTING = 5;
+    KF_BATCH_COPY_SETTING = 6;
+    KF_BATCH_RENAME_SETTING = 7;
+    KF_BATCH_ADD_MODEL = 8;
+    KF_BATCH_RENAME_MODEL = 9;
+    KF_BATCH_SET_MODEL_ENABLED = 10;
+    KF_BATCH_REMOVE_MODEL = 11;
+
     KF_OWNER_SELF = 1;
     KF_OWNER_SHARED = 2;
 
@@ -127,12 +140,16 @@ constants! {
     KF_MAX_CANDIDATES = 256;
     KF_MAX_MATERIAL_BYTES = 8192;
     KF_MAX_KEY_BYTES = 4096;
+    KF_MAX_BATCH_ITEMS = 32;
+    KF_MAX_BATCH_WIDTH = 4;
 }
 
 const _: () = {
     assert!(KF_MAX_CANDIDATES as usize == keyscout_transport::MAX_SCANNED_ENTRIES);
     assert!(KF_MAX_MATERIAL_BYTES as usize == keyscout_core::MAX_MATERIAL_BYTES);
     assert!(KF_MAX_KEY_BYTES as usize == keyscout_core::MAX_KEY_BYTES);
+    assert!(KF_MAX_BATCH_ITEMS as usize == keyscout_transport::MAX_BATCH_ITEMS);
+    assert!(KF_MAX_BATCH_WIDTH as usize == keyscout_transport::MAX_BATCH_WIDTH);
 };
 
 #[repr(C)]
@@ -308,6 +325,34 @@ pub struct kf_model_view_t {
     pub reserved_tail: [u8; 3],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_batch_item_t {
+    pub session: *mut kf_target_session_t,
+    pub if_rev: u64,
+    pub if_setting_rev: u64,
+    pub write: u32,
+    pub mode: u32,
+    pub ttl_ms: u32,
+    pub operation_bits: u32,
+    pub key: kf_bytes_view_t,
+    pub provider_model_id: kf_bytes_view_t,
+    pub new_label: kf_bytes_view_t,
+    pub lease_id: kf_id16_t,
+    pub setting_id: kf_id16_t,
+    pub model_entry_id: kf_id16_t,
+    pub enabled: u8,
+    pub reserved: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kf_batch_result_t {
+    pub status: kf_status_t,
+    pub reserved: u32,
+    pub report: kf_write_report_t,
+}
+
 macro_rules! layout {
     ($($name:ident = $size:literal { $($field:ident = $offset:literal),* })*) => {
         $(const _: () = {
@@ -340,6 +385,8 @@ layout! {
     kf_session_state_t = 32 { seq = 8, state = 16, has_recovery = 24, input_retained = 27 }
     kf_setting_view_t = 248 { setting_id = 8, owner = 40, has_binding = 48, label = 49, endpoint_id = 179 }
     kf_model_view_t = 352 { operations = 16, enabled = 24, provider_model_id = 26, label = 284 }
+    kf_batch_item_t = 144 { if_rev = 8, if_setting_rev = 16, write = 24, operation_bits = 36, key = 40, new_label = 72, lease_id = 88, model_entry_id = 120, enabled = 136 }
+    kf_batch_result_t = 96 { report = 8 }
 }
 
 /// A structure that starts with `size` and `version`, both set by the caller.

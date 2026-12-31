@@ -7,6 +7,38 @@ import "C"
 
 const finished = "Go 控制器经 C ABI 完成配对、设置编辑、未知写恢复、取钥、取消、撤销与停止"
 
+// renewInBatch 以只有一项的批次续期，返回新的 rev。取消过的批次不再发送。
+func (c *controller) renewInBatch(slot C.kf_slot_snapshot_t) C.uint64_t {
+	var batch *C.kf_batch_t
+	expect("批次句柄", C.kf_batch_create(&batch), C.KF_OK)
+	item := C.kf_batch_item_t{
+		session:  c.session,
+		if_rev:   slot.rev,
+		write:    C.KF_BATCH_RENEW,
+		ttl_ms:   120000,
+		lease_id: slot.lease_id,
+	}
+	var done, skipped C.kf_batch_result_t
+	expect("批次", C.kf_scout_run_batch(c.scout, batch, &item, 1, 1, &done), C.KF_OK)
+	expect("批次中的续期", done.status, C.KF_OK)
+	check(done.report.outcome == C.KF_OUTCOME_REVISED, "续期得到别的结果")
+	status, now := c.slot()
+	expect("快照", status, C.KF_OK)
+	check(now.rev == done.report.rev && now.lease_remaining_ms > 60000, "续期没有生效")
+
+	item.if_rev = now.rev
+	expect("取消批次", C.kf_batch_cancel(batch), C.KF_OK)
+	expect("已取消的批次", C.kf_scout_run_batch(c.scout, batch, &item, 1, 1, &skipped), C.KF_OK)
+	expect("没有开始的一项", skipped.status, C.KF_CANCELLED)
+	check(skipped.report.kind == C.KF_WRITE_NOT_SENT, "取消后不应发送")
+	status, after := c.slot()
+	expect("快照", status, C.KF_OK)
+	check(after.rev == now.rev, "取消后 slot 不应改变")
+	expect("释放批次", C.kf_batch_release(&batch), C.KF_OK)
+	check(batch == nil, "释放后句柄应为空")
+	return now.rev
+}
+
 func run(h *host) {
 	check(C.kf_scout_abi_version() == C.KF_SCOUT_ABI_VERSION, "头文件与动态库不是同一版本")
 	first := h.words(3)
@@ -76,8 +108,9 @@ func run(h *host) {
 
 	c.refuseSettings(draft)
 
+	renewed := c.renewInBatch(slot)
 	report = newReport()
-	expect("释放 lease", C.kf_scout_release_lease(c.session, slot.rev, &slot.lease_id, &report), C.KF_OK)
+	expect("释放 lease", C.kf_scout_release_lease(c.session, renewed, &slot.lease_id, &report), C.KF_OK)
 	h.ask("revoke", 1)
 	status, _ = c.slot()
 	check(status == C.KF_FORBIDDEN || status == C.KF_UNAVAILABLE, "撤销后状态为 %d", uint32(status))

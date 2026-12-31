@@ -90,7 +90,16 @@ impl kf_scout_t {
     }
 
     pub(crate) fn call(&self, f: impl FnOnce(&Arc<Root>) -> Checked<()>) -> kf_status_t {
-        self.root.call(KF_UNAVAILABLE, || f(&self.root))
+        self.call_or(KF_UNAVAILABLE, f)
+    }
+
+    /// `panicked` is the status after a panic: a write may have been sent by then.
+    pub(crate) fn call_or(
+        &self,
+        panicked: kf_status_t,
+        f: impl FnOnce(&Arc<Root>) -> Checked<()>,
+    ) -> kf_status_t {
+        self.root.call(panicked, || f(&self.root))
     }
 
     fn is_free(&self) -> bool {
@@ -134,8 +143,13 @@ impl kf_target_session_t {
         panicked: kf_status_t,
         f: impl FnOnce(&ScoutSession) -> Checked<()>,
     ) -> kf_status_t {
-        let _call = Count::new(&self.calls);
+        let _call = self.count();
         self.child.0.call(panicked, || f(&self.session))
+    }
+
+    /// Keeps the handle from being released, for a call that is not one of its own.
+    pub(crate) fn count(&self) -> Count<'_> {
+        Count::new(&self.calls)
     }
 }
 

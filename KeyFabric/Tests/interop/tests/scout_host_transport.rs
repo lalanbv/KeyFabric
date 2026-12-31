@@ -1456,7 +1456,7 @@ fn unanswered_acquire(
 fn everything() {
     let _cleanup = Cleanup::new();
     let run = RunDirectory::open().unwrap();
-    let scenes: [fn(&RunDirectory); 12] = [
+    let scenes: [fn(&RunDirectory); 14] = [
         registration_comes_and_goes,
         two_controllers_work_side_by_side,
         everyone_gets_a_turn,
@@ -1469,6 +1469,8 @@ fn everything() {
         ffi::a_c_caller_recovers_an_unknown_write,
         ffi::a_c_caller_cancels_a_waiting_read,
         ffi::a_c_caller_edits_its_own_settings,
+        ffi::a_c_caller_runs_batches,
+        ffi::a_c_caller_cancels_a_batch,
     ];
     for scene in scenes {
         scene(&run);

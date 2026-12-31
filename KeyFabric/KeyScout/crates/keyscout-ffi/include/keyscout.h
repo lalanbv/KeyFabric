@@ -17,9 +17,10 @@
  * handle while it is being released.
  *
  * Threads. Any thread may call, also at the same time. Calls block the calling thread; there
- * are no callbacks and no background threads. One session runs one call at a time, and a second
- * one returns KF_BUSY. kf_key_read_approval_cancel, kf_target_session_close and kf_scout_stop
- * are meant to be called while another call is running.
+ * are no callbacks and no background threads. Only kf_scout_run_batch starts threads, and they
+ * have ended when it returns. One session runs one call at a time, and a second one returns
+ * KF_BUSY. kf_key_read_approval_cancel, kf_batch_cancel, kf_target_session_close and
+ * kf_scout_stop are meant to be called while another call is running.
  *
  * Structures that start with `size` and `version`: the caller sets `size` to sizeof the
  * structure and `version` to KF_STRUCT_VERSION before every call, also for outputs.
@@ -221,6 +222,23 @@ enum {
     KF_BINDING_TLS_BOUNDARY = 7
 };
 
+/* kf_batch_item_t.write: the function that does the same for one session. Behind it, the members
+ * it uses besides session and if_rev. The others are not looked at. */
+enum {
+    KF_BATCH_ACQUIRE = 1,            /* mode, ttl_ms, key */
+    KF_BATCH_ROTATE = 2,             /* lease_id, key */
+    KF_BATCH_RENEW = 3,              /* lease_id, ttl_ms */
+    KF_BATCH_RELEASE_LEASE = 4,      /* lease_id */
+    KF_BATCH_CREATE_SETTING = 5,     /* new_label */
+    KF_BATCH_COPY_SETTING = 6,       /* setting_id, if_setting_rev, new_label */
+    KF_BATCH_RENAME_SETTING = 7,     /* setting_id, if_setting_rev, new_label */
+    KF_BATCH_ADD_MODEL = 8,          /* setting_id, if_setting_rev, provider_model_id, new_label,
+                                        operation_bits */
+    KF_BATCH_RENAME_MODEL = 9,       /* setting_id, if_setting_rev, model_entry_id, new_label */
+    KF_BATCH_SET_MODEL_ENABLED = 10, /* setting_id, if_setting_rev, model_entry_id, enabled */
+    KF_BATCH_REMOVE_MODEL = 11       /* setting_id, if_setting_rev, model_entry_id */
+};
+
 /* kf_setting_view_t.owner */
 enum { KF_OWNER_SELF = 1, KF_OWNER_SHARED = 2 };
 
@@ -233,6 +251,8 @@ enum { KF_CATALOG_UNVERIFIED = 0, KF_CATALOG_PUBLIC = 1, KF_CATALOG_AUTHENTICATE
 enum {
     KF_MAX_PAGE_ITEMS = 16,
     KF_MAX_CANDIDATES = 256,
+    KF_MAX_BATCH_ITEMS = 32,
+    KF_MAX_BATCH_WIDTH = 4,
     KF_MAX_MATERIAL_BYTES = 8192 /* room for any offer or binding text */
 };
 
@@ -240,6 +260,7 @@ typedef struct kf_scout kf_scout_t;
 typedef struct kf_pairing kf_pairing_t;
 typedef struct kf_target_session kf_target_session_t;
 typedef struct kf_key_read_approval kf_key_read_approval_t;
+typedef struct kf_batch kf_batch_t;
 
 /* The slot the user picked through the trusted host channel. */
 typedef struct {
@@ -363,6 +384,33 @@ typedef struct {
     uint8_t reserved_tail[3];
 } kf_model_view_t;
 
+/* One write of a batch. */
+typedef struct {
+    kf_target_session_t *session;
+    uint64_t if_rev;
+    uint64_t if_setting_rev;
+    uint32_t write; /* KF_BATCH_* */
+    uint32_t mode;
+    uint32_t ttl_ms;
+    uint32_t operation_bits;
+    kf_bytes_view_t key;
+    kf_bytes_view_t provider_model_id;
+    kf_bytes_view_t new_label;
+    kf_id16_t lease_id;
+    kf_id16_t setting_id;
+    kf_id16_t model_entry_id;
+    uint8_t enabled;
+    uint8_t reserved[7];
+} kf_batch_item_t;
+
+/* `status` is what the function for one session would have returned. The library fills in `size`
+ * and `version` of the report. */
+typedef struct {
+    kf_status_t status;
+    uint32_t reserved;
+    kf_write_report_t report;
+} kf_batch_result_t;
+
 KF_STATIC_ASSERT(sizeof(kf_trusted_target_t) == 113, "layout");
 KF_STATIC_ASSERT(offsetof(kf_trusted_target_t, slot_id) == 32, "layout");
 KF_STATIC_ASSERT(offsetof(kf_trusted_target_t, profile_id) == 48, "layout");
@@ -405,6 +453,18 @@ KF_STATIC_ASSERT(offsetof(kf_model_view_t, operations) == 16, "layout");
 KF_STATIC_ASSERT(offsetof(kf_model_view_t, enabled) == 24, "layout");
 KF_STATIC_ASSERT(offsetof(kf_model_view_t, provider_model_id) == 26, "layout");
 KF_STATIC_ASSERT(offsetof(kf_model_view_t, label) == 284, "layout");
+KF_STATIC_ASSERT(sizeof(kf_batch_item_t) == 144, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, if_rev) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, if_setting_rev) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, write) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, operation_bits) == 36, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, key) == 40, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, new_label) == 72, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, lease_id) == 88, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, model_entry_id) == 120, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_item_t, enabled) == 136, "layout");
+KF_STATIC_ASSERT(sizeof(kf_batch_result_t) == 96, "layout");
+KF_STATIC_ASSERT(offsetof(kf_batch_result_t, report) == 8, "layout");
 
 uint32_t kf_scout_abi_version(void);
 
@@ -558,6 +618,35 @@ kf_status_t kf_scout_remove_model(kf_target_session_t *session, uint64_t if_rev,
                                   const kf_id16_t *setting_id, uint64_t if_setting_rev,
                                   const kf_id16_t *model_entry_id,
                                   kf_write_report_t *out_report);
+
+/* ---- Batches ---- */
+
+/* Carries out `count` writes, 1 to KF_MAX_BATCH_ITEMS, up to `width` of them at a time, 1 to
+ * KF_MAX_BATCH_WIDTH. Each is a write of its own on its own session: they start in order, do not
+ * wait for or undo each other, and none is repeated. A slot may appear only once, even with two
+ * grants, because its writes share one rev. The sessions must belong to `scout`.
+ *
+ * `results` has `count` elements, in the order of `items`.
+ *   KF_OK                every item has its result: look at each status. KF_CANCELLED or
+ *                        KF_STOPPED with KF_WRITE_NOT_SENT: the batch was cancelled, or the
+ *                        runtime stopped or the session closed, before it started.
+ *                        KF_UNKNOWN_RESULT: kf_scout_recover on its session.
+ *   KF_INVALID_ARGUMENT  nothing was sent, not even the items that are fine
+ *
+ * `batch` may be NULL if nobody needs to cancel. Until the call returns, releasing it or any of
+ * the sessions returns KF_BUSY. */
+kf_status_t kf_scout_run_batch(kf_scout_t *scout, const kf_batch_t *batch,
+                               const kf_batch_item_t *items, size_t count, uint32_t width,
+                               kf_batch_result_t *results);
+
+/* For one batch, because a cancelled one stays cancelled. Belongs to no runtime. */
+kf_status_t kf_batch_create(kf_batch_t **out_batch);
+
+/* From any thread, also before the batch runs. Items that have not started stay unsent. Those
+ * that have run on, and are neither taken back nor cut short. */
+kf_status_t kf_batch_cancel(const kf_batch_t *batch);
+
+kf_status_t kf_batch_release(kf_batch_t **owner);
 
 /* ---- One look at the key ---- */
 
