@@ -6,6 +6,10 @@
 #[macro_use]
 #[path = "control/events.rs"]
 mod events;
+#[path = "control/onboarding.rs"]
+mod onboarding;
+#[path = "control/settings.rs"]
+mod settings;
 mod support;
 
 use core::ffi::c_void;

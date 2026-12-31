@@ -369,6 +369,23 @@ pub(crate) unsafe fn clear<T>(items: *mut T, capacity: usize) {
     }
 }
 
+/// The caller's array. It may be null if it is empty.
+///
+/// # Safety
+/// `items` is valid for reading `count` items during `'a`, or `count` is zero.
+pub(crate) unsafe fn items<'a, T>(items: *const T, count: usize) -> Checked<&'a [T]> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    // SAFETY: by the caller.
+    let first = unsafe { shared(items) }?;
+    if count > isize::MAX as usize / size_of::<T>() {
+        return Err(KF_INVALID_ARGUMENT);
+    }
+    // SAFETY: by the caller, and the length is in range.
+    Ok(unsafe { core::slice::from_raw_parts(ptr::from_ref(first), count) })
+}
+
 /// Checks and clears the caller's array. It may be null if it has no room.
 ///
 /// # Safety

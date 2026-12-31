@@ -33,8 +33,10 @@ const CONTROL: Side = Side {
     sources: &[
         include_str!("../src/control.rs"),
         include_str!("../src/control/events.rs"),
+        include_str!("../src/control/onboarding.rs"),
+        include_str!("../src/control/settings.rs"),
     ],
-    functions: 23,
+    functions: 33,
     constants: keynexus_ffi::control::CONSTANTS,
     sizes: keynexus_ffi::control::SIZES,
     offsets: keynexus_ffi::control::OFFSETS,

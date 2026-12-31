@@ -3,7 +3,6 @@
 
 #![allow(non_camel_case_types)]
 
-use core::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
@@ -22,8 +21,8 @@ use crate::abi::{
     operation_bit, operations, status,
 };
 use crate::guard::{
-    Checked, Handle, Versioned, bytes, clear, flag, free, give, kf_nexus_t, out, out_handle, run,
-    shared, text, versioned,
+    Checked, Handle, Versioned, bytes, clear, flag, free, give, items, kf_nexus_t, out, out_handle,
+    run, shared, text, versioned,
 };
 
 #[unsafe(no_mangle)]
@@ -100,7 +99,7 @@ pub unsafe extern "C" fn kf_nexus_builder_add_profile(
     }
 }
 
-fn model(spec: &kf_model_spec_t) -> Checked<ModelSpec> {
+pub(crate) fn model(spec: &kf_model_spec_t) -> Checked<ModelSpec> {
     if spec.reserved != 0 || spec.reserved_tail != [0; 3] {
         return Err(KF_INVALID_ARGUMENT);
     }
@@ -113,31 +112,24 @@ fn model(spec: &kf_model_spec_t) -> Checked<ModelSpec> {
     })
 }
 
+/// The endpoint without the label.
+///
 /// # Safety
 /// The views in `setting` are readable.
-unsafe fn setting(
-    setting: &kf_local_setting_t,
-    initial_models: Vec<ModelSpec>,
-) -> Checked<LocalSettingSpec> {
+pub(crate) unsafe fn binding(setting: &kf_local_setting_t) -> Checked<ProviderBinding> {
     if setting.reserved != 0 || setting.reserved_tail != [0; 5] {
         return Err(KF_INVALID_ARGUMENT);
     }
     // SAFETY: by the caller.
     let base_url = unsafe { bytes(setting.base_url) }?;
     let base_url = core::str::from_utf8(base_url).map_err(|_| KF_INVALID_ARGUMENT)?;
-    Ok(LocalSettingSpec {
-        label: DisplayLabel::new(text(&setting.label)?).map_err(status)?,
-        slot_label: None,
-        binding: ProviderBinding {
-            binding_id: BindingId::from_bytes(setting.binding_id.bytes),
-            provider_id: ProviderId::new(text(&setting.provider_id)?).map_err(status)?,
-            endpoint_id: EndpointId::new(text(&setting.endpoint_id)?).map_err(status)?,
-            destination: CanonicalDestination::parse_https(base_url).map_err(status)?,
-            auth_mode: AuthMode::ApiKey,
-            allowed_operations: operations(setting.operations).ok_or(KF_INVALID_ARGUMENT)?,
-        },
-        access_policy: SlotAccessPolicy::private(),
-        initial_models,
+    Ok(ProviderBinding {
+        binding_id: BindingId::from_bytes(setting.binding_id.bytes),
+        provider_id: ProviderId::new(text(&setting.provider_id)?).map_err(status)?,
+        endpoint_id: EndpointId::new(text(&setting.endpoint_id)?).map_err(status)?,
+        destination: CanonicalDestination::parse_https(base_url).map_err(status)?,
+        auth_mode: AuthMode::ApiKey,
+        allowed_operations: operations(setting.operations).ok_or(KF_INVALID_ARGUMENT)?,
     })
 }
 
@@ -167,30 +159,25 @@ pub unsafe extern "C" fn kf_nexus_builder_add_setting(
             clear(out_setting_id, 1);
             clear(out_slot_id, 1);
         }
-        let specs: &[kf_model_spec_t] = if model_count == 0 {
-            &[]
-        } else {
-            // SAFETY: see above.
-            let first = unsafe { shared(models) }?;
-            // SAFETY: see above.
-            unsafe { out(out_model_entry_ids) }?;
-            if model_count > isize::MAX as usize / size_of::<kf_model_spec_t>() {
-                return Err(KF_INVALID_ARGUMENT);
-            }
-            // SAFETY: by the caller, and the length is in range.
-            unsafe {
-                clear(out_model_entry_ids, model_count);
-                core::slice::from_raw_parts(ptr::from_ref(first), model_count)
-            }
-        };
+        // SAFETY: see above.
+        let specs = unsafe { items(models, model_count) }?;
+        if !specs.is_empty() {
+            // SAFETY: see above. An identifier is smaller than a model.
+            unsafe { clear(out(out_model_entry_ids)?, model_count) };
+        }
         // SAFETY: see above.
         let profile_id = text(unsafe { shared(profile_id) }?)?;
         let profile_id = ProfileId::new(profile_id).map_err(status)?;
         // SAFETY: see above.
         let given = unsafe { versioned(new_setting) }?;
-        let models = specs.iter().map(model).collect::<Checked<Vec<_>>>()?;
-        // SAFETY: see above.
-        let spec = unsafe { setting(&given, models) }?;
+        let spec = LocalSettingSpec {
+            label: DisplayLabel::new(text(&given.label)?).map_err(status)?,
+            slot_label: None,
+            // SAFETY: see above.
+            binding: unsafe { binding(&given) }?,
+            access_policy: SlotAccessPolicy::private(),
+            initial_models: specs.iter().map(model).collect::<Checked<_>>()?,
+        };
         let builder = builder.as_mut().ok_or(KF_CONFLICT)?;
         let RegisteredLocalSetting {
             setting_id,
