@@ -1,7 +1,7 @@
 //! One paired grant: its description, snapshots, writes and recovery.
 
 use keyscout_core::{ApiKeyRef, LeaseView, Outcome, SlotSnapshot, WriteIntent, WriteState};
-use keyscout_transport::{Recovered, ScoutSession, WriteReport};
+use keyscout_transport::{Recovered, ScoutError, ScoutSession, WriteReport};
 use keyscout_types::{AcquireMode, Capability, CredentialRev, LeaseTtl, Rev, SlotState};
 
 use crate::abi::*;
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn kf_scout_get_slot(
     unsafe { with(session, KF_UNAVAILABLE, read) }
 }
 
-const NOTHING_SENT: kf_write_report_t = kf_write_report_t {
+pub(crate) const NOTHING_SENT: kf_write_report_t = kf_write_report_t {
     size: 0,
     version: 0,
     kind: KF_WRITE_NOT_SENT,
@@ -253,6 +253,36 @@ const fn decided(report: &kf_write_report_t) -> Checked<()> {
     }
 }
 
+/// The status and the report of one write.
+pub(crate) fn reported(
+    result: Result<WriteReport, ScoutError>,
+) -> (kf_status_t, kf_write_report_t) {
+    match result {
+        Err(error) => (status(error), NOTHING_SENT),
+        Ok(WriteReport::Settled { seq, outcome }) => {
+            let report = settled(seq.get(), outcome);
+            (decided(&report).err().unwrap_or(KF_OK), report)
+        }
+        Ok(WriteReport::Refused { seq, code }) => {
+            let report = kf_write_report_t {
+                kind: KF_WRITE_REFUSED,
+                host_error: host_error(code),
+                seq: seq.get(),
+                ..NOTHING_SENT
+            };
+            (refused(code), report)
+        }
+        Ok(WriteReport::Unknown { seq }) => {
+            let report = kf_write_report_t {
+                kind: KF_WRITE_UNKNOWN,
+                seq: seq.get(),
+                ..NOTHING_SENT
+            };
+            (KF_UNKNOWN_RESULT, report)
+        }
+    }
+}
+
 /// Sends the write `intent` builds.
 ///
 /// # Safety
@@ -271,46 +301,32 @@ pub(crate) unsafe fn write<'a>(
             kind: KF_WRITE_UNKNOWN,
             ..NOTHING_SENT
         });
-        match session.write(intent) {
-            Err(error) => {
-                out.set(NOTHING_SENT);
-                Err(status(error))
-            }
-            Ok(WriteReport::Settled { seq, outcome }) => {
-                let report = settled(seq.get(), outcome);
-                out.set(report);
-                decided(&report)
-            }
-            Ok(WriteReport::Refused { seq, code }) => {
-                out.set(kf_write_report_t {
-                    kind: KF_WRITE_REFUSED,
-                    host_error: host_error(code),
-                    seq: seq.get(),
-                    ..NOTHING_SENT
-                });
-                Err(refused(code))
-            }
-            Ok(WriteReport::Unknown { seq }) => {
-                out.set(kf_write_report_t {
-                    kind: KF_WRITE_UNKNOWN,
-                    seq: seq.get(),
-                    ..NOTHING_SENT
-                });
-                Err(KF_UNKNOWN_RESULT)
-            }
+        let (status, report) = reported(session.write(intent));
+        out.set(report);
+        match status {
+            KF_OK => Ok(()),
+            status => Err(status),
         }
     };
     // SAFETY: by the caller.
     unsafe { with(session, KF_UNKNOWN_RESULT, send) }
 }
 
-fn ttl(ms: u32) -> Checked<LeaseTtl> {
+pub(crate) fn ttl(ms: u32) -> Checked<LeaseTtl> {
     LeaseTtl::from_millis(ms).map_err(|_| KF_INVALID_ARGUMENT)
+}
+
+pub(crate) const fn acquire_mode(mode: u32) -> Checked<AcquireMode> {
+    match mode {
+        KF_ACQUIRE_UNLEASED => Ok(AcquireMode::Unleased),
+        KF_ACQUIRE_REPLACE => Ok(AcquireMode::Replace),
+        _ => Err(KF_INVALID_ARGUMENT),
+    }
 }
 
 /// # Safety
 /// The view describes readable memory during `'a`.
-unsafe fn api_key<'a>(view: kf_bytes_view_t) -> Checked<ApiKeyRef<'a>> {
+pub(crate) unsafe fn api_key<'a>(view: kf_bytes_view_t) -> Checked<ApiKeyRef<'a>> {
     // SAFETY: by the caller.
     ApiKeyRef::new(unsafe { bytes(view) }?).map_err(|_| KF_INVALID_ARGUMENT)
 }
@@ -329,11 +345,7 @@ pub unsafe extern "C" fn kf_scout_acquire(
     let intent = || {
         Ok(WriteIntent::Acquire {
             if_rev: Rev(if_rev),
-            mode: match mode {
-                KF_ACQUIRE_UNLEASED => AcquireMode::Unleased,
-                KF_ACQUIRE_REPLACE => AcquireMode::Replace,
-                _ => return Err(KF_INVALID_ARGUMENT),
-            },
+            mode: acquire_mode(mode)?,
             ttl: ttl(ttl_ms)?,
             // SAFETY: by the caller.
             api_key: unsafe { api_key(key) }?,

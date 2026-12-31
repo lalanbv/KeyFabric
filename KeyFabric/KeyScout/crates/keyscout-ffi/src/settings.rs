@@ -30,7 +30,7 @@ const OPERATIONS: [(ModelOperation, u32); 5] = [
     ),
 ];
 
-fn operations(bits: u32) -> Checked<ModelOperations> {
+pub(crate) fn operations(bits: u32) -> Checked<ModelOperations> {
     let known = OPERATIONS.iter().fold(0, |all, (_, bit)| all | bit);
     if bits & !known != 0 {
         return Err(KF_INVALID_ARGUMENT);
@@ -275,10 +275,26 @@ unsafe fn id(pointer: *const kf_id16_t) -> Checked<Id16> {
 
 /// # Safety
 /// The view describes readable memory.
-unsafe fn label(view: kf_bytes_view_t) -> Checked<SettingLabel> {
+pub(crate) unsafe fn label(view: kf_bytes_view_t) -> Checked<SettingLabel> {
     // SAFETY: by the caller.
     let text = core::str::from_utf8(unsafe { bytes(view) }?).map_err(|_| KF_INVALID_ARGUMENT)?;
     SettingLabel::new(text).map_err(|_| KF_INVALID_ARGUMENT)
+}
+
+/// # Safety
+/// The view describes readable memory.
+pub(crate) unsafe fn provider_model_id(view: kf_bytes_view_t) -> Checked<ProviderModelId> {
+    // SAFETY: by the caller.
+    let text = core::str::from_utf8(unsafe { bytes(view) }?).map_err(|_| KF_INVALID_ARGUMENT)?;
+    ProviderModelId::new(text).map_err(|_| KF_INVALID_ARGUMENT)
+}
+
+pub(crate) const fn flag(value: u8) -> Checked<bool> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(KF_INVALID_ARGUMENT),
+    }
 }
 
 /// # Safety
@@ -418,12 +434,10 @@ pub unsafe extern "C" fn kf_scout_add_model(
     let change = move || {
         // Moved, so that the references may leave the closure.
         let (id_place, label_place) = (id_place, label_place);
-        // SAFETY: by the caller.
-        let name = core::str::from_utf8(unsafe { bytes(provider_model_id) }?)
-            .map_err(|_| KF_INVALID_ARGUMENT)?;
-        let name = ProviderModelId::new(name).map_err(|_| KF_INVALID_ARGUMENT)?;
         Ok(SettingChange::AddModel {
-            provider_model_id: id_place.insert(name),
+            // SAFETY: by the caller.
+            provider_model_id: id_place
+                .insert(unsafe { self::provider_model_id(provider_model_id) }?),
             // SAFETY: by the caller.
             label: label_place.insert(unsafe { label(new_label) }?),
             operations: operations(operation_bits)?,
@@ -487,11 +501,7 @@ pub unsafe extern "C" fn kf_scout_set_model_enabled(
         Ok(SettingChange::SetModelEnabled {
             // SAFETY: by the caller.
             model_entry_id: unsafe { id(model_entry_id) }?,
-            enabled: match enabled {
-                0 => false,
-                1 => true,
-                _ => return Err(KF_INVALID_ARGUMENT),
-            },
+            enabled: flag(enabled)?,
         })
     };
     // SAFETY: by the caller.

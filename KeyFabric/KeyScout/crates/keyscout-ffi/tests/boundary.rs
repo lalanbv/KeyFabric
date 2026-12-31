@@ -602,3 +602,228 @@ fn settings_check_their_input_before_anything_is_sent() {
         assert_eq!(preview, KF_INVALID_ARGUMENT);
     }
 }
+
+/// An item of the kind `write` whose members are all usable.
+fn item(session: *mut kf_target_session_t, write: u32) -> kf_batch_item_t {
+    kf_batch_item_t {
+        session,
+        if_rev: 1,
+        if_setting_rev: 0,
+        write,
+        mode: KF_ACQUIRE_UNLEASED,
+        ttl_ms: 60_000,
+        operation_bits: KF_OP_OPENAI_RESPONSES,
+        key: view(b"kf-synthetic"),
+        provider_model_id: view(b"vendor/model"),
+        new_label: view(b"Label"),
+        lease_id: id(5),
+        setting_id: id(6),
+        model_entry_id: id(7),
+        enabled: 1,
+        reserved: [0; 7],
+    }
+}
+
+/// The status of the call and that of each item. Nothing may have been sent.
+fn unsent(
+    scout: *mut kf_scout_t,
+    batch: *const kf_batch_t,
+    items: &[kf_batch_item_t],
+    width: u32,
+) -> (kf_status_t, Vec<kf_status_t>) {
+    let mut results = vec![garbage::<kf_batch_result_t>(); items.len()];
+    // SAFETY: valid pointers, and both arrays have the same length.
+    let status = unsafe {
+        let results = results.as_mut_ptr();
+        kf_scout_run_batch(scout, batch, items.as_ptr(), items.len(), width, results)
+    };
+    for result in &results {
+        let report = &result.report;
+        assert_eq!(report.size as usize, size_of::<kf_write_report_t>());
+        assert_eq!(report.version, KF_STRUCT_VERSION);
+        assert_eq!((report.kind, report.outcome), (KF_WRITE_NOT_SENT, 0));
+        assert_eq!((report.seq, report.host_error, result.reserved), (0, 0, 0));
+    }
+    (status, results.iter().map(|result| result.status).collect())
+}
+
+/// Each write with a change that makes one of its members unusable.
+type Broken = (u32, fn(&mut kf_batch_item_t));
+
+#[test]
+fn a_batch_checks_every_item_before_it_starts() {
+    let mut bench = Bench::paired();
+    let first = std::mem::replace(&mut bench.session, null_mut());
+    // SAFETY: valid owner.
+    assert_eq!(unsafe { kf_pairing_release(&mut bench.pairing) }, KF_OK);
+    assert_eq!(bench.begin(4), KF_OK);
+    let material = approval(&bench.offer(), 4);
+    assert_eq!(bench.complete(&material, None), KF_OK);
+    let second = bench.session;
+    let run = |items: &[_], width| unsent(bench.scout, null(), items, width);
+
+    // Without a host each item ends for itself, whatever it asks for.
+    for write in KF_BATCH_ACQUIRE..=KF_BATCH_REMOVE_MODEL {
+        assert_eq!(
+            run(&[item(first, write), item(second, write)], 2),
+            (KF_OK, vec![KF_NOT_FOUND; 2]),
+            "{write}"
+        );
+    }
+
+    let broken: [Broken; 26] = [
+        (0, |_| {}),
+        (12, |_| {}),
+        (KF_BATCH_ACQUIRE, |item| item.session = null_mut()),
+        (KF_BATCH_ACQUIRE, |item| {
+            item.session = item.session.wrapping_byte_add(1);
+        }),
+        (KF_BATCH_ACQUIRE, |item| item.mode = 0),
+        (KF_BATCH_ACQUIRE, |item| item.ttl_ms = 999),
+        (KF_BATCH_ACQUIRE, |item| item.key = view(b"")),
+        (KF_BATCH_ACQUIRE, |item| item.key.ptr = null()),
+        (KF_BATCH_ROTATE, |item| item.key = view(b"with space")),
+        (KF_BATCH_RENEW, |item| item.ttl_ms = 900_001),
+        (KF_BATCH_CREATE_SETTING, |item| item.new_label = view(b"")),
+        (KF_BATCH_COPY_SETTING, |item| item.new_label = view(b"\xff")),
+        (KF_BATCH_COPY_SETTING, |item| item.if_setting_rev = u64::MAX),
+        (KF_BATCH_RENAME_SETTING, |item| item.new_label = view(b"")),
+        (KF_BATCH_RENAME_SETTING, |item| {
+            item.if_setting_rev = u64::MAX;
+        }),
+        (KF_BATCH_ADD_MODEL, |item| {
+            item.provider_model_id = view(b"");
+        }),
+        (KF_BATCH_ADD_MODEL, |item| {
+            item.provider_model_id = view(b"\xff");
+        }),
+        (KF_BATCH_ADD_MODEL, |item| item.new_label = view(b"")),
+        (KF_BATCH_ADD_MODEL, |item| item.operation_bits = 0),
+        (KF_BATCH_ADD_MODEL, |item| item.operation_bits = 32),
+        (KF_BATCH_ADD_MODEL, |item| item.if_setting_rev = u64::MAX),
+        (KF_BATCH_RENAME_MODEL, |item| item.new_label = view(b"")),
+        (KF_BATCH_RENAME_MODEL, |item| item.if_setting_rev = u64::MAX),
+        (KF_BATCH_SET_MODEL_ENABLED, |item| item.enabled = 2),
+        (KF_BATCH_SET_MODEL_ENABLED, |item| {
+            item.if_setting_rev = u64::MAX;
+        }),
+        (KF_BATCH_REMOVE_MODEL, |item| item.if_setting_rev = u64::MAX),
+    ];
+    for (nth, (write, spoil)) in broken.into_iter().enumerate() {
+        let mut bad = item(second, write);
+        spoil(&mut bad);
+        let good = item(first, KF_BATCH_RELEASE_LEASE);
+        assert_eq!(
+            run(&[good, bad], 1),
+            (KF_INVALID_ARGUMENT, vec![KF_INVALID_ARGUMENT; 2]),
+            "{nth}"
+        );
+    }
+
+    // Members that a write does not use are not looked at.
+    let mut lean = garbage::<kf_batch_item_t>();
+    (lean.session, lean.if_rev) = (first, 1);
+    for write in [
+        KF_BATCH_RELEASE_LEASE,
+        KF_BATCH_RENEW,
+        KF_BATCH_REMOVE_MODEL,
+    ] {
+        lean.write = write;
+        lean.ttl_ms = if write == KF_BATCH_RENEW { 60_000 } else { 0 };
+        lean.if_setting_rev = if write == KF_BATCH_REMOVE_MODEL {
+            0
+        } else {
+            u64::MAX
+        };
+        assert_eq!(run(&[lean], 1), (KF_OK, vec![KF_NOT_FOUND]), "{write}");
+    }
+
+    // The batch as a whole.
+    let one = item(first, KF_BATCH_RELEASE_LEASE);
+    let two = item(second, KF_BATCH_RELEASE_LEASE);
+    let refused = |count| (KF_INVALID_ARGUMENT, vec![KF_INVALID_ARGUMENT; count]);
+    assert_eq!(run(&[one, two], 0), refused(2));
+    assert_eq!(run(&[one, two], KF_MAX_BATCH_WIDTH + 1), refused(2));
+    assert_eq!(run(&[one, two], KF_MAX_BATCH_WIDTH).0, KF_OK);
+    assert_eq!(run(&[one, one], 1), refused(2), "the slot appears twice");
+    let other = Bench::paired();
+    let foreign = item(other.session, KF_BATCH_RELEASE_LEASE);
+    assert_eq!(run(&[two, foreign], 1), refused(2), "another runtime");
+
+    // A count out of range touches neither array.
+    let mut untouched = garbage::<kf_batch_result_t>();
+    let out = &raw mut untouched;
+    let items = &raw const one;
+    let (scout, none) = (bench.scout, null());
+    // SAFETY: valid pointers or null; the arrays are not read or written with these counts.
+    unsafe {
+        for count in [0, KF_MAX_BATCH_ITEMS as usize + 1, usize::MAX] {
+            let status = kf_scout_run_batch(scout, none, items, count, 1, out);
+            assert_eq!(status, KF_INVALID_ARGUMENT);
+        }
+        for status in [
+            kf_scout_run_batch(null_mut(), none, items, 1, 1, out),
+            kf_scout_run_batch(scout, none, items, 1, 1, null_mut()),
+            kf_scout_run_batch(scout, none, items, 1, 1, out.wrapping_byte_add(1)),
+        ] {
+            assert_eq!(status, KF_INVALID_ARGUMENT);
+        }
+        assert_eq!((*out).status, 0xaaaa_aaaa);
+        for status in [
+            kf_scout_run_batch(scout, none, null(), 1, 1, out),
+            kf_scout_run_batch(scout, none, items.wrapping_byte_add(1), 1, 1, out),
+            kf_scout_run_batch(
+                scout,
+                items.cast::<u8>().wrapping_add(1).cast(),
+                items,
+                1,
+                1,
+                out,
+            ),
+        ] {
+            assert_eq!((status, (*out).status), (KF_INVALID_ARGUMENT, status));
+        }
+        // No write was started: both sessions still have their first number.
+        for session in [first, second] {
+            let mut state = sized!(kf_session_state_t);
+            assert_eq!(kf_target_session_state(session, &mut state), KF_OK);
+            assert_eq!((state.state, state.seq), (KF_STATE_READY, 1));
+        }
+        assert_eq!(kf_target_session_release(&mut { first }), KF_OK);
+    }
+}
+
+#[test]
+fn a_cancelled_or_stopped_batch_starts_nothing() {
+    let bench = Bench::paired();
+    let one = [item(bench.session, KF_BATCH_ACQUIRE)];
+    let mut batch = null_mut();
+    // SAFETY: valid pointers and living handles throughout.
+    unsafe {
+        assert_eq!(kf_batch_create(null_mut()), KF_INVALID_ARGUMENT);
+        assert_eq!(kf_batch_cancel(null()), KF_INVALID_ARGUMENT);
+        assert_eq!(kf_batch_create(&mut batch), KF_OK);
+        assert_eq!(
+            unsent(bench.scout, batch, &one, 1),
+            (KF_OK, vec![KF_NOT_FOUND])
+        );
+        assert_eq!(kf_batch_cancel(batch), KF_OK);
+        assert_eq!(kf_batch_cancel(batch), KF_OK);
+        for _ in 0..2 {
+            assert_eq!(
+                unsent(bench.scout, batch, &one, 1),
+                (KF_OK, vec![KF_CANCELLED])
+            );
+        }
+        assert_eq!(kf_batch_release(&mut batch), KF_OK);
+        assert!(batch.is_null());
+        assert_eq!(kf_batch_release(&mut batch), KF_OK);
+
+        assert_eq!(kf_target_session_close(bench.session), KF_OK);
+        let closed = unsent(bench.scout, null(), &one, 1);
+        assert_eq!(closed, (KF_OK, vec![KF_STOPPED]));
+        assert_eq!(kf_scout_stop(bench.scout, 1_000), KF_OK);
+        let stopped = unsent(bench.scout, null(), &one, 1);
+        assert_eq!(stopped, (KF_OK, vec![KF_STOPPED]));
+    }
+}

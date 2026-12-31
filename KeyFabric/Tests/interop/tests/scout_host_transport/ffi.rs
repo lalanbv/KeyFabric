@@ -69,28 +69,9 @@ impl Controller {
         Self::pair_with(served, |offer| served.approve(offer))
     }
 
-    /// 授权另含预览与编辑自己的设置。
     fn pair_for_settings(served: &Served) -> Self {
         let slot = served.host.slot_id;
-        let approve = |offer: &[u8]| {
-            let read = decode_pairing_offer_json(offer).unwrap();
-            let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
-            let capabilities = GrantCapabilities {
-                preview_config: true,
-                edit_own_settings: true,
-                ..ALL_BUT_SETTINGS
-            };
-            let material = served
-                .try_grant_with(slot, read, owner, capabilities)
-                .unwrap();
-            let binding = material.binding_confirmation.as_ref().unwrap();
-            (
-                encode_pairing_approval_json(&material.approval).unwrap(),
-                encode_binding_confirmation_json(binding).unwrap(),
-                material.approval.grant_id,
-            )
-        };
-        Self::pair_with(served, approve).0
+        Self::pair_with(served, |offer| approve_for_settings(served, slot, offer)).0
     }
 
     fn pair_with(
@@ -101,19 +82,31 @@ impl Controller {
             scout: null_mut(),
             session: null_mut(),
         };
+        // SAFETY: 指针有效。
+        unsafe { assert_eq!(kf_scout_create(null(), &mut this.scout), KF_OK) };
+        let grant = this.connect(served, served.host.slot_id, approve);
+        (this, grant)
+    }
+
+    /// 与 `slot` 配对，会话放进 `session`。
+    fn connect(
+        &mut self,
+        served: &Served,
+        slot: SlotId,
+        approve: impl FnOnce(&[u8]) -> (Vec<u8>, Vec<u8>, GrantId),
+    ) -> GrantId {
         let id = served.control.control_runtime_id();
         let locator =
             encode_directed_target_json(&served.control.directed_target().unwrap()).unwrap();
         let mut target = kf_trusted_target_t {
             slot_id: kf_id16_t {
-                bytes: *served.host.slot_id.as_bytes(),
+                bytes: *slot.as_bytes(),
             },
             profile_id: text(served.host.profile_id.as_str()),
             ..blank()
         };
         // SAFETY: 全部指针有效，容量与缓冲一致。
         unsafe {
-            assert_eq!(kf_scout_create(null(), &mut this.scout), KF_OK);
             let decoded = kf_directed_target_decode(
                 view(&locator),
                 &mut target.instance_id,
@@ -124,7 +117,7 @@ impl Controller {
             assert_eq!(target.epoch.bytes, *id.epoch.as_bytes());
 
             let mut pairing = null_mut();
-            assert_eq!(kf_pairing_begin(this.scout, &target, &mut pairing), KF_OK);
+            assert_eq!(kf_pairing_begin(self.scout, &target, &mut pairing), KF_OK);
             let mut offer = [0; KF_MAX_MATERIAL_BYTES as usize];
             let mut len = 0;
             assert_eq!(
@@ -134,11 +127,11 @@ impl Controller {
             let (approval, binding, grant) = approve(&offer[..len]);
             let binding = view(&binding);
             assert_eq!(
-                kf_pairing_complete(pairing, view(&approval), &binding, &mut this.session),
+                kf_pairing_complete(pairing, view(&approval), &binding, &mut self.session),
                 KF_OK
             );
             assert_eq!(kf_pairing_release(&mut pairing), KF_OK);
-            (this, grant)
+            grant
         }
     }
 
@@ -192,6 +185,30 @@ impl Controller {
             status => Err(status),
         }
     }
+}
+
+/// 批准的授权另含预览与编辑自己的设置。
+fn approve_for_settings(
+    served: &Served,
+    slot: SlotId,
+    offer: &[u8],
+) -> (Vec<u8>, Vec<u8>, GrantId) {
+    let read = decode_pairing_offer_json(offer).unwrap();
+    let owner = OwnerId::from_bytes(*read.offer_id.as_bytes());
+    let capabilities = GrantCapabilities {
+        preview_config: true,
+        edit_own_settings: true,
+        ..ALL_BUT_SETTINGS
+    };
+    let material = served
+        .try_grant_with(slot, read, owner, capabilities)
+        .unwrap();
+    let binding = material.binding_confirmation.as_ref().unwrap();
+    (
+        encode_pairing_approval_json(&material.approval).unwrap(),
+        encode_binding_confirmation_json(binding).unwrap(),
+        material.approval.grant_id,
+    )
 }
 
 /// 宿主批准一次取钥，返回对应的 C 句柄。
@@ -715,4 +732,359 @@ pub fn a_c_caller_edits_its_own_settings(run: &RunDirectory) {
     assert_eq!(create("Third").0, KF_OK);
     assert_eq!(list(&cursor, &mut next), KF_EXPIRED);
     assert_eq!((next.len, count), (0, 0));
+}
+
+/// 同一运行期的三个会话，各管一个 slot，都已开启外部写入。
+struct Three {
+    /// 每个会话各有一份授权。前两个会话在这里释放，第三个随 `controller` 释放。
+    grants: [GrantId; 3],
+    sessions: [*mut kf_target_session_t; 3],
+    controller: Controller,
+}
+
+impl Drop for Three {
+    fn drop(&mut self) {
+        // SAFETY: 句柄有效，且没有其他使用者。
+        unsafe {
+            for session in &mut self.sessions[..2] {
+                kf_target_session_release(session);
+            }
+        }
+    }
+}
+
+impl Three {
+    fn pair(served: &Served) -> Self {
+        let mut controller = Controller {
+            scout: null_mut(),
+            session: null_mut(),
+        };
+        // SAFETY: 指针有效。
+        unsafe { assert_eq!(kf_scout_create(null(), &mut controller.scout), KF_OK) };
+        let mut sessions = [null_mut(); 3];
+        let grants = [0, 1, 2].map(|nth| {
+            let slot = served.host.slot_ids[nth];
+            let grant = controller.connect(served, slot, |offer| {
+                approve_for_settings(served, slot, offer)
+            });
+            sessions[nth] = controller.session;
+            let admin = served.host.runtime.local_admin(slot).unwrap();
+            admin.allow_external(admin.snapshot().unwrap().rev).unwrap();
+            grant
+        });
+        Self {
+            grants,
+            sessions,
+            controller,
+        }
+    }
+
+    /// 借一个会话使用单会话的辅助方法。返回值不拥有句柄。
+    fn at(&self, nth: usize) -> std::mem::ManuallyDrop<Controller> {
+        std::mem::ManuallyDrop::new(Controller {
+            scout: self.controller.scout,
+            session: self.sessions[nth],
+        })
+    }
+
+    /// 每个会话一项，用不到的成员填入不合规的值。
+    fn items(&self, fill: impl Fn(usize, &mut kf_batch_item_t)) -> [kf_batch_item_t; 3] {
+        [0, 1, 2].map(|nth| {
+            let unused = kf_bytes_view_t {
+                ptr: null(),
+                len: 1,
+            };
+            let mut item = kf_batch_item_t {
+                session: self.sessions[nth],
+                if_rev: 0,
+                if_setting_rev: u64::MAX,
+                key: unused,
+                provider_model_id: unused,
+                new_label: unused,
+                enabled: 9,
+                ..blank()
+            };
+            fill(nth, &mut item);
+            item
+        })
+    }
+
+    fn run(&self, items: &[kf_batch_item_t; 3], width: u32) -> [kf_batch_result_t; 3] {
+        let mut results = [blank::<kf_batch_result_t>(); 3];
+        // SAFETY: 指针有效，两个数组等长。
+        let status = unsafe {
+            let results = results.as_mut_ptr();
+            kf_scout_run_batch(
+                self.controller.scout,
+                null(),
+                items.as_ptr(),
+                3,
+                width,
+                results,
+            )
+        };
+        assert_eq!(status, KF_OK);
+        results
+    }
+
+    /// 三项都应编辑成功，返回报告。
+    fn edit(
+        &self,
+        settings: &[kf_id16_t; 3],
+        rev: u64,
+        fill: impl Fn(usize, &mut kf_batch_item_t),
+    ) -> [kf_write_report_t; 3] {
+        let items = self.items(|nth, item| {
+            item.setting_id = settings[nth];
+            item.if_setting_rev = rev;
+            item.if_rev = self.at(nth).slot().rev;
+            fill(nth, item);
+        });
+        let results = self.run(&items, 3);
+        [0, 1, 2].map(|nth| {
+            let result = results[nth];
+            edited((result.status, result.report), settings[nth], rev + 1)
+        })
+    }
+}
+
+/// 一个批次给三个 slot 各写一项：逐项得到自己的结果，互不影响，全部十一种写入都落在各自的对象上。
+pub fn a_c_caller_runs_batches(run: &RunDirectory) {
+    let (host, identity) = prepare_host_with(&[1, 1, 1], issue);
+    let control = host.control.clone();
+    let served = Served::listen(run, Arc::new(host), control, &identity);
+    let three = Three::pair(&served);
+    let revs = [0, 1, 2].map(|nth| three.at(nth).slot().rev);
+    let keys = [0, 1, 2].map(|nth| format!("kf-c-batch-{nth}"));
+
+    // 第二项的 `rev` 过时，只有它冲突。
+    let items = three.items(|nth, item| {
+        item.write = KF_BATCH_ACQUIRE;
+        item.if_rev = revs[nth] - u64::from(nth == 1);
+        (item.mode, item.ttl_ms) = (KF_ACQUIRE_UNLEASED, 60_000);
+        item.key = view(keys[nth].as_bytes());
+    });
+    let results = three.run(&items, 2);
+    assert_eq!(results.map(|r| r.status), [KF_OK, KF_CONFLICT, KF_OK]);
+    for (nth, result) in results.iter().enumerate() {
+        let report = &result.report;
+        assert_eq!((report.kind, report.seq), (KF_WRITE_SETTLED, 1));
+        assert_eq!(report.size as usize, size_of::<kf_write_report_t>());
+        let slot = three.at(nth).slot();
+        if nth == 1 {
+            assert_eq!(report.outcome, KF_OUTCOME_CONFLICT);
+            assert_eq!((slot.rev, slot.lease), (revs[nth], KF_LEASE_NONE));
+        } else {
+            assert_eq!(report.outcome, KF_OUTCOME_ACQUIRED);
+            assert_eq!((slot.rev, slot.lease_id), (report.rev, report.lease_id));
+        }
+    }
+    let again = three.at(1).acquire(revs[1], keys[1].as_bytes());
+    assert_eq!(again.0, KF_OK);
+
+    // 换钥、续期、释放放在同一批，各自只用自己的 lease。
+    let before = [0, 1, 2].map(|nth| three.at(nth).slot());
+    let items = three.items(|nth, item| {
+        (item.if_rev, item.lease_id) = (before[nth].rev, before[nth].lease_id);
+        match nth {
+            0 => {
+                item.write = KF_BATCH_ROTATE;
+                item.key = view(b"kf-c-batch-rotated");
+            }
+            1 => (item.write, item.ttl_ms) = (KF_BATCH_RENEW, 120_000),
+            _ => item.write = KF_BATCH_RELEASE_LEASE,
+        }
+    });
+    let results = three.run(&items, 3);
+    assert_eq!(results.map(|r| r.status), [KF_OK; 3]);
+    let after = [0, 1, 2].map(|nth| three.at(nth).slot());
+    for nth in 0..3 {
+        assert_eq!(results[nth].report.outcome, KF_OUTCOME_REVISED);
+        assert_eq!(results[nth].report.rev, after[nth].rev);
+    }
+    assert!(after[0].credential_rev > before[0].credential_rev);
+    assert!(after[1].lease_remaining_ms > 60_000);
+    assert_eq!(
+        (after[2].lease, after[2].credential_rev),
+        (KF_LEASE_NONE, 0)
+    );
+
+    // 取出的是各自的值：第一项已换，第二项仍是单独写入的那个。
+    for (nth, key) in [(0, "kf-c-batch-rotated"), (1, keys[1].as_str())] {
+        let token = served
+            .control
+            .approve_key_read(
+                &served.host.profile_id,
+                served.host.slot_ids[nth],
+                three.grants[nth],
+                after[nth].policy_rev,
+                after[nth].credential_rev,
+            )
+            .unwrap();
+        let read_id = kf_id16_t {
+            bytes: *token.read_id.as_bytes(),
+        };
+        let mut approval = null_mut();
+        // SAFETY: 指针有效。
+        let created = unsafe {
+            kf_key_read_approval_create(&read_id, after[nth].credential_rev, 5_000, &mut approval)
+        };
+        assert_eq!(created, KF_OK);
+        let (status, delivered) = Look(approval).at(&three.at(nth));
+        assert_eq!(status, KF_OK);
+        assert!(delivered == key.as_bytes(), "第 {nth} 项的 key 不符");
+    }
+
+    // 设置写入。每个会话在自己的草稿上操作，标签各不相同。
+    let labels = ["一", "二", "三"];
+    let items = three.items(|nth, item| {
+        (item.write, item.if_rev) = (KF_BATCH_CREATE_SETTING, after[nth].rev);
+        item.new_label = view(labels[nth].as_bytes());
+    });
+    let created = three.run(&items, 3);
+    assert_eq!(created.map(|r| r.status), [KF_OK; 3]);
+    let drafts = created.map(|r| r.report.setting_id);
+    let label_of = |nth: usize, setting: &kf_id16_t| {
+        let (status, shown) = three.at(nth).preview(setting);
+        assert_eq!(status, KF_OK);
+        shown.label
+    };
+    assert_eq!([0, 1, 2].map(|n| label_of(n, &drafts[n])), labels.map(text));
+
+    let models = ["vendor/a", "vendor/b", "vendor/c"];
+    let added = three.edit(&drafts, 0, |nth, item| {
+        item.write = KF_BATCH_ADD_MODEL;
+        item.provider_model_id = view(models[nth].as_bytes());
+        item.new_label = view(labels[nth].as_bytes());
+        item.operation_bits = 1 << nth;
+    });
+    let entries = added.map(|report| report.model_entry_id);
+    let model = |nth: usize| {
+        let list = three.at(nth).models(&drafts[nth], 16);
+        assert_eq!(list.len(), 1);
+        list[0]
+    };
+    for nth in 0..3 {
+        let model = model(nth);
+        assert_eq!(model.model_entry_id, entries[nth]);
+        assert_eq!(model.provider_model_id, text256(models[nth]));
+        assert_eq!(
+            (model.operations, model.label),
+            (1 << nth, text(labels[nth]))
+        );
+    }
+    // 同一批里三种不同的修改。
+    let was = model(1).enabled;
+    three.edit(&drafts, 1, |nth, item| {
+        item.model_entry_id = entries[nth];
+        match nth {
+            0 => {
+                item.write = KF_BATCH_RENAME_MODEL;
+                item.new_label = view(b"Renamed");
+            }
+            1 => (item.write, item.enabled) = (KF_BATCH_SET_MODEL_ENABLED, 1 - was),
+            _ => {
+                item.write = KF_BATCH_RENAME_SETTING;
+                item.new_label = view(b"Final");
+            }
+        }
+    });
+    assert_eq!(model(0).label, text("Renamed"));
+    assert_eq!(model(1).enabled, 1 - was);
+    assert_eq!(label_of(2, &drafts[2]), text("Final"));
+    // 复制得到新草稿，删除模型只影响来源。
+    let items = three.items(|nth, item| {
+        (item.write, item.if_rev) = (KF_BATCH_COPY_SETTING, after[nth].rev);
+        (item.setting_id, item.if_setting_rev) = (drafts[nth], 2);
+        item.new_label = view(b"Copy");
+    });
+    let copies = three.run(&items, 3);
+    assert_eq!(copies.map(|r| r.status), [KF_OK; 3]);
+    three.edit(&drafts, 2, |nth, item| {
+        (item.write, item.model_entry_id) = (KF_BATCH_REMOVE_MODEL, entries[nth]);
+    });
+    for nth in 0..3 {
+        let copy = copies[nth].report.setting_id;
+        assert_eq!(copies[nth].report.outcome, KF_OUTCOME_SETTING_CREATED);
+        assert_eq!(label_of(nth, &copy), text("Copy"));
+        let one = three.at(nth);
+        assert_eq!(one.models(&copy, 16).len(), 1);
+        assert!(one.models(&drafts[nth], 16).is_empty());
+    }
+}
+
+/// 第一项的应答被扣住时，由另一线程取消批次。它的结果未知，其余两项没有开始。等待期间，批次句柄与
+/// 三个会话都不能释放。
+pub fn a_c_caller_cancels_a_batch(run: &RunDirectory) {
+    let (host, identity) = prepare_host_with(&[1, 1, 1], issue);
+    let control = host.control.clone();
+    let served = Served::listen(run, Arc::new(host), control, &identity);
+    let three = Three::pair(&served);
+    let rev = |nth: usize| {
+        let slot = served.host.slot_ids[nth];
+        let admin = served.host.runtime.local_admin(slot).unwrap();
+        admin.snapshot().unwrap().rev
+    };
+    let before = [0, 1, 2].map(rev);
+    let items = three.items(|nth, item| {
+        (item.write, item.if_rev) = (KF_BATCH_ACQUIRE, before[nth]);
+        (item.mode, item.ttl_ms) = (KF_ACQUIRE_UNLEASED, 60_000);
+        item.key = view(KEY);
+    });
+    let mut batch = null_mut();
+    // SAFETY: 指针有效。
+    assert_eq!(unsafe { kf_batch_create(&mut batch) }, KF_OK);
+
+    let (release, held) = mpsc::channel::<()>();
+    *served.hold.lock().unwrap() = Some(held);
+    let mut results = [blank::<kf_batch_result_t>(); 3];
+    let shared = (
+        Anywhere(three.controller.scout),
+        Anywhere(batch),
+        Anywhere(items.as_ptr().cast_mut()),
+        Anywhere(results.as_mut_ptr()),
+    );
+    let status = std::thread::scope(|scope| {
+        let waiting = scope.spawn(move || {
+            let (scout, batch, items, results) = &shared;
+            // SAFETY: 句柄与两个数组在调用期间有效，且没有其他线程使用数组。
+            unsafe {
+                kf_scout_run_batch(scout.get(), batch.get(), items.get(), 3, 1, results.get())
+            }
+        });
+        // 宿主已执行写入，应答还扣着。
+        served.until("写入没有到达宿主", |_| rev(0) == before[0] + 1);
+        let (mut same, mut scout) = (batch, three.controller.scout);
+        // SAFETY: 句柄有效；返回 `KF_BUSY` 时没有释放任何东西。
+        unsafe {
+            assert_eq!(kf_batch_release(&mut same), KF_BUSY);
+            for mut session in three.sessions {
+                assert_eq!(kf_target_session_release(&mut session), KF_BUSY);
+            }
+            assert_eq!(kf_scout_destroy(&mut scout), KF_BUSY);
+            assert_eq!(kf_batch_cancel(batch), KF_OK);
+        }
+        // 取消不打断已经开始的一项。宿主这时断开，应答丢失。
+        drop(release);
+        waiting.join().unwrap()
+    });
+    assert_eq!(status, KF_OK);
+    // SAFETY: 句柄有效，且没有其他使用者。
+    assert_eq!(unsafe { kf_batch_release(&mut batch) }, KF_OK);
+    assert_eq!(
+        results.map(|r| (r.status, r.report.kind, r.report.seq)),
+        [
+            (KF_UNKNOWN_RESULT, KF_WRITE_UNKNOWN, 1),
+            (KF_CANCELLED, KF_WRITE_NOT_SENT, 0),
+            (KF_CANCELLED, KF_WRITE_NOT_SENT, 0),
+        ]
+    );
+    // 第一项其实已执行，由它自己的会话恢复；其余 slot 没有变化，也没有用掉序号。
+    assert_eq!([0, 1, 2].map(rev), [before[0] + 1, before[1], before[2]]);
+    let (status, report) = written(|out| unsafe { kf_scout_recover(three.sessions[0], 1, out) });
+    assert_eq!((status, report.outcome), (KF_OK, KF_OUTCOME_ACQUIRED));
+    assert_eq!(rev(0), before[0] + 1);
+    for nth in [1, 2] {
+        assert_eq!(three.at(nth).acquire(before[nth], KEY).1.seq, 1);
+    }
 }
