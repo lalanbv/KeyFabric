@@ -1456,7 +1456,7 @@ fn unanswered_acquire(
 fn everything() {
     let _cleanup = Cleanup::new();
     let run = RunDirectory::open().unwrap();
-    let scenes: [fn(&RunDirectory); 14] = [
+    let scenes: [fn(&RunDirectory); 15] = [
         registration_comes_and_goes,
         two_controllers_work_side_by_side,
         everyone_gets_a_turn,
@@ -1465,6 +1465,7 @@ fn everything() {
         stopping_midway_gives_everything_back,
         one_runtime_manages_three_settings,
         settings::controllers_share_and_copy_settings,
+        settings::one_batch_makes_several_settings,
         ffi::a_c_caller_manages_one_setting,
         ffi::a_c_caller_recovers_an_unknown_write,
         ffi::a_c_caller_cancels_a_waiting_read,

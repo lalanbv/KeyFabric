@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use keyscout_core::{RuntimeId, TrustedTarget, decode_directed_target};
-use keyscout_transport::{ScoutBuilder, ScoutLimits};
+use keyscout_transport::{Pairing, ScoutBuilder, ScoutLimits, ScoutSession};
 use keyscout_types::ProfileId;
 
 use crate::abi::{
@@ -207,6 +207,33 @@ pub unsafe extern "C" fn kf_pairing_begin(
 }
 
 /// # Safety
+/// See the header.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kf_pairing_begin_new_slot(
+    scout: *mut kf_scout_t,
+    instance_id: *const kf_id16_t,
+    epoch: *const kf_id16_t,
+    out_pairing: *mut *mut kf_pairing_t,
+) -> kf_status_t {
+    // SAFETY: by the caller.
+    let (owner, scout) = match unsafe { (out_handle(out_pairing), shared(scout)) } {
+        (Ok(owner), Ok(scout)) => (owner, scout),
+        _ => return KF_INVALID_ARGUMENT,
+    };
+    scout.call(|root| {
+        // SAFETY: by the caller.
+        let (instance_id, epoch) = unsafe { (*shared(instance_id)?, *shared(epoch)?) };
+        let runtime = RuntimeId {
+            instance_id: instance_id.into(),
+            epoch: epoch.into(),
+        };
+        let pairing = root.scout.begin_pairing_new_slot(runtime).map_err(status)?;
+        give(owner, kf_pairing_t::new(pairing, root));
+        Ok(())
+    })
+}
+
+/// # Safety
 /// See the header: `buffer` has room for `capacity` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kf_pairing_offer(
@@ -236,6 +263,54 @@ pub unsafe extern "C" fn kf_pairing_complete(
     out_session: *mut *mut kf_target_session_t,
 ) -> kf_status_t {
     // SAFETY: by the caller.
+    unsafe {
+        import(
+            pairing,
+            approval,
+            binding,
+            out_session,
+            |pairing, approval, binding| pairing.complete(approval, binding).map_err(status),
+        )
+    }
+}
+
+/// # Safety
+/// See the header: `binding` is null or points to a view.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kf_pairing_complete_new_slot(
+    pairing: *mut kf_pairing_t,
+    target: *const kf_trusted_target_t,
+    approval: kf_bytes_view_t,
+    binding: *const kf_bytes_view_t,
+    out_session: *mut *mut kf_target_session_t,
+) -> kf_status_t {
+    // SAFETY: by the caller.
+    unsafe {
+        import(
+            pairing,
+            approval,
+            binding,
+            out_session,
+            |pairing, approval, binding| {
+                let target = trusted(shared(target)?)?;
+                pairing
+                    .complete_new_slot(target, approval, binding)
+                    .map_err(status)
+            },
+        )
+    }
+}
+
+/// # Safety
+/// As for `kf_pairing_complete`.
+unsafe fn import(
+    pairing: *mut kf_pairing_t,
+    approval: kf_bytes_view_t,
+    binding: *const kf_bytes_view_t,
+    out_session: *mut *mut kf_target_session_t,
+    complete: impl FnOnce(&Pairing, &[u8], Option<&[u8]>) -> Checked<ScoutSession>,
+) -> kf_status_t {
+    // SAFETY: by the caller.
     let (owner, handle) = match unsafe { (out_handle(out_session), shared(pairing)) } {
         (Ok(owner), Ok(pairing)) => (owner, pairing),
         _ => return KF_INVALID_ARGUMENT,
@@ -249,7 +324,7 @@ pub unsafe extern "C" fn kf_pairing_complete(
             // SAFETY: by the caller.
             Some(unsafe { bytes(*shared(binding)?) }?)
         };
-        let session = pairing.complete(approval, binding).map_err(status)?;
+        let session = complete(pairing, approval, binding)?;
         give(owner, kf_target_session_t::new(session, &handle.child.0));
         Ok(())
     })

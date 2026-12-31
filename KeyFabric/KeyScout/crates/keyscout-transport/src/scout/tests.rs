@@ -412,6 +412,68 @@ fn an_offer_waits_until_it_is_used_or_given_up() {
 }
 
 #[test]
+fn offers_for_new_slots_wait_side_by_side() {
+    let limits = ScoutLimits {
+        pending_offers: 3,
+        ..ScoutLimits::default()
+    };
+    let bench = bench_with(limits, &[], |_| Act::Silent);
+    let runtime = trusted(3).runtime;
+    let begin = || bench.scout.begin_pairing_new_slot(runtime);
+    let (first, second, known) = (
+        begin().unwrap(),
+        begin().unwrap(),
+        bench.scout.begin_pairing(trusted(3)).unwrap(),
+    );
+    assert_eq!(begin().err(), Some(ScoutError::TooManyOffers));
+    let [offer, other, third] = [&first, &second, &known].map(|p| p.public_offer().unwrap());
+    assert!(offer != other && other != third && offer != third);
+
+    // Each kind has its own way in, and no failed attempt uses anything up.
+    let forbidden = Some(ScoutError::Pairing(PairingError::Forbidden));
+    let paper = approval(&offer, 4, 4);
+    assert_eq!(first.complete(&paper, None).err(), forbidden);
+    let known_paper = approval(&third, 3, 3);
+    let wrong_way = known.complete_new_slot(trusted(3), &known_paper, None);
+    assert_eq!(wrong_way.err(), forbidden);
+    // Another slot than the user was told, another epoch, the approval of the other offer.
+    let mut elsewhere = trusted(4);
+    elsewhere.runtime.epoch = Id16::from_bytes([9; 16]);
+    for (target, paper) in [
+        (trusted(5), &paper),
+        (elsewhere, &paper),
+        (trusted(4), &approval(&other, 4, 4)),
+    ] {
+        assert_eq!(
+            first.complete_new_slot(target, paper, None).err(),
+            forbidden
+        );
+    }
+    let unreadable = first.complete_new_slot(trusted(4), &paper, Some(b"{}"));
+    assert_eq!(
+        unreadable.err(),
+        Some(ScoutError::Pairing(PairingError::BadRequest))
+    );
+    assert_eq!(bench.waiting_offers(), 3);
+
+    let session = first.complete_new_slot(trusted(4), &paper, None).unwrap();
+    assert_eq!(session.target().slot_id, Id16::from_bytes([4; 16]));
+    let again = first.complete_new_slot(trusted(4), &paper, None);
+    assert_eq!(again.err(), Some(ScoutError::OfferGone));
+    known.complete(&known_paper, None).unwrap();
+
+    // They expire, are given up and end with the stop like the others.
+    bench.clock.set(1_000 + 600_000);
+    assert_eq!(second.public_offer().err(), Some(ScoutError::OfferGone));
+    drop(begin().unwrap());
+    assert_eq!(bench.waiting_offers(), 0);
+    let last = begin().unwrap();
+    bench.scout.stop(LONG).unwrap();
+    assert_eq!(last.public_offer().err(), Some(ScoutError::OfferGone));
+    assert_eq!(begin().err(), Some(ScoutError::Stopping));
+}
+
+#[test]
 fn an_offer_expires_on_time_and_with_the_clock() {
     let ttl = 600_000;
     let bench = bench(|_| Act::Silent);

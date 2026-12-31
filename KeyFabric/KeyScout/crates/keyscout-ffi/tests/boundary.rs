@@ -179,6 +179,11 @@ fn null_and_misaligned_pointers_are_refused() {
             kf_pairing_begin(scout, &target(4), null_mut()),
             kf_pairing_begin(scout, null(), &mut none),
             kf_pairing_begin(null_mut(), &target(4), &mut none),
+            kf_pairing_begin_new_slot(scout, &lease, &lease, null_mut()),
+            kf_pairing_begin_new_slot(scout, null(), &lease, &mut none),
+            kf_pairing_begin_new_slot(scout, &lease, null(), &mut none),
+            kf_pairing_begin_new_slot(null_mut(), &lease, &lease, &mut none),
+            kf_pairing_complete_new_slot(null_mut(), &target(4), key, null(), &mut null_mut()),
             kf_pairing_offer(null_mut(), null_mut(), 0, &mut len),
             kf_pairing_complete(null_mut(), key, null(), &mut null_mut()),
             kf_pairing_release(null_mut()),
@@ -357,6 +362,52 @@ fn pairing_keeps_its_offer_until_it_is_used() {
         kf_target_session_binding_text(session, KF_BINDING_BASE_URL, null_mut(), 0, &mut len)
     };
     assert_eq!(binding, KF_NOT_FOUND);
+}
+
+#[test]
+fn a_new_slot_is_named_after_the_approval() {
+    let mut bench = Bench::new();
+    let known = target(3);
+    // SAFETY: living handle and valid pointers.
+    let begin = |pairing: &mut *mut kf_pairing_t| unsafe {
+        kf_pairing_begin_new_slot(bench.scout, &known.instance_id, &known.epoch, pairing)
+    };
+    let mut second = null_mut();
+    let mut first = null_mut();
+    assert_eq!((begin(&mut first), begin(&mut second)), (KF_OK, KF_OK));
+    // SAFETY: a living handle nobody else uses.
+    assert_eq!(unsafe { kf_pairing_release(&mut second) }, KF_OK);
+    bench.pairing = first;
+    let paper = approval(&bench.offer(), 3);
+    assert_eq!(bench.complete(&paper, None), KF_FORBIDDEN);
+
+    let complete = |target: *const kf_trusted_target_t| {
+        let mut session = core::ptr::dangling_mut();
+        // SAFETY: living handle and valid pointers, or null.
+        let status = unsafe {
+            kf_pairing_complete_new_slot(first, target, view(&paper), null(), &mut session)
+        };
+        assert_eq!(session.is_null(), status != KF_OK);
+        (status, session)
+    };
+    let mut elsewhere = known;
+    elsewhere.epoch.bytes[0] ^= 1;
+    let nameless = kf_trusted_target_t {
+        profile_id: text(""),
+        ..known
+    };
+    assert_eq!(complete(null()).0, KF_INVALID_ARGUMENT);
+    assert_eq!(complete(&nameless).0, KF_INVALID_ARGUMENT);
+    assert_eq!(complete(&target(4)).0, KF_FORBIDDEN);
+    assert_eq!(complete(&elsewhere).0, KF_FORBIDDEN);
+    let (status, session) = complete(&known);
+    assert_eq!(status, KF_OK);
+    bench.session = session;
+    let mut info = sized!(kf_session_info_t);
+    // SAFETY: living handle and valid pointer.
+    assert_eq!(unsafe { kf_target_session_info(session, &mut info) }, KF_OK);
+    assert_eq!((info.slot_id, info.epoch), (known.slot_id, known.epoch));
+    assert_eq!(complete(&known).0, KF_EXPIRED);
 }
 
 #[test]

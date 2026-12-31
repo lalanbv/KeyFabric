@@ -5,8 +5,8 @@
 
 use keyscout_core::{
     AuthScheme, CertificatePin, MAX_CA_DER_BYTES, MAX_MATERIAL_BYTES, MAX_REGISTRY_BYTES,
-    PairingError, PendingOffer, RuntimeId, TlsBoundary, TrustedTarget, decode_approval,
-    decode_binding, decode_directed_target, decode_offer, decode_registry,
+    NewSlotOffer, PairingError, PendingOffer, RuntimeId, TlsBoundary, TrustedTarget,
+    decode_approval, decode_binding, decode_directed_target, decode_offer, decode_registry,
 };
 use keyscout_types::{Capability, Id16, ProfileId};
 
@@ -140,6 +140,31 @@ fn largest_root_fits_the_material_limit() {
             Err(PairingError::BadRequest)
         );
     }
+}
+
+#[test]
+fn an_offer_for_a_new_slot_gets_its_target_later() {
+    let pin = CertificatePin::new(&[0x30, 0x82, 0x01], [0x07; 32]).unwrap();
+    let open = NewSlotOffer::new(runtime(), id(OFFER), pin);
+    // On the wire it is an offer like any other.
+    assert_eq!(open.encode(), pending().encode());
+    assert_eq!(open.offer(), pending().offer());
+    let placed = open.at(target()).unwrap();
+    assert_eq!(placed, pending());
+    let (approval, binding) = (approval(|_| {}), binding(|_| {}));
+    let grant = placed.import(&approval, Some(&binding)).unwrap();
+    assert_eq!(grant.target.slot_id, id(SLOT));
+
+    let mut elsewhere = target();
+    elsewhere.runtime.epoch = id(OTHER_EPOCH);
+    assert_eq!(open.at(elsewhere), Err(PairingError::Forbidden));
+    // The approval still has to name the slot the user was told.
+    let mut other = target();
+    other.slot_id = id(GRANT);
+    assert_eq!(
+        open.at(other).unwrap().import(&approval, Some(&binding)),
+        Err(PairingError::Forbidden)
+    );
 }
 
 #[test]

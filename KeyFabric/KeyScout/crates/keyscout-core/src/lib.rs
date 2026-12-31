@@ -20,10 +20,10 @@ mod session;
 pub use frame::{FrameBuffer, MAX_BODY_BYTES, MAX_FRAME_BYTES};
 pub use pairing::{
     AuthScheme, BindingConfirmation, CertificatePin, GrantCapabilities, MAX_CA_DER_BYTES,
-    MAX_MATERIAL_BYTES, MAX_REGISTRY_BYTES, OfferMaterial, PAIRING_REVISION, PairedGrant,
-    PairingApproval, PairingError, PendingOffer, RegistryCandidate, RuntimeId, TlsBoundary,
-    TrustedTarget, decode_approval, decode_binding, decode_directed_target, decode_offer,
-    decode_registry,
+    MAX_MATERIAL_BYTES, MAX_REGISTRY_BYTES, NewSlotOffer, OfferMaterial, PAIRING_REVISION,
+    PairedGrant, PairingApproval, PairingError, PendingOffer, RegistryCandidate, RuntimeId,
+    TlsBoundary, TrustedTarget, decode_approval, decode_binding, decode_directed_target,
+    decode_offer, decode_registry,
 };
 pub use request::{ApiKeyRef, EncodeError, Request, SettingChange, encode_request};
 pub use response::{

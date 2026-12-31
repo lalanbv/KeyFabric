@@ -7,7 +7,12 @@
 
 use std::collections::BTreeSet;
 
-use keynexus_types::{CatalogEvidence as HostEvidence, ModelEntryId, SettingId, SettingObjectAcl};
+use keynexus_host::ConfigTargetRowSpec;
+use keynexus_types::{
+    AllowedOperations, AuthMode, BindingId, CanonicalDestination, CatalogEvidence as HostEvidence,
+    DisplayLabel, EndpointId, ModelEntryId, OperationKind, ProviderBinding, SettingId,
+    SettingObjectAcl, SlotVisibility,
+};
 use keyscout_core::{ModelView, ReadIntent, SettingChange, SettingView};
 use keyscout_types::{
     CatalogEvidence, CredentialRelation, ModelOperation, ModelOperations, OwnerRelation, PageLimit,
@@ -418,6 +423,134 @@ pub fn controllers_share_and_copy_settings(run: &RunDirectory) {
     assert_eq!(guest.ids(), before);
     assert_eq!(guest.models(copy).unwrap().len(), 2);
     other.session.get_slot().unwrap();
+    scout.stop(LIMIT).unwrap();
+}
+
+/// 宿主可信页面上的一行：为 `offer` 新建一条没有模型的设置。
+fn new_setting(profile: &keynexus_types::ProfileId, nth: u8, offer: &[u8]) -> ConfigTargetRowSpec {
+    ConfigTargetRowSpec {
+        profile_id: profile.clone(),
+        setting_label: DisplayLabel::new(format!("New {nth}")).unwrap(),
+        slot_label: None,
+        binding: ProviderBinding {
+            binding_id: BindingId::from_bytes([0x71 + nth; 16]),
+            provider_id: ProviderId::new("openai").unwrap(),
+            endpoint_id: EndpointId::new("primary").unwrap(),
+            destination: CanonicalDestination::parse_https("https://api.example.invalid/v1")
+                .unwrap(),
+            auth_mode: AuthMode::ApiKey,
+            allowed_operations: AllowedOperations::single(OperationKind::OpenAiResponses),
+        },
+        access_policy: SlotAccessPolicy {
+            visibility: SlotVisibility::Private,
+            pair: true,
+            inspect: true,
+            write_credential: true,
+            preview_config: true,
+            write_config: true,
+            ..SlotAccessPolicy::private()
+        },
+        initial_models: Vec::new(),
+        offer: decode_pairing_offer_json(offer).unwrap(),
+        capabilities: GrantCapabilities {
+            renew: false,
+            get_key: false,
+            preview_config: true,
+            edit_own_settings: true,
+            ..ALL_BUT_SETTINGS
+        },
+        grant_ttl_ms: 600_000,
+        binding_disclosure: Some(BindingDisclosureSpec {
+            audience: "api.example.invalid".to_owned(),
+            dialect: ProviderId::new("openai").unwrap(),
+            api_version: None,
+            auth_scheme: AuthScheme::Bearer,
+            scope: None,
+            tls_boundary: TlsBoundary::Direct,
+        }),
+    }
+}
+
+/// 控制方先提议，宿主批准时才建立设置与 slot（[多配置流程](../../../../Docs/17-multi-config-catalog.md)
+/// 第 3 节）。每份提议只得到自己的一条，失败的一行不影响其他行。
+pub fn one_batch_makes_several_settings(run: &RunDirectory) {
+    let served = Served::start(run);
+    let host = &served.host;
+    let scout = ScoutBuilder::new(ScoutClock::at(100_000)).build().unwrap();
+    let runtime = served.trusted(host.slot_id).runtime;
+    let offers: Vec<_> = (0..3)
+        .map(|_| scout.begin_pairing_new_slot(runtime).unwrap())
+        .collect();
+    let papers: Vec<_> = offers.iter().map(|o| o.public_offer().unwrap()).collect();
+    // 第二行误用了第一份提议。
+    let rows = (0..)
+        .zip([&papers[0], &papers[0], &papers[2]])
+        .map(|(nth, paper)| new_setting(&host.profile_id, nth, paper))
+        .collect();
+    let owner = OwnerId::from_bytes([7; 16]);
+    let made = served
+        .control
+        .approve_config_targets_with_owner(rows, Some(owner))
+        .unwrap();
+    assert_eq!(made[1].as_ref().err(), Some(&NexusError::Forbidden));
+    let made = [&made[0], &made[2]].map(|row| row.as_ref().unwrap());
+
+    let paired = [(&offers[0], made[0]), (&offers[2], made[1])];
+    let mut controllers = paired.map(|(offer, row)| {
+        let approval = encode_pairing_approval_json(&row.material.approval).unwrap();
+        let binding = row.material.binding_confirmation.as_ref().unwrap();
+        let binding = encode_binding_confirmation_json(binding).unwrap();
+        let import =
+            |slot| offer.complete_new_slot(served.trusted(slot), &approval, Some(&binding));
+        // 可信页面告知的 slot 与批准不符，提议仍可继续使用。
+        let forbidden = ScoutError::Pairing(keyscout_core::PairingError::Forbidden);
+        assert_eq!(import(host.slot_id).err(), Some(forbidden));
+        let session = import(row.slot_id).unwrap();
+        let slot = session.get_slot().unwrap();
+        assert_eq!((slot.rev, slot.credential_rev), (row.slot_rev, None));
+        Controller {
+            session,
+            grant: row.grant_id,
+            next_seq: 1,
+        }
+    });
+
+    // 各自只看到、也只能修改自己的那一条。所有者相同也不例外。
+    let own = made.map(|row| Id16::from_bytes(*row.setting_id.as_bytes()));
+    let operations = ModelOperations::new(&[ModelOperation::OpenAiResponses]).unwrap();
+    for (nth, controller) in controllers.iter_mut().enumerate() {
+        assert_eq!(controller.ids(), BTreeSet::from([*own[nth].as_bytes()]));
+        assert_eq!(controller.preview(own[1 - nth]), Err(ErrorCode::Forbidden));
+        let shown = controller.preview(own[nth]).unwrap();
+        assert_eq!(shown.owner, OwnerRelation::Own);
+        assert!(shown.binding.is_some());
+        assert!(controller.models(own[nth]).unwrap().is_empty());
+        let change = SettingChange::AddModel {
+            provider_model_id: &ProviderModelId::new("model-one").unwrap(),
+            label: &label("Model"),
+            operations,
+        };
+        updated(controller.update(own[nth], 0, change), own[nth], 1);
+    }
+
+    // 批准不代为开启外部写入。开启其中一条，另一条仍然拒绝。
+    for controller in &mut controllers {
+        let rev = controller.rev();
+        controller.refused(acquire(rev.0), ErrorCode::Unavailable);
+    }
+    let admin = host.runtime.local_admin(made[0].slot_id).unwrap();
+    admin.allow_external(admin.snapshot().unwrap().rev).unwrap();
+    let rev = controllers[0].rev();
+    assert!(matches!(
+        controllers[0].settled(acquire(rev.0)),
+        Outcome::Acquired { .. }
+    ));
+    let rev = controllers[1].rev();
+    controllers[1].refused(acquire(rev.0), ErrorCode::Unavailable);
+    // 撤销一条的授权，另一条照常。
+    admin.remove_grant(controllers[0].grant).unwrap();
+    assert!(controllers[0].session.get_slot().is_err());
+    controllers[1].session.get_slot().unwrap();
     scout.stop(LIMIT).unwrap();
 }
 

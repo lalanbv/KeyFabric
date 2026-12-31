@@ -499,6 +499,12 @@ kf_status_t kf_directed_target_decode(kf_bytes_view_t locator, kf_id16_t *out_in
 kf_status_t kf_pairing_begin(kf_scout_t *scout, const kf_trusted_target_t *target,
                              kf_pairing_t **out_pairing);
 
+/* For a slot that the host makes only when it approves. `instance_id` and `epoch` come from
+ * kf_directed_target_decode. Several such offers may wait. Go on with
+ * kf_pairing_complete_new_slot. */
+kf_status_t kf_pairing_begin_new_slot(kf_scout_t *scout, const kf_id16_t *instance_id,
+                                      const kf_id16_t *epoch, kf_pairing_t **out_pairing);
+
 /* Writes the PairingOffer for the trusted host. It holds nothing secret. *out_len is the needed
  * capacity, also with KF_BUFFER_TOO_SMALL. KF_EXPIRED: begin a new pairing. */
 kf_status_t kf_pairing_offer(kf_pairing_t *pairing, uint8_t *buffer, size_t capacity,
@@ -510,6 +516,13 @@ kf_status_t kf_pairing_offer(kf_pairing_t *pairing, uint8_t *buffer, size_t capa
 kf_status_t kf_pairing_complete(kf_pairing_t *pairing, kf_bytes_view_t approval,
                                 const kf_bytes_view_t *binding,
                                 kf_target_session_t **out_session);
+
+/* The same for an offer from kf_pairing_begin_new_slot. `target` names the slot that the host has
+ * made. It has to come from the trusted channel next to the material, not out of the approval: the
+ * two are compared. KF_FORBIDDEN also when the pairing was begun with the other function. */
+kf_status_t kf_pairing_complete_new_slot(kf_pairing_t *pairing, const kf_trusted_target_t *target,
+                                         kf_bytes_view_t approval, const kf_bytes_view_t *binding,
+                                         kf_target_session_t **out_session);
 
 /* Gives an unused offer up. */
 kf_status_t kf_pairing_release(kf_pairing_t **owner);
