@@ -188,7 +188,7 @@ gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only KeyFabric/Tools/check
 
 两个动态库若均导出 `kf_reveal_buffer_clear`，调用方须从相应库的句柄解析，禁止依赖全局符号查找顺序。首版不支持在同一程序同时静态链接两个 SDK。动态库并用仍须以双库装载、调用和独立排空测试验收。
 
-**宿主对外管理的接入条件（[#345 第三部分](https://github.com/lalanbv/KeyFabric/issues/345#issuecomment-8193116322)）。** 调用方驱动监听、分步确认和按特性导出符合宿主边界。当前只接通可选依赖，以下是交给封装方的实现与复验要求，函数签名、头文件及平台验证仍待交付。
+**宿主对外管理的接入条件（[#345 第三部分](https://github.com/lalanbv/KeyFabric/issues/345#issuecomment-8193116322)）。** 调用方驱动监听、分步确认和按特性导出符合宿主边界。候选实现见[对外管理头文件](../KeyNexus/crates/keynexus-ffi/include/keynexus_control.h)与[复跑说明](../KeyNexus/Docs/i6-host-c-abi-checks.md#对外管理)，三种构建与两个动态库的配合见[对照程序](../Tests/ffi-control/README.md)。控制时钟由宿主提供，尚无平台时钟通过验收。以下是实现与复验要求。
 
 - 默认 `keynexus-ffi` 仅提供本地接口，保留 Rust 1.85。只有它自身开启 `control`（Rust 1.88 起）才可导出管理函数。下层包启用同名特性不能改变默认库的导出。分别核对两种构建的头文件、动态符号和调用结果。
 - 由调用方线程驱动有界监听，库不另起后台线程。先绑定本次实例与代际，监听就绪后才发布登记。启动中途失败须撤回本次发布、关闭端点并停止已创建的控制期。重开不得复用旧句柄或旧代际的确认。见[宿主身份与握手](../KeyNexus/Docs/i2-control-checks.md#kf-12-宿主身份与握手信任根)。

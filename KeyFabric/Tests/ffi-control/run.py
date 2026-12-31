@@ -1,0 +1,832 @@
+#!/usr/bin/env python3
+"""宿主对外管理的 C 接口对照（KF-18，#345）。需要 Rust 1.88 与 Python 3.11，Linux 上另需 nm。
+
+    python -B KeyFabric/Tests/ffi-control/run.py
+
+构建 keynexus-ffi 的三种动态库并比较导出，再把带 control 的一种与 keyscout-ffi 装入本进程，只经两个
+头文件中的函数配对、写入、取钥、撤销、停止与重开。结构按头文件手写，不读取 Rust 源码。
+
+动态库放在临时目录。Linux 使用私有的 XDG_RUNTIME_DIR。Windows 会在本用户的运行目录中短暂登记一个
+合成宿主，结束时撤下。只用合成 Key，不访问网络。
+"""
+
+import contextlib
+import ctypes as c
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from ctypes import byref
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WINDOWS = os.name == "nt"
+NEXUS_H = ROOT / "KeyNexus/crates/keynexus-ffi/include/keynexus.h"
+CONTROL_H = ROOT / "KeyNexus/crates/keynexus-ffi/include/keynexus_control.h"
+SCOUT_H = ROOT / "KeyScout/crates/keyscout-ffi/include/keyscout.h"
+
+LOWER = "keynexus-host/control,keynexus-transport/control"
+BUILDS = {
+    "default": ("KeyNexus", "keynexus-ffi", []),
+    # 只有下层包开启同名特性。
+    "lower": ("KeyNexus", "keynexus-ffi", ["-p", "keynexus-transport", "--features", LOWER]),
+    "control": ("KeyNexus", "keynexus-ffi", ["--features", "control"]),
+    "scout": ("KeyScout", "keyscout-ffi", []),
+}
+
+KEY = b"kf-synthetic-baseline"
+LENT = b"kf-synthetic-lent"
+
+
+def build(work):
+    """逐个构建并复制，三种宿主库在 cargo 的目录里同名。"""
+    libraries = {}
+    for kind, (sdk, package, extra) in BUILDS.items():
+        name = package.replace("-", "_")
+        name = f"{name}.dll" if WINDOWS else f"lib{name}.so"
+        done = subprocess.run(
+            ["cargo", "build", "--manifest-path", str(ROOT / sdk / "Cargo.toml"), "-p", package]
+            + [*extra, "--locked", "--message-format=json-render-diagnostics"],
+            stdout=subprocess.PIPE,
+            check=True,
+            encoding="utf-8",
+        )
+        found = [
+            path
+            for message in map(json.loads, done.stdout.splitlines())
+            if message["reason"] == "compiler-artifact"
+            for path in message["filenames"]
+            if Path(path).name == name
+        ]
+        assert len(found) == 1, (kind, found)
+        libraries[kind] = work / f"{kind}-{name}"
+        shutil.copy2(found[0], libraries[kind])
+    return libraries
+
+
+# ---- 导出 ----
+
+
+def pe_exports(data):
+    """PE 导出表中的名称。"""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe : pe + 4] == b"PE\0\0"
+    sections, optional = struct.unpack_from("<H", data, pe + 6)[0], pe + 24
+    assert struct.unpack_from("<H", data, optional)[0] == 0x20B, "只支持 64 位"
+    table = optional + struct.unpack_from("<H", data, pe + 20)[0]
+
+    def at(rva):
+        for n in range(sections):
+            size, start, raw_size, raw = struct.unpack_from("<4I", data, table + 40 * n + 8)
+            if start <= rva < start + max(size, raw_size):
+                return raw + rva - start
+        raise ValueError(rva)
+
+    directory = at(struct.unpack_from("<I", data, optional + 112)[0])
+    count = struct.unpack_from("<I", data, directory + 24)[0]
+    names = at(struct.unpack_from("<I", data, directory + 32)[0])
+    starts = [at(rva) for rva in struct.unpack_from(f"<{count}I", data, names)]
+    return {data[start : data.index(0, start)].decode() for start in starts}
+
+
+def exports(path):
+    if WINDOWS:
+        return pe_exports(path.read_bytes())
+    listed = subprocess.run(
+        ["nm", "-D", "--defined-only", "--format=posix", str(path)],
+        stdout=subprocess.PIPE,
+        check=True,
+        encoding="utf-8",
+    )
+    return {line.split()[0] for line in listed.stdout.splitlines()}
+
+
+def code(header):
+    return re.sub(r"/\*.*?\*/", "", header.read_text(encoding="utf-8"), flags=re.S)
+
+
+def declared(header):
+    return set(re.findall(r"^(?:kf_status_t|uint32_t|void) (kf_\w+)\(", code(header), re.M))
+
+
+def check_exports(libraries):
+    local, control = declared(NEXUS_H), declared(CONTROL_H)
+    assert (len(local), len(control)) == (25, 18) and not local & control
+    assert exports(libraries["default"]) == local
+    assert exports(libraries["lower"]) == local, "下层特性改变了默认库的导出"
+    assert exports(libraries["control"]) == local | control
+    assert exports(libraries["scout"]) == declared(SCOUT_H)
+
+
+# ---- 头文件中的结构 ----
+
+u8, u32, u64 = c.c_uint8, c.c_uint32, c.c_uint64
+id16 = u8 * 16
+
+
+class View(c.Structure):
+    _fields_ = [("ptr", c.c_char_p), ("len", c.c_size_t)]
+
+
+class Buffer(c.Structure):
+    _fields_ = [("ptr", c.c_void_p), ("capacity", c.c_size_t), ("len", c.c_size_t)]
+
+
+class Text64(c.Structure):
+    _fields_ = [("len", u8), ("bytes", u8 * 64)]
+
+
+class Text256(c.Structure):
+    _fields_ = [("len", c.c_uint16), ("bytes", u8 * 256)]
+
+
+class Sized(c.Structure):
+    _fields_ = [("size", u32), ("version", u32)]
+
+    def __init__(self, **members):
+        super().__init__(c.sizeof(self), 1)
+        for name, value in members.items():
+            setattr(self, name, value)
+
+
+class LocalSetting(Sized):
+    _fields_ = [("operations", u32), ("reserved", u32), ("binding_id", id16), ("base_url", View)]
+    _fields_ += [("provider_id", Text64), ("endpoint_id", Text64), ("label", Text64)]
+    _fields_ += [("reserved_tail", u8 * 5)]
+
+
+class ModelSpec(c.Structure):
+    _fields_ = [("operations", u32), ("enabled", u8), ("reserved", u8)]
+    _fields_ += [("provider_model_id", Text256), ("label", Text64), ("reserved_tail", u8 * 3)]
+
+
+class LocalSlot(Sized):
+    _fields_ = [("rev", u64), ("policy_rev", u64), ("credential_rev", u64)]
+    _fields_ += [("last_admitted_credential_rev", u64), ("change_seq", u64), ("state", u32)]
+    _fields_ += [("external_writes_allowed", u8), ("reserved", u8 * 3), ("slot_id", id16)]
+    _fields_ += [("binding_id", id16), ("profile_id", Text64), ("provider_id", Text64)]
+    _fields_ += [("endpoint_id", Text64), ("reserved_tail", u8 * 5)]
+
+
+class Evidence(Sized):
+    _fields_ = [("tls_boundary", u32), ("tls_chain_verified", u8), ("followed_redirect", u8)]
+    _fields_ += [("reused_from_pool", u8), ("peer_ip_len", u8), ("peer_ip", id16)]
+    _fields_ += [("pool_policy_epoch", u64), ("current_policy_epoch", u64)]
+    _fields_ += [("dialed_base_url", View), ("tls_server_name", View), ("proxy_authority", View)]
+
+
+class Policy(Sized):
+    _fields_ = [("tls_boundary", u32), ("allow", u8 * 4), ("approved_proxy_authority", View)]
+
+
+CLOCK = c.CFUNCTYPE(u32, c.c_void_p, c.POINTER(u64), c.POINTER(u64))
+
+
+class ControlOptions(Sized):
+    _fields_ = [("clock_sample", CLOCK), ("clock_context", c.c_void_p), ("label", Text64)]
+    _fields_ += [("reserved_tail", u8 * 7)]
+
+
+class ControlInfo(Sized):
+    _fields_ = [("state", u32), ("connections", u32), ("clock_failed", u8), ("published", u8)]
+    _fields_ += [("reserved", u8 * 6), ("instance_id", id16), ("epoch", id16)]
+
+
+class GrantRequest(Sized):
+    _fields_ = [("capabilities", u32), ("has_owner", u8), ("has_binding", u8)]
+    _fields_ += [("reserved", u8 * 2), ("ttl_ms", u64), ("owner_id", id16), ("auth_scheme", u32)]
+    _fields_ += [("tls_boundary", u32), ("audience", View), ("scope", View), ("dialect", Text64)]
+    _fields_ += [("api_version", Text64), ("reserved_tail", u8 * 6)]
+
+
+class ConfirmationInfo(Sized):
+    _fields_ = [("ttl_ms", u64), ("observed_rev", u64), ("deadline_ms", u64)]
+    _fields_ += [("capabilities", u32), ("approved", u8), ("reserved", u8 * 3)]
+    _fields_ += [("instance_id", id16), ("epoch", id16), ("slot_id", id16), ("offer_id", id16)]
+    _fields_ += [("client_leaf_sha256", u8 * 32), ("profile_id", Text64), ("reserved_tail", u8 * 7)]
+
+
+class Grant(c.Structure):
+    _fields_ = [("remaining_ms", u64), ("capabilities", u32), ("holds_lease", u8)]
+    _fields_ += [("pending_key_read", u8), ("reserved", u8 * 2), ("grant_id", id16)]
+    _fields_ += [("client_leaf_sha256", u8 * 32)]
+
+
+class TrustedTarget(c.Structure):
+    _fields_ = [("instance_id", id16), ("epoch", id16), ("slot_id", id16), ("profile_id", Text64)]
+
+
+class Candidate(c.Structure):
+    _fields_ = [("instance_id", id16), ("epoch", id16), ("label", Text64), ("has_label", u8)]
+
+
+class SessionInfo(Sized):
+    _fields_ = [("capabilities", u32), ("has_binding", u8), ("has_setting", u8)]
+    _fields_ += [("reserved", u8 * 2), ("instance_id", id16), ("epoch", id16), ("slot_id", id16)]
+    _fields_ += [("grant_id", id16), ("binding_id", id16), ("setting_id", id16)]
+    _fields_ += [("profile_id", Text64), ("reserved_tail", u8 * 3)]
+
+
+class SlotSnapshot(Sized):
+    _fields_ = [("rev", u64), ("policy_rev", u64), ("credential_rev", u64)]
+    _fields_ += [("last_admitted_credential_rev", u64), ("state", u32), ("capabilities", u32)]
+    _fields_ += [("lease", u32), ("lease_remaining_ms", u32), ("present", u32)]
+    _fields_ += [("external_writes_allowed", u8), ("reserved", u8 * 3), ("lease_id", id16)]
+    _fields_ += [("instance_id", id16), ("epoch", id16), ("slot_id", id16), ("profile_id", Text64)]
+    _fields_ += [("application_id", Text64), ("provider_id", Text64), ("endpoint_id", Text64)]
+    _fields_ += [("display_name", Text64), ("application_version", Text64)]
+    _fields_ += [("sdk_version", Text64), ("slot_label", Text64)]
+
+
+class WriteReport(Sized):
+    _fields_ = [("kind", u32), ("outcome", u32), ("host_error", u32), ("reserved", u32)]
+    _fields_ += [("seq", u64), ("rev", u64), ("lease_id", id16), ("setting_id", id16)]
+    _fields_ += [("model_entry_id", id16)]
+
+
+LAYOUTS = {
+    "kf_bytes_view_t": View,
+    "kf_reveal_buffer_t": Buffer,
+    "kf_auth_buffer_t": Buffer,
+    "kf_text64_t": Text64,
+    "kf_text256_t": Text256,
+    "kf_local_setting_t": LocalSetting,
+    "kf_model_spec_t": ModelSpec,
+    "kf_local_slot_t": LocalSlot,
+    "kf_connection_evidence_t": Evidence,
+    "kf_control_options_t": ControlOptions,
+    "kf_control_info_t": ControlInfo,
+    "kf_grant_request_t": GrantRequest,
+    "kf_confirmation_info_t": ConfirmationInfo,
+    "kf_grant_t": Grant,
+    "kf_trusted_target_t": TrustedTarget,
+    "kf_candidate_t": Candidate,
+    "kf_session_info_t": SessionInfo,
+    "kf_slot_snapshot_t": SlotSnapshot,
+    "kf_write_report_t": WriteReport,
+}
+
+
+def check_layouts():
+    seen = set()
+    for header in (NEXUS_H, CONTROL_H, SCOUT_H):
+        text = code(header)
+        for name, size in re.findall(r"sizeof\((\w+)\) == (\d+)", text):
+            if name in LAYOUTS:
+                seen.add(name)
+                assert c.sizeof(LAYOUTS[name]) == int(size), name
+        for name, member, offset in re.findall(r"offsetof\((\w+), (\w+)\) == (\d+)", text):
+            if name in LAYOUTS:
+                assert getattr(LAYOUTS[name], member).offset == int(offset), (name, member)
+    assert seen == set(LAYOUTS)
+
+
+def constants():
+    """头文件中的枚举常量，两个 SDK 共有的必须同值。"""
+    found = {}
+    for header in (NEXUS_H, CONTROL_H, SCOUT_H):
+        for name, value in re.findall(r"\b(KF_\w+) = (\d+)", code(header)):
+            assert found.setdefault(name, int(value)) == int(value), name
+    return found
+
+
+K = constants()
+OK = K["KF_OK"]
+STATUS = {
+    K[name]: name
+    for name in re.findall(r"\b(KF_\w+) = \d+", code(NEXUS_H).split("enum {")[1].split("}")[0])
+}
+
+
+def text(value):
+    value = value.encode()
+    return Text64(len(value), (u8 * 64)(*value))
+
+
+def read(value):
+    return bytes(value.bytes[: value.len]).decode()
+
+
+def view(value):
+    return View(value, len(value))
+
+
+def endpoint(info):
+    """该实例的命名管道或 socket 是否存在。"""
+    sockets = os.environ.get("XDG_RUNTIME_DIR", "") + "/keyfabric/sock"
+    names = os.listdir("\\\\.\\pipe\\" if WINDOWS else sockets)
+    return any(bytes(info.instance_id).hex() in name for name in names)
+
+
+def expect(status, wanted="KF_OK"):
+    status = STATUS.get(status, status)
+    assert status == wanted, f"应得 {wanted}，实得 {status}"
+
+
+class Library:
+    """按库句柄取函数。调用期间不持有解释器锁。"""
+
+    def __init__(self, path):
+        self.loaded = c.CDLL(str(path))
+
+    def __getattr__(self, name):
+        function = getattr(self.loaded, name)
+        function.restype = u32
+        return function
+
+
+def material(function, *first):
+    buffer, length = c.create_string_buffer(K["KF_MAX_MATERIAL_BYTES"]), c.c_size_t()
+    expect(function(*first, buffer, c.c_size_t(len(buffer)), byref(length)))
+    return buffer.raw[: length.value]
+
+
+# ---- 宿主 ----
+
+
+class Host:
+    """一个设置，已自设 Key 并选中。"""
+
+    PROFILE, URL, NAME = "main", b"https://a.example.invalid/v1", b"a.example.invalid"
+
+    def __init__(self, library):
+        self.lib, self.nexus, self.admin = library, c.c_void_p(), c.c_void_p()
+        self.slot_id, setting_id, model_id = id16(), id16(), id16()
+        profile, rev, builder = text(self.PROFILE), u64(), c.c_void_p()
+        expect(library.kf_nexus_builder_create(byref(text("ffi-control")), byref(builder)))
+        expect(library.kf_nexus_builder_add_profile(builder, byref(profile), byref(text("Main"))))
+        setting = LocalSetting(
+            operations=K["KF_OP_OPENAI_RESPONSES"],
+            binding_id=id16(*[1] * 16),
+            base_url=view(self.URL),
+            provider_id=text("openai"),
+            endpoint_id=text("primary"),
+            label=text("Synthetic"),
+        )
+        model = ModelSpec(operations=K["KF_OP_OPENAI_RESPONSES"], enabled=1, label=text("Model"))
+        model.provider_model_id = Text256(4, (u8 * 256)(*b"fast"))
+        expect(
+            library.kf_nexus_builder_add_setting(
+                builder,
+                byref(profile),
+                byref(setting),
+                byref(model),
+                c.c_size_t(1),
+                byref(setting_id),
+                byref(self.slot_id),
+                byref(model_id),
+            )
+        )
+        expect(library.kf_nexus_start(builder, byref(self.nexus)))
+        expect(library.kf_nexus_builder_release(byref(builder)))
+        expect(library.kf_local_admin_open(self.nexus, byref(self.slot_id), byref(self.admin)))
+        expect(library.kf_local_set_key(self.admin, u64(0), view(KEY), byref(rev)))
+        expect(
+            library.kf_nexus_select(
+                self.nexus,
+                byref(profile),
+                u64(0),
+                byref(setting_id),
+                byref(model_id),
+                u32(K["KF_OP_OPENAI_RESPONSES"]),
+                byref(rev),
+            )
+        )
+
+    def slot(self):
+        slot = LocalSlot()
+        expect(self.lib.kf_local_slot_snapshot(self.admin, byref(slot)))
+        return slot
+
+    def key(self):
+        """一次本地请求取得的 Key，没有时为 None。"""
+        lib, attempt = self.lib, c.c_void_p()
+        expect(lib.kf_attempt_prepare(self.nexus, byref(text(self.PROFILE)), byref(attempt)))
+        seen = Evidence(tls_boundary=K["KF_TLS_DIRECT"], tls_chain_verified=1, peer_ip_len=4)
+        seen.peer_ip = id16(93, 184, 216, 34)
+        seen.dialed_base_url, seen.tls_server_name = view(self.URL), view(self.NAME)
+        policy = Policy(tls_boundary=K["KF_TLS_DIRECT"])
+        memory, revision = c.create_string_buffer(K["KF_MAX_KEY_BYTES"]), u64()
+        buffer = Buffer(c.addressof(memory), len(memory), 0)
+        status = lib.kf_attempt_admit_auth(
+            attempt, byref(seen), byref(policy), byref(buffer), byref(revision)
+        )
+        key = memory.raw[: buffer.len]
+        lib.kf_auth_buffer_clear(byref(buffer))
+        expect(lib.kf_attempt_finish(byref(attempt)))
+        if status == K["KF_NOT_FOUND"]:
+            return None
+        expect(status)
+        return key
+
+    def local(self, name, *arguments):
+        """以当前 rev 调用一个本地管理函数。"""
+        rev = u64()
+        expect(getattr(self.lib, name)(self.admin, u64(self.slot().rev), *arguments, byref(rev)))
+        assert self.slot().rev == rev.value
+
+    def share(self, *access):
+        self.local("kf_local_set_access", u32(sum(K[f"KF_ACCESS_{name}"] for name in access)))
+
+    def grants(self):
+        items, count = (Grant * K["KF_MAX_SLOT_GRANTS"])(), c.c_size_t()
+        expect(self.lib.kf_local_list_grants(self.admin, items, c.c_size_t(8), byref(count)))
+        return items[: count.value]
+
+    def revoke(self, grant):
+        expect(self.lib.kf_local_remove_grant(self.admin, byref(grant), None))
+
+    def close(self):
+        expect(self.lib.kf_nexus_stop(self.nexus, u32(10_000)))
+        expect(self.lib.kf_local_admin_release(byref(self.admin)))
+        expect(self.lib.kf_nexus_destroy(byref(self.nexus)))
+        assert not self.nexus
+
+
+class Control:
+    """一个控制期，由两个线程接待。时钟只供测试：本进程运行期间不会休眠。"""
+
+    THREADS = 2
+
+    def __init__(self, host):
+        self.host, self.lib, self.handle = host, host.lib, c.c_void_p()
+        self.released = False
+        self.late = 0
+
+        def sample(_, earliest, latest):
+            self.late += self.released
+            now = time.monotonic_ns() // 1_000_000
+            earliest[0], latest[0] = now, now + 1
+            return OK
+
+        # 库只保存函数地址，对象由这里留住。
+        self.clock = CLOCK(sample)
+        options = ControlOptions(clock_sample=self.clock, label=text("Synthetic host"))
+        expect(self.lib.kf_control_open(host.nexus, byref(options), byref(self.handle)))
+        self.ends, self.last = [], []
+        self.threads = [threading.Thread(target=self.serve, daemon=True) for _ in range(self.THREADS)]
+        for thread in self.threads:
+            thread.start()
+
+    def serve(self):
+        while True:
+            end = u32()
+            status = self.lib.kf_control_serve(self.handle, u32(500), byref(end))
+            if status == OK:
+                self.ends.append(STATUS[end.value])
+            elif status != K["KF_TIMED_OUT"]:
+                self.last.append(STATUS[status])
+                return
+
+    def info(self):
+        info = ControlInfo()
+        expect(self.lib.kf_control_info(self.handle, byref(info)))
+        return info
+
+    def until(self, what, done):
+        end = time.monotonic() + 20
+        while not done():
+            assert time.monotonic() < end, (what, self.ends)
+            time.sleep(0.005)
+
+    def approve(self, offer, *capabilities, owner=True):
+        """可信页面：导入、核对所示内容、批准，返回授权标识与两份材料。"""
+        lib, confirmation = self.lib, c.c_void_p()
+        wanted = sum(K[f"KF_GRANT_{name}"] for name in capabilities)
+        request = GrantRequest(capabilities=wanted, has_owner=owner, has_binding=1)
+        request.ttl_ms, request.owner_id = 600_000, id16(*[3 * owner] * 16)
+        request.auth_scheme, request.tls_boundary = K["KF_AUTH_BEARER"], K["KF_TLS_DIRECT"]
+        request.audience, request.dialect = view(b"api.example.invalid"), text("openai")
+        arguments = byref(text(Host.PROFILE)), byref(self.host.slot_id), view(offer)
+        status = lib.kf_confirmation_open(
+            self.handle, *arguments, byref(request), byref(confirmation)
+        )
+        if status != OK:
+            assert not confirmation
+            return STATUS[status], None, None
+        shown, before = ConfirmationInfo(), len(self.host.grants())
+        expect(lib.kf_confirmation_info(confirmation, byref(shown)))
+        assert (shown.capabilities, shown.approved, shown.ttl_ms) == (wanted, 0, 600_000)
+        assert bytes(shown.slot_id) == bytes(self.host.slot_id)
+        assert bytes(shown.epoch) == bytes(self.info().epoch)
+        grant, rev = id16(), u64()
+        status = lib.kf_confirmation_approve(confirmation, byref(grant), byref(rev))
+        if status == OK:
+            assert len(self.host.grants()) == before + 1
+            kinds = "KF_MATERIAL_APPROVAL", "KF_MATERIAL_BINDING"
+            papers = [
+                material(lib.kf_confirmation_material, confirmation, u32(K[kind]))
+                for kind in kinds
+            ]
+        else:
+            papers = None
+        expect(lib.kf_confirmation_release(byref(confirmation)))
+        return STATUS[status], grant, papers
+
+    def approve_read(self, grant):
+        slot, read_id = self.host.slot(), id16()
+        expect(
+            self.lib.kf_control_approve_key_read(
+                self.handle,
+                byref(text(Host.PROFILE)),
+                byref(self.host.slot_id),
+                byref(grant),
+                u64(slot.policy_rev),
+                u64(slot.credential_rev),
+                byref(read_id),
+            )
+        )
+        return read_id, slot.credential_rev
+
+    def stop(self, timeout_ms=10_000):
+        return self.lib.kf_control_stop(self.handle, u32(timeout_ms))
+
+    def close(self):
+        expect(self.stop())
+        for thread in self.threads:
+            thread.join(20)
+            assert not thread.is_alive()
+        assert self.last == ["KF_STOPPED"] * self.THREADS, self.last
+        expect(self.lib.kf_control_release(byref(self.handle)))
+        self.released = True
+
+
+# ---- 控制器 ----
+
+
+class Controller:
+    def __init__(self, library):
+        self.lib, self.scout = library, c.c_void_p()
+        expect(library.kf_scout_create(None, byref(self.scout)))
+
+    def finds(self, instance):
+        items, count = (Candidate * K["KF_MAX_CANDIDATES"])(), c.c_size_t()
+        room = c.c_size_t(len(items))
+        expect(self.lib.kf_scout_discover(self.scout, items, room, byref(count), byref(u8())))
+        own = [item for item in items[: count.value] if bytes(item.instance_id) == bytes(instance)]
+        assert all(read(item.label) == "Synthetic host" for item in own)
+        return bool(own)
+
+    def offer(self, locator, slot_id):
+        target, pairing = TrustedTarget(profile_id=text(Host.PROFILE)), c.c_void_p()
+        target.slot_id = slot_id
+        ids = byref(target, 0), byref(target, TrustedTarget.epoch.offset)
+        expect(self.lib.kf_directed_target_decode(view(locator), *ids))
+        expect(self.lib.kf_pairing_begin(self.scout, byref(target), byref(pairing)))
+        return pairing, material(self.lib.kf_pairing_offer, pairing)
+
+    def complete(self, pairing, papers):
+        """用两份材料换得会话。没有材料时只放弃提议。"""
+        session = c.c_void_p()
+        if papers:
+            approval, binding = map(view, papers)
+            expect(
+                self.lib.kf_pairing_complete(pairing, approval, byref(binding), byref(session))
+            )
+        expect(self.lib.kf_pairing_release(byref(pairing)))
+        return Session(self.lib, session) if papers else None
+
+    def pair(self, control, *capabilities, owner=True):
+        locator = material(control.lib.kf_control_target, control.handle)
+        pairing, offer = self.offer(locator, control.host.slot_id)
+        status, grant, papers = control.approve(offer, *capabilities, owner=owner)
+        return status, grant, self.complete(pairing, papers)
+
+    def close(self):
+        expect(self.lib.kf_scout_stop(self.scout, u32(10_000)))
+        expect(self.lib.kf_scout_destroy(byref(self.scout)))
+
+
+class Session:
+    def __init__(self, library, handle):
+        self.lib, self.handle = library, handle
+
+    def slot(self):
+        slot = SlotSnapshot()
+        status = self.lib.kf_scout_get_slot(self.handle, byref(slot))
+        return STATUS[status], slot
+
+    def lend(self, rev, key):
+        report = WriteReport()
+        mode, ttl = u32(K["KF_ACQUIRE_UNLEASED"]), u32(60_000)
+        status = self.lib.kf_scout_acquire(
+            self.handle, u64(rev), mode, ttl, view(key), byref(report)
+        )
+        return STATUS[status], report
+
+    def draft(self, rev):
+        report = WriteReport()
+        status = self.lib.kf_scout_create_setting(
+            self.handle, u64(rev), view(b"Draft"), byref(report)
+        )
+        return STATUS[status], report.outcome
+
+    def read(self, read_id, credential_rev):
+        approval = c.c_void_p()
+        arguments = byref(read_id), u64(credential_rev), u32(5_000)
+        expect(self.lib.kf_key_read_approval_create(*arguments, byref(approval)))
+        memory = c.create_string_buffer(K["KF_MAX_KEY_BYTES"])
+        buffer = Buffer(c.addressof(memory), len(memory), 0)
+        status = self.lib.kf_scout_get_key_into(self.handle, approval, byref(buffer))
+        key = memory.raw[: buffer.len]
+        self.lib.kf_reveal_buffer_clear(byref(buffer))
+        expect(self.lib.kf_key_read_approval_release(byref(approval)))
+        return STATUS[status], key
+
+    def close(self):
+        expect(self.lib.kf_target_session_release(byref(self.handle)))
+
+
+ALL = "INSPECT", "WRITE", "RENEW", "GET_KEY"
+GONE = "KF_FORBIDDEN", "KF_UNAVAILABLE", "KF_NOT_VERIFIED", "KF_NOT_FOUND"
+
+
+def local_only(path):
+    """没有 control 的库仍能完整服务本地请求，也查不到管理函数。"""
+    library = Library(path)
+    expect(library.kf_nexus_abi_version())
+    for name in declared(CONTROL_H):
+        assert not hasattr(library.loaded, name), name
+    host = Host(library)
+    assert host.key() == KEY
+    host.close()
+
+
+def managed(nexus, scout):
+    host, controller = Host(nexus), Controller(scout)
+    control = Control(host)
+    first = control.info()
+
+    # 私有 slot 不登记，也不接受配对。
+    assert endpoint(first) and not first.published and not controller.finds(first.instance_id)
+    status, _, nothing = controller.pair(control, "INSPECT")
+    assert (status, nothing) == ("KF_FORBIDDEN", None) and not host.grants()
+
+    # 开放可发现之后才登记，关闭时撤下。
+    host.share("PUBLIC", "PAIR", "INSPECT", "WRITE_KEY", "GET_KEY", "DISCOVER")
+    assert control.info().published and controller.finds(first.instance_id)
+    host.share("PUBLIC", "PAIR", "INSPECT", "WRITE_KEY", "GET_KEY")
+    assert not control.info().published and not controller.finds(first.instance_id)
+    host.share("PUBLIC", "PAIR", "INSPECT", "WRITE_KEY", "GET_KEY", "DISCOVER")
+
+    # 配对，两侧看到同一授权。
+    status, grant, session = controller.pair(control, *ALL)
+    expect(K[status])
+    info = SessionInfo()
+    expect(scout.kf_target_session_info(session.handle, byref(info)))
+    assert bytes(info.grant_id) == bytes(grant) and info.has_binding
+    assert info.capabilities == host.grants()[0].capabilities
+    audience = material(
+        scout.kf_target_session_binding_text, session.handle, u32(K["KF_BINDING_AUDIENCE"])
+    )
+    assert audience == b"api.example.invalid"
+
+    # 写入另有开关。借来的 Key 随即用于本地请求。
+    status, slot = session.slot()
+    assert status == "KF_OK" and slot.rev == host.slot().rev
+    status, report = session.lend(slot.rev, LENT)
+    assert (status, report.host_error) == ("KF_UNAVAILABLE", K["KF_HOST_UNAVAILABLE"])
+    host.local("kf_local_allow_external")
+    status, report = session.lend(host.slot().rev, LENT)
+    assert (status, report.outcome) == ("KF_OK", K["KF_OUTCOME_ACQUIRED"])
+    assert report.rev == host.slot().rev and host.key() == LENT
+    assert host.grants()[0].holds_lease and control.info().connections == 1
+
+    # 每次取钥单独批准，只交付一次。
+    approved = control.approve_read(grant)
+    assert host.grants()[0].pending_key_read
+    assert session.read(*approved) == ("KF_OK", LENT)
+    assert session.read(*approved)[1] == b""
+    assert not host.grants()[0].pending_key_read
+
+    # 撤销只影响这一个授权。已有的连接逐次拒绝，由控制器离开时结束。
+    status, _, other = controller.pair(control, "INSPECT")
+    expect(K[status])
+    assert other.slot()[0] == "KF_OK"
+    host.revoke(grant)
+    assert host.key() != LENT
+    assert session.slot()[0] in GONE and session.slot()[0] in GONE
+    assert other.slot()[0] == "KF_OK"
+    session.close()
+    control.until("连接没有结束", lambda: control.ends == ["KF_OK"])
+
+    # 连接之前就已撤销的身份，握手都不能完成。
+    status, grant, session = controller.pair(control, "INSPECT")
+    expect(K[status])
+    host.revoke(grant)
+    assert session.slot()[0] in GONE
+    control.until("没有拒绝被撤销的身份", lambda: control.ends[1:] == ["KF_NOT_VERIFIED"])
+    session.close()
+
+    # 连接占用时停止：先超时，保留所有权，再等到结束。本地请求不受影响。
+    host.lib.kf_local_set_key(host.admin, u64(host.slot().rev), view(KEY), byref(u64()))
+    assert control.info().connections == 1
+    expect(control.stop(0), "KF_BUSY")
+    same = c.c_void_p(control.handle.value)
+    expect(nexus.kf_control_release(byref(same)), "KF_BUSY")
+    assert host.key() == KEY
+    expect(control.stop())
+    assert not endpoint(first), "端点应在停止时关闭，不等句柄释放"
+    control.close()
+    assert not controller.finds(first.instance_id) and not host.grants()
+    assert other.slot()[0] in GONE and host.key() == KEY
+
+    # 重开是另一个实例。旧提议、旧会话都不能沿用。
+    again = Control(host)
+    second = again.info()
+    assert bytes(second.instance_id) != bytes(first.instance_id)
+    assert controller.finds(second.instance_id)
+    locator = material(nexus.kf_control_target, again.handle)
+    pairing, offer = controller.offer(locator, host.slot_id)
+    again.close()
+    third = Control(host)
+    assert third.approve(offer, "INSPECT")[0] == "KF_FORBIDDEN"
+    controller.complete(pairing, None)
+    assert other.slot()[0] in GONE
+    other.close()
+    status, _, session = controller.pair(third, "INSPECT")
+    expect(K[status])
+    assert session.slot()[0] == "KF_OK"
+    session.close()
+
+    # 只有带归属标识的授权能起草设置。
+    host.share("PAIR", "INSPECT", "PREVIEW_CONFIG", "WRITE_CONFIG")
+    for owner, wanted in [
+        (True, ("KF_OK", K["KF_OUTCOME_SETTING_CREATED"])),
+        (False, ("KF_FORBIDDEN", K["KF_OUTCOME_NONE"])),
+    ]:
+        edit = "INSPECT", "PREVIEW_CONFIG", "EDIT_OWN_SETTINGS"
+        status, _, session = controller.pair(third, *edit, owner=owner)
+        expect(K[status])
+        assert session.draft(host.slot().rev) == wanted
+        if owner:
+            session.close()
+
+    # 停止宿主时控制期一并结束，控制句柄释放之后才能销毁。
+    expect(nexus.kf_nexus_stop(host.nexus, u32(10_000)))
+    same = c.c_void_p(host.nexus.value)
+    expect(nexus.kf_nexus_destroy(byref(same)), "KF_BUSY")
+    assert not controller.finds(third.info().instance_id)
+    third.close()
+    session.close()
+    controller.close()
+    host.close()
+    assert [control.late, again.late, third.late] == [0] * 3, "释放之后仍调用了时钟"
+
+
+@contextlib.contextmanager
+def run_directory(work):
+    """Linux：私有的运行目录，结束时不得留下端点或登记。"""
+    if WINDOWS:
+        yield
+        return
+    run = work / "run"
+    run.mkdir(mode=0o700)
+    os.environ["XDG_RUNTIME_DIR"] = str(run)
+    yield
+    left = [path for path in run.rglob("*") if not path.is_dir()]
+    assert not left, left
+
+
+def main():
+    # 托管 Windows 的默认编码写不出中文。
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    if not (WINDOWS or sys.platform == "linux"):
+        sys.exit("只支持 Windows x64 与 Linux x64")
+    check_layouts()
+    # Windows 不能删除已装载的动态库，留给系统清理临时目录会失败，所以在子进程里装载。
+    if len(sys.argv) == 2:
+        work = Path(sys.argv[1])
+        libraries = {path.name.split("-")[0]: path for path in work.iterdir() if path.is_file()}
+        try:
+            with run_directory(work):
+                local_only(libraries["default"])
+                local_only(libraries["lower"])
+                managed(Library(libraries["control"]), Library(libraries["scout"]))
+        except BaseException:
+            # 中途失败时监听线程还在库里，正常退出会与它们相争。
+            traceback.print_exc()
+            sys.stderr.flush()
+            os._exit(1)
+        return
+    with tempfile.TemporaryDirectory(prefix="kfctl-") as name:
+        work = Path(name)
+        check_exports(build(work))
+        print("导出：默认 25，仅下层开启 25，control 43")
+        command = [sys.executable, "-B", __file__, name]
+        done = subprocess.run(command, timeout=60)
+        if done.returncode:
+            sys.exit(done.returncode)
+        print("两个动态库经 C 函数配对、写入、取钥、撤销、停止与重开：通过")
+
+
+if __name__ == "__main__":
+    main()

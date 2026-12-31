@@ -158,6 +158,9 @@ jobs:
       - name: KeyNexus C ABI from Go
         run: ${{ matrix.python }} -B KeyFabric/Tests/go-nexus/run.py
 
+      - name: KeyNexus external management C ABI with KeyScout
+        run: ${{ matrix.python }} -B KeyFabric/Tests/ffi-control/run.py
+
       - name: Host runtime fixtures
         working-directory: KeyFabric/KeyNexus
         run: |

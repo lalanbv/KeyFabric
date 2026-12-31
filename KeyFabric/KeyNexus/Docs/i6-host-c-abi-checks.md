@@ -35,15 +35,51 @@ kf_nexus_destroy(&nexus);
 
 | 已提供 | 未提供 |
 |---|---|
-| 登记配置、设置与模型，启动、停止与销毁 | 对外管理、配对与授权 |
+| 登记配置、设置与模型，启动、停止与销毁 | 批准控制器起草的设置、批量接入 |
 | 用户选择的写入与读取 | 路由、对话回合 |
 | 自设、清除、查看 Key，紧急阻断，无密钥快照 | 目录、探测、持久化 |
 | 一次受管请求的准备、准入、取消与完成 | 插件回调、变更通知、审计读取 |
+| 对外管理：端点、配对、授权与撤销，须开启 `control` | 可直接使用的控制时钟 |
 
 - **只有尝试句柄能为请求取得 Key。** 不提供按 slot 取认证的函数，也不提供不带出网策略的入口。
 - **证据由调用方如实填写。** 宿主比对地址、证书名、代理、重定向和连接池版本，但无法得知所填是否属实。
 - **停止等待全部尝试。** 未调用 `kf_attempt_finish` 的尝试会使停止一直返回 `KF_BUSY`。
 - **panic 不越过边界。** 之后该运行期不再受理新请求与写入，仍可阻断、完成、释放、停止和销毁。
+
+## 对外管理
+
+只有 `keynexus-ffi` 自身开启 `control` 才导出这些函数，需要 Rust 1.88，限 Windows x64 与 Linux x64。声明在单独的头文件 [keynexus_control.h](../crates/keynexus-ffi/include/keynexus_control.h) 中，默认构建的 25 个导出不变。
+
+```c
+kf_control_options_t options = { sizeof options, KF_STRUCT_VERSION, my_clock, my_context };
+kf_local_set_access(admin, rev, KF_ACCESS_PAIR | KF_ACCESS_INSPECT, &rev);
+kf_control_open(nexus, &options, &control);                        /* 新的实例与代际 */
+
+/* 若干线程各自循环，每个已连接的控制器占用一个 */
+do {
+    status = kf_control_serve(control, 1000, NULL);
+    if (status == KF_UNAVAILABLE)
+        wait_a_moment();
+} while (status != KF_STOPPED && status != KF_CLOCK_UNAVAILABLE);
+
+/* 可信页面 */
+kf_control_target(control, buffer, sizeof buffer, &len);           /* 交给控制器 */
+kf_confirmation_open(control, &profile, &slot_id, offer, &request, &confirmation);
+kf_confirmation_info(confirmation, &shown);                        /* 展示目标、对端与权限 */
+if (user_agrees())
+    kf_confirmation_approve(confirmation, &grant_id, &rev);
+kf_confirmation_material(confirmation, KF_MATERIAL_APPROVAL, buffer, sizeof buffer, &len);
+kf_confirmation_release(&confirmation);                            /* 未批准的随之取消 */
+
+kf_control_stop(control, 10000);                                   /* KF_BUSY：再次等待 */
+kf_control_release(&control);
+```
+
+- **时钟由宿主提供，库不附带。** 它必须计入休眠，并给出真实时间所在的区间。目前没有任何平台时钟通过验收，无法给出误差界时不要开启对外管理。时钟是唯一的回调，在库持有锁时调用，不得回调本库。
+- **库不另起线程。** 监听与连接都在调用 `kf_control_serve` 的线程上运行，同时能接待的控制器数等于线程数。
+- **导入不产生授权。** 批准时宿主重新核对代际、slot 的 `rev`、权限与 60 秒时限，任一不符都要重新取得提议。
+- **停止只影响对外管理。** 授权、租约、待确认与已批准的取钥全部结束，自设的 Key 与本地请求保留。`kf_nexus_stop` 会先做同样的事。
+- **登记随策略变化。** 有 slot 可发现时才发布。发布失败不撤销策略变更，`published` 会反映出来，下一次 `kf_control_serve` 重试。
 
 ## 与宿主错误的对应
 
@@ -62,6 +98,8 @@ kf_nexus_destroy(&nexus);
 ```bash
 # 在 KeyFabric/KeyNexus 目录执行（支持独立克隆），Rust 1.85+
 cargo test --locked -p keynexus-ffi
+# 对外管理，Rust 1.88+
+cargo test --locked -p keynexus-ffi --features control
 ```
 
 | 测试 | 核对 |
@@ -69,14 +107,18 @@ cargo test --locked -p keynexus-ffi
 | `header` | 头文件的常量、布局、函数名与参数个数同 Rust 一致。参数类型不在比对范围内 |
 | `boundary` | 空指针与未对齐指针、结构大小与版本、配置校验、自设与查看、缓冲清零 |
 | `requests` | 连接证据与策略的逐项拒绝，换 Key、改选、阻断、取消后旧尝试取不到 Key，停止时的排空，两组多线程竞争 |
+| `control` | 启停与重开、阻塞中的监听被唤醒、确认的时限与代际、撤销、时钟失效与回调内停止、参数校验。没有控制器接入 |
 | 单元测试 | panic 之后的状态，有在途调用或存活子句柄时不可销毁 |
 
 两个 SDK 头文件的公共声明是否逐字相同、能否并用，在主库的[头文件并用测试](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Tests/contract/tests/ffi_headers.rs)中核对，需要 `gcc`。
 
 主库另有一个 Go 程序经动态库向本机 HTTPS 服务发送，并在同一进程装载两个 SDK 的动态库，CI 在 Windows x64 与 Linux x64 上运行。[Go 宿主对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/go-nexus)
 
+三种构建的导出，以及经两个动态库完成的配对、写入、取钥、撤销、停止与重开，由主库的 Python 程序核对，同样在两个平台的 CI 上运行。[对外管理对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/ffi-control)
+
 ## 未验证
 
-- C、C++ 与 Go 以外的语言，以及从 C 或 C++ 程序实际发送。
+- C、C++、Go 与 Python 以外的语言，以及从 C 或 C++ 程序实际发送。
+- 控制时钟的平台实现，以及休眠、休眠到磁盘和虚拟机暂停期间的对外管理。
 - 静态库、卸载动态库，以及 Windows x64 与 Linux x64 以外的平台。
 - 调用方、HTTP 库与托管运行时中的 Key 副本。C ABI 一侧不声明零分配。
