@@ -38,8 +38,8 @@ kf_nexus_destroy(&nexus);
 | 登记配置、设置与模型，启动、停止与销毁 | 批准控制器起草的设置、批量接入 |
 | 用户选择的写入与读取 | 路由、对话回合 |
 | 自设、清除、查看 Key，紧急阻断，无密钥快照 | 目录、探测、持久化 |
-| 一次受管请求的准备、准入、取消与完成 | 插件回调、变更通知、审计读取 |
-| 对外管理：端点、配对、授权与撤销，须开启 `control` | 可直接使用的控制时钟 |
+| 一次受管请求的准备、准入、取消与完成 | 插件回调、由宿主等待的自有审计存储 |
+| 对外管理：端点、配对、授权与撤销，变更通知与审计读取，须开启 `control` | 可直接使用的控制时钟 |
 
 - **只有尝试句柄能为请求取得 Key。** 不提供按 slot 取认证的函数，也不提供不带出网策略的入口。
 - **证据由调用方如实填写。** 宿主比对地址、证书名、代理、重定向和连接池版本，但无法得知所填是否属实。
@@ -81,6 +81,25 @@ kf_control_release(&control);
 - **停止只影响对外管理。** 授权、租约、待确认与已批准的取钥全部结束，自设的 Key 与本地请求保留。`kf_nexus_stop` 会先做同样的事。
 - **登记随策略变化。** 有 slot 可发现时才发布。发布失败不撤销策略变更，`published` 会反映出来，下一次 `kf_control_serve` 重试。
 
+### 变更与记录
+
+```c
+kf_subscription_open(nexus, &subscription);                        /* 先订阅，再读取要显示的内容 */
+do {
+    show(admin);                                                   /* kf_local_slot_snapshot 等 */
+    while ((status = kf_subscription_wait(subscription, 1000, &seq)) == KF_TIMED_OUT)
+        ;
+} while (status == KF_OK);
+kf_subscription_release(&subscription);                            /* KF_EXPIRED：重新订阅并重读 */
+
+kf_control_drain_key_reads(control, reads, KF_MAX_KEY_READS, &count);
+kf_nexus_drain_audit(nexus, events, KF_MAX_AUDIT_EVENTS, &count, &lost);
+```
+
+- **通知只说有变化，不说是什么。** 多次变更可能合为一次。授权与租约自然到期不会通知，按剩余时间处理。
+- **允许外部取钥的宿主必须定期取走取钥记录。** 一个控制期内积满 128 条后，控制器取钥一律得到 `KF_BUSY`，取走之后恢复，原批准不受影响。
+- **审计事件积满 256 条后覆盖最旧的**，`lost` 给出累计丢失数。每条只交付一次，不带时间，也不含控制器的写入。
+
 ## 与宿主错误的对应
 
 宿主一侧目前没有专有状态码。同一状态可能对应几种宿主错误，常见的如下。
@@ -107,14 +126,14 @@ cargo test --locked -p keynexus-ffi --features control
 | `header` | 头文件的常量、布局、函数名与参数个数同 Rust 一致。参数类型不在比对范围内 |
 | `boundary` | 空指针与未对齐指针、结构大小与版本、配置校验、自设与查看、缓冲清零 |
 | `requests` | 连接证据与策略的逐项拒绝，换 Key、改选、阻断、取消后旧尝试取不到 Key，停止时的排空，两组多线程竞争 |
-| `control` | 启停与重开、阻塞中的监听被唤醒、确认的时限与代际、撤销、时钟失效与回调内停止、参数校验。没有控制器接入 |
+| `control` | 启停与重开、阻塞中的监听被唤醒、确认的时限与代际、撤销、时钟失效与回调内停止、参数校验，变更通知与审计事件的顺序、合并、上限和停止之后的行为。没有控制器接入 |
 | 单元测试 | panic 之后的状态，有在途调用或存活子句柄时不可销毁 |
 
 两个 SDK 头文件的公共声明是否逐字相同、能否并用，在主库的[头文件并用测试](https://github.com/lalanbv/KeyFabric/blob/main/KeyFabric/Tests/contract/tests/ffi_headers.rs)中核对，需要 `gcc`。
 
 主库另有一个 Go 程序经动态库向本机 HTTPS 服务发送，并在同一进程装载两个 SDK 的动态库，CI 在 Windows x64 与 Linux x64 上运行。[Go 宿主对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/go-nexus)
 
-三种构建的导出，以及经两个动态库完成的配对、写入、取钥、撤销、停止与重开，由主库的 Python 程序核对，同样在两个平台的 CI 上运行。[对外管理对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/ffi-control)
+三种构建的导出，以及经两个动态库完成的配对、写入、取钥、撤销、取走记录、停止与重开，由主库的 Python 程序核对，同样在两个平台的 CI 上运行。[对外管理对照](https://github.com/lalanbv/KeyFabric/tree/main/KeyFabric/Tests/ffi-control)
 
 ## 未验证
 

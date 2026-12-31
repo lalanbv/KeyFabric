@@ -28,8 +28,11 @@
  * threads that are inside a function of this library, also at the same time and while the library
  * holds locks: it must return at once, must not call this library, and must not unwind or throw.
  *
+ * If you let controllers read keys, call kf_control_drain_key_reads regularly: while
+ * KF_MAX_KEY_READS records wait to be taken, every further read gets KF_BUSY.
+ *
  * Not covered: approving settings that a controller drafts, onboarding several settings at once,
- * change notifications, reading the audit log.
+ * an audit store of your own that the host waits for.
  */
 #ifndef KEYNEXUS_CONTROL_H
 #define KEYNEXUS_CONTROL_H
@@ -82,8 +85,32 @@ enum {
     KF_MAX_SLOT_GRANTS = 8
 };
 
+/* kf_audit_event_t.action. This interface has no function yet that leads to 4 or to 11 to 14. */
+enum {
+    KF_AUDIT_SET_KEY = 1,
+    KF_AUDIT_CLEAR_KEY = 2,
+    KF_AUDIT_BLOCK_AND_DISARM = 3,
+    KF_AUDIT_CLOSE_SLOT = 4,
+    KF_AUDIT_SET_ACCESS = 5,
+    KF_AUDIT_ALLOW_EXTERNAL = 6,
+    KF_AUDIT_PAUSE_EXTERNAL = 7,
+    KF_AUDIT_APPROVE_GRANT = 8,
+    KF_AUDIT_REMOVE_GRANT = 9,
+    KF_AUDIT_KEY_READ = 10, /* a controller was allowed to read the key */
+    KF_AUDIT_SOURCE_SWITCH = 11,
+    KF_AUDIT_SETTING_PUBLISHED = 12,
+    KF_AUDIT_ROUTE_PUBLISHED = 13,
+    KF_AUDIT_TURN_ADMITTED = 14
+};
+
+enum {
+    KF_MAX_AUDIT_EVENTS = 256, /* kept until they are taken; then the oldest is lost */
+    KF_MAX_KEY_READS = 128     /* kept until they are taken; until then no further read */
+};
+
 typedef struct kf_control kf_control_t;
 typedef struct kf_confirmation kf_confirmation_t;
+typedef struct kf_subscription kf_subscription_t;
 
 /* Writes the milliseconds since any fixed point as an interval that contains the true value, with
  * *earliest <= *latest, and returns KF_OK. Any other status, or an interval that is none, ends the
@@ -159,6 +186,34 @@ typedef struct {
     uint8_t client_leaf_sha256[32];
 } kf_grant_t;
 
+/* Something that happened, without its time and without anything secret. */
+typedef struct {
+    uint64_t rev;            /* after it; 0: none */
+    uint64_t credential_rev; /* 0: none */
+    uint64_t elapsed_us;     /* how long it took */
+    uint32_t action;         /* KF_AUDIT_* */
+    kf_status_t outcome;
+    uint8_t has_instance; /* like the next two: the identifier is set */
+    uint8_t has_slot;
+    uint8_t has_grant; /* a controller did it, with this grant; otherwise this host */
+    uint8_t reserved[5];
+    kf_id16_t instance_id;
+    kf_id16_t slot_id;
+    kf_id16_t grant_id;
+} kf_audit_event_t;
+
+/* The host let a controller read the key. Whether it arrived is not known here. */
+typedef struct {
+    uint64_t recorded_at_ms; /* by the clock of kf_control_options_t */
+    uint64_t policy_rev;
+    uint64_t credential_rev;
+    kf_id16_t slot_id;
+    kf_id16_t grant_id;
+    uint8_t client_leaf_sha256[32]; /* the certificate of the controller */
+    kf_text64_t profile_id;
+    uint8_t reserved_tail[7];
+} kf_key_read_t;
+
 KF_STATIC_ASSERT(sizeof(kf_control_options_t) == 96, "layout");
 KF_STATIC_ASSERT(offsetof(kf_control_options_t, clock_sample) == 8, "layout");
 KF_STATIC_ASSERT(offsetof(kf_control_options_t, clock_context) == 16, "layout");
@@ -200,6 +255,24 @@ KF_STATIC_ASSERT(offsetof(kf_grant_t, holds_lease) == 12, "layout");
 KF_STATIC_ASSERT(offsetof(kf_grant_t, pending_key_read) == 13, "layout");
 KF_STATIC_ASSERT(offsetof(kf_grant_t, grant_id) == 16, "layout");
 KF_STATIC_ASSERT(offsetof(kf_grant_t, client_leaf_sha256) == 32, "layout");
+KF_STATIC_ASSERT(sizeof(kf_audit_event_t) == 88, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, credential_rev) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, elapsed_us) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, action) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, outcome) == 28, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, has_instance) == 32, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, has_slot) == 33, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, has_grant) == 34, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, instance_id) == 40, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, slot_id) == 56, "layout");
+KF_STATIC_ASSERT(offsetof(kf_audit_event_t, grant_id) == 72, "layout");
+KF_STATIC_ASSERT(sizeof(kf_key_read_t) == 160, "layout");
+KF_STATIC_ASSERT(offsetof(kf_key_read_t, policy_rev) == 8, "layout");
+KF_STATIC_ASSERT(offsetof(kf_key_read_t, credential_rev) == 16, "layout");
+KF_STATIC_ASSERT(offsetof(kf_key_read_t, slot_id) == 24, "layout");
+KF_STATIC_ASSERT(offsetof(kf_key_read_t, grant_id) == 40, "layout");
+KF_STATIC_ASSERT(offsetof(kf_key_read_t, client_leaf_sha256) == 56, "layout");
+KF_STATIC_ASSERT(offsetof(kf_key_read_t, profile_id) == 88, "layout");
 
 /* ---- Endpoint ---- */
 
@@ -316,6 +389,44 @@ kf_status_t kf_local_list_grants(kf_local_admin_t *admin, kf_grant_t *items, siz
  * may be NULL. KF_NOT_FOUND: there is no such grant any more. */
 kf_status_t kf_local_remove_grant(kf_local_admin_t *admin, const kf_id16_t *grant_id,
                                   uint64_t *out_rev);
+
+/* ---- Changes ----
+ *
+ * Controllers change things while nobody here is calling. A page that shows a slot opens a
+ * subscription first, then reads what it shows, and reads it again after every KF_OK of
+ * kf_subscription_wait. Works without a kf_control_t too. */
+
+/* Reports changes from now on. KF_LIMIT_EXCEEDED: the runtime has 64 already. */
+kf_status_t kf_subscription_open(kf_nexus_t *nexus, kf_subscription_t **out_subscription);
+
+/* Waits until something of the runtime has changed since the last KF_OK, or since the opening. It
+ * does not say what: several changes may be one, and some change nothing that you show. What only
+ * runs out, such as a grant or a lease, is not reported; go by its remaining time.
+ *   KF_OK         *out_seq is larger than before, and has no other meaning
+ *   KF_TIMED_OUT  nothing within `timeout_ms`; call again
+ *   KF_BUSY       another thread is waiting with this handle
+ *   KF_EXPIRED    release this, open a new one and read everything again
+ *   KF_STOPPED    the runtime is stopping, nothing follows */
+kf_status_t kf_subscription_wait(kf_subscription_t *subscription, uint32_t timeout_ms,
+                                 uint64_t *out_seq);
+
+kf_status_t kf_subscription_release(kf_subscription_t **owner);
+
+/* ---- What was recorded ----
+ *
+ * Both functions take the oldest records out, at most `capacity`, and hand each out once. If
+ * *out_count is `capacity`, call again. They also work after a stop, until the handle is gone. A
+ * record has no time of day: note when you took it. */
+
+/* What this host did to its slots and grants, and every key read. Writes of controllers are not in
+ * here. *out_lost, which may be NULL, is how many records of this runtime nobody will ever get:
+ * those that did not fit any more, and rarely one of an emergency stop, which waits for nothing. */
+kf_status_t kf_nexus_drain_audit(kf_nexus_t *nexus, kf_audit_event_t *items, size_t capacity,
+                                 size_t *out_count, uint64_t *out_lost);
+
+/* The key reads of this epoch in more detail. See KF_MAX_KEY_READS. */
+kf_status_t kf_control_drain_key_reads(kf_control_t *control, kf_key_read_t *items,
+                                       size_t capacity, size_t *out_count);
 
 #ifdef __cplusplus
 }

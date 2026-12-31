@@ -4,7 +4,7 @@
     python -B KeyFabric/Tests/ffi-control/run.py
 
 构建 keynexus-ffi 的三种动态库并比较导出，再把带 control 的一种与 keyscout-ffi 装入本进程，只经两个
-头文件中的函数配对、写入、取钥、撤销、停止与重开。结构按头文件手写，不读取 Rust 源码。
+头文件中的函数配对、写入、取钥、撤销、取走记录、停止与重开。结构按头文件手写，不读取 Rust 源码。
 
 动态库放在临时目录。Linux 使用私有的 XDG_RUNTIME_DIR。Windows 会在本用户的运行目录中短暂登记一个
 合成宿主，结束时撤下。只用合成 Key，不访问网络。
@@ -118,7 +118,7 @@ def declared(header):
 
 def check_exports(libraries):
     local, control = declared(NEXUS_H), declared(CONTROL_H)
-    assert (len(local), len(control)) == (25, 18) and not local & control
+    assert (len(local), len(control)) == (25, 23) and not local & control
     assert exports(libraries["default"]) == local
     assert exports(libraries["lower"]) == local, "下层特性改变了默认库的导出"
     assert exports(libraries["control"]) == local | control
@@ -219,6 +219,18 @@ class Grant(c.Structure):
     _fields_ += [("client_leaf_sha256", u8 * 32)]
 
 
+class AuditEvent(c.Structure):
+    _fields_ = [("rev", u64), ("credential_rev", u64), ("elapsed_us", u64), ("action", u32)]
+    _fields_ += [("outcome", u32), ("has_instance", u8), ("has_slot", u8), ("has_grant", u8)]
+    _fields_ += [("reserved", u8 * 5), ("instance_id", id16), ("slot_id", id16), ("grant_id", id16)]
+
+
+class KeyRead(c.Structure):
+    _fields_ = [("recorded_at_ms", u64), ("policy_rev", u64), ("credential_rev", u64)]
+    _fields_ += [("slot_id", id16), ("grant_id", id16), ("client_leaf_sha256", u8 * 32)]
+    _fields_ += [("profile_id", Text64), ("reserved_tail", u8 * 7)]
+
+
 class TrustedTarget(c.Structure):
     _fields_ = [("instance_id", id16), ("epoch", id16), ("slot_id", id16), ("profile_id", Text64)]
 
@@ -266,6 +278,8 @@ LAYOUTS = {
     "kf_grant_request_t": GrantRequest,
     "kf_confirmation_info_t": ConfirmationInfo,
     "kf_grant_t": Grant,
+    "kf_audit_event_t": AuditEvent,
+    "kf_key_read_t": KeyRead,
     "kf_trusted_target_t": TrustedTarget,
     "kf_candidate_t": Candidate,
     "kf_session_info_t": SessionInfo,
@@ -443,6 +457,33 @@ class Host:
     def revoke(self, grant):
         expect(self.lib.kf_local_remove_grant(self.admin, byref(grant), None))
 
+    def records(self):
+        """取走全部审计事件。本测试不应丢失任何一条。"""
+        items, count, lost = (AuditEvent * K["KF_MAX_AUDIT_EVENTS"])(), c.c_size_t(), u64()
+        room = c.c_size_t(len(items))
+        expect(
+            self.lib.kf_nexus_drain_audit(self.nexus, items, room, byref(count), byref(lost))
+        )
+        assert not lost.value
+        return items[: count.value]
+
+    @contextlib.contextmanager
+    def change(self):
+        """其间的变更应唤醒已在等待的线程。"""
+        handle, seen = c.c_void_p(), []
+        expect(self.lib.kf_subscription_open(self.nexus, byref(handle)))
+
+        def wait():
+            seen.append(self.lib.kf_subscription_wait(handle, u32(10_000), byref(u64())))
+
+        expect(self.lib.kf_subscription_wait(handle, u32(0), byref(u64())), "KF_TIMED_OUT")
+        thread = threading.Thread(target=wait, daemon=True)
+        thread.start()
+        yield
+        thread.join(20)
+        assert seen == [OK], seen
+        expect(self.lib.kf_subscription_release(byref(handle)))
+
     def close(self):
         expect(self.lib.kf_nexus_stop(self.nexus, u32(10_000)))
         expect(self.lib.kf_local_admin_release(byref(self.admin)))
@@ -544,6 +585,14 @@ class Control:
             )
         )
         return read_id, slot.credential_rev
+
+    def key_reads(self, room=None):
+        """取走取钥记录，最多 room 条。"""
+        room = K["KF_MAX_KEY_READS"] if room is None else room
+        items, count = (KeyRead * room)(), c.c_size_t()
+        function = self.lib.kf_control_drain_key_reads
+        expect(function(self.handle, items, c.c_size_t(room), byref(count)))
+        return items[: count.value]
 
     def stop(self, timeout_ms=10_000):
         return self.lib.kf_control_stop(self.handle, u32(timeout_ms))
@@ -659,6 +708,35 @@ def local_only(path):
     host.close()
 
 
+def recorded(host, control, session, grant):
+    """每次取钥留下一条记录。没有取走的记录占满名额后不再交付 Key，取走即恢复。"""
+    (first,) = control.key_reads()
+    slot = host.slot()
+    assert (first.policy_rev, first.credential_rev) == (slot.policy_rev, slot.credential_rev)
+    assert (bytes(first.grant_id), bytes(first.slot_id)) == (bytes(grant), bytes(host.slot_id))
+    assert bytes(first.client_leaf_sha256) == bytes(host.grants()[0].client_leaf_sha256)
+    assert read(first.profile_id) == Host.PROFILE and first.recorded_at_ms
+    assert not control.key_reads()
+
+    events = host.records()
+    assert all(event.has_slot and event.outcome == OK for event in events)
+    assert events[0].action == K["KF_AUDIT_SET_KEY"]
+    assert events[-1].action == K["KF_AUDIT_KEY_READ"] and events[-1].has_grant
+    assert bytes(events[-1].grant_id) == bytes(grant)
+    assert [event.has_grant for event in events].count(1) == 1, "只有取钥出自控制器"
+
+    room = K["KF_MAX_KEY_READS"]
+    for _ in range(room):
+        assert session.read(*control.approve_read(grant)) == ("KF_OK", LENT)
+    approved = control.approve_read(grant)
+    assert session.read(*approved) == ("KF_BUSY", b"")
+    # 被拒的读取没有用掉批准。
+    assert host.grants()[0].pending_key_read
+    assert len(control.key_reads(1)) == 1
+    assert session.read(*approved) == ("KF_OK", LENT)
+    assert len(control.key_reads()) == room
+
+
 def managed(nexus, scout):
     host, controller = Host(nexus), Controller(scout)
     control = Control(host)
@@ -694,7 +772,8 @@ def managed(nexus, scout):
     status, report = session.lend(slot.rev, LENT)
     assert (status, report.host_error) == ("KF_UNAVAILABLE", K["KF_HOST_UNAVAILABLE"])
     host.local("kf_local_allow_external")
-    status, report = session.lend(host.slot().rev, LENT)
+    with host.change():
+        status, report = session.lend(host.slot().rev, LENT)
     assert (status, report.outcome) == ("KF_OK", K["KF_OUTCOME_ACQUIRED"])
     assert report.rev == host.slot().rev and host.key() == LENT
     assert host.grants()[0].holds_lease and control.info().connections == 1
@@ -705,6 +784,7 @@ def managed(nexus, scout):
     assert session.read(*approved) == ("KF_OK", LENT)
     assert session.read(*approved)[1] == b""
     assert not host.grants()[0].pending_key_read
+    recorded(host, control, session, grant)
 
     # 撤销只影响这一个授权。已有的连接逐次拒绝，由控制器离开时结束。
     status, _, other = controller.pair(control, "INSPECT")
@@ -820,12 +900,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kfctl-") as name:
         work = Path(name)
         check_exports(build(work))
-        print("导出：默认 25，仅下层开启 25，control 43")
+        print("导出：默认 25，仅下层开启 25，control 48")
         command = [sys.executable, "-B", __file__, name]
         done = subprocess.run(command, timeout=60)
         if done.returncode:
             sys.exit(done.returncode)
-        print("两个动态库经 C 函数配对、写入、取钥、撤销、停止与重开：通过")
+        print("两个动态库经 C 函数配对、写入、取钥、撤销、记录、停止与重开：通过")
 
 
 if __name__ == "__main__":
