@@ -197,6 +197,20 @@ gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only KeyFabric/Tools/check
 
 动态库命名、导出符号、调用约定、平台架构、最低 OS 和 CRT 依赖写入 manifest。C ABI 只在同一主版本兼容；Rust crate 的 SemVer 不能自动代表 ABI 兼容。
 
+### 控制时钟与调用方生命周期
+
+当前候选保留 `kf_control_options_t` 的 `clock_sample` 和 `clock_context`。宿主已有可信取时实现时可以提供给库，库不猜测平台时钟，也不自动改用墙钟或上次读数。这一接口用于验证接线，尚无平台通过[含休眠时钟验收](27-runtime-lifecycle-contract.md)。无法证明平台、休眠或虚拟机暂停期间的误差界时，不开启对外管理。
+
+1. 同一控制期固定时基和单位。每次成功取时写回包含真实经过毫秒数的闭区间，满足 `earliest <= latest`。两个端点均为 `uint64_t`。新增期限按下界加时长并检查溢出，只有上界严格早于截止才可放行。无法给出可信区间或发现时基失信时返回非 `KF_OK`。失败或倒置区间使本次开启失败或当前控制期永久失信，不能用下一次成功取样复活它。独立本地准入和急停仍不依赖该时钟。
+2. 库可能在持锁的最终决定点、在不同线程同时取样。取时必须立即返回，不等锁、不分配、不做 I/O、不重入库、不调用业务代码或跨边界展开。宿主取时接线仍须单独满足[短许可约束](27-runtime-lifecycle-contract.md)，不据此开放许可内的通用回调。回调内请求停止被拒绝时，须由回调外的所有者发起停止。
+3. 调用前备好函数和上下文。开启失败返回后本次提供的时钟不再被调用。成功后，即使已经失信或停止，也要保留两者直到 `kf_control_release` 成功。停止超时保留所有权，继续清理和重等。所有者阻止新调用并等服务线程退出，再独占释放句柄。释放返回 `KF_BUSY` 时不得回收上下文或卸载库。重开使用新代际。
+
+[调用方类型检查](../Tools/check_control_contract.c)从同一份预期分别用 C11 和 C++17 核对控制时钟、33 个宿主管理入口与两个新槽配对入口。要求 64 位及支持两种语言的 gcc 兼容编译器。相同类型参数的含义、实际导出和运行时序另由[双库对照](../Tests/ffi-control/README.md)与[宿主测试](../KeyNexus/Docs/i6-host-c-abi-checks.md)核对。从主库根目录执行下列命令。
+
+```sh
+cargo test --locked --manifest-path KeyFabric/Tests/contract/Cargo.toml --test control_header
+```
+
 ## 5. 插件契约
 
 ### 5.1 控制器插件
